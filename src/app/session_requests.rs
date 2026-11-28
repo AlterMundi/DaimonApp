@@ -166,7 +166,7 @@ pub(super) fn tool_call(
                         None=>app.shared.store.interaction_session_requests(key,human,&request.native_session)?,
                     };
                     let retained=read_selected()?;
-                    let canonical_result=if let Some(local)=portable_local {
+                    let canonical_result=if let Some(local)=portable_local.filter(|_|request.harness==crate::execution::Harness::Claude) {
                         app.shared.store.read_portable_session_result(&retained,local)?
                     } else {None};
                     Ok(json!({"request":retained,"canonical_result":canonical_result,"new_return_instruction":admitted,"requests":requests,"policy":"Only retained canonical evidence was selected. Existing returns are inspection-only, including uncertain transmission. No helper work was replayed."}))
