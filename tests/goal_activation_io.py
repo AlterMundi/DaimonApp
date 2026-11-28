@@ -2,6 +2,7 @@
 """Goal activation and return through real controllers/collectors, synthetic native peers."""
 import copy
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ class Activation(Controls):
     deny_alpha_resume=False
     deny_followup=False
     lose_followup=False
+    not_idle_after_edit=False
     def owner(self,*args):
         result=subprocess.run([self.binary,'--control',str(self.config),*args],capture_output=True,text=True,timeout=20)
         assert result.returncode==0,result.stderr
@@ -61,6 +63,11 @@ class Activation(Controls):
             goal.update(status='active')
             if 'objective' in p:goal['objective']=p['objective']
             self.revisions[thread]=int(revision)+1
+            if self.not_idle_after_edit:
+                self.not_idle_after_edit=False
+                send({'id':message['id'],'result':{'goal':copy.deepcopy(goal),'revision':str(int(revision)+1),
+                    'activation':{'kind':'notStarted','reason':'Native activation not submitted: NotIdle'}}})
+                return True
             self.runs[thread]=turn;self.holding[thread]=turn
             self.packets.setdefault(thread,[]).append(p)
             send({'id':message['id'],'result':{'goal':copy.deepcopy(goal),'revision':str(int(revision)+1),'activation':{'kind':'steered' if existing else 'started','turnId':turn}}})
@@ -92,9 +99,11 @@ def qualify(binary):
             return ident
         submit('Please coordinate native goal work.')
         entry=j.access(1)
-        def prepare(action,selector,text,objective=None,followup=None):
-            ident=submit(text)
-            reference=next(v['input_ref'] for v in j.cli(entry,'inputs')['inputs'] if v['input_ref']==ident)
+        def prepare(action,selector,text,objective=None,followup=None,ident=None):
+            if ident is None:
+                ident=submit(text)
+                assert any(v['input_ref']==ident for v in j.cli(entry,'inputs')['inputs'])
+            reference=ident
             observed=j.cli(entry,'goal_inspect',{'selector':selector})
             return j.cli(entry,'goal_prepare',{'selector':selector,'target_binding':observed['target_binding'],'input_ref':reference,'reason':'Explicit synthetic human goal command','plan':{'action':action,'expected':observed['snapshot'],'objective':objective,'token_budget':None,'followup':followup}})['control']['id']
         initial_starts=sum(m.get('method')=='turn/start' and m.get('params',{}).get('threadId')=='native-topic-7' for m in j.rpc)
@@ -200,6 +209,49 @@ def qualify(binary):
         assert sum('Busy paused continuation.' in m['text'] and m.get('message_thread_id')==8 for m,_ in j.messages)==1
         visible=j.cli(entry,'conversation')['presentation']['items']
         assert sum(item.get('preview')=='Busy paused continuation.' for item in visible)==1
+        # A later explicit replacement can proceed after a positively closed edit.
+        alpha='native-topic-7'
+        j.goals[alpha]={'threadId':alpha,'objective':'Existing active fixture goal.','status':'active',
+            'tokenBudget':100,'tokensUsed':1,'timeUsedSeconds':1,'createdAt':1,'updatedAt':1}
+        j.revisions[alpha]+=1
+        prior=prepare('edit','Alpha','Edit the Alpha goal to use the revised findings.','Use the revised findings.')
+        j.not_idle_after_edit=True
+        j.cli(entry,'goal_execute',{'id':prior})
+        j.wait(lambda:j.row('SELECT phase FROM interaction_goal_controls WHERE id=?',(prior,))==[('partial',)])
+        positive=j.cli(entry,'goal_status',{'id':prior})
+        assert positive['result']['native_receipt']['activation']['kind']=='notStarted'
+        j.revisions[alpha]+=1
+        j.goals[alpha]['status']='blocked'
+        replacement_text='Replace the current Alpha goal with: Finish the remaining analysis.'
+        replacement_original=submit(replacement_text)
+        def prepare_replacement():
+            return prepare('replace','Alpha',replacement_text,'Finish the remaining analysis.',ident=replacement_original)
+        replacement=prepare_replacement()
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',1) WHERE id=?",(replacement,))
+        j.cli(entry,'goal_execute',{'id':replacement},ok=False)
+        assert prepare_replacement()==replacement
+        renewed=j.cli(entry,'goal_status',{'id':replacement})
+        assert renewed['phase']=='prepared' and renewed['result'] is None
+        assert renewed['intent']['submission_window_renewal']['previous_expires_at']==1
+        assert prepare_replacement()==replacement
+        assert j.cli(entry,'goal_status',{'id':replacement})['intent']['expires_at']==renewed['intent']['expires_at']
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',2) WHERE id=?",(replacement,))
+        assert prepare_replacement()==replacement
+        assert j.cli(entry,'goal_status',{'id':replacement})['intent']['expires_at']==2
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',?) WHERE id=?",
+                       (renewed['intent']['expires_at'],replacement))
+        activation_count=sum(m.get('method')=='thread/goal/conditionalActivate' for m in j.rpc)
+        j.cli(entry,'goal_execute',{'id':replacement})
+        j.wait(lambda:j.row('SELECT phase FROM interaction_goal_controls WHERE id=?',(replacement,))==[('acknowledged',)])
+        assert j.goals[alpha]['objective']=='Finish the remaining analysis.'
+        repaired=j.cli(entry,'goal_status',{'id':prior})
+        assert repaired['result']==positive['result'] and repaired['intent']['reconciled_by']==replacement
+        j.finish_goal(alpha,'Finished the replacement fixture.')
+        j.wait(lambda:j.row("SELECT busy FROM sessions WHERE thread_id=7")==[(0,)])
+        assert sum(m.get('method')=='thread/goal/conditionalActivate' for m in j.rpc)==activation_count+1
         # A rejected follow-up does not undo or replay its acknowledged clear.
         selected=prepare('clear','Beta','Clear Beta, then explain the outcome.',followup='explain the outcome.')
         j.deny_followup=True
