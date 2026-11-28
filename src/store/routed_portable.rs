@@ -632,6 +632,17 @@ fn claude_interruption_on(conn: &Connection, local: i64, body: &Value) -> Result
               AND json_extract(prior.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
               AND json_extract(prior.execution_body,'$.embodimentId')=json_extract(?2,'$.embodimentId')
               AND json_extract(prior.execution_body,'$.incarnationId')=json_extract(?2,'$.incarnationId')
+              AND NOT EXISTS (
+                  SELECT 1 FROM bot_state rejected_root
+                  JOIN interaction_instructions rejected
+                    ON rejected.id=json_extract(rejected_root.value,'$')
+                  WHERE rejected_root.key='execution_root:'||prior.id
+                    AND rejected.session_id=prior.session_id AND rejected.phase='rejected'
+                    AND json_extract(rejected.doc,'$.local_turn')=prior.id
+                    AND COALESCE(json_extract(rejected.doc,'$.native_input_accepted'),0)=0
+                    AND json_extract(rejected.doc,'$.native_turn') IS NULL
+                    AND json_type(rejected.doc,'$.subscription_limit')='object'
+              )
             ORDER BY prior.id DESC LIMIT 1
          )
          SELECT p.id,json_extract(x.doc,'$.text') FROM previous p
@@ -2078,6 +2089,68 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_interruption_survives_a_definite_pre_admission_quota_refusal() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let original = "Finish the review from the retained checkpoint.";
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: original.into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let interrupted = store.record_turn_started(session.id, &request).unwrap();
+        let rejected = store.record_turn_started(session.id, &request).unwrap();
+        let active = store.record_turn_started(session.id, &request).unwrap();
+        let owner = json!({"beingRef":"being","embodimentId":"body","incarnationId":"current"});
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE turns SET native_thread_id='claude-native', execution_harness='claude',
+                execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?1),
+                execution_body=?2, status=CASE WHEN id=?3 THEN 'running' ELSE 'failed' END
+             WHERE session_id=?1",
+            params![session.id, owner.to_string(), active],
+        ).unwrap();
+        for (id, local, phase, channel, accepted) in [
+            ("earlier", interrupted, "uncertain", "telegram:123", true),
+            ("quota-refusal", rejected, "rejected", "local-session-result", false),
+        ] {
+            conn.execute(
+                "INSERT INTO interaction_sources VALUES(?1,100,NULL,?2,?1,100,7,NULL,?3,?4)",
+                params![id, channel, json!({"text":original}).to_string(), now_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions VALUES(?1,?1,?2,?3,?4,?5,?6)",
+                params![id, session.id, local, phase, json!({
+                    "local_turn":local, "native_input_accepted":accepted,
+                    "subscription_limit":{"window":"seven_day"},
+                }).to_string(), store.instance_id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("execution_root:{local}"), json!(id).to_string()],
+            ).unwrap();
+        }
+        assert_eq!(
+            claude_interruption_on(&conn, active, &owner).unwrap(),
+            Some(json!({"turn":interrupted,"human":original})),
+        );
+
+        // Neither an uncertain intervening attempt nor a completed turn can be skipped.
+        for (phase, status) in [("uncertain", "failed"), ("accepted", "completed")] {
+            conn.execute("UPDATE interaction_instructions SET phase=?1 WHERE id='quota-refusal'", [phase]).unwrap();
+            conn.execute("UPDATE turns SET status=?1 WHERE id=?2", params![status, rejected]).unwrap();
+            assert_eq!(claude_interruption_on(&conn, active, &owner).unwrap(), None);
+        }
+    }
 
     #[test]
     fn portable_activity_requires_native_acceptance_and_can_retire_after_completion() {
