@@ -4,6 +4,12 @@ Owner: [Telecodex #297](https://github.com/AlterMundi/telecodex/issues/297).
 The human delegation/proposal in that issue selects a shared backend capability,
 not a Telegram command handler, UI-owned timer or second native goal engine.
 
+Paired Claude topics use Claude Code's native `/goal` commands. An explicit
+status or clear command may resume the last exposed session in the same
+authorized scope after an uncertain turn. The command has its own receipt.
+Reading or clearing the native goal leaves the original input and its outcome
+available for reconciliation. This path uses Claude's own evaluation loop.
+
 ## Implementation checkpoint
 
 The first implementation slice retains native failure evidence in the existing
@@ -260,9 +266,9 @@ adoption remain separate from these retained results.
 
 A real human-selected blocked Realtime conversation is deliberately retained for
 later rescue acceptance. It is not resumed as a deployment or test convenience.
-No global Stop was authorized. No Oliva/Eko installation is changed without the
-human's prior consultation. Eko's current host is MEDUSA, not its stopped source
-container; resolve future authorized adoption from the maintained receiving map.
+No global Stop was authorized. Changing a peer installation requires following
+the applicable operator direction and resolving its current host through the
+maintained receiving map.
 
 Before capability activation, update the maintained shared skill and context used
 by all affected CompAII sessions; publish through AlterMundi/Skills. Capability
@@ -439,3 +445,14 @@ observed native contention and an active goal. The existing attach-active path
 revalidates physical identity, local admission, Stop/maintenance and newer human
 work. It sends no input, activates no goal and reserves no inference allowance.
 No separate observer or timer is installed.
+
+
+### A goal request made directly in a work topic
+
+The general conversation can prepare a control for that same topic with the
+original Telegram update reference after receiving its exact first-hop
+coordination request. The Gateway validates both owned native bindings and the
+retained acceptance receipt. A forwarded or session-authored note alone gives
+no authority. The exact original is reserved once and a withdrawn handoff or
+changed binding prevents submission. Goal preparation remains metadata only.
+The owning conditional writer still checks the inspected native revision.

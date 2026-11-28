@@ -1,5 +1,28 @@
 # Selected Matrix execution adapter
 
+An Interaction adapter can submit a retained human original with the owner-local
+`matrix_operator.py --we-origin EMBODIMENT_ID` mode. The receiving embodiment is
+fixed by owner configuration. The caller supplies the retained request ID, Matrix
+thread ID, text and authenticated sender observation. The host verifies that
+sender before using the existing `we.converse` capability. It only reports
+delivery when the exact recipient has a matching native receipt. Callers must
+retain an uncertain submission and inspect the original rather than send it again.
+
+The private Claude text route uses the existing authenticated Interaction input
+contract with `target: "claude"`. It is available only when the owner configures
+`interaction.claude_foreground.interaction_origin` for the distinct local sending
+body. Its host command ends in `--we-origin` and the configured receiving
+embodiment. The original row pins both signed bodies and a Matrix thread derived
+from the current Interaction conversation. Only the exact signed receipt can
+admit the retained text to Claude. The response is projected on the original
+Conversation card after authenticated readback from the sending body. Native
+submission and return uncertainty remain in their existing journals.
+
+`tests/foreground_signed_io.py` with `FOREGROUND_TEST_INTERACTION=1` exercises
+the actual authenticated HTTP original, owner socket, private signed Matrix
+transfer, Claude CLI against the loopback provider, and reply readback after
+Gateway restart. It sends no Telegram requests and invokes no Codex RPC.
+
 ## Portable Conversation publication
 
 The optional `interaction.matrix_publication` configuration adds a typed,
@@ -72,7 +95,10 @@ The normal authenticated Conversation feed has an independent `publications`
 cursor. Its `matrix_visibility` sources use the existing revision-checked part
 reader and retain explicit provenance. They are neither human utterances nor
 execution authority, receiving-copy evidence or task completion. They do not
-trigger automatic speech or companion reactions. Older native readers keep the
+trigger automatic speech or companion reactions. Legacy copies headed by an
+unresolved machine-to-machine route stay in the retained journal, with the
+original text and receipt available to authorized readers. Readable attributed
+copies remain in Conversation. Older native readers keep the
 old cursor form when this optional configuration is absent.
 
 The staged journal caps each owner's conversation at 4096 parts / 64 MiB. Its
@@ -543,7 +569,7 @@ timeout_seconds = 45
 ```
 
 The host command budget includes the qualified SDK startup, not only socket I/O.
-An actual MEDUSA read took19.4seconds, with most time in SDK qualification and
+A read on a secondary receiving host took19.4seconds, with most time in SDK qualification and
 imports; a15second host cutoff could reject normal work before its result.
 Use a measured startup allowance within the existing1–60second range;45seconds
 is the ordinary example. This does not enlarge native inference budgets or

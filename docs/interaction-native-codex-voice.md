@@ -425,7 +425,7 @@ Reuse the selected652 native CI baseline; no Rust implementation changed.
 
 ## Initial receiving activation —5 November2026
 
-CompAII ITACA first exposed the separately selectable mode in UI `0976269baac7`,
+The primary receiver first exposed the separately selectable mode in UI `0976269baac7`,
 web source `a96d1910`, merged PR632. Its native receiving composition `d35949a5`
 retains selected heartbeat, Matrix, held-original and workspace behavior. Actual
 idle-scoped delivery preserved44session bindings, four active successor collectors
@@ -435,7 +435,7 @@ conversation defaults remain unchanged. Current-owner capability, public shell,
 exact native/browser assets and local health passed. No provider call, voice
 session or microphone capture accompanied activation.
 
-Choose **OpenAI · Codex voice** in **Under the hood** before entering Avatar.
+Choose **OpenAI · Codex voice** in **Conversation settings** before entering Avatar.
 The selector is a development control, outside the ordinary composer. Engine selection remains
 frozen during a visit. The existing mode stays available; no automatic fallback.
 This is receiving delivery, not sustained phone/hearing acceptance or complete
@@ -445,7 +445,7 @@ at voice idle while retaining the compatible native reader and current journals.
 ## Receiving async-question update —5 November2026
 
 [PR649](https://github.com/AlterMundi/DaimonApp/pull/649), source54014f82,
-merge3d40d3fa and exact CI42091995935 passed. CompAII ITACA selects receiving
+merge3d40d3fa and exact CI42091995935 passed. The primary receiver selects receiving
 native9de7f956, built on its exact prior d35949a5 composition with only the five
 native async-question files changed, plus web54014f82/UI fca27fce9778. The
 54,830,096byte default-feature binary has SHA256
@@ -530,7 +530,7 @@ observations into a provider outage. The successful case used the mounted
 application's actual media, original-retention and reconnection paths.
 
 The browser defaults to the existing provider. Explicitly choose
-`OpenAI · Codex voice` in **Under the hood** before entering Avatar. Freeze engine and enrolled
+`OpenAI · Codex voice` in **Conversation settings** before entering Avatar. Freeze engine and enrolled
 integrating thread per visit. Disable switching during capture. Failure or loss
 of capability never silently falls back or changes selection. Ordinary
 conversation work and the Qwen/Gemini configuration remain intact.
@@ -1556,7 +1556,15 @@ existing native conversation's selection on each turn. GPT-Live still provides
 the audio transport. With `prior_visit_context = false`, startup sends the
 current integrating context, without the previous physical visit's transcript
 or automatic delivery of earlier visits' results into the new voice session.
-Original recordings, transcripts and delivered native work remain readable.
+The current visit starts reading for results once it observes an eligible
+native work receipt. Original recordings, transcripts and delivered native
+work remain readable.
+
+The startup window reserves space for the newest retained Conversation input
+before filling the remainder with recent results. A long intervening progress
+update can keep its exact source reference without displacing that input.
+Sources in the resulting window remain in observation order with capture
+coordinates for originals.
 
 The GPT-Live WebRTC data channel supplies immediate local Avatar captions.
 The authenticated sideband still retains the canonical transcript deltas and
@@ -1710,3 +1718,29 @@ the existing owner-scoped visit status and revision-fenced event reader. A
 newer visit from another window does not replace that transcript. Retry reads
 the same failed visit; incomplete snapshots and changed owners stay out of
 Conversation. Ordinary earlier-history paging keeps its own cursor.
+
+
+### Storage reserved by replaced transports
+
+An ended native Live visit with an exact same-owner successor and a confirmed
+successor provider call releases its unused source-event reservation. The old
+source file remains read-only, its actual bytes still count against the store,
+and its receipt retains space for native work and late trusted final usage.
+An incomplete replacement or unconfirmed successor creation retains the full
+reservation. This accounting does not close either provider session, change
+the storage bounds, or delete source material.
+
+The Dashboard and native Gateway limit unfinished context to 64 and retained
+context to 512 records in each store. The Gateway still enforces its existing
+per-document and total byte budgets. A closed producer remains available for exact
+readback and uses only the retained-history allowance. Late caption recovery
+must acquire unfinished capacity before reopening context delivery. At the total
+bound the existing refusal preserves originals and requires retention maintenance.
+
+### Browser departure after an explicit close
+
+An authenticated explicit close retains its existing 30-second provider drain
+if the browser disconnects or a close notification cannot reach it. The server
+continues checking the same actor and native binding. It stores any confirmed
+final usage from the already attached trusted sideband. Browser loss before
+a close never creates a close intent, and an uncertain command is never retried.

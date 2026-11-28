@@ -20,7 +20,9 @@ The callback receives Goose's native ID and must return true only after the
 existing Gateway transaction retains that ID with the original and marks
 provider exposure. A denied decision sends no prompt. A missing terminal reply,
 unexpected session, oversized reply or interruption after exposure retains an
-uncertain outcome. When the ACP client reaches its deadline, it attempts
+uncertain outcome. A terminal text consisting solely of an unframed local
+provider tool call also remains uncertain, even if ACP reports end of turn.
+When the ACP client reaches its deadline, it attempts
 `session/cancel` and bounds process teardown. On Gateway shutdown the owning
 worker group can end before that ACP request. Both paths retain the original
 and its provider uncertainty. The caller owns the worker group and the
@@ -57,6 +59,12 @@ and a workspace suitable for the approved provider. The configured status comman
 read the same authenticated body before submission and for each status tool
 call. The MCP server returns only the verified binding fields.
 
+For an owner-managed local OpenAI-compatible endpoint, set `providerPort` in
+the private profile. Goose uses only `127.0.0.1` on that port. After confirming
+the effective catalog and body, the worker checks the listener before asking
+Gateway to release the original. A closed listener is a known unsent turn.
+The connection check sends no original or HTTP request.
+
 For an explicitly approved memory read, set optional `selectedMemory` to
 `command` (the absolute DMK reader command with its existing owner-local
 `--binding` argument), `inputId` (the original event UUID), `pool`,
@@ -75,6 +83,10 @@ if another harness is selected. Gateway authorizes, dispatches and settles the
 return once through the existing journal. For software rollback, remove the
 Goose configuration before selecting an older executable. Keep the same
 journal and retain pending or uncertain work.
+
+`matrix goose interrupt EVENT_ID` requests a stop of the selected current
+worker. An already exposed original remains uncertain even when the worker
+exits. The status command and restart readback preserve the same attempt.
 
 Run the contract tests using Node 20:
 
@@ -104,7 +116,64 @@ python3 -B tests/foreground_signed_io.py goose \
   /absolute/gateway-executable /absolute/patched/goose-acp /absolute/dmk/scripts
 ```
 
+Set `FOREGROUND_TEST_SIGNED_INTERRUPT=before` to test interruption before
+provider exposure, or `=1` to interrupt after the fixture provider has
+received the request. Both cases check the original across restart.
+
 The fixture checks the exact provider-facing tool list, a read through the
 real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
+
+## Qwen Code candidate
+
+`runQwenTurn` uses the shared ACP transport with the owner-selected Qwen Code
+installation, workspace, environment, and exact native session ID. For an
+existing ID it uses `session/load` and fails before submission if that load
+fails. For a topic without a native binding it returns the new ID to the
+journal callback, which must durably record exposure before prompt release.
+The caller must validate the topic, account, body, workspace, and selected
+provider before invoking the adapter.
+
+Qwen Code 0.28.7 emits a roughly 636 KiB command-list notification. Only that
+notification can use the Qwen-specific 768 KiB frame allowance. Ordinary
+frames and assistant text use the shared limits. The adapter attempts ACP
+cancellation after exposure and returns an uncertain outcome if the terminal
+reply was not confirmed. It does not replay the original.
+
+For a synthetic receiving test, set `QWEN_TEST_ACP_BINARY` to the pinned Qwen
+Code 0.28.7 executable and run `node --test adapters/acp/qwen-turn.test.mjs`
+using its compatible Node runtime. The test exercises a denied journal
+decision, two prompts through the same native binding, a failed load, and an
+interruption after provider exposure,
+with only a loopback model endpoint and a disposable home. It disables
+background memory, suggestions and provider retries in that test profile.
+
+Use the subscription the owner selects. Alibaba's
+[Qwen Code setup](https://www.alibabacloud.com/help/en/model-studio/qwen-code)
+distinguishes Singapore Token Plan, Coding Plan and standard API credentials.
+Qwen Code 0.28.7 completed one isolated ACP prompt through the Singapore Token
+Plan using `qwen4-max`. Gateway topic routing and signed body acceptance remain
+separate from the adapter qualification.
+
+### Model Studio tools through Bailian
+
+Bailian (`bailian-cli`, executable `bl`) is a tool for Qwen Code and other
+harnesses. Install the pinned release in the receiving tools environment.
+Select the existing Token Plan credential through the owner-local secret
+binding and put it in `DASHSCOPE_API_KEY` only for the Bailian process.
+Use an isolated profile with both `BAILIAN_BASE_URL` and
+`DASHSCOPE_BASE_URL` set to
+`https://token-plan.ap-southeast-1.maas.aliyuncs.com` for the Singapore plan.
+In 2.14.0, the first variable alone did not appear as the selected base in
+`bl auth status --output json`. Verify `authenticated`, `api_key.source`
+and `api_key.base_url` without emitting the masked key. Keep credentials
+out of the tool arguments, repository, project environment and transcript.
+
+Receiving qualification with Bailian 2.14.0 confirmed one bounded real
+`text chat` response from `qwen4-max` using the selected subscription key
+and endpoint. A local auth-status response only checks configuration.
+Each additional capability has its own model and plan eligibility.
+Model Studio account operations may require separate console or OpenAPI
+authentication, as documented in the
+[Bailian installation guide](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/cli/installation).

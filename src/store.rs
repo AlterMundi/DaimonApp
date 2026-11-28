@@ -13,6 +13,7 @@ mod artifacts;
 pub(crate) use artifacts::ArtifactRecord;
 mod conversation_entry;
 mod conversation_inputs;
+pub(crate) use conversation_inputs::PrivateMatrixOrigin;
 mod conversation_routing;
 pub use conversation_routing::{
     ConversationFocus, ConversationReply, ConversationRouteAction, ConversationRouting,
@@ -20,7 +21,9 @@ pub use conversation_routing::{
 mod conversation_requests;
 pub use conversation_requests::ConversationRequest;
 mod creation;
+pub(crate) use creation::TelegramUpdateAdmission;
 mod dialogue;
+pub(crate) use dialogue::EntryExecution;
 mod goal_alerts;
 mod goal_controls;
 mod scoped_maintenance;
@@ -35,9 +38,10 @@ mod heartbeat;
 pub use heartbeat::HeartbeatReportSource;
 pub(crate) use heartbeat::producer::Check as HeartbeatCheck;
 pub use heartbeat::{
-    HeartbeatCommand, HeartbeatInboxSource, HeartbeatProducerContract, HeartbeatPurpose,
-    HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
+    HeartbeatCommand, HeartbeatInboxSource, HeartbeatLane, HeartbeatProducerContract,
+    HeartbeatPurpose, HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
 };
+mod execution;
 mod interaction;
 mod interactions;
 mod live_context;
@@ -51,7 +55,9 @@ pub(crate) use live_context::{
 pub use live_tasks::LiveTaskActor;
 mod matrix;
 mod merging;
-pub(crate) use matrix::foreground::{WeOriginal, WePhase, WeSelection};
+pub(crate) use matrix::foreground::{
+    ClaudeContinuation, WeOriginal, WePhase, WeSelection, valid_claude_scope,
+};
 pub(crate) use matrix::inbox::{
     Page as MatrixInboxPage, ReadFailure as MatrixInboxReadFailure,
     Selection as MatrixInboxSelection,
@@ -61,6 +67,8 @@ pub(crate) use matrix::publication::{
 };
 pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
+mod routed_portable;
+pub(crate) use routed_portable::RoutedStartupEvidence;
 mod routing;
 mod session_requests;
 mod workflows;
@@ -74,7 +82,14 @@ fn record_turn_started_on(
     request: &TurnRequest,
     root: Option<&str>,
 ) -> Result<i64> {
-    conn.execute("INSERT INTO turns(session_id,from_user_id,prompt,review_json,status,started_at,completed_at,assistant_text) VALUES(?1,?2,?3,?4,'running',?5,NULL,NULL)",params![session,request.from_user_id,request.prompt,serde_json::to_string(&request.review_mode)?,now_string()])?;
+    if let Some(id) = root {
+        anyhow::ensure!(
+            interaction::queued_root_allowed_on(conn, id, request, session)?,
+            "Selected routed execution changed before the local turn was started"
+        );
+    }
+    conn.execute("INSERT INTO turns(session_id,from_user_id,prompt,review_json,status,started_at,completed_at,assistant_text,execution_generation)
+        VALUES(?1,?2,?3,?4,'running',?5,NULL,NULL,(SELECT generation FROM conversation_entry_generations WHERE session_id=?1))",params![session,request.from_user_id,request.prompt,serde_json::to_string(&request.review_mode)?,now_string()])?;
     let id = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO bot_state(key,value) VALUES(?1,?2)",
@@ -95,6 +110,8 @@ mod native_recovery;
 mod nexus;
 mod observer;
 mod observer_cards;
+mod project_checkpoint;
+pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
 mod observer_freshness;
 mod presentation;
 pub use observer::SessionObservation;
@@ -118,6 +135,7 @@ pub const INSTANCE_LOCK_LOST_ERROR: &str = "Telecodex database instance lock was
 
 pub struct Store {
     conn: Mutex<Connection>,
+    presentation_reader: Mutex<Connection>,
     instance_id: String,
 }
 
@@ -130,6 +148,29 @@ fn maintenance_writer_held_on(conn: &Connection, key: SessionKey) -> Result<bool
         )],
         |r| r.get(0),
     )?)
+}
+
+fn validate_workspace_adoption_on(
+    conn: &Connection,
+    key: SessionKey,
+    human: i64,
+    id: i64,
+) -> Result<()> {
+    let eligible: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+          WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4
+            AND u.allowed=1 AND s.busy=0
+            AND NOT EXISTS(SELECT 1 FROM turns WHERE session_id=s.id AND status='running')
+            AND NOT EXISTS(SELECT 1 FROM interaction_creations c WHERE c.topic=?3
+              AND COALESCE(json_extract(c.doc,'$.target_chat'),c.entry_chat)=?2
+              AND (c.phase IN ('topic_known','retained_topic') OR (c.phase='ready' AND c.topic_release_ready=0))))",
+        params![id,key.chat_id,key.thread_id,human], |r|r.get(0),
+    )?;
+    anyhow::ensure!(
+        eligible && !stopping::fenced_on(conn, key)? && !maintenance_writer_held_on(conn, key)?,
+        "Topic changed, is active or held, or has an unfinished creation"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +201,41 @@ impl From<&CodexConfig> for SessionDefaults {
 }
 
 impl Store {
+    /// Check the selected Reports reader without bootstrapping a journal writer.
+    pub(crate) fn preflight_receiving(config: &crate::config::Config) -> Result<bool> {
+        let Some(interaction) = &config.interaction else {
+            return Ok(false);
+        };
+        if !config.db_path.try_exists()? {
+            return Ok(false);
+        }
+        let conn = Connection::open_with_flags(
+            &config.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .context("Could not open the receiving journal read-only")?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let session = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3",
+                params![
+                    interaction.chat_id,
+                    interaction.topic_id,
+                    interaction.human_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session) = session else {
+            return Ok(false);
+        };
+        Ok(
+            heartbeat::producer::load(&conn, interaction.human_id, session)
+                .context("Candidate cannot read the selected Reports record")?
+                .is_some(),
+        )
+    }
+
     #[cfg(test)]
     pub fn open(db_path: &Path, admin_ids: &[i64], defaults: &SessionDefaults) -> Result<Self> {
         Self::open_with_external_bot(db_path, admin_ids, defaults, None)
@@ -175,11 +251,16 @@ impl Store {
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        let presentation_reader =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .context("Could not open the canonical presentation reader")?;
+        presentation_reader.busy_timeout(std::time::Duration::from_secs(2))?;
         let instance_id = Uuid::now_v7().to_string();
         let stale_cutoff = stale_instance_cutoff();
         Self::claim_instance_lock(&mut conn, &instance_id, &stale_cutoff, external_bot_id)?;
         let store = Self {
             conn: Mutex::new(conn),
+            presentation_reader: Mutex::new(presentation_reader),
             instance_id,
         };
         store.init_schema()?;
@@ -189,6 +270,7 @@ impl Store {
         store.init_artifacts()?;
         store.init_topic_publications()?;
         store.init_native_recovery()?;
+        store.init_codex_project_lineage()?;
         store.init_voice()?;
         store.init_interaction_creation()?;
         store.init_routing()?;
@@ -214,6 +296,7 @@ impl Store {
         store.init_goal_recovery()?;
         store.init_goal_alerts()?;
         store.init_observer_cards()?;
+        store.init_project_checkpoints()?;
         store.init_observer_freshness()?;
         // A restarted process cannot continue a previous command's activity lease.
         store.conn.lock().expect("store mutex poisoned").execute(
@@ -231,7 +314,7 @@ impl Store {
                 params![now_string(), store.instance_id],
             )?;
         }
-        let recovered = store.recover_interrupted_turns(&stale_cutoff)?;
+        let recovered = store.recover_interrupted_turns()?;
         store.seed_admins(admin_ids)?;
         store.audit(
             None,
@@ -351,23 +434,31 @@ impl Store {
         release_instance_lock_for(&conn, &self.instance_id)
     }
 
-    fn recover_interrupted_turns(&self, stale_cutoff: &str) -> Result<InterruptedTurnRecovery> {
+    fn recover_interrupted_turns(&self) -> Result<InterruptedTurnRecovery> {
+        // The instance lock is already exclusively ours. Its stale threshold
+        // selects ownership, not the age of work left by the departed owner.
         let now = now_string();
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let interrupted_turns = conn.execute(
-            "UPDATE turns
-             SET status = 'failed',
-                 assistant_text = COALESCE(assistant_text, 'The listener restarted before local collection finished. Native execution and delivery are unconfirmed. Check the original outcome before retrying.'),
-                 completed_at = ?1
-             WHERE status = 'running' AND started_at < ?2",
-            params![now, stale_cutoff],
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let locals = {
+            let mut q = tx.prepare("SELECT id FROM turns WHERE status='running'")?;
+            q.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let interrupted_turns = tx.execute(
+            "UPDATE turns SET status='failed',
+             assistant_text=COALESCE(assistant_text, 'Listener restarted before local collection completed. Native execution and delivery remain unconfirmed; inspect the original before retrying.'),
+             completed_at=?1 WHERE status='running'",
+            [&now],
         )?;
-        let busy_sessions = conn.execute(
-            "UPDATE sessions
-             SET busy = 0, updated_at = ?1
-             WHERE busy != 0 AND updated_at < ?2",
-            params![now, stale_cutoff],
+        let busy_sessions = tx.execute(
+            "UPDATE sessions SET busy=0,updated_at=?1 WHERE busy!=0",
+            [&now],
         )?;
+        for local in locals {
+            heartbeat::recover_departed_collection_on(&tx, local)?;
+        }
+        tx.commit()?;
         Ok(InterruptedTurnRecovery {
             interrupted_turns,
             busy_sessions,
@@ -388,7 +479,15 @@ impl Store {
 
     /// Admit input and its Telegram acknowledgement boundary atomically.
     /// A duplicate ID never dispatches the same input a second time.
+    #[cfg(test)]
     pub fn admit_update(&self, update: &crate::telegram::Update) -> Result<bool> {
+        Ok(self.admit_telegram_update(update)? != TelegramUpdateAdmission::Duplicate)
+    }
+
+    pub(crate) fn admit_telegram_update(
+        &self,
+        update: &crate::telegram::Update,
+    ) -> Result<TelegramUpdateAdmission> {
         let payload = serde_json::to_string(update)?;
         if payload.len() > 1_048_576 {
             return Err(anyhow!("telegram update exceeds ingress journal bound"));
@@ -404,14 +503,31 @@ impl Store {
             .optional()?;
         if let Some(existing) = existing {
             if existing != payload {
-                return Err(anyhow!("telegram update ID content conflict"));
+                // Upgrading the poller can attach an origin observation to
+                // a redelivered update. The original retained proof is immutable.
+                let mut previous: serde_json::Value = serde_json::from_str(&existing)?;
+                let mut incoming: serde_json::Value = serde_json::from_str(&payload)?;
+                for field in ["direct_human_text", "direct_human_attachment"] {
+                    previous
+                        .as_object_mut()
+                        .context("Invalid retained Telegram update")?
+                        .remove(field);
+                    incoming
+                        .as_object_mut()
+                        .context("Invalid Telegram update")?
+                        .remove(field);
+                }
+                anyhow::ensure!(previous == incoming, "telegram update ID content conflict");
             }
-            return Ok(false);
+            return Ok(TelegramUpdateAdmission::Duplicate);
         }
+        let (creation_id, control) = creation::creation_scope_for_update(&tx, update)?;
+        let retained = creation_id.is_some() && !control;
         tx.execute(
-            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
-             VALUES(?1,?2,'received',?3,?4)",
-            params![update.update_id, payload, self.instance_id, now_string()],
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at,topic_creation_id,topic_creation_control)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![update.update_id, payload, if retained {"retained_creation"} else {"received"},
+                self.instance_id, now_string(), creation_id, control],
         )?;
         tx.execute(
             "INSERT INTO original_ingress_order(channel,event_id,captured_at) VALUES('telegram',?1,?2)",
@@ -426,9 +542,14 @@ impl Store {
             params![update.update_id.to_string()],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(if retained {
+            TelegramUpdateAdmission::HeldForTopic
+        } else {
+            TelegramUpdateAdmission::Dispatch
+        })
     }
 
+    #[cfg(test)]
     pub fn begin_update(&self, update_id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let changed = conn.execute(
@@ -760,17 +881,12 @@ impl Store {
 
     /// Exact owner/native binding for owner-local lifecycle operations.
     pub fn validate_owned_binding(&self, key: SessionKey, human: i64, native: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let valid: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
-             AND s.codex_thread_id=?4 AND s.force_fresh_thread=0)",
-            params![key.chat_id, key.thread_id, human, native],
-            |r| r.get(0),
-        )?;
-        if !valid {
-            anyhow::bail!("Selected session owner or native binding changed");
-        }
+        use crate::execution::Harness;
+        anyhow::ensure!(
+            self.execution_binding(key, human)?
+                .is_some_and(|binding| binding.matches(Harness::Codex, native)),
+            "Selected session owner or native binding changed"
+        );
         Ok(())
     }
 
@@ -883,7 +999,7 @@ impl Store {
     }
 
     pub fn apply_session_template(&self, key: SessionKey, template: &SessionRecord) -> Result<()> {
-        self.apply_template(key, template, None)
+        self.apply_template(key, template, None, None, None)
     }
     pub fn apply_empty_session_template(
         &self,
@@ -891,17 +1007,114 @@ impl Store {
         template: &SessionRecord,
         human: i64,
     ) -> Result<()> {
-        self.apply_template(key, template, Some(human))
+        self.apply_template(key, template, Some(human), None, None)
     }
+    pub(crate) fn apply_new_topic_folder_template(
+        &self,
+        key: SessionKey,
+        template: &SessionRecord,
+        human: i64,
+        folder: &Path,
+        expected_cwd: &Path,
+        creation: Option<&str>,
+    ) -> Result<()> {
+        self.apply_template(
+            key,
+            template,
+            Some(human),
+            Some((folder, expected_cwd)),
+            creation,
+        )
+    }
+
+    pub(crate) fn topic_folder(&self, key: SessionKey, human: i64) -> Result<Option<PathBuf>> {
+        Ok(self.topic_folder_claim(key, human)?.map(|(path, _)| path))
+    }
+
+    pub(crate) fn topic_folder_claim(
+        &self,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<Option<(PathBuf, String)>> {
+        self.topic_folder_claim_for(key, human, None)
+    }
+
+    pub(crate) fn topic_folder_claim_for(
+        &self,
+        key: SessionKey,
+        human: i64,
+        existing_session: Option<i64>,
+    ) -> Result<Option<(PathBuf, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if let Some(id) = existing_session {
+            validate_workspace_adoption_on(&conn, key, human, id)?;
+        }
+        conn.query_row(
+            "SELECT s.topic_folder, s.topic_folder_claim FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+               AND s.topic_folder_owner=?3 AND u.allowed=1 AND s.topic_folder_claim IS NOT NULL AND (?4 IS NULL OR s.id=?4)",
+            params![key.chat_id,key.thread_id,human,existing_session], |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?)),
+        ).optional().map_err(Into::into)
+    }
+
+    pub(crate) fn reserve_topic_folder(
+        &self,
+        key: SessionKey,
+        human: i64,
+        folder: &Path,
+        existing_session: Option<i64>,
+    ) -> Result<String> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        anyhow::ensure!(
+            !stopping::fenced_on(&tx, key)? && !maintenance_writer_held_on(&tx, key)?,
+            "Topic is held"
+        );
+        if let Some(id) = existing_session {
+            validate_workspace_adoption_on(&tx, key, human, id)?;
+        }
+        let folder = folder.to_str().context("Topic folder is not UTF-8")?;
+        let claim = uuid::Uuid::now_v7().to_string();
+        let changed = tx.execute(
+            "UPDATE sessions SET topic_folder=?1, topic_folder_owner=?4, topic_folder_claim=?5
+             WHERE chat_id=?2 AND thread_id=?3 AND creator_user_id=?4
+             AND busy=0
+             AND ((?6 IS NULL AND codex_thread_id IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM turns WHERE session_id=sessions.id))
+               OR id=?6)
+             AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?4 AND allowed=1)
+             AND topic_folder IS NULL",
+            params![
+                folder,
+                key.chat_id,
+                key.thread_id,
+                human,
+                claim,
+                existing_session
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "Topic folder owner or selection changed");
+        tx.commit()?;
+        Ok(claim)
+    }
+
     fn apply_template(
         &self,
         key: SessionKey,
         template: &SessionRecord,
         empty_owner: Option<i64>,
+        folder: Option<(&Path, &Path)>,
+        creation: Option<&str>,
     ) -> Result<()> {
         let add_dirs = serde_json::to_string(&path_vec_to_strings(&template.add_dirs))?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        let workspace = folder
+            .map(|(path, _)| path.to_str().context("Topic folder is not UTF-8"))
+            .transpose()?;
+        let expected_cwd = folder
+            .map(|(_, path)| path.to_str().context("Topic directory is not UTF-8"))
+            .transpose()?;
         let changed=tx.execute(
             "UPDATE sessions
              SET session_title = ?3,
@@ -919,9 +1132,10 @@ impl Store {
                  collaboration_mode = ?15,
                  updated_at = ?16
              WHERE chat_id = ?1 AND thread_id = ?2
+               AND (?18 IS NULL OR (topic_folder=?18 AND topic_folder_owner=?17 AND cwd=?19))
                AND (?17 IS NULL OR (creator_user_id=?17 AND EXISTS(SELECT 1 FROM users u WHERE u.tg_user_id=?17 AND u.allowed=1) AND busy=0 AND codex_thread_id IS NULL
                  AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id)
-                 AND NOT EXISTS(SELECT 1 FROM incoming_updates i WHERE COALESCE(json_extract(i.payload_json,'$.message.chat.id'),json_extract(i.payload_json,'$.callback_query.message.chat.id'))=sessions.chat_id AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),json_extract(i.payload_json,'$.callback_query.message.message_thread_id'),0)=sessions.thread_id AND COALESCE(json_extract(i.payload_json,'$.message.from.id'),json_extract(i.payload_json,'$.callback_query.from.id'))=?17)))",
+                 AND NOT EXISTS(SELECT 1 FROM incoming_updates i WHERE COALESCE(json_extract(i.payload_json,'$.message.chat.id'),json_extract(i.payload_json,'$.callback_query.message.chat.id'))=sessions.chat_id AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),json_extract(i.payload_json,'$.callback_query.message.message_thread_id'),0)=sessions.thread_id AND COALESCE(json_extract(i.payload_json,'$.message.from.id'),json_extract(i.payload_json,'$.callback_query.from.id'))=?17 AND (?18 IS NULL OR (i.status NOT IN ('received','retained_creation') AND i.topic_creation_control=0)))))",
             params![
                 key.chat_id,
                 key.thread_id,
@@ -940,6 +1154,8 @@ impl Store {
                 template.collaboration_mode.map(CollaborationMode::as_str),
                 now_string(),
                 empty_owner,
+                workspace,
+                expected_cwd,
             ],
         )?;
         if changed == 0 {
@@ -959,18 +1175,26 @@ impl Store {
                 tx.execute("DELETE FROM bot_state WHERE key=?", [owner_key])?;
             }
         }
+        if let Some(id) = creation {
+            self.finish_direct_topic_on(&tx, id, key, empty_owner.context("Missing topic owner")?)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn clear_session_conversation(&self, key: SessionKey) -> Result<()> {
-        self.update_session_field(
-            key,
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE sessions
              SET codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
              WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, now_string()],
-        )
+        )?;
+        anyhow::ensure!(changed == 1, "Session not found for conversation reset");
+        session_requests::withdraw_local_requests_on(&tx, key)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
@@ -1138,18 +1362,9 @@ impl Store {
         key: SessionKey,
         human: i64,
     ) -> Result<String> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT t.native_thread_id FROM turns t JOIN sessions s ON s.id=t.session_id
-            JOIN users u ON u.tg_user_id=s.creator_user_id
-            WHERE t.id=?1 AND t.from_user_id=?2 AND t.status='running' AND t.completed_at IS NULL
-            AND s.chat_id=?3 AND s.thread_id=?4 AND s.creator_user_id=?2 AND u.allowed=1
-            AND s.force_fresh_thread=0 AND s.codex_thread_id=t.native_thread_id",
-            params![local, human, key.chat_id, key.thread_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .context("Controller execution or native binding changed")
+        self.controller_execution(local, key, human)?
+            .native_session
+            .context("Controller execution has no native session")
     }
 
     pub fn record_turn_native_thread(&self, turn_id: i64, thread: &str) -> Result<()> {
@@ -1245,7 +1460,11 @@ impl Store {
 
     #[cfg(test)]
     pub fn record_turn_started(&self, session_id: i64, request: &TurnRequest) -> Result<i64> {
-        self.record_turn_started_mode(session_id, request, None)
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let id = record_turn_started_on(&tx, session_id, request, None)?;
+        tx.commit()?;
+        Ok(id)
     }
     /// Restore local collection only after observing the selected native writer.
     /// This changes no goal, ingress acceptance or immutable instruction binding.
@@ -1260,13 +1479,16 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let updated=tx.execute("UPDATE turns SET status='running',completed_at=NULL
-            WHERE id=?1 AND from_user_id=?2 AND native_thread_id=?3 AND status IN ('running','failed')
+            WHERE id=?1 AND from_user_id=?2 AND execution_harness='codex' AND native_thread_id=?3 AND status IN ('running','failed')
             AND session_id IN (SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+              JOIN conversation_entry_generations g ON g.session_id=s.id
               WHERE s.chat_id=?4 AND s.thread_id=?5 AND s.creator_user_id=?2 AND u.allowed=1
-              AND s.codex_thread_id=?3 AND s.force_fresh_thread=0)",params![local,human,native,key.chat_id,key.thread_id])?;
+              AND s.codex_thread_id=?3 AND s.force_fresh_thread=0
+              AND (turns.execution_generation IS NULL OR turns.execution_generation=g.generation))",params![local,human,native,key.chat_id,key.thread_id])?;
         if updated != 1 {
             anyhow::bail!("Collector execution or owner binding changed");
         }
+        execution::pin_codex_turn_on(&tx, local)?;
         let human_publication =
             workflows::native_transfer_collection_on(&tx, local, human, key, native, physical)?;
         let mut receipt = serde_json::json!({"native_thread":native,"native_turn":physical,"observed_at":now_string()});
@@ -1287,6 +1509,10 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let id = record_turn_started_on(&tx, session_id, request, root)?;
+        tx.execute(
+            "UPDATE sessions SET busy=1,updated_at=?2 WHERE id=?1",
+            params![session_id, now_string()],
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -1297,10 +1523,22 @@ impl Store {
         status: &str,
         assistant_text: Option<&str>,
     ) -> Result<()> {
-        let now = now_string();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        tx.execute(
+        self.record_turn_finished_on(&tx, turn_id, status, assistant_text)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record_turn_finished_on(
+        &self,
+        conn: &Connection,
+        turn_id: i64,
+        status: &str,
+        assistant_text: Option<&str>,
+    ) -> Result<()> {
+        let now = now_string();
+        conn.execute(
             "UPDATE turns
              SET status = ?2, assistant_text = COALESCE(?3, assistant_text), completed_at = ?4
              WHERE id = ?1",
@@ -1308,11 +1546,11 @@ impl Store {
         )?;
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
-        tx.execute(
+        conn.execute(
             "UPDATE incoming_updates SET status='undetermined',updated_at=?2 WHERE turn_id=?1 AND status='answering' AND instance_id=?3",
             params![turn_id,now,self.instance_id],
         )?;
-        tx.execute(
+        conn.execute(
             "UPDATE incoming_updates SET status=?2,updated_at=?3
              WHERE turn_id=?1 AND status='started' AND instance_id=?4",
             params![
@@ -1326,7 +1564,6 @@ impl Store {
                 self.instance_id
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1342,7 +1579,8 @@ impl Store {
                 "SELECT t.prompt, t.review_json, t.status
                  FROM turns t
                  JOIN sessions s ON s.id = t.session_id
-                 WHERE t.id = ?1 AND s.chat_id = ?2 AND s.thread_id = ?3",
+                 WHERE t.id = ?1 AND s.chat_id = ?2 AND s.thread_id = ?3
+                   AND t.execution_harness='codex'",
                 params![turn_id, session_key.chat_id, session_key.thread_id],
                 |row| {
                     Ok((
@@ -1511,12 +1749,31 @@ impl Store {
             ",
         )?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
+        add_column_if_missing(
+            &conn,
+            "turns",
+            "execution_harness",
+            "TEXT NOT NULL DEFAULT 'codex'",
+        )?;
+        add_column_if_missing(&conn, "turns", "execution_native_scope", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "execution_body", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "execution_generation", "TEXT")?;
         add_column_if_missing(&conn, "original_ingress_order", "captured_at", "TEXT")?;
+        add_column_if_missing(&conn, "incoming_updates", "topic_creation_id", "TEXT")?;
+        add_column_if_missing(
+            &conn,
+            "incoming_updates",
+            "topic_creation_control",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         add_column_if_missing(&conn, "sessions", "session_title", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "reasoning_effort", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "service_tier", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "collaboration_mode", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "session_prompt", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "topic_folder", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "topic_folder_owner", "INTEGER")?;
+        add_column_if_missing(&conn, "sessions", "topic_folder_claim", "TEXT")?;
         add_column_if_missing(
             &conn,
             "sessions",
@@ -1549,7 +1806,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn turn_status(&self, turn_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
@@ -2261,12 +2517,12 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(notice.contains("Native execution and delivery are unconfirmed."));
-        assert!(notice.contains("Check the original outcome before retrying."));
+        assert!(notice.contains("Native execution and delivery remain unconfirmed"));
+        assert!(notice.contains("inspect the original before retrying"));
     }
 
     #[test]
-    fn keeps_fresh_running_turns_on_startup() {
+    fn recovers_fresh_predecessor_turns_after_exclusive_claim() {
         let tmp = NamedTempFile::new().unwrap();
         let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
         let session = store
@@ -2288,10 +2544,10 @@ mod tests {
         let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
         let session = store.get_session(session.key).unwrap().unwrap();
 
-        assert!(session.busy);
+        assert!(!session.busy);
         assert_eq!(
             store.turn_status(turn_id).unwrap().as_deref(),
-            Some("running")
+            Some("failed")
         );
     }
 
@@ -2376,6 +2632,21 @@ mod tests {
         assert_eq!(retry.from_user_id, 200);
         assert_eq!(retry.prompt, "hello");
         assert!(retry.review_mode.is_none());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                [turn_id],
+            )
+            .unwrap();
+        assert!(
+            store
+                .retry_request_for_turn(turn_id, session.key, 200)
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn human_interactions_recover_tasks_without_resurrecting_native_channels() {

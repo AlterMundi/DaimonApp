@@ -21,6 +21,16 @@ pub(super) async fn telegram_command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if args.starts_with("input submit-human ")
+        || args.starts_with("input retry-human ")
+        || args.starts_with("input handoff-recover ")
+        || args.starts_with("input topic-projects ")
+    {
+        bail!("Paired Conversation input controls require the local owner socket");
+    }
+    if args.starts_with("topics workspace ") {
+        bail!("Topic workspace controls require the local owner socket");
+    }
     if let Some(selected) = args.strip_prefix("matrix ")
         && matrix::foreground_command(selected).is_some()
     {
@@ -44,6 +54,9 @@ pub(super) async fn command(
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
     }
+    if let Some(selected) = args.strip_prefix("topics workspace ") {
+        return creation::workspace_owner_command(app, human, selected);
+    }
     if args == "topics publications" {
         return app.shared.store.topic_publication_inventory(human);
     }
@@ -65,6 +78,10 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("workflow ") {
         return workflows::owner_command(app, human, selected).await;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("owner-action ") {
+        return private_projection::owner(app, human, selected).await;
+    }
     if let Some(selected) = args.strip_prefix("heartbeat ") {
         return heartbeat::owner(app, human, selected).await;
     }
@@ -75,6 +92,14 @@ pub(super) async fn command(
         return matrix::owner(app, human, selected).await;
     }
     if let Some(selected) = args.strip_prefix("presentation ") {
+        if selected.starts_with("part ") {
+            let app = app.clone();
+            let selected = selected.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                presentation::owner_read(&app, human, &selected)
+            })
+            .await?;
+        }
         return presentation::owner_read(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("requests ") {
@@ -148,6 +173,7 @@ pub(super) async fn command(
         }
         op.phase = "released".into();
         app.shared.store.stop_save(&op, &previous)?;
+        wake_created_topic_inputs(app, &op);
         return Ok(public_status(app, &op));
     }
     if args == "status" {
@@ -363,7 +389,17 @@ async fn stop_target(
     index: usize,
 ) -> Result<()> {
     app.shared.store.stop_binding(op.human, t)?;
+    // Portable work has its own local cancellation even when a retained Codex
+    // thread is unreachable. The Codex goal still needs its own observation.
+    let portable = app.shared.store.portable_turn_running(t.key, op.human)?;
+    let portable_cancelled = portable && app.stop_session(t.key).await;
+    t.was_busy |= portable_cancelled;
     let Some(native) = t.native.clone() else {
+        if portable_cancelled || (!portable && app.stop_session(t.key).await) {
+            t.was_busy = true;
+            t.phase = "stop_requested".into();
+            return Ok(());
+        }
         if app.shared.store.get_session(t.key)?.is_some_and(|s| s.busy) {
             bail!("Native startup is still being resolved; fence retained");
         }
@@ -427,9 +463,8 @@ async fn stop_target(
     op.targets[index] = t.clone();
     app.shared.store.stop_save(op, "stopping")?;
     app.shared.store.stop_binding(op.human, t)?;
-    if !app.stop_session(t.key).await
-        && app.shared.codex.native_activity(&native).await? == "active"
-    {
+    let local_codex_cancelled = !portable && app.stop_session(t.key).await;
+    if !local_codex_cancelled && app.shared.codex.native_activity(&native).await? == "active" {
         let physical = app
             .shared
             .codex
@@ -579,12 +614,33 @@ async fn resume(app: &App, human: i64, id: &str) -> Result<Value> {
             Ok(false) => "resume_unchanged",
             Err(_) => "resume_unconfirmed",
         };
-        app.shared
-            .store
-            .stop_resume_event(id, t.key, phase, None, None)?;
+        record_resume_event(&app.shared, id, t.key, phase, None, None)?;
     }
     op = app.shared.store.stop_read(human, id)?;
     Ok(public_status(app, &op))
+}
+
+pub(super) fn record_resume_event(
+    shared: &AppShared,
+    operation: &str,
+    target: SessionKey,
+    phase: &str,
+    local: Option<i64>,
+    native: Option<&str>,
+) -> Result<()> {
+    let released = shared
+        .store
+        .stop_resume_event(operation, target, phase, local, native)?;
+    telegram_ingress::wake_released_topics(shared, &released);
+    Ok(())
+}
+
+fn wake_created_topic_inputs(app: &App, operation: &StopOperation) {
+    for target in &operation.targets {
+        if let Err(error) = telegram_ingress::release_created_topic(app, target.key) {
+            tracing::warn!(%error, "Created topic inputs remain retained after Stop release");
+        }
+    }
 }
 async fn resume_target(app: &App, human: i64, t: &StopTarget, id: &str) -> Result<bool> {
     app.shared.store.stop_binding(human, t)?;

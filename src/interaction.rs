@@ -29,6 +29,10 @@ pub struct InteractionConfig {
     #[serde(default)]
     pub native_routed_returns: bool,
     pub artifact_store: Option<ArtifactConfig>,
+    /// One explicitly configured private projection; no model-selected command.
+    pub private_projection: Option<PrivateProjectionConfig>,
+    /// Separate fixed Alerts repair purpose; absent selects no repair action.
+    pub alerts_repair: Option<PrivateProjectionConfig>,
     #[serde(default)]
     pub targets: Vec<Target>,
     /// Include existing bound conversations owned by this human in this chat.
@@ -36,6 +40,10 @@ pub struct InteractionConfig {
     pub discover_owned_sessions: bool,
     /// Independent synthesis settings; omitted values preserve existing behavior.
     pub observer_model: Option<String>,
+    /// Owner-selected directory for independent topic creation.
+    pub independent_topic_workspace: Option<std::path::PathBuf>,
+    /// Owner-selected parent for individually allocated independent topics.
+    pub topic_workspace_root: Option<std::path::PathBuf>,
     /// Explicit inert per-being vocabulary; omitted keeps the legacy portrait.
     pub expression_pack: Option<crate::ascii::ExpressionPack>,
     pub observer_reasoning_effort: Option<String>,
@@ -51,6 +59,66 @@ pub struct InteractionConfig {
     pub matrix_inbox_channel: Option<String>,
     #[serde(default = "default_active_workers")]
     pub max_active_workers: usize,
+}
+
+/// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerActionPurpose {
+    Projection,
+    AlertsRepair,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnerActionPurpose {
+    pub(crate) fn journal_name(self) -> &'static str {
+        match self {
+            Self::Projection => "private_projection",
+            Self::AlertsRepair => "alerts_repair",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateProjectionConfig {
+    pub task_id: String,
+    pub command: Vec<String>,
+    pub working_directory: std::path::PathBuf,
+    pub snapshot: std::path::PathBuf,
+    pub reconciliation: std::path::PathBuf,
+    pub reconciliation_return_pointer: String,
+    pub reconciliation_partial_pointer: String,
+    pub timeout_seconds: u64,
+}
+
+impl PrivateProjectionConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.task_id.is_empty()
+                && self.task_id.len() <= 128
+                && self
+                    .task_id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                && !self.command.is_empty()
+                && self.command.len() <= 32
+                && std::path::Path::new(&self.command[0]).is_absolute()
+                && self
+                    .command
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= 4096 && !s.contains('\0'))
+                && self.working_directory.is_absolute()
+                && self.snapshot.is_absolute()
+                && self.reconciliation.is_absolute()
+                && self.reconciliation_return_pointer.starts_with('/')
+                && self.reconciliation_return_pointer.len() <= 256
+                && self.reconciliation_partial_pointer.starts_with('/')
+                && self.reconciliation_partial_pointer.len() <= 256
+                && (1..=20).contains(&self.timeout_seconds),
+            "Invalid fixed private projection action"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +147,7 @@ fn artifact_total_limit() -> u64 {
 pub struct Target {
     pub name: String,
     pub topic_id: i64,
+    pub(crate) harness: Option<crate::execution::Harness>,
 }
 
 /// Explicit owner setup for technical sends; never a model-selected command.
@@ -92,6 +161,22 @@ pub struct MatrixTransportConfig {
     pub native_funding_binding: Option<std::path::PathBuf>,
     /// Additional native ceilings, selected only by this private host config.
     pub native_host_restrictions: Option<NativeHostRestrictions>,
+    /// Root attention only; delegated work keeps the global/default selection.
+    #[serde(default)]
+    pub native_attention_host_restrictions:
+        std::collections::BTreeMap<crate::store::HeartbeatLane, NativeHostRestrictions>,
+}
+
+impl MatrixTransportConfig {
+    pub(crate) fn host_restrictions_for_attention(
+        &self,
+        root_lane: Option<crate::store::HeartbeatLane>,
+    ) -> Option<NativeHostRestrictions> {
+        root_lane
+            .and_then(|lane| self.native_attention_host_restrictions.get(&lane))
+            .or(self.native_host_restrictions.as_ref())
+            .cloned()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +184,10 @@ pub struct MatrixTransportConfig {
 pub struct ForegroundConfig {
     pub transport: MatrixTransportConfig,
     pub worker_command: Vec<String>,
+    #[serde(default)]
+    pub interaction_direct: bool,
+    /// Owner-fixed sending body and command for explicitly selected Interaction text.
+    pub interaction_origin: Option<MatrixTransportConfig>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,12 +198,27 @@ pub(crate) enum ForegroundEngine {
 }
 
 impl ForegroundEngine {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Goose => "goose",
-            Self::Antigravity => "antigravity",
+    pub(crate) const fn for_harness(harness: crate::execution::Harness) -> Option<Self> {
+        use crate::execution::Harness;
+        match harness {
+            Harness::Codex => None,
+            Harness::Claude => Some(Self::Claude),
+            Harness::Goose => Some(Self::Goose),
+            Harness::Antigravity => Some(Self::Antigravity),
         }
+    }
+
+    pub(crate) const fn harness(self) -> crate::execution::Harness {
+        use crate::execution::Harness;
+        match self {
+            Self::Claude => Harness::Claude,
+            Self::Goose => Harness::Goose,
+            Self::Antigravity => Harness::Antigravity,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        self.harness().name()
     }
 }
 
@@ -169,6 +273,24 @@ pub struct NativeProcessLimits {
     pub memory_bytes: u64,
     pub cpu_percent: u32,
     pub tasks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_storage: Option<NativeWritableStorageLimits>,
+}
+
+/// Existing operator storage; never allocation authority or a filesystem grant.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeWritableStorageLimits {
+    pub root: std::path::PathBuf,
+    pub max_bytes: u64,
+}
+
+impl std::fmt::Debug for NativeWritableStorageLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeWritableStorageLimits")
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NativeHostRestrictions {
@@ -183,6 +305,11 @@ impl NativeHostRestrictions {
                     |limits| (1..=1024 * 1024 * 1024).contains(&limits.memory_bytes)
                         && (1..=100).contains(&limits.cpu_percent)
                         && (1..=128).contains(&limits.tasks)
+                        && limits.writable_storage.as_ref().is_none_or(|storage| {
+                            storage.root.is_absolute()
+                                && storage.root.parent().is_some()
+                                && (1..=16 * 1024 * 1024 * 1024).contains(&storage.max_bytes)
+                        })
                 )
                 && name(&self.permissions)
                 && self.tools.len() <= 256
@@ -273,8 +400,33 @@ impl InteractionConfig {
         {
             bail!("Invalid explicit artifact storage placement or retention limits");
         }
+        for workspace in [
+            self.independent_topic_workspace.as_ref(),
+            self.topic_workspace_root.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            anyhow::ensure!(
+                workspace.is_absolute()
+                    && workspace.to_str().is_some_and(|path| path.len() <= 4096),
+                "Independent topic workspace must be an absolute UTF-8 path"
+            );
+        }
         if let Some(pack) = &self.expression_pack {
             pack.validate()?;
+        }
+        if let Some(projection) = &self.private_projection {
+            projection.validate()?;
+        }
+        if let Some(repair) = &self.alerts_repair {
+            repair.validate()?;
+            anyhow::ensure!(
+                self.private_projection
+                    .as_ref()
+                    .is_none_or(|p| p.task_id != repair.task_id),
+                "Fixed owner actions require distinct Reports tasks"
+            );
         }
         if self.human_id <= 0
             || self.chat_id == 0
@@ -341,8 +493,39 @@ impl InteractionConfig {
                 bail!("Invalid explicit native foreground configuration");
             }
         }
+        if let Some(foreground) = &self.claude_foreground
+            && let Some(origin) = &foreground.interaction_origin
+        {
+            origin.source.validate()?;
+            let MatrixDestination::Body { embodiment_id, .. } = &foreground.transport.source else {
+                bail!("Claude requires a signed receiving body");
+            };
+            if !matches!(origin.source, MatrixDestination::Body { .. })
+                || origin.source.being() != foreground.transport.source.being()
+                || origin.source == foreground.transport.source
+                || !valid_owner_command(&origin.command)
+                || !origin
+                    .command
+                    .ends_with(&["--we-origin".into(), embodiment_id.clone()])
+                || !(1..=60).contains(&origin.timeout_seconds)
+                || origin.native_funding_binding.is_some()
+                || origin.native_host_restrictions.is_some()
+            {
+                bail!("Interaction requires a fixed same-being Claude route");
+            }
+        }
+        if [&self.goose_foreground, &self.antigravity_foreground]
+            .into_iter()
+            .flatten()
+            .any(|foreground| foreground.interaction_origin.is_some())
+        {
+            bail!("A signed Interaction origin is only supported for Claude");
+        }
         if let Some(transport) = &self.matrix_transport {
             if let Some(restrictions) = &transport.native_host_restrictions {
+                restrictions.validate()?;
+            }
+            for restrictions in transport.native_attention_host_restrictions.values() {
                 restrictions.validate()?;
             }
             transport.source.validate()?;
@@ -371,6 +554,17 @@ impl InteractionConfig {
                 bail!("Select one bounded owner inbox channel with its existing host transport");
             }
         }
+        for target in &self.targets {
+            if target
+                .harness
+                .is_some_and(crate::execution::Harness::is_portable)
+                && self
+                    .portable_route(SessionKey::new(self.chat_id, Some(target.topic_id)))
+                    .is_none()
+            {
+                bail!("The routed harness requires its configured direct worker");
+            }
+        }
         if self.matrix_targets.len() > 16 {
             bail!("Too many explicitly selected Matrix targets");
         }
@@ -397,6 +591,33 @@ impl InteractionConfig {
         Ok(())
     }
 
+    pub(crate) fn foreground(&self, engine: ForegroundEngine) -> Option<&ForegroundConfig> {
+        match engine {
+            ForegroundEngine::Claude => self.claude_foreground.as_ref(),
+            ForegroundEngine::Goose => self.goose_foreground.as_ref(),
+            ForegroundEngine::Antigravity => self.antigravity_foreground.as_ref(),
+        }
+    }
+
+    pub(crate) fn portable_route(
+        &self,
+        key: SessionKey,
+    ) -> Option<(ForegroundEngine, &ForegroundConfig)> {
+        if key.chat_id != self.chat_id {
+            return None;
+        }
+        let harness = self
+            .targets
+            .iter()
+            .find(|target| target.topic_id == key.thread_id)?
+            .harness?;
+        let engine = ForegroundEngine::for_harness(harness)?;
+        let config = self
+            .foreground(engine)
+            .filter(|config| config.interaction_direct)?;
+        Some((engine, config))
+    }
+
     pub fn target(&self, topic: i64) -> Option<SessionKey> {
         self.targets
             .iter()
@@ -418,6 +639,25 @@ impl InteractionConfig {
             .map(|t| SessionKey::new(self.chat_id, Some(t.topic_id)))
             .collect()
     }
+}
+
+pub(crate) fn native_claude_goal(text: &str) -> bool {
+    let text = text.trim_end();
+    text == "/goal"
+        || text.strip_prefix("/goal ").is_some_and(|condition| {
+            !condition.trim().is_empty() && condition.chars().count() <= 4000
+        })
+}
+
+pub(crate) fn native_claude_goal_control(text: &str) -> bool {
+    let text = text.trim_end();
+    text == "/goal"
+        || text.strip_prefix("/goal ").is_some_and(|argument| {
+            matches!(
+                argument.trim(),
+                "clear" | "stop" | "off" | "reset" | "none" | "cancel"
+            )
+        })
 }
 
 /// A selector is deliberate only at the beginning of the human's message.
@@ -553,6 +793,8 @@ impl TribuSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceInput {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telegram_files: Vec<crate::files::FileReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tribu_source: Option<TribuSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,18 +826,100 @@ impl RequestRelation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionLimit {
+    pub window: Option<String>,
+    pub resets_at: Option<i64>,
+}
+
+impl SubscriptionLimit {
+    pub(crate) fn from_worker(outcome: &serde_json::Value) -> Option<Self> {
+        (outcome["phase"] == "subscription_limited" && outcome["limit"].is_object()).then(|| {
+            let value = &outcome["limit"];
+            Self {
+                window: value["window"]
+                    .as_str()
+                    .filter(|window| {
+                        matches!(
+                            *window,
+                            "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet"
+                        )
+                    })
+                    .map(str::to_owned),
+                resets_at: value["resets_at"]
+                    .as_i64()
+                    .filter(|seconds| chrono::DateTime::from_timestamp(*seconds, 0).is_some()),
+            }
+        })
+    }
+
+    pub(crate) fn refused_before_work(outcome: &serde_json::Value) -> bool {
+        outcome["phase"] == "subscription_limited"
+            && outcome["workObserved"].as_bool() == Some(false)
+            && outcome["terminalObserved"].as_bool() == Some(true)
+    }
+
+    pub(crate) fn message(&self) -> String {
+        let window = match self.window.as_deref() {
+            Some("five_hour") => "5-hour usage limit",
+            Some("seven_day" | "seven_day_opus" | "seven_day_sonnet") => "weekly usage limit",
+            _ => "usage limit",
+        };
+        let mut message = format!("Claude Code reached its {window}. Your message is saved.");
+        if let Some(reset) = self
+            .resets_at
+            .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+        {
+            message.push_str(&format!(
+                " Reset at {} UTC.",
+                reset.format("%H:%M on %d %b")
+            ));
+        }
+        message
+    }
+}
+
+/// Render the selected session-authored payload without importing unrelated
+/// creation context. Admission and dispatch use these same immutable fields.
+pub(crate) fn local_claude_packet(
+    instruction: &Instruction,
+    author: &serde_json::Value,
+) -> Result<String> {
+    let packet = format!(
+        "[Interaction controller]\nSession-authored context for the selected owned conversation. \
+         Preserve its attribution and restrictions. Historical context does not authorize replay or impersonate the human.\n\
+         Transport provenance: {}\nCurrent instruction: {}\nRelation: {}\nAddressed requests: {}\n\
+         Current attributed input:\n{}\n\
+         Return your answer followed by <daimon-result>{{\"requests\":[addressed request IDs],\"covered\":[instruction IDs incorporated],\"completed\":[finished request IDs],\"deferred\":[unaddressed instruction IDs]}}</daimon-result>. Use actual IDs only. Unfinished work is not completion.",
+        serde_json::to_string(author)?,
+        instruction.id,
+        serde_json::to_string(&instruction.relation)?,
+        serde_json::to_string(&instruction.requests)?,
+        instruction.text,
+    );
+    anyhow::ensure!(
+        packet.len() <= 16 * 1024,
+        "The complete Claude handoff exceeds the native byte limit"
+    );
+    Ok(packet)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instruction {
     pub id: String,
     pub input_id: String,
     pub human_id: i64,
     pub target_session: i64,
     pub target: SessionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_execution: Option<crate::execution::ExecutionBinding>,
     pub sequence: i64,
     pub relation: RequestRelation,
     pub requests: Vec<String>,
     pub text: String,
     pub origin: ReturnRoute,
     pub phase: TransportPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_limit: Option<SubscriptionLimit>,
     /// Captured for this dispatch attempt; async continuations must not adopt a
     /// later admission generation. Only explicit known-unsent recovery clears it.
     #[serde(default)]
@@ -603,6 +927,28 @@ pub struct Instruction {
     pub local_turn: Option<i64>,
     pub native_thread: Option<String>,
     pub native_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodexRecoveryRefusal {
+    pub local_turn: i64,
+    pub previous_native: String,
+    pub checkpoint_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CodexSuccessorReservation {
+    pub id: uuid::Uuid,
+    pub previous_native: String,
+    pub checkpoint_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_native: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -679,6 +1025,8 @@ pub fn visible_answer(text: &str) -> &str {
     }
 }
 
+pub(crate) const WITHHELD_RESULT_NOTICE: &str = "this earlier result does not report incorporating your correction. Its canonical text remains retained for inspection.";
+
 pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
     const START: &str = "\n<daimon-result>";
     const END: &str = "</daimon-result>";
@@ -747,9 +1095,13 @@ mod tests {
             native_workflow_returns: false,
             native_routed_returns: false,
             artifact_store: None,
+            private_projection: None,
+            alerts_repair: None,
             max_active_workers: 2,
             discover_owned_sessions: false,
             observer_model: None,
+            independent_topic_workspace: None,
+            topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
             matrix_targets: vec![],
@@ -763,14 +1115,36 @@ mod tests {
                 Target {
                     name: "Nexus".into(),
                     topic_id: 2,
+                    harness: None,
                 },
                 Target {
                     name: "Nexus".into(),
                     topic_id: 3,
+                    harness: None,
                 },
             ],
         };
         cfg.validate().unwrap();
+        let action = PrivateProjectionConfig {
+            task_id: "publication".into(),
+            command: vec!["/bin/true".into()],
+            working_directory: "/code".into(),
+            snapshot: "/input.json".into(),
+            reconciliation: "/cursor.json".into(),
+            reconciliation_return_pointer: "/return".into(),
+            reconciliation_partial_pointer: "/partial".into(),
+            timeout_seconds: 20,
+        };
+        cfg.private_projection = Some(action.clone());
+        cfg.alerts_repair = Some(action);
+        assert!(
+            cfg.validate().is_err(),
+            "One task cannot authorize both host purposes"
+        );
+        cfg.alerts_repair.as_mut().unwrap().task_id = "matrix-alerts".into();
+        cfg.validate().unwrap();
+        cfg.private_projection = None;
+        cfg.alerts_repair = None;
         for limit in [0, 65, usize::MAX] {
             cfg.max_active_workers = limit;
             assert!(cfg.validate().is_err());
@@ -794,6 +1168,7 @@ mod tests {
             },
             timeout_seconds: 1,
             native_funding_binding: None,
+            native_attention_host_restrictions: Default::default(),
             native_host_restrictions: None,
         });
         incoming.validate().unwrap();
@@ -873,6 +1248,41 @@ mod native_host_restrictions_tests {
     use serde_json::json;
 
     #[test]
+    fn writable_storage_is_private_closed_and_never_allocates() {
+        let selected = json!({"permissions":"work","tools":[],"environment":{},
+            "codeModeLimits":{"maxHeapSizeBytes":33554432,"maxYieldTimeMs":1000},
+            "processLimits":{"memoryBytes":536870912,"cpuPercent":50,"tasks":128,
+                "writableStorage":{"root":"/run/private-workspace","maxBytes":33554432}}});
+        let profile: NativeHostRestrictions = serde_json::from_value(selected.clone()).unwrap();
+        profile.validate().unwrap();
+        assert_eq!(serde_json::to_value(&profile).unwrap(), selected);
+        assert!(!format!("{profile:?}").contains("private-workspace"));
+        for root in ["/", "relative-workspace"] {
+            let mut invalid = selected.clone();
+            invalid["processLimits"]["writableStorage"]["root"] = root.into();
+            assert!(
+                serde_json::from_value::<NativeHostRestrictions>(invalid)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+        for bytes in [0u64, 16 * 1024 * 1024 * 1024 + 1] {
+            let mut invalid = selected.clone();
+            invalid["processLimits"]["writableStorage"]["maxBytes"] = bytes.into();
+            assert!(
+                serde_json::from_value::<NativeHostRestrictions>(invalid)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+        let mut unknown = selected;
+        unknown["processLimits"]["writableStorage"]["allocate"] = true.into();
+        assert!(serde_json::from_value::<NativeHostRestrictions>(unknown).is_err());
+    }
+
+    #[test]
     fn attempt_only_inline_configuration_accepts_valid_physical_ceilings() {
         let raw = r#"
 human_id = 100
@@ -906,6 +1316,60 @@ matrix_transport = { command = ["/bin/true"], source = { kind = "body", being_re
         assert!(
             config.validate().is_err(),
             "Physical validation remains required without funding"
+        );
+    }
+
+    #[test]
+    fn root_attention_profile_is_lane_scoped_and_legacy_fallback_is_preserved() {
+        use crate::store::HeartbeatLane;
+        let mut config: MatrixTransportConfig = serde_json::from_value(json!({
+            "command":["/bin/true"], "source":{"kind":"body",
+            "being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+            "embodiment_id":"embodiment:synthetic"}, "timeout_seconds":1,
+            "native_attention_host_restrictions":{"reports":{
+                "permissions":"reports", "tools":[], "environment":{},
+                "codeModeLimits":{"maxHeapSizeBytes":33554432,"maxYieldTimeMs":1000}}}
+        }))
+        .unwrap();
+        assert_eq!(
+            config
+                .host_restrictions_for_attention(Some(HeartbeatLane::Reports))
+                .unwrap()
+                .permissions,
+            "reports"
+        );
+        assert!(
+            config
+                .host_restrictions_for_attention(Some(HeartbeatLane::Messaging))
+                .is_none()
+        );
+        assert!(config.host_restrictions_for_attention(None).is_none());
+        let mut legacy = config.native_attention_host_restrictions[&HeartbeatLane::Reports].clone();
+        legacy.permissions = "legacy".into();
+        config.native_host_restrictions = Some(legacy);
+        assert_eq!(
+            config
+                .host_restrictions_for_attention(Some(HeartbeatLane::Reports))
+                .unwrap()
+                .permissions,
+            "reports"
+        );
+        for lane in [None, Some(HeartbeatLane::Messaging)] {
+            assert_eq!(
+                config
+                    .host_restrictions_for_attention(lane)
+                    .unwrap()
+                    .permissions,
+                "legacy"
+            );
+        }
+        let mut invalid = serde_json::to_value(&config.native_attention_host_restrictions).unwrap();
+        invalid["invented_lane"] = invalid["reports"].clone();
+        assert!(
+            serde_json::from_value::<
+                std::collections::BTreeMap<HeartbeatLane, NativeHostRestrictions>,
+            >(invalid)
+            .is_err()
         );
     }
 

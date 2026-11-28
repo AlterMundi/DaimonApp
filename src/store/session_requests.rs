@@ -1,6 +1,6 @@
 //! Attributed, bounded local session dependencies, separate from human speech.
 use super::*;
-use crate::interaction::{Instruction, RequestRelation, SourceInput};
+use crate::interaction::{ForegroundEngine, Instruction, RequestRelation, SourceInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -15,7 +15,23 @@ pub struct SessionRequest {
     pub target_instruction: String,
     pub epoch: String,
     pub return_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_to_topic: bool,
     pub phase: String,
+}
+
+const CLAUDE_LOCAL_TEXT_BYTES: usize = 8192;
+
+fn local_claude_route(
+    config: Option<&crate::interaction::InteractionConfig>,
+    target: SessionKey,
+) -> Result<Option<(ForegroundEngine, &crate::interaction::MatrixDestination)>> {
+    let route = config.and_then(|cfg| cfg.portable_route(target));
+    anyhow::ensure!(
+        route.is_none_or(|(engine, _)| engine == ForegroundEngine::Claude),
+        "This portable harness does not support attributed session dependencies"
+    );
+    Ok(route.map(|(engine, worker)| (engine, &worker.transport.source)))
 }
 
 pub(super) fn author_on(conn: &Connection, input: &str) -> Result<Option<Value>> {
@@ -44,7 +60,7 @@ pub(super) fn interview_target_allowed_on(
     Ok(!protected)
 }
 
-fn instruction_on(conn: &Connection, id: &str, human: i64) -> Result<Instruction> {
+pub(super) fn instruction_on(conn: &Connection, id: &str, human: i64) -> Result<Instruction> {
     let (raw,phase):(String,String)=conn.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut i: Instruction = serde_json::from_str(&raw)?;
     i.phase = phase.as_str().try_into()?;
@@ -62,6 +78,78 @@ fn current_epoch(conn: &Connection, human: i64) -> Result<String> {
         .unwrap_or_else(|| "initial".into()))
 }
 
+pub(super) fn later_completion_source_on(
+    conn: &Connection,
+    human: i64,
+    local: i64,
+    native: &str,
+    request: &str,
+    coverage: &crate::interaction::Coverage,
+) -> Result<Option<Instruction>> {
+    // A declaration selects one still-open dependency. Find the original
+    // accepted helper input, never derive authority from the result text alone.
+    let original: Option<String> = conn
+        .query_row(
+            "SELECT i.id FROM interaction_session_requests c
+             JOIN interaction_request_links l ON l.instruction_id=c.target_instruction
+             JOIN interaction_instructions i ON i.id=l.instruction_id
+             JOIN turns later ON later.id=?2 AND later.session_id=i.session_id
+             JOIN turns prior ON prior.id=json_extract(i.doc,'$.local_turn')
+             JOIN conversation_entry_generations generation ON generation.session_id=later.session_id
+             WHERE c.human_id=?1 AND c.phase='requested' AND l.request_id=?4
+               AND i.phase='accepted' AND prior.id<later.id AND prior.status='completed'
+               AND prior.session_id=later.session_id AND prior.from_user_id=?1
+               AND later.from_user_id=?1 AND later.native_thread_id=?3
+               AND later.execution_generation=generation.generation
+               AND prior.execution_generation=later.execution_generation
+               AND prior.execution_harness=later.execution_harness
+               AND json_extract(i.doc,'$.native_thread')=?3
+               AND (later.execution_harness='codex' OR (
+                   prior.execution_native_scope=later.execution_native_scope
+                   AND json_extract(prior.execution_body,'$.beingRef')=json_extract(later.execution_body,'$.beingRef')
+                   AND json_extract(prior.execution_body,'$.embodimentId')=json_extract(later.execution_body,'$.embodimentId')
+                   AND json_extract(prior.execution_body,'$.incarnationId')=json_extract(later.execution_body,'$.incarnationId')
+               ))
+               AND NOT EXISTS (
+                   SELECT 1 FROM interaction_session_withdrawals w
+                   WHERE w.parent_instruction=c.parent_instruction
+               )",
+            params![human, local, native, request],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(id) = original else { return Ok(None) };
+    if !coverage
+        .completed
+        .iter()
+        .any(|completed| completed == request)
+        || !coverage.covered.contains(&id)
+        || coverage.deferred.contains(&id)
+    {
+        return Ok(None);
+    }
+    let input = instruction_on(conn, &id, human)?;
+    let portable = input
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable());
+    let (current, correction) = super::routing::freshness(conn, request, &coverage.covered, true)?;
+    if !current
+        || correction
+        || input.admission_epoch.as_deref() != Some(current_epoch(conn, human)?.as_str())
+        || !super::interaction::target_execution_matches_on(
+            conn,
+            &input,
+            (!portable).then_some(native),
+        )?
+        || super::stopping::fenced_on(conn, input.target)?
+        || super::maintenance_writer_held_on(conn, input.target)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(input))
+}
+
 fn save_epoch(conn: &Connection, i: &mut Instruction, epoch: &str) -> Result<()> {
     i.admission_epoch = Some(epoch.to_owned());
     conn.execute(
@@ -71,14 +159,415 @@ fn save_epoch(conn: &Connection, i: &mut Instruction, epoch: &str) -> Result<()>
     Ok(())
 }
 
+pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) -> Result<bool> {
+    let i = instruction_on(conn, id, human)?;
+    let Some(author) = author_on(conn, &i.input_id)? else {
+        return Ok(true);
+    };
+    if author["kind"] == "workflow_step" {
+        return super::workflows::input_allowed_on(conn, &author, &i);
+    }
+    let call = author["local_request"]
+        .as_str()
+        .context("Missing local request provenance")?;
+    let phase: Option<String> = conn
+        .query_row(
+            "SELECT phase FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+            params![call, human],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if author["kind"] == "session_request" && phase.as_deref() == Some("requested") {
+        let parent: String = conn.query_row(
+            "SELECT parent_instruction FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+            params![call,human], |r| r.get(0),
+        )?;
+        let parent = instruction_on(conn, &parent, human)?;
+        return Ok(coordination_root_on(conn, human, &parent)?.is_some());
+    }
+    if author["kind"] != "session_result" || phase.as_deref() != Some("returned") {
+        return Ok(false);
+    }
+    let raw: String = conn.query_row(
+        "SELECT doc FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+        params![call, human],
+        |row| row.get(0),
+    )?;
+    let request: SessionRequest = serde_json::from_str(&raw)?;
+    if request.return_instruction.as_deref() != Some(i.id.as_str()) {
+        return Ok(false);
+    }
+    for id in [&request.parent_instruction, &request.target_instruction] {
+        let execution = instruction_on(conn, id, human)?;
+        if execution.target_execution.is_some() && !current_bound_turn_on(conn, &execution)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t
+            JOIN sessions s ON s.id=t.session_id
+            JOIN conversation_entry_generations g ON g.session_id=s.id
+            WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
+              AND t.execution_generation=g.generation AND s.force_fresh_thread=0
+              AND t.status IN ('running','completed'))",
+        params![
+            instruction.local_turn,
+            instruction.target_session,
+            instruction.native_thread
+        ],
+        |row| row.get(0),
+    )? && super::interaction::target_execution_allowed_on(conn, instruction)?)
+}
+
+pub(super) fn controller_parent_eligible_on(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+) -> Result<bool> {
+    let Some(author) = author_on(conn, &parent.input_id)? else {
+        return Ok(true);
+    };
+    if author["kind"] == "session_result" {
+        return paired_result_parent_on(conn, parent);
+    }
+    Ok(coordination_root_on(conn, human, parent)?.is_some()
+        && paired_request_parent_on(conn, parent)?)
+}
+
+// One local helper may coordinate onward under its original human instruction.
+fn coordination_root_on(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+) -> Result<Option<Instruction>> {
+    let Some(author) = author_on(conn, &parent.input_id)? else {
+        return Ok(Some(parent.clone()));
+    };
+    if author["kind"] != "session_request" {
+        return Ok(None);
+    }
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests
+         WHERE target_instruction=?1 AND human_id=?2 AND phase='requested'
+         AND NOT EXISTS (SELECT 1 FROM interaction_session_withdrawals
+                         WHERE parent_instruction=interaction_session_requests.parent_instruction)",
+            params![parent.id, human],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(root) = root else { return Ok(None) };
+    let root = instruction_on(conn, &root, human)?;
+    Ok((author_on(conn, &root.input_id)?.is_none()
+        && root.admission_epoch == parent.admission_epoch
+        && current_bound_turn_on(conn, &root)?
+        && current_bound_turn_on(conn, parent)?)
+    .then_some(root))
+}
+
+// Paired tools can be inherited only from the retained human source.
+pub(super) fn paired_request_parent_on(conn: &Connection, child: &Instruction) -> Result<bool> {
+    let human = child.human_id;
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests
+         WHERE target_instruction=?1 AND human_id=?2 AND phase='requested'
+         AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals
+                        WHERE parent_instruction=interaction_session_requests.parent_instruction)",
+            params![child.id, human],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let immediate = instruction_on(conn, &parent, human)?;
+    let Some(parent) = coordination_root_on(conn, human, &immediate)? else {
+        return Ok(false);
+    };
+    paired_source_on(conn, &parent, child)
+}
+
+pub(super) fn paired_result_parent_on(conn: &Connection, child: &Instruction) -> Result<bool> {
+    if !session_input_allowed_on(conn, &child.id, child.human_id)? {
+        return Ok(false);
+    }
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests
+             WHERE human_id=?1 AND phase='returned'
+             AND json_extract(doc,'$.return_instruction')=?2",
+            params![child.human_id, child.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let parent = instruction_on(conn, &parent, child.human_id)?;
+    if parent.target != child.target
+        || !parent.target_execution.as_ref().is_some_and(|selection| {
+            selection.harness == crate::execution::Harness::Claude
+                && child.target_execution.as_ref() == Some(selection)
+        })
+    {
+        return Ok(false);
+    }
+    let Some(root) = coordination_root_on(conn, child.human_id, &parent)? else {
+        return Ok(false);
+    };
+    paired_source_on(conn, &root, child)
+}
+
+fn paired_source_on(conn: &Connection, parent: &Instruction, child: &Instruction) -> Result<bool> {
+    if parent.admission_epoch != child.admission_epoch {
+        return Ok(false);
+    }
+    let human = child.human_id;
+    let source = super::routing::source_on(conn, &parent.id, human)?;
+    if source.channel == "conversation" {
+        let original = super::conversation_inputs::read_on(conn, &source.event_id, human)?;
+        return Ok(original.paired_actor
+            && original.tribu_source.is_none()
+            && source.tribu_source.is_none()
+            && super::conversation_inputs::eligible_binding_on(conn, &original).is_ok());
+    }
+    if source.channel.starts_with("telegram:") {
+        return Ok(
+            super::routed_portable::telegram_original_epoch(conn, &source, parent.target)?
+                .is_some_and(|epoch| Some(epoch) == child.admission_epoch),
+        );
+    }
+    Ok(false)
+}
+
+fn session_requests_on(
+    conn: &Connection,
+    caller: SessionKey,
+    human: i64,
+    request_id: Option<&str>,
+) -> Result<Vec<SessionRequest>> {
+    let mut q=conn.prepare("SELECT doc,phase FROM interaction_session_requests WHERE human_id=?1 AND caller_chat=?2 AND caller_topic=?3 AND (?4 IS NULL OR id=?4) ORDER BY rowid DESC LIMIT 16")?;
+    q.query_map(
+        params![human, caller.chat_id, caller.thread_id, request_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?
+    .map(|r| {
+        let (raw, phase) = r?;
+        let mut call: SessionRequest = serde_json::from_str(&raw)?;
+        call.phase = phase;
+        Ok(call)
+    })
+    .collect()
+}
+
+pub(super) fn withdraw_local_requests_on(conn: &Connection, caller: SessionKey) -> Result<()> {
+    conn.execute("UPDATE interaction_session_requests SET phase='withdrawn' WHERE caller_chat=?1 AND caller_topic=?2 AND (phase='requested' OR (phase='returned' AND EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=json_extract(interaction_session_requests.doc,'$.return_instruction') AND i.phase IN ('queued','submitting','steering'))))",params![caller.chat_id,caller.thread_id])?;
+    conn.execute("UPDATE interaction_instructions SET phase='retained_unsent' WHERE phase='queued' AND input_id IN (SELECT a.input_id FROM interaction_session_authors a JOIN interaction_session_requests c ON json_extract(a.doc,'$.local_request')=c.id WHERE c.caller_chat=?1 AND c.caller_topic=?2 AND c.phase='withdrawn' AND json_extract(a.doc,'$.kind')='session_result')",params![caller.chat_id,caller.thread_id])?;
+    Ok(())
+}
+
 impl Store {
     pub(super) fn init_session_requests(&self) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute_batch(
             "CREATE TABLE IF NOT EXISTS interaction_session_requests(id TEXT PRIMARY KEY,human_id INTEGER NOT NULL,caller_chat INTEGER NOT NULL,caller_topic INTEGER NOT NULL,parent_instruction TEXT NOT NULL,target_instruction TEXT NOT NULL UNIQUE,phase TEXT NOT NULL,doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS interaction_session_authors(input_id TEXT PRIMARY KEY REFERENCES interaction_sources(id),doc TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS interaction_session_withdrawals(parent_instruction TEXT PRIMARY KEY);"
+             CREATE TABLE IF NOT EXISTS interaction_session_withdrawals(parent_instruction TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS interaction_direct_parents(instruction TEXT PRIMARY KEY REFERENCES interaction_instructions(id) ON DELETE CASCADE);"
         )?;
         Ok(())
+    }
+
+    /// Retain the accepted Telegram input and its eligible coordination parent
+    /// within the same journal transaction. The ordinary input receipt survives
+    /// ineligible provenance and isolated coordination metadata failures.
+    pub(crate) fn native_direct_input_receipt(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        physical: &str,
+        client: &str,
+        bot: i64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut tx = conn.transaction()?;
+        super::native_recovery::input_receipt_on(&tx, local, Some(client), physical)?;
+        self.retain_direct_parent(&mut tx, caller, human, local, physical, client, bot)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn retain_direct_parent(
+        &self,
+        tx: &mut rusqlite::Transaction<'_>,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        physical: &str,
+        client: &str,
+        bot: i64,
+    ) -> Result<()> {
+        let savepoint = tx.savepoint()?;
+        match self.record_direct_parent_on(&savepoint, caller, human, local, physical, client, bot)
+        {
+            Ok(()) => savepoint.commit()?,
+            Err(error) => {
+                tracing::warn!(%error, local, "Could not retain direct dependency parent");
+                savepoint.finish()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_direct_parent_on(
+        &self,
+        tx: &Connection,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        physical: &str,
+        client: &str,
+        bot: i64,
+    ) -> Result<()> {
+        use crate::interaction::{ReturnRoute, TransportPhase};
+
+        let binding: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT s.id,s.codex_thread_id FROM sessions s
+                JOIN users u ON u.tg_user_id=s.creator_user_id
+                JOIN turns t ON t.session_id=s.id
+                WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+                AND u.allowed=1 AND s.force_fresh_thread=0 AND t.id=?4
+                AND t.from_user_id=?3 AND t.native_thread_id=s.codex_thread_id
+                AND t.status='running' AND t.completed_at IS NULL AND (t.review_json IS NULL OR t.review_json='null')",
+                params![caller.chat_id, caller.thread_id, human, local],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((session, native)) = binding else {
+            return Ok(());
+        };
+        if physical.is_empty()
+            || super::stopping::fenced_on(tx, caller)?
+            || super::maintenance_writer_held_on(tx, caller)?
+        {
+            return Ok(());
+        }
+        let epoch = current_epoch(tx, human)?;
+        let mut source = SourceInput {
+            telegram_files: vec![],
+            tribu_source: None,
+            transcription: None,
+            channel: "conversation".into(),
+            event_id: String::new(),
+            update_id: None,
+            human_id: human,
+            target_sessions: vec![session],
+            origin: ReturnRoute {
+                chat_id: caller.chat_id,
+                thread_id: caller.thread_id,
+                message_id: None,
+            },
+            text: String::new(),
+        };
+        let telegram_prefix = format!("telegram:{}:{human}:", caller.chat_id);
+        if let Some(update) = client
+            .strip_prefix(&telegram_prefix)
+            .and_then(|id| id.parse::<i64>().ok())
+        {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT i.payload_json FROM incoming_updates i
+                    JOIN native_input_receipts n ON n.update_id=i.update_id
+                    JOIN bot_state e ON e.key='stop_input_epoch:'||i.update_id
+                    WHERE i.update_id=?1 AND i.turn_id=?2 AND n.native_thread=?3
+                    AND n.native_turn=?4 AND e.value=?5",
+                    params![update, local, native, physical, epoch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else { return Ok(()) };
+            let original: crate::telegram::Update = serde_json::from_str(&raw)?;
+            let Some(message) = original.message.as_ref() else {
+                return Ok(());
+            };
+            if message.chat.id != caller.chat_id
+                || message.message_thread_id.unwrap_or_default() != caller.thread_id
+                || message
+                    .from
+                    .as_ref()
+                    .is_none_or(|user| user.id != human || user.is_bot)
+                || !(original.direct_human_text
+                    || (original.direct_human_attachment && message.voice.is_some()))
+            {
+                return Ok(());
+            }
+            let Ok((text, transcription)) = super::voice::content_on(tx, &original, human) else {
+                // Attachment-only direct messages have no text authority.
+                return Ok(());
+            };
+            source.channel = format!("telegram:{bot}");
+            source.event_id = update.to_string();
+            source.update_id = Some(update);
+            source.origin.message_id = Some(message.message_id);
+            source.text = text;
+            source.transcription = transcription;
+        } else if let Some(id) = client.strip_prefix("conversation:") {
+            let input = super::conversation_inputs::read_on(tx, id, human)?;
+            if input.entry != caller
+                || input.session != session
+                || input.native != native
+                || input.local_turn != Some(local)
+                || input.phase != "accepted"
+                || input.routing.is_some()
+                || input.foreground_dialogue.is_some()
+                || input.tribu_source.is_some()
+                || !input.paired_actor
+            {
+                return Ok(());
+            }
+            super::conversation_inputs::eligible_on(tx, &input)?;
+            source.event_id = input.id;
+            source.text = input.text;
+            source.transcription = input.voice.and_then(|voice| voice.transcription);
+        } else {
+            return Ok(());
+        }
+        if source.text.trim().is_empty() {
+            return Ok(());
+        }
+        let (mut parent, fresh) =
+            super::interaction::retain_direct_parent_on(tx, &source, caller, &self.instance_id)?;
+        if fresh {
+            parent.phase = TransportPhase::Accepted;
+            parent.local_turn = Some(local);
+            parent.native_turn = Some(physical.into());
+            save_epoch(tx, &mut parent, &epoch)?;
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+                [&parent.id],
+            )?;
+            tx.execute(
+                "INSERT INTO interaction_direct_parents VALUES(?1)",
+                [&parent.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn interaction_dependency_inputs(
+        &self,
+        local: i64,
+        human: i64,
+    ) -> Result<Vec<Instruction>> {
+        self.turn_inputs(local, human, true)
     }
 
     pub fn interaction_author(&self, instruction: &str, human: i64) -> Result<Option<Value>> {
@@ -90,6 +579,7 @@ impl Store {
     /// The caller's accepted human instruction is the causal grant. One level,
     /// at most four dependencies per original instruction, and no self-addressing.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn interaction_session_request(
         &self,
         caller: SessionKey,
@@ -101,6 +591,27 @@ impl Store {
         target: SessionKey,
         text: &str,
         closed: &tokio_util::sync::CancellationToken,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        self.interaction_session_request_scoped(
+            caller, human, native, turn, parent, client, target, text, closed, None, None, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interaction_session_request_scoped(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        text: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: Option<&crate::interaction::InteractionConfig>,
+        report_to_topic: bool,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         if caller == target
             || text.trim().is_empty()
@@ -116,24 +627,45 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let p = instruction_on(&tx, parent, human)?;
-        let caller_owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?;
+        let caller_owned = if let Some(local) = portable_local {
+            super::routed_portable::controller_parent_on(
+                &tx,
+                &p,
+                caller,
+                human,
+                native,
+                turn,
+                local,
+                &self.instance_id,
+            )?
+        } else {
+            p.phase == crate::interaction::TransportPhase::Accepted
+                && p.native_turn.as_deref() == Some(turn)
+                && tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?
+        };
         let withdrawn:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_session_withdrawals WHERE parent_instruction=?)",[parent],|r|r.get(0))?;
         if !caller_owned
             || withdrawn
             || p.target != caller
-            || p.phase != crate::interaction::TransportPhase::Accepted
             || p.native_thread.as_deref() != Some(native)
-            || p.native_turn.as_deref() != Some(turn)
-            || author_on(&tx, &p.input_id)?.is_some()
         {
             return Err(anyhow!(
                 "Local request has no current accepted human parent"
             ));
         }
+        let root = coordination_root_on(&tx, human, &p)?
+            .context("Local coordination needs a current human original or its first helper")?;
+        let onward = root.id != p.id;
+        anyhow::ensure!(
+            !onward || (target != root.target && !report_to_topic),
+            "An onward handoff cannot target its origin or publish to a topic"
+        );
         // An interview receives historical evidence, not authority to resume or
         // steer the work it is explaining. Enforce this at durable admission,
         // independently of the interview model's output or role prompt.
-        if !interview_target_allowed_on(&tx, human, p.target_session, target)? {
+        if !interview_target_allowed_on(&tx, human, p.target_session, target)?
+            || (onward && !interview_target_allowed_on(&tx, human, root.target_session, target)?)
+        {
             return Err(anyhow!(
                 "An interview cannot activate its pinned source work"
             ));
@@ -145,13 +677,39 @@ impl Store {
         if current_epoch(&tx, human)? != epoch || closed.is_cancelled() {
             return Err(anyhow!("Parent admission retired or closed"));
         }
-        let target_id:i64=tx.query_row("SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1 AND s.codex_thread_id IS NOT NULL",params![target.chat_id,target.thread_id,human],|r|r.get(0))?;
+        let route = local_claude_route(config, target)?;
+        anyhow::ensure!(
+            route.is_none() || text.len() <= CLAUDE_LOCAL_TEXT_BYTES,
+            "The selected Claude handoff is too large"
+        );
+        let target_id: i64 = tx.query_row(
+            "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
+             AND (?4 OR s.codex_thread_id IS NOT NULL)",
+            params![target.chat_id, target.thread_id, human, route.is_some()],
+            |r| r.get(0),
+        )?;
         let raw: String = tx.query_row(
             "SELECT doc FROM interaction_sources WHERE id=?",
             [&p.input_id],
             |r| r.get(0),
         )?;
         let original: SourceInput = serde_json::from_str(&raw)?;
+        if report_to_topic {
+            anyhow::ensure!(
+                route.is_some()
+                    && caller.chat_id == target.chat_id
+                    && original.channel == "conversation"
+                    && original.tribu_source.is_none(),
+                "A selected topic report requires a paired local Claude request"
+            );
+            let original = super::conversation_inputs::read_on(&tx, &original.event_id, human)?;
+            anyhow::ensure!(
+                original.paired_actor
+                    && super::conversation_inputs::eligible_binding_on(&tx, &original).is_ok(),
+                "A selected topic report requires a current paired human original"
+            );
+        }
         let id = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!(
@@ -162,6 +720,7 @@ impl Store {
         )
         .to_string();
         let source = SourceInput {
+            telegram_files: vec![],
             tribu_source: None,
             transcription: None,
             channel: "local-session".into(),
@@ -169,7 +728,7 @@ impl Store {
             update_id: None,
             human_id: human,
             target_sessions: vec![target_id],
-            origin: original.origin,
+            origin: original.origin.clone(),
             text: text.to_owned(),
         };
         let existing: Option<(String, String)> = tx
@@ -180,19 +739,23 @@ impl Store {
             )
             .optional()?;
         let count: i64 = tx.query_row(
-            "SELECT count(*) FROM interaction_session_requests WHERE parent_instruction=?",
-            [parent],
+            "SELECT count(*) FROM interaction_session_requests
+             WHERE parent_instruction=?1 OR parent_instruction IN (
+                 SELECT target_instruction FROM interaction_session_requests WHERE parent_instruction=?1)",
+            [&root.id],
             |r| r.get(0),
         )?;
         if existing.is_none() && count >= 4 {
             return Err(anyhow!("Human parent dependency budget exhausted"));
         }
-        let (mut i, fresh) = super::interaction::admit_on(
+        let (mut i, fresh) = super::interaction::admit_local_session_on(
             &tx,
             &source,
             target,
             RequestRelation::New,
             &self.instance_id,
+            route,
+            epoch,
         )?;
         if let Some((raw, phase)) = existing {
             let mut call: SessionRequest = serde_json::from_str(&raw)?;
@@ -200,6 +763,7 @@ impl Store {
             if call.caller_native != native
                 || call.caller_turn != turn
                 || call.target_instruction != i.id
+                || call.report_to_topic != report_to_topic
             {
                 return Err(anyhow!("Local request identity is immutable"));
             }
@@ -222,9 +786,16 @@ impl Store {
             target_instruction: i.id.clone(),
             epoch: epoch.into(),
             return_instruction: None,
+            report_to_topic,
             phase: "requested".into(),
         };
-        let author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human});
+        let mut author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human, "human_parent":{"channel":original.channel,"input_ref":super::dialogue::source_reference(&original),"origin":original.origin}});
+        if report_to_topic {
+            author["report_to_topic"] = json!(true);
+        }
+        if route.is_some() {
+            crate::interaction::local_claude_packet(&i, &author)?;
+        }
         tx.execute(
             "INSERT INTO interaction_session_authors VALUES(?1,?2)",
             params![i.input_id, author.to_string()],
@@ -259,43 +830,113 @@ impl Store {
         if !owned {
             return Err(anyhow!("Local caller binding changed"));
         }
-        let mut q=conn.prepare("SELECT doc,phase FROM interaction_session_requests WHERE human_id=?1 AND caller_chat=?2 AND caller_topic=?3 ORDER BY rowid DESC LIMIT 16")?;
-        q.query_map(params![human, caller.chat_id, caller.thread_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .map(|r| {
-            let (raw, phase) = r?;
-            let mut call: SessionRequest = serde_json::from_str(&raw)?;
-            call.phase = phase;
-            Ok(call)
-        })
-        .collect()
+        session_requests_on(&conn, caller, human, None)
+    }
+
+    pub(crate) fn routed_portable_session_requests(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        parent: &str,
+        local: i64,
+        request_id: Option<&str>,
+    ) -> Result<Vec<SessionRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let input = instruction_on(&conn, parent, human)?;
+        anyhow::ensure!(
+            super::routed_portable::controller_parent_on(
+                &conn,
+                &input,
+                caller,
+                human,
+                native,
+                parent,
+                local,
+                &self.instance_id
+            )?,
+            "Portable caller binding changed"
+        );
+        session_requests_on(&conn, caller, human, request_id)
+    }
+
+    pub(crate) fn interaction_session_parent_eligible(&self, id: &str, human: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let parent = instruction_on(&conn, id, human)?;
+        Ok(coordination_root_on(&conn, human, &parent)?.is_some())
     }
 
     pub fn interaction_session_input_allowed(&self, id: &str, human: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let i = instruction_on(&conn, id, human)?;
-        let Some(author) = author_on(&conn, &i.input_id)? else {
-            return Ok(true);
-        };
-        if author["kind"] == "workflow_step" {
-            return super::workflows::input_allowed_on(&conn, &author, &i);
-        }
-        let call = author["local_request"]
-            .as_str()
-            .context("Missing local request provenance")?;
-        let phase: Option<String> = conn
+        session_input_allowed_on(&conn, id, human)
+    }
+
+    /// Requeue an admitted, known-unsent handoff without changing its source,
+    /// destination, dependency budget or original admission generation.
+    pub(crate) fn interaction_session_recover_unsent(
+        &self,
+        human: i64,
+        id: &str,
+    ) -> Result<(Instruction, bool)> {
+        use crate::interaction::TransportPhase as Phase;
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (raw, phase): (String, String) = tx
             .query_row(
-                "SELECT phase FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
-                params![call, human],
-                |r| r.get(0),
+                "SELECT doc,phase FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+                params![id, human],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?;
-        Ok(matches!(
-            (author["kind"].as_str(), phase.as_deref()),
-            (Some("session_request"), Some("requested"))
-                | (Some("session_result"), Some("returned"))
-        ))
+            .context("Owned local handoff unavailable")?;
+        let call: SessionRequest = serde_json::from_str(&raw)?;
+        let mut helper = instruction_on(&tx, &call.target_instruction, human)?;
+        if helper.phase != Phase::RetainedUnsent || phase != "requested" {
+            return Ok((helper, false));
+        }
+
+        let parent = instruction_on(&tx, &call.parent_instruction, human)?;
+        let viable: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t
+                JOIN sessions s ON s.id=t.session_id
+                JOIN users u ON u.tg_user_id=s.creator_user_id
+                JOIN conversation_entry_generations g ON g.session_id=s.id
+                WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
+                  AND t.status IN ('running','completed') AND t.execution_generation=g.generation
+                  AND u.tg_user_id=?4 AND u.allowed=1 AND s.force_fresh_thread=0)",
+            params![
+                parent.local_turn,
+                parent.target_session,
+                call.caller_native,
+                human
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            viable
+                && parent.phase == Phase::Accepted
+                && parent.target == call.caller
+                && parent.admission_epoch.as_deref() == Some(&call.epoch)
+                && helper.admission_epoch.as_deref() == Some(&call.epoch)
+                && current_epoch(&tx, human)? == call.epoch
+                && !super::stopping::fenced_on(&tx, call.caller)?
+                && !super::stopping::fenced_on(&tx, helper.target)?
+                && !super::maintenance_writer_held_on(&tx, helper.target)?
+                && super::interaction::target_execution_allowed_on(&tx, &parent)?
+                && super::interaction::target_execution_allowed_on(&tx, &helper)?
+                && coordination_root_on(&tx, human, &parent)?.is_some()
+                && session_input_allowed_on(&tx, &helper.id, human)?
+                && helper.local_turn.is_none()
+                && helper.native_turn.is_none(),
+            "The original local handoff is no longer eligible for recovery"
+        );
+        helper.phase = Phase::Queued;
+        tx.execute(
+            "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3 WHERE id=?1",
+            params![helper.id, serde_json::to_string(&helper)?, self.instance_id],
+        )?;
+        tx.commit()?;
+        Ok((helper, true))
     }
 
     /// Withdraw future dependency continuations synchronously with scoped controls.
@@ -304,8 +945,7 @@ impl Store {
         let tx = conn.transaction()?;
         super::workflows::withdraw_on(&tx, caller)?;
         tx.execute("INSERT OR IGNORE INTO interaction_session_withdrawals SELECT i.id FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND i.phase='accepted'",params![caller.chat_id,caller.thread_id])?;
-        tx.execute("UPDATE interaction_session_requests SET phase='withdrawn' WHERE caller_chat=?1 AND caller_topic=?2 AND (phase='requested' OR (phase='returned' AND EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=json_extract(interaction_session_requests.doc,'$.return_instruction') AND i.phase IN ('queued','submitting','steering'))))",params![caller.chat_id,caller.thread_id])?;
-        tx.execute("UPDATE interaction_instructions SET phase='retained_unsent' WHERE phase='queued' AND input_id IN (SELECT a.input_id FROM interaction_session_authors a JOIN interaction_session_requests c ON json_extract(a.doc,'$.local_request')=c.id WHERE c.caller_chat=?1 AND c.caller_topic=?2 AND c.phase='withdrawn' AND json_extract(a.doc,'$.kind')='session_result')",params![caller.chat_id,caller.thread_id])?;
+        withdraw_local_requests_on(&tx, caller)?;
         tx.commit()?;
         Ok(())
     }
@@ -333,18 +973,29 @@ impl Store {
         id: &str,
         closed: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Instruction>> {
-        self.interaction_session_selected(caller, human, native, id)?;
+        let selected = self.interaction_session_selected(caller, human, native, id)?;
+        self.recover_selected_session_result(&selected, closed, None)
+    }
+
+    pub(crate) fn recover_selected_session_result(
+        &self,
+        selected: &SessionRequest,
+        closed: &tokio_util::sync::CancellationToken,
+        config: Option<&crate::interaction::InteractionConfig>,
+    ) -> Result<Option<Instruction>> {
         if closed.is_cancelled() {
             return Err(anyhow!("Explicit local return request closed"));
         }
         let deliveries = {
             let conn = self.conn.lock().expect("store mutex poisoned");
             let mut q=conn.prepare("SELECT d.id FROM interaction_session_requests c JOIN interaction_deliveries d ON d.request_id=c.target_instruction WHERE c.id=?1 AND c.human_id=?2 AND c.phase='requested' ORDER BY d.rowid DESC LIMIT 16")?;
-            q.query_map(params![id, human], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
+            q.query_map(params![selected.id, selected.human], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
         };
         for delivery in deliveries {
-            if let Some(i) = self.session_return(&delivery, human, Some(closed))? {
+            if let Some(i) = self.session_return(&delivery, selected.human, Some(closed), config)? {
                 return Ok(Some(i));
             }
         }
@@ -353,12 +1004,22 @@ impl Store {
 
     /// A current worker-declared completed canonical result can become one
     /// attributed context input to the original logical caller, never human speech.
+    #[cfg(test)]
     pub fn interaction_session_return(
         &self,
         delivery: &str,
         human: i64,
     ) -> Result<Option<Instruction>> {
-        self.session_return(delivery, human, None)
+        self.session_return(delivery, human, None, None)
+    }
+
+    pub(crate) fn interaction_session_return_scoped(
+        &self,
+        delivery: &str,
+        human: i64,
+        config: &crate::interaction::InteractionConfig,
+    ) -> Result<Option<Instruction>> {
+        self.session_return(delivery, human, None, Some(config))
     }
 
     fn session_return(
@@ -366,6 +1027,7 @@ impl Store {
         delivery: &str,
         human: i64,
         closed: Option<&tokio_util::sync::CancellationToken>,
+        config: Option<&crate::interaction::InteractionConfig>,
     ) -> Result<Option<Instruction>> {
         if closed.is_some_and(|c| c.is_cancelled()) {
             return Err(anyhow!("Explicit local return request closed"));
@@ -391,18 +1053,40 @@ impl Store {
             [parent.local_turn],
             |r| r.get(0),
         )?;
-        if !viable || parent.phase != crate::interaction::TransportPhase::Accepted {
+        let exposes_portable = parent.phase == crate::interaction::TransportPhase::Submitting
+            && parent
+                .target_execution
+                .as_ref()
+                .is_some_and(|binding| binding.harness.is_portable());
+        if !viable
+            || (parent.phase != crate::interaction::TransportPhase::Accepted && !exposes_portable)
+        {
+            return Ok(None);
+        }
+        if coordination_root_on(&tx, human, &parent)?.is_none() {
             return Ok(None);
         }
         let helper = instruction_on(&tx, &call.target_instruction, human)?;
+        if helper.target_execution.is_some() && !current_bound_turn_on(&tx, &helper)? {
+            return Ok(None);
+        }
+        let route = local_claude_route(config, call.caller)?;
+        let result_text = if route.is_some() {
+            let end = d
+                .body
+                .char_indices()
+                .find(|(index, ch)| index + ch.len_utf8() > CLAUDE_LOCAL_TEXT_BYTES)
+                .map_or(d.body.len(), |(index, _)| index);
+            d.body[..end].to_owned()
+        } else {
+            d.body.chars().take(16000).collect()
+        };
         let text = format!(
             "Selected local session dependency returned. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Canonical result: {}. Worker-declared current completed coverage.\n\n{}",
-            call.id,
-            helper.id,
-            result_id,
-            d.body.chars().take(16000).collect::<String>()
+            call.id, helper.id, result_id, result_text
         );
         let source = SourceInput {
+            telegram_files: vec![],
             tribu_source: None,
             transcription: None,
             channel: "local-session-result".into(),
@@ -413,12 +1097,14 @@ impl Store {
             origin: parent.origin.clone(),
             text,
         };
-        let (mut i, fresh) = super::interaction::admit_on(
+        let (mut i, fresh) = super::interaction::admit_local_session_on(
             &tx,
             &source,
             call.caller,
             RequestRelation::Context(parent.requests),
             &self.instance_id,
+            route,
+            &call.epoch,
         )?;
         if !fresh {
             return Err(anyhow!("Unattributed local result source"));
@@ -430,6 +1116,9 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let author = json!({"kind":"session_result","session":helper.target,"native_thread":result_native,"native_turn":result_turn,"parent_instruction":call.parent_instruction,"local_request":call.id,"canonical_result":result_id,"authorized_human":human});
+        if route.is_some() {
+            crate::interaction::local_claude_packet(&i, &author)?;
+        }
         tx.execute(
             "INSERT INTO interaction_session_authors VALUES(?1,?2)",
             params![i.input_id, author.to_string()],
@@ -489,6 +1178,7 @@ mod tests {
         let i = s
             .interaction_admit(
                 &SourceInput {
+                    telegram_files: vec![],
                     tribu_source: None,
                     transcription: None,
                     channel: "fixture".into(),
@@ -532,6 +1222,650 @@ mod tests {
         .unwrap()
         .remove(0)
     }
+    #[test]
+    fn attributed_dependency_can_target_a_portable_topic_without_telegram() {
+        for paired in [false, true] {
+            check_portable_dependency(paired, false, false);
+        }
+    }
+
+    #[test]
+    fn a_later_claude_turn_must_keep_the_original_native_scope_to_return() {
+        check_portable_dependency(false, true, false);
+    }
+
+    #[test]
+    fn paired_claude_recovers_a_completed_canonical_dependency_once() {
+        check_portable_dependency(true, false, true);
+    }
+
+    fn check_portable_dependency(paired: bool, later: bool, recover_onward: bool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let target = store
+            .ensure_session(
+                SessionKey::new(100, Some(8)),
+                100,
+                &super::super::tests::defaults(),
+            )
+            .unwrap();
+        let event = Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                caller.key,
+                &binding,
+                &event,
+                "Human task",
+                None,
+                None,
+                None,
+                vec![],
+                paired,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event.clone(),
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: None,
+                    },
+                    text: "Human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, "initial")
+            .unwrap();
+        accept(&store, &caller, &instruction, "parent-turn");
+        let profile: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":7,
+            "targets":[{"topic_id":8,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let send = |id, text, report_to_topic| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &instruction.id,
+                id,
+                target.key,
+                text,
+                &Default::default(),
+                None,
+                Some(&profile),
+                report_to_topic,
+            )
+        };
+        let oversized = "任".repeat(CLAUDE_LOCAL_TEXT_BYTES / 3 + 1);
+        assert!(send("oversized", &oversized, false).is_err());
+        if !paired {
+            assert!(send("companion", "Must stay private", true).is_err());
+        }
+        let (_, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
+        let authorship = store
+            .interaction_author(&delivered.id, 100)
+            .unwrap()
+            .unwrap();
+        let packet = crate::interaction::local_claude_packet(&delivered, &authorship).unwrap();
+        assert!(packet.contains("A scoped context handoff"));
+        assert!(packet.contains("session_request"));
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM interaction_session_requests",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        assert!(fresh);
+        assert_eq!(
+            delivered.target_execution.as_ref().unwrap().harness,
+            crate::execution::Harness::Claude
+        );
+        assert_eq!(delivered.admission_epoch.as_deref(), Some("initial"));
+        assert_eq!(
+            store
+                .interaction_author(&delivered.id, 100)
+                .unwrap()
+                .unwrap()["kind"],
+            "session_request"
+        );
+        let begin = |input: &Instruction| {
+            store
+                .begin_routed_portable(
+                    input,
+                    &TurnRequest {
+                        session_key: target.key,
+                        from_user_id: 100,
+                        prompt: input.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap()
+        };
+        let (local, host_access) = begin(&delivered);
+        assert_eq!(host_access, paired);
+        let native = Uuid::now_v7().to_string();
+        let prepared = json!({"native_session_id": native, "native_session_scope": "a".repeat(64)});
+        let body = json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"});
+        assert!(
+            store
+                .expose_routed_portable(
+                    &delivered,
+                    local,
+                    &body,
+                    &prepared,
+                    paired,
+                    Default::default()
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .routed_portable_session_requests(
+                    target.key,
+                    100,
+                    &native,
+                    &delivered.id,
+                    local,
+                    None
+                )
+                .is_ok(),
+            paired
+        );
+        let onward_owner = setup(&store, 9);
+        let onward = store.interaction_session_request_scoped(
+            target.key,
+            100,
+            &native,
+            &delivered.id,
+            &delivered.id,
+            "onward",
+            onward_owner.key,
+            "A second scoped lookup",
+            &Default::default(),
+            Some(local),
+            Some(&profile),
+            false,
+        );
+        assert_eq!(onward.is_ok(), paired);
+        if recover_onward {
+            let (call, helper, _) = onward.unwrap();
+            assert!(
+                store
+                    .routed_portable_session_requests(
+                        target.key,
+                        100,
+                        "another-native-session",
+                        &delivered.id,
+                        local,
+                        Some(&call.id),
+                    )
+                    .is_err()
+            );
+            let chosen = store
+                .routed_portable_session_requests(
+                    target.key,
+                    100,
+                    &native,
+                    &delivered.id,
+                    local,
+                    Some(&call.id),
+                )
+                .unwrap()
+                .pop()
+                .unwrap();
+            let closed = tokio_util::sync::CancellationToken::new();
+            assert!(
+                store
+                    .recover_selected_session_result(&chosen, &closed, Some(&profile))
+                    .unwrap()
+                    .is_none()
+            );
+            result(&store, &onward_owner, &helper);
+            let resumed = store
+                .recover_selected_session_result(&chosen, &closed, Some(&profile))
+                .unwrap()
+                .unwrap();
+            assert_eq!(resumed.target, target.key);
+            assert_eq!(
+                resumed.target_execution.as_ref().unwrap().harness,
+                crate::execution::Harness::Claude
+            );
+            assert_eq!(
+                store.interaction_author(&resumed.id, 100).unwrap().unwrap()["kind"],
+                "session_result"
+            );
+            assert!(
+                store
+                    .recover_selected_session_result(&chosen, &closed, Some(&profile))
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
+        let text = format!(
+            "Worked on the rig\n<daimon-result>{}</daimon-result>",
+            json!({"requests":delivered.requests, "covered":[delivered.id], "completed":delivered.requests})
+        );
+        if later {
+            let partial = format!(
+                "Work remains open\n<daimon-result>{}</daimon-result>",
+                json!({"requests":delivered.requests, "covered":[delivered.id], "completed":[]})
+            );
+            let partial = store
+                .finish_routed_portable(
+                    &delivered,
+                    local,
+                    &json!({"phase":"completed","sessionId":native,"text":partial}),
+                    None,
+                )
+                .unwrap();
+            assert!(!partial[0].completed);
+            assert!(
+                store
+                    .interaction_session_return(&partial[0].id, 100)
+                    .unwrap()
+                    .is_none()
+            );
+            for (key, scope, allowed) in [("wrong-scope", "b", false), ("same-scope", "a", true)] {
+                let (_, next, _) = send(key, "Continue existing work", false).unwrap();
+                let (next_local, _) = begin(&next);
+                let selected =
+                    json!({"native_session_id":native, "native_session_scope":scope.repeat(64)});
+                assert!(
+                    store
+                        .expose_routed_portable(
+                            &next,
+                            next_local,
+                            &body,
+                            &selected,
+                            false,
+                            Default::default()
+                        )
+                        .unwrap()
+                );
+                let deliveries = store
+                    .finish_routed_portable(
+                        &next,
+                        next_local,
+                        &json!({"phase":"completed","sessionId":native,"text":text}),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(deliveries.len(), usize::from(allowed));
+                if let Some(delivery) = deliveries.first() {
+                    assert_eq!(delivery.internal, Some(true));
+                    assert_eq!(delivery.request_id, delivered.id);
+                    assert!(
+                        store
+                            .interaction_session_return(&delivery.id, 100)
+                            .unwrap()
+                            .is_some()
+                    );
+                    assert!(
+                        store
+                            .interaction_session_return(&delivery.id, 100)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+            return;
+        }
+        let deliveries = store
+            .finish_routed_portable(
+                &delivered,
+                local,
+                &json!({"phase":"completed", "sessionId":native, "text":text}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(deliveries[0].internal, Some(true));
+        let report = store.topic_publication_claim(target.key, 100).unwrap();
+        assert_eq!(report.is_some(), paired);
+        if let Some(report) = report {
+            assert_eq!(report.kind, "portable_report");
+            assert_eq!(report.body, "Worked on the rig");
+            store
+                .topic_publication_parts(report.id, &[report.body, "Second part".into()])
+                .unwrap();
+            assert!(store.topic_publication_reserve(report.id, 0).unwrap());
+            store
+                .topic_publication_receipt(report.id, 0, None, false)
+                .unwrap();
+            let (_, stale, _) = send("superseded", "Report before correction", true).unwrap();
+            let (stale_local, _) = begin(&stale);
+            assert!(
+                store
+                    .expose_routed_portable(
+                        &stale,
+                        stale_local,
+                        &json!({}),
+                        &prepared,
+                        true,
+                        Default::default()
+                    )
+                    .unwrap()
+            );
+
+            let correction = Uuid::now_v7().to_string();
+            store
+                .conversation_input_capture_files(
+                    100,
+                    caller.key,
+                    &binding,
+                    &correction,
+                    "New human correction",
+                    None,
+                    None,
+                    None,
+                    vec![],
+                    true,
+                )
+                .unwrap();
+            let mut source = store.interaction_source(&instruction.id, 100).unwrap();
+            source.event_id = correction;
+            source.text = "New human correction".into();
+            store
+                .interaction_admit(
+                    &source,
+                    caller.key,
+                    RequestRelation::Amends(instruction.requests.clone()),
+                )
+                .unwrap();
+
+            let stale_text = format!(
+                "Superseded work\n<daimon-result>{}</daimon-result>",
+                json!({
+                    "requests":stale.requests, "covered":[stale.id], "completed":stale.requests,
+                })
+            );
+            let result = store
+                .finish_routed_portable(
+                    &stale,
+                    stale_local,
+                    &json!({"phase":"completed","sessionId":native,"text":stale_text}),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result[0].internal, Some(true));
+            assert!(!store.topic_publication_reserve(report.id, 1).unwrap());
+            store.topic_publication_finish(report.id).unwrap();
+            assert!(
+                store
+                    .topic_publication_claim(target.key, 100)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if paired {
+            let (_, delivered, _) = send("revoked", "Retire before exposure", true).unwrap();
+            let (local, _) = begin(&delivered);
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE conversation_inputs SET retired=1 WHERE id=?1",
+                    [&event],
+                )
+                .unwrap();
+            assert!(!store.expose_routed_portable(
+                &delivered,
+                local,
+                &json!({}),
+                &json!({"native_session_id": Uuid::now_v7().to_string(), "native_session_scope": "a".repeat(64)}),
+                true,
+                Default::default(),
+            ).unwrap());
+        }
+        assert!(
+            store
+                .interaction_author(&delivered.id, 100)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn owner_recovers_only_the_known_unsent_admitted_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let s = Store::open(file.path(), &[100], &defaults).unwrap();
+        let a = setup(&s, 7);
+        let b = setup(&s, 8);
+        let p = parent(&s, &a);
+        let (call, helper, _) = s
+            .interaction_session_request(
+                a.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &p.id,
+                "recover-me",
+                b.key,
+                "A retained handoff",
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap();
+        // Emulate the existing writer rollover: transport changes, original stays frozen.
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        assert!(s.interaction_session_recover_unsent(101, &call.id).is_err());
+        let (recovered, changed) = s.interaction_session_recover_unsent(100, &call.id).unwrap();
+        assert!(changed);
+        assert_eq!(recovered.id, helper.id);
+        assert_eq!(recovered.input_id, helper.input_id);
+        assert_eq!(recovered.admission_epoch, helper.admission_epoch);
+        assert_eq!(recovered.phase, P::Queued);
+        assert!(
+            !s.interaction_session_recover_unsent(100, &call.id)
+                .unwrap()
+                .1
+        );
+
+        for phase in ["uncertain", "cancelled", "accepted"] {
+            s.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET phase=?2 WHERE id=?1",
+                    params![helper.id, phase],
+                )
+                .unwrap();
+            assert!(
+                !s.interaction_session_recover_unsent(100, &call.id)
+                    .unwrap()
+                    .1
+            );
+        }
+
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_admission_epoch:100','later')",
+                [],
+            )
+            .unwrap();
+        assert!(s.interaction_session_recover_unsent(100, &call.id).is_err());
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM bot_state WHERE key='stop_admission_epoch:100'",
+                [],
+            )
+            .unwrap();
+        s.clear_session_conversation(a.key).unwrap();
+        assert!(
+            !s.interaction_session_recover_unsent(100, &call.id)
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn same_owner_coordination_can_continue_once_and_return_through_both_topics() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let a = setup(&s, 7);
+        let b = setup(&s, 8);
+        let c = setup(&s, 9);
+        let p = parent(&s, &a);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let send =
+            |caller: &SessionRecord, turn: &str, parent: &Instruction, client: &str, target| {
+                s.interaction_session_request(
+                    caller.key,
+                    100,
+                    caller.codex_thread_id.as_deref().unwrap(),
+                    turn,
+                    &parent.id,
+                    client,
+                    target,
+                    "Attributed coordination",
+                    &closed,
+                )
+            };
+        let (_, first, _) = send(&a, "parent-turn", &p, "first", b.key).unwrap();
+        accept(&s, &b, &first, "first-turn");
+        assert!(send(&b, "first-turn", &first, "cycle", a.key).is_err());
+        let (_, second, _) = send(&b, "first-turn", &first, "onward", c.key).unwrap();
+        assert_eq!(
+            s.interaction_author(&second.id, 100).unwrap().unwrap()["parent_instruction"],
+            first.id
+        );
+        for client in ["third", "fourth"] {
+            assert!(send(&b, "first-turn", &first, client, c.key).is_ok());
+        }
+        assert!(send(&a, "parent-turn", &p, "exhausted", c.key).is_err());
+
+        let delivery = result(&s, &c, &second);
+        let second_turn = format!("helper-turn-{}", second.id);
+        assert!(send(&c, &second_turn, &second, "too-deep", a.key).is_err());
+        let returned = s
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.target, b.key);
+        assert_eq!(returned.requests, first.requests);
+
+        let local = accept(&s, &b, &returned, "return-turn");
+        let text = format!(
+            "Coordinated result\n<daimon-result>{}</daimon-result>",
+            json!({"requests":first.requests,"covered":[first.id,returned.id],"completed":first.requests})
+        );
+        let delivery = s
+            .interaction_record_result(
+                &returned.id,
+                100,
+                local,
+                "native-8",
+                "return-turn",
+                "coordinated-result",
+                &text,
+                false,
+            )
+            .unwrap()
+            .remove(0);
+        let final_return = s
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_return.target, a.key);
+        assert_eq!(final_return.requests, p.requests);
+    }
+
+    #[test]
+    fn codex_dependency_return_does_not_inherit_a_paired_claude_controller() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let helper = setup(&store, 8);
+        let parent = parent(&store, &caller);
+        let (_, child, _) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "question",
+                helper.key,
+                "Check this result.",
+                &Default::default(),
+            )
+            .unwrap();
+        let reply = result(&store, &helper, &child);
+        let profile = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let returned = store
+            .interaction_session_return_scoped(&reply.id, 100, &profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            returned.target_execution.as_ref().unwrap().harness,
+            crate::execution::Harness::Claude,
+        );
+        let conn = store.conn.lock().unwrap();
+        assert!(session_input_allowed_on(&conn, &returned.id, 100).unwrap());
+        assert!(!paired_result_parent_on(&conn, &returned).unwrap());
+        assert!(!controller_parent_eligible_on(&conn, 100, &returned).unwrap());
+    }
+
     #[test]
     fn local_dependency_is_attributed_idempotent_bounded_and_returns_to_logical_caller() {
         let file = tempfile::NamedTempFile::new().unwrap();

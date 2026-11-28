@@ -11,6 +11,8 @@ struct Submit {
     id: String,
     text: String,
     #[serde(default)]
+    target: Option<InputTarget>,
+    #[serde(default)]
     visual: Option<crate::visual::VisualSelection>,
     #[serde(default)]
     files: Vec<crate::files::FileReference>,
@@ -18,6 +20,12 @@ struct Submit {
     reply: Option<crate::store::ConversationReply>,
     #[serde(default)]
     playback: Option<crate::store::ConversationPlayback>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InputTarget {
+    Claude,
 }
 
 /// Only a leading explicit command with a request can interrupt for Avatar.
@@ -40,18 +48,25 @@ fn foreground_interrupt_requested(text: &str) -> bool {
 
 fn outcome(input: &ConversationInput, fresh: bool) -> Value {
     let mut value = json!({"schema":"telecodex.conversation-input/v1","id":input.id,"phase":input.phase,"local_turn":input.local_turn,
-        "new_input":fresh,"retired":input.retired,"text":input.text,"files":input.files,"visual":input.visual,"voice":input.voice,"routing":input.routing,"playback":input.playback,"capture_questions":input.capture_questions,
+        "new_input":fresh,"retired":input.retired,"subscription_limit":input.subscription_limit,"text":input.text,"files":input.files,"visual":input.visual,"voice":input.voice,"routing":input.routing,"playback":input.playback,"capture_questions":input.capture_questions,
         "entry_binding":[input.human,input.entry,input.session,input.native],"native_acceptance":if input.foreground_dialogue.is_some() && input.foreground_delegation.is_none() {"not_requested"}else if input.phase=="accepted" {"observed"}else{"unconfirmed"},
         "incorporation":"Not established by input retention or native acceptance"});
     if let Some(dialogue) = &input.foreground_dialogue {
         value["foreground_dialogue"] = json!(dialogue);
         value["foreground_delegation"] = json!(input.foreground_delegation);
     }
+    if input.targets_claude() {
+        value["target"] = json!("claude");
+    }
     value
 }
 
 fn response(app: &App, input: &ConversationInput, fresh: bool) -> Result<Value> {
     let mut value = outcome(input, fresh);
+    if let Some(reply) = app.shared.store.conversation_claude_reply(input)? {
+        value["claude_reply"] = reply;
+    }
+    value["phase"] = json!(app.shared.store.conversation_input_projected_phase(input)?);
     value["clarifiable"] = json!(
         input.phase == "awaiting_target"
             && app
@@ -98,9 +113,41 @@ fn decorate_recovery(
     id: &str,
     value: &mut Value,
 ) -> Result<()> {
-    let recoveries=app.shared.store.conversation_recoverable_routes(human,entry,id)?.into_iter()
-        .filter(|i|super::routing::instruction_available(&app.shared,i))
-        .map(|i|json!({"instruction":i.id,"label":super::routing::label(&app.shared,i.target),"target":i.target})).collect::<Vec<_>>();
+    let mut holds = Vec::new();
+    let mut recoveries = Vec::new();
+    for i in app
+        .shared
+        .store
+        .conversation_recoverable_routes(human, entry, id)?
+    {
+        if !super::routing::instruction_available(&app.shared, &i) {
+            continue;
+        }
+        let mut route = json!({
+            "instruction": i.id,
+            "label": super::routing::label(&app.shared, i.target),
+            "target": i.target,
+        });
+        if let Some(reservation) = i.codex_successor_reservation {
+            route["codex_successor_reservation"] = json!(reservation.id);
+            if reservation.creation_turn.is_some() {
+                route["codex_recovery"] = json!(if reservation.candidate_native.is_some() {
+                    "successor_input_unsubmitted"
+                } else {
+                    "successor_creation_unconfirmed"
+                });
+                holds.push(route);
+                continue;
+            }
+        }
+        if i.codex_recovery_refusal.is_some() {
+            route["codex_recovery"] = json!("missing_native_history");
+        }
+        recoveries.push(route);
+    }
+    if !holds.is_empty() {
+        value["codex_recovery_holds"] = json!(holds);
+    }
     if !recoveries.is_empty() {
         value["binding"] = app
             .shared
@@ -146,6 +193,27 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
         .context("Missing integrating entry")?;
     if cfg.human_id != human {
         bail!("Conversation input owner mismatch");
+    }
+    if let Some(id) = args.strip_prefix("handoff-recover ") {
+        let id = uuid::Uuid::parse_str(id)?.to_string();
+        let (helper, requeued) = app
+            .shared
+            .store
+            .interaction_session_recover_unsent(human, &id)?;
+        let dispatch_unconfirmed = requeued
+            && super::routing::dispatch(app, &helper.id, human)
+                .await
+                .is_err();
+        let phase = app
+            .shared
+            .store
+            .interaction_instruction(&helper.id, human)?
+            .context("Recovered handoff disappeared")?
+            .phase;
+        return Ok(json!({
+            "request_id": id, "instruction": helper.id, "phase": phase,
+            "requeued": requeued, "dispatch_unconfirmed": dispatch_unconfirmed,
+        }));
     }
     if let Some(body) = args.strip_prefix("voice native initialize ") {
         #[derive(Deserialize)]
@@ -349,10 +417,33 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         .as_ref()
         .context("Missing integrating entry")?;
     if args == "workspace" {
-        return app
-            .shared
-            .store
-            .conversation_workspace_destinations(human, cfg.entry());
+        return super::execution_status::workspace(app, human, cfg).await;
+    }
+    if let Some(target) = args.strip_prefix("topic-projects ") {
+        #[derive(Deserialize)]
+        struct ProjectPage {
+            #[serde(flatten)]
+            target: SessionKey,
+            cursor: Option<String>,
+            project: Option<Uuid>,
+            repository: Option<Uuid>,
+            #[serde(default)]
+            evidence: Vec<crate::store::ProjectEvidence>,
+        }
+        let page: ProjectPage = serde_json::from_str(target)?;
+        let selected = match (page.project, page.repository) {
+            (None, None) => None,
+            (Some(project), Some(repository)) => Some((project, repository)),
+            _ => bail!("Select a project and its linked repository"),
+        };
+        return app.shared.store.topic_project_projection(
+            human,
+            cfg.entry(),
+            page.target,
+            page.cursor.as_deref(),
+            selected,
+            &page.evidence,
+        );
     }
     if let Some(body) = args.strip_prefix("foreground context ") {
         let selected: crate::store::LiveContextCommand = serde_json::from_str(body)?;
@@ -693,7 +784,11 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         }
         return voice_submit(app, human, cfg.entry(), &payload.to_string(), true).await;
     }
-    if let Some(body) = args.strip_prefix("retry ") {
+    if let Some((body, paired)) = args
+        .strip_prefix("retry-human ")
+        .map(|body| (body, true))
+        .or_else(|| args.strip_prefix("retry ").map(|body| (body, false)))
+    {
         let selected: Recover = serde_json::from_str(body)?;
         let _ingress = app.shared.conversation_ingress.lock().await;
         let binding = app
@@ -716,6 +811,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             cfg.entry(),
             &selected.id,
             &selected.instruction,
+            paired,
         )?;
         if changed
             && super::dialogue::dispatch_original(
@@ -879,10 +975,102 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             false,
         );
     }
-    let request: Submit = serde_json::from_str(
-        args.strip_prefix("submit ")
-            .context("Expected input submit JSON, status UUID or list cursor")?,
-    )?;
+    let (raw, private_host_access) = if let Some(raw) = args.strip_prefix("submit-human ") {
+        (raw, true)
+    } else {
+        (
+            args.strip_prefix("submit ")
+                .context("Expected input submit JSON, status UUID or list cursor")?,
+            false,
+        )
+    };
+    let request: Submit = serde_json::from_str(raw)?;
+    if let Some(InputTarget::Claude) = request.target {
+        anyhow::ensure!(
+            request.visual.is_none()
+                && request.files.is_empty()
+                && request.reply.is_none()
+                && request.playback.is_none(),
+            "The private Claude route currently accepts plain text"
+        );
+        let receiver = cfg
+            .claude_foreground
+            .as_ref()
+            .context("Claude is unavailable")?;
+        if receiver.interaction_direct {
+            anyhow::ensure!(
+                private_host_access,
+                "Claude requires the paired Interaction actor"
+            );
+            let _ingress = app.shared.conversation_ingress.lock().await;
+            let store = &app.shared.store;
+            let (input, fresh) = store.capture_portable_turn(
+                human,
+                cfg.entry(),
+                &request.binding,
+                &request.id,
+                &request.text,
+                &receiver.transport.source,
+            )?;
+            if fresh && input.phase == "retained" && store.queue_portable_turn(&input)? {
+                let scheduled = app
+                    .worker_for(input.entry)
+                    .await
+                    .and_then(|worker| enqueue(app, &input, worker.sender));
+                if scheduled.is_err() {
+                    store.conversation_input_finish(human, &input.id)?;
+                }
+            }
+            return response(
+                app,
+                &store.conversation_input_read(human, cfg.entry(), &input.id)?,
+                fresh,
+            );
+        }
+        let origin = receiver
+            .interaction_origin
+            .as_ref()
+            .context("Claude is unavailable")?;
+        let (input, fresh) = {
+            let _ingress = app.shared.conversation_ingress.lock().await;
+            app.shared.store.conversation_private_matrix_capture(
+                human,
+                cfg.entry(),
+                &request.binding,
+                &request.id,
+                &request.text,
+                &origin.source,
+                &receiver.transport.source,
+                private_host_access,
+            )?
+        };
+        if fresh && input.phase == "retained" {
+            let (app, cfg, origin) = (app.clone(), cfg.clone(), origin.clone());
+            tokio::spawn(async move {
+                let result =
+                    super::matrix::submit_claude_original(&app, &cfg, &input, &origin).await;
+                if result.is_err() {
+                    tracing::warn!(input_id = %input.id,
+                        "Private Claude input ended before authenticated reply readback");
+                }
+                if app
+                    .shared
+                    .store
+                    .conversation_private_matrix_finish_unsent(&input)
+                    .is_err()
+                {
+                    tracing::warn!(input_id = %input.id, "Private Claude unsent outcome unavailable");
+                }
+            });
+        }
+        return response(
+            app,
+            &app.shared
+                .store
+                .conversation_input_read(human, cfg.entry(), &request.id)?,
+            fresh,
+        );
+    }
     // Preserve capture/handoff order for this configured integrating entry. The
     // lock is released before native acknowledgments, so later steering proceeds.
     if crate::interaction::explicit_selector(&request.text).is_none()
@@ -906,6 +1094,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         request.visual,
         request.playback,
         request.files,
+        private_host_access,
     )?;
     if fresh && input.phase == "retained" {
         if let Err(error) = super::voice::INTERRUPT_TARGETS
@@ -1328,19 +1517,25 @@ fn enqueue(
     input: &ConversationInput,
     sender: mpsc::UnboundedSender<QueuedTurn>,
 ) -> Result<()> {
-    app.shared
-        .store
-        .conversation_input_validate(input.human, &input.id)?;
+    if input.portable.is_none() {
+        app.shared
+            .store
+            .conversation_input_validate(input.human, &input.id)?;
+    }
     sender
         .send(QueuedTurn {
             request: TurnRequest {
                 session_key: input.entry,
                 from_user_id: input.human,
-                prompt: format!(
-                    "{}{}",
-                    input.rendered(),
-                    crate::files::rendered(&app.shared.config.db_path, &input.files)?
-                ),
+                prompt: if input.portable.is_some() {
+                    input.text.clone()
+                } else {
+                    format!(
+                        "{}{}",
+                        input.rendered(),
+                        crate::files::rendered(&app.shared.config.db_path, &input.files)?
+                    )
+                },
                 runtime_instructions: None,
                 attachments: crate::visual::attachments(
                     &app.shared.config.db_path,

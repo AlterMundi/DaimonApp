@@ -1,6 +1,7 @@
 //! Publication reservations and reply bindings for the interaction controller.
 use super::*;
 use crate::interaction::{Delivery, Instruction, ReturnRoute, worker_result};
+use std::collections::HashSet;
 
 pub(super) fn delivery_freshness(conn: &Connection, delivery: &Delivery) -> Result<(bool, bool)> {
     let mut current = delivery.declared;
@@ -41,7 +42,7 @@ pub(super) fn freshness(
     Ok((current, correction))
 }
 
-fn bind_message(
+pub(super) fn bind_message(
     conn: &Connection,
     route: &ReturnRoute,
     human: i64,
@@ -69,7 +70,339 @@ fn bind_message(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn result_on(
+    tx: &Connection,
+    instance: &str,
+    root_id: &str,
+    human: i64,
+    local_turn: i64,
+    thread: &str,
+    turn: &str,
+    item: &str,
+    text: &str,
+    capture: bool,
+    allow_unreported: bool,
+) -> Result<Vec<Delivery>> {
+    let root = super::interaction::instruction_on(tx, root_id, human)?
+        .context("Interaction root missing")?;
+    let (body, claim) = worker_result(text);
+    if capture {
+        super::interaction::record_native_message_on(
+            tx,
+            local_turn,
+            thread,
+            turn,
+            item,
+            Some("final_answer"),
+            text,
+        )?;
+    }
+    let bound:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE m.native_thread=?1 AND m.native_turn=?2 AND m.item_id=?3 AND m.local_turn=?4 AND m.text=?5 AND t.session_id=?6 AND t.from_user_id=?7)",params![thread,turn,item,local_turn,text,root.target_session,human],|r|r.get(0))?;
+    if !bound {
+        return Err(anyhow!(
+            "Interaction result is not a recorded native item of this execution"
+        ));
+    }
+    let mut valid_claim = claim.is_some();
+    if let Some(claim) = &claim {
+        for request in &claim.requests {
+            let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_requests WHERE id=?1 AND human_id=?2 AND session_id=?3)",params![request,human,root.target_session],|r|r.get(0))?;
+            valid_claim &= allowed;
+        }
+        for id in claim.covered.iter().chain(&claim.deferred) {
+            let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_instructions WHERE id=?1 AND session_id=?2)",params![id,root.target_session],|r|r.get(0))?;
+            valid_claim &= allowed;
+        }
+    }
+    let claim = claim.filter(|_| valid_claim);
+    if claim.is_none() && !allow_unreported {
+        // Preserve the actual native item without pretending a legacy
+        // answer addressed an instruction attached while it was running.
+        return Ok(vec![]);
+    }
+    let covered = claim
+        .as_ref()
+        .map(|c| c.covered.clone())
+        .unwrap_or_default();
+    let result_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        serde_json::to_string(&(thread, turn, item))?.as_bytes(),
+    )
+    .to_string();
+    if tx.execute("INSERT OR IGNORE INTO interaction_results(id,local_turn,native_thread,native_turn,item_id,body,claim) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![result_id,local_turn,thread,turn,item,body,claim.as_ref().map(serde_json::to_string).transpose()?])? == 0 {
+            // A repeated observation must not retarget an already reserved item
+            // after later instructions arrive. All reservations commit together.
+            return Ok(vec![]);
+        }
+    let mut query=tx.prepare("SELECT i.doc,s.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted' AND json_extract(i.doc,'$.local_turn')=?3 AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4) AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence DESC")?;
+    let inputs = query
+        .query_map(
+            params![
+                root.target_session,
+                human,
+                local_turn,
+                turn.starts_with("gateway:claude:").then_some(turn)
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    let inputs = inputs
+        .into_iter()
+        .map(|(input, source)| {
+            Ok((
+                serde_json::from_str::<Instruction>(&input)?,
+                serde_json::from_str::<crate::interaction::SourceInput>(&source)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let requests = claim
+        .as_ref()
+        .map(|c| c.requests.clone())
+        .unwrap_or_else(|| {
+            if turn.starts_with("gateway:claude:") {
+                let mut seen = HashSet::new();
+                inputs
+                    .iter()
+                    .flat_map(|(input, _)| &input.requests)
+                    .filter(|request| seen.insert(*request))
+                    .cloned()
+                    .collect()
+            } else {
+                root.requests.clone()
+            }
+        });
+    let mut selected = Vec::new();
+    for request in requests {
+        let mut candidates = Vec::new();
+        for (input, source) in &inputs {
+            if input.requests.contains(&request) {
+                candidates.push((
+                    super::dialogue::original_order_on(tx, source)?,
+                    input.sequence,
+                    input,
+                    source,
+                ));
+            }
+        }
+        candidates.sort_by_key(|(order, sequence, _, _)| (*order, *sequence));
+        let historical;
+        let (order, sequence, source) = if let Some((order, sequence, _, source)) = candidates.pop()
+        {
+            (order, sequence, source)
+        } else if let Some(claim) = claim.as_ref()
+            && let Some(input) = super::session_requests::later_completion_source_on(
+                tx, human, local_turn, thread, &request, claim,
+            )?
+        {
+            historical = source_on(tx, &input.id, human)?;
+            (
+                super::dialogue::original_order_on(tx, &historical)?,
+                input.sequence,
+                &historical,
+            )
+        } else {
+            continue;
+        };
+        let original:String=tx.query_row("SELECT s.doc FROM interaction_requests r JOIN interaction_sources s ON s.id=r.input_id WHERE r.id=?1 AND r.human_id=?2",params![request,human],|r|r.get(0))?;
+        let original: crate::interaction::SourceInput = serde_json::from_str(&original)?;
+        let origin = if source.channel == original.channel
+            && source.origin.chat_id == original.origin.chat_id
+            && source.origin.thread_id == original.origin.thread_id
+        {
+            original.origin
+        } else {
+            source.origin.clone()
+        };
+        // Session dependencies retain their own correlation/return behavior;
+        // human requests share one response per actual requesting carrier.
+        // A helper request always stays internal. A return-only wakeup may
+        // address the parent's IDs, but needs an actual covered human input
+        // in this execution before producing another human-facing answer.
+        let original_internal = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interaction_requests q JOIN interaction_session_authors a ON a.input_id=q.input_id WHERE q.id=?1)",
+                [&request], |r|r.get::<_,bool>(0),
+            )?;
+        let mut internal_input = false;
+        let mut human_input = false;
+        for (candidate, _) in &inputs {
+            if candidate.requests.contains(&request) {
+                let internal =
+                    super::session_requests::author_on(tx, &candidate.input_id)?.is_some();
+                internal_input |= internal;
+                human_input |= !internal && (claim.is_none() || covered.contains(&candidate.id));
+            }
+        }
+        // A deferred logical task can genuinely finish after its original
+        // physical turn. It must complete current cumulative human coverage,
+        // rather than merely narrating the returned context or re-announcing
+        // a human request already completed before this wakeup.
+        if !human_input
+            && !original_internal
+            && claim
+                .as_ref()
+                .is_some_and(|c| c.completed.contains(&request))
+        {
+            let (fresh, pending) = freshness(tx, &request, &covered, true)?;
+            let already_completed: bool=tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM interaction_deliveries prior JOIN interaction_delivery_requests member ON member.delivery_id=prior.id JOIN interaction_results z ON z.id=prior.result_id WHERE member.request_id=?1 AND prior.human_id=?2 AND EXISTS(SELECT 1 FROM json_each(z.claim,'$.completed') done WHERE done.value=?1) AND COALESCE(json_extract(prior.doc,'$.internal'),0)=0
+                     AND NOT EXISTS(SELECT 1 FROM interaction_request_links l JOIN interaction_instructions i ON i.id=l.instruction_id WHERE l.request_id=?1 AND i.phase='accepted'
+                       AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=i.input_id)
+                       AND NOT EXISTS(SELECT 1 FROM json_each(prior.doc,'$.covered') cov WHERE cov.value=i.id)))",
+                    params![request,human],|r|r.get(0),
+                )?;
+            human_input = fresh && !pending && !already_completed;
+        }
+        let internal = original_internal || (internal_input && !human_input);
+        let authored = if internal {
+            Some(request.clone())
+        } else {
+            None
+        };
+        selected.push((order, sequence, origin, authored, internal, request));
+    }
+    selected.sort_by_key(|(order, sequence, _, _, _, _)| std::cmp::Reverse((*order, *sequence)));
+    // An explicitly shared entry is one requesting conversation across both carriers.
+    let shared_entry: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM bot_state
+             WHERE key='telegram_entry_projection' AND json_extract(value,'$[0]')=?1",
+            [human],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut groups: Vec<(ReturnRoute, Option<String>, bool, Vec<String>)> = Vec::new();
+    for (_, _, origin, authored, internal, request) in selected {
+        if let Some((_, _, _, requests)) = groups.iter_mut().find(|(prior, kind, audience, _)| {
+            prior.chat_id == origin.chat_id
+                && prior.thread_id == origin.thread_id
+                && (prior.message_id.is_some() == origin.message_id.is_some()
+                    || shared_entry == Some((origin.chat_id, origin.thread_id)))
+                && *kind == authored
+                && *audience == internal
+        }) {
+            if !requests.contains(&request) {
+                requests.push(request);
+            }
+        } else {
+            groups.push((origin, authored, internal, vec![request]));
+        }
+    }
+    let mut deliveries = Vec::new();
+    for (origin, _, internal, requests) in groups {
+        let request = requests[0].clone();
+        let id = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("{result_id}:{request}").as_bytes(),
+        )
+        .to_string();
+        let mut delivery = Delivery {
+            id: id.clone(),
+            request_id: request,
+            request_ids: requests,
+            target: root.target,
+            origin,
+            body: body.to_owned(),
+            covered: covered.clone(),
+            declared: claim.is_some(),
+            completed: false,
+            current: false,
+            correction_pending: false,
+            phase: "reserved".into(),
+            internal: Some(internal),
+        };
+        delivery.completed = claim.as_ref().is_some_and(|c| {
+            delivery
+                .requests()
+                .iter()
+                .all(|request| c.completed.contains(request))
+        });
+        (delivery.current, delivery.correction_pending) = delivery_freshness(tx, &delivery)?;
+        tx.execute("INSERT INTO interaction_deliveries(id,result_id,request_id,human_id,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'reserved',?5,?6)",params![id,result_id,delivery.request_id,human,serde_json::to_string(&delivery)?,instance])?;
+        for request in delivery.requests() {
+            tx.execute(
+                "INSERT INTO interaction_delivery_requests VALUES(?1,?2)",
+                params![id, request],
+            )?;
+        }
+        deliveries.push(delivery);
+    }
+    Ok(deliveries)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn later_completion_result_on(
+    tx: &Connection,
+    instance: &str,
+    human: i64,
+    local: i64,
+    thread: &str,
+    turn: &str,
+    item: &str,
+    text: &str,
+    capture_unlinked: bool,
+) -> Result<Vec<Delivery>> {
+    let mut root = None;
+    if let Some(claim) = worker_result(text).1 {
+        for request in &claim.completed {
+            root = super::session_requests::later_completion_source_on(
+                tx, human, local, thread, request, &claim,
+            )?;
+            if root.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some(root) = root {
+        result_on(
+            tx, instance, &root.id, human, local, thread, turn, item, text, true, false,
+        )
+    } else {
+        if capture_unlinked {
+            super::interaction::record_native_message_on(
+                tx,
+                local,
+                thread,
+                turn,
+                item,
+                Some("final_answer"),
+                text,
+            )?;
+        }
+        Ok(Vec::new())
+    }
+}
+
 impl Store {
+    /// An ordinary final can finish a specifically declared, still-open helper
+    /// dependency without reopening the original native turn.
+    pub(crate) fn interaction_record_later_completion(
+        &self,
+        human: i64,
+        local: i64,
+        thread: &str,
+        turn: &str,
+        item: &str,
+        text: &str,
+    ) -> Result<Vec<Delivery>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let deliveries = later_completion_result_on(
+            &tx,
+            &self.instance_id,
+            human,
+            local,
+            thread,
+            turn,
+            item,
+            text,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(deliveries)
+    }
+
     pub(super) fn init_routing(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch("CREATE TABLE IF NOT EXISTS interaction_results(id TEXT PRIMARY KEY,local_turn INTEGER NOT NULL,native_thread TEXT NOT NULL,native_turn TEXT NOT NULL,item_id TEXT NOT NULL,body TEXT NOT NULL,claim TEXT,UNIQUE(native_thread,native_turn,item_id));
@@ -162,237 +495,85 @@ impl Store {
         capture: bool,
         allow_unreported: bool,
     ) -> Result<Vec<Delivery>> {
-        let root = self
-            .interaction_instruction(root_id, human)?
-            .context("Interaction root missing")?;
-        let (body, claim) = worker_result(text);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        if capture {
-            super::interaction::record_native_message_on(
-                &tx,
-                local_turn,
-                thread,
-                turn,
-                item,
-                Some("final_answer"),
-                text,
-            )?;
-        }
-        let bound:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE m.native_thread=?1 AND m.native_turn=?2 AND m.item_id=?3 AND m.local_turn=?4 AND m.text=?5 AND t.session_id=?6 AND t.from_user_id=?7)",params![thread,turn,item,local_turn,text,root.target_session,human],|r|r.get(0))?;
-        if !bound {
-            return Err(anyhow!(
-                "Interaction result is not a recorded native item of this execution"
-            ));
-        }
-        let mut valid_claim = claim.is_some();
-        if let Some(claim) = &claim {
-            for request in &claim.requests {
-                let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_requests WHERE id=?1 AND human_id=?2 AND session_id=?3)",params![request,human,root.target_session],|r|r.get(0))?;
-                valid_claim &= allowed;
-            }
-            for id in claim.covered.iter().chain(&claim.deferred) {
-                let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_instructions WHERE id=?1 AND session_id=?2)",params![id,root.target_session],|r|r.get(0))?;
-                valid_claim &= allowed;
-            }
-        }
-        let claim = claim.filter(|_| valid_claim);
-        if claim.is_none() && !allow_unreported {
-            // Preserve the actual native item without pretending a legacy
-            // answer addressed an instruction attached while it was running.
-            tx.commit()?;
-            return Ok(vec![]);
-        }
-        let requests = claim
-            .as_ref()
-            .map(|c| c.requests.clone())
-            .unwrap_or_else(|| root.requests.clone());
-        let covered = claim
-            .as_ref()
-            .map(|c| c.covered.clone())
-            .unwrap_or_default();
-        let result_id = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            serde_json::to_string(&(thread, turn, item))?.as_bytes(),
-        )
-        .to_string();
-        if tx.execute("INSERT OR IGNORE INTO interaction_results(id,local_turn,native_thread,native_turn,item_id,body,claim) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![result_id,local_turn,thread,turn,item,body,claim.as_ref().map(serde_json::to_string).transpose()?])? == 0 {
-            // A repeated observation must not retarget an already reserved item
-            // after later instructions arrive. All reservations commit together.
-            tx.commit()?;
-            return Ok(vec![]);
-        }
-        let mut query=tx.prepare("SELECT i.doc,s.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted' AND json_extract(i.doc,'$.local_turn')=?3 ORDER BY i.sequence DESC")?;
-        let inputs = query
-            .query_map(params![root.target_session, human, local_turn], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(query);
-        let inputs = inputs
-            .into_iter()
-            .map(|(input, source)| {
-                Ok((
-                    serde_json::from_str::<Instruction>(&input)?,
-                    serde_json::from_str::<crate::interaction::SourceInput>(&source)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut selected = Vec::new();
-        for request in requests {
-            let mut candidates = Vec::new();
-            for (input, source) in &inputs {
-                if input.requests.contains(&request) {
-                    candidates.push((
-                        super::dialogue::original_order_on(&tx, source)?,
-                        input.sequence,
-                        input,
-                        source,
-                    ));
-                }
-            }
-            candidates.sort_by_key(|(order, sequence, _, _)| (*order, *sequence));
-            let Some((order, sequence, _input, source)) = candidates.pop() else {
-                // Historical unfinished work is not an unanswered current input.
-                // Its declarations remain in the canonical native result.
-                continue;
-            };
-            let original:String=tx.query_row("SELECT s.doc FROM interaction_requests r JOIN interaction_sources s ON s.id=r.input_id WHERE r.id=?1 AND r.human_id=?2",params![request,human],|r|r.get(0))?;
-            let original: crate::interaction::SourceInput = serde_json::from_str(&original)?;
-            let origin = if source.channel == original.channel
-                && source.origin.chat_id == original.origin.chat_id
-                && source.origin.thread_id == original.origin.thread_id
-            {
-                original.origin
-            } else {
-                source.origin.clone()
-            };
-            // Session dependencies retain their own correlation/return behavior;
-            // human requests share one response per actual requesting carrier.
-            // A helper request always stays internal. A return-only wakeup may
-            // address the parent's IDs, but needs an actual covered human input
-            // in this execution before producing another human-facing answer.
-            let original_internal = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM interaction_requests q JOIN interaction_session_authors a ON a.input_id=q.input_id WHERE q.id=?1)",
-                [&request], |r|r.get::<_,bool>(0),
-            )?;
-            let mut internal_input = false;
-            let mut human_input = false;
-            for (candidate, _) in &inputs {
-                if candidate.requests.contains(&request) {
-                    let internal =
-                        super::session_requests::author_on(&tx, &candidate.input_id)?.is_some();
-                    internal_input |= internal;
-                    human_input |=
-                        !internal && (claim.is_none() || covered.contains(&candidate.id));
-                }
-            }
-            // A deferred logical task can genuinely finish after its original
-            // physical turn. It must complete current cumulative human coverage,
-            // rather than merely narrating the returned context or re-announcing
-            // a human request already completed before this wakeup.
-            if !human_input
-                && !original_internal
-                && claim
-                    .as_ref()
-                    .is_some_and(|c| c.completed.contains(&request))
-            {
-                let (fresh, pending) = freshness(&tx, &request, &covered, true)?;
-                let already_completed: bool=tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM interaction_deliveries prior JOIN interaction_delivery_requests member ON member.delivery_id=prior.id JOIN interaction_results z ON z.id=prior.result_id WHERE member.request_id=?1 AND prior.human_id=?2 AND EXISTS(SELECT 1 FROM json_each(z.claim,'$.completed') done WHERE done.value=?1) AND COALESCE(json_extract(prior.doc,'$.internal'),0)=0
-                     AND NOT EXISTS(SELECT 1 FROM interaction_request_links l JOIN interaction_instructions i ON i.id=l.instruction_id WHERE l.request_id=?1 AND i.phase='accepted'
-                       AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=i.input_id)
-                       AND NOT EXISTS(SELECT 1 FROM json_each(prior.doc,'$.covered') cov WHERE cov.value=i.id)))",
-                    params![request,human],|r|r.get(0),
-                )?;
-                human_input = fresh && !pending && !already_completed;
-            }
-            let internal = original_internal || (internal_input && !human_input);
-            let authored = if internal {
-                Some(request.clone())
-            } else {
-                None
-            };
-            selected.push((order, sequence, origin, authored, internal, request));
-        }
-        selected
-            .sort_by_key(|(order, sequence, _, _, _, _)| std::cmp::Reverse((*order, *sequence)));
-        // An explicitly shared entry is one requesting conversation across both carriers.
-        let shared_entry: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM bot_state
-             WHERE key='telegram_entry_projection' AND json_extract(value,'$[0]')=?1",
-                [human],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let mut groups: Vec<(ReturnRoute, Option<String>, bool, Vec<String>)> = Vec::new();
-        for (_, _, origin, authored, internal, request) in selected {
-            if let Some((_, _, _, requests)) =
-                groups.iter_mut().find(|(prior, kind, audience, _)| {
-                    prior.chat_id == origin.chat_id
-                        && prior.thread_id == origin.thread_id
-                        && (prior.message_id.is_some() == origin.message_id.is_some()
-                            || shared_entry == Some((origin.chat_id, origin.thread_id)))
-                        && *kind == authored
-                        && *audience == internal
-                })
-            {
-                if !requests.contains(&request) {
-                    requests.push(request);
-                }
-            } else {
-                groups.push((origin, authored, internal, vec![request]));
-            }
-        }
-        let mut deliveries = Vec::new();
-        for (origin, _, internal, requests) in groups {
-            let request = requests[0].clone();
-            let id = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("{result_id}:{request}").as_bytes(),
-            )
-            .to_string();
-            let mut delivery = Delivery {
-                id: id.clone(),
-                request_id: request,
-                request_ids: requests,
-                target: root.target,
-                origin,
-                body: body.to_owned(),
-                covered: covered.clone(),
-                declared: claim.is_some(),
-                completed: false,
-                current: false,
-                correction_pending: false,
-                phase: "reserved".into(),
-                internal: Some(internal),
-            };
-            delivery.completed = claim.as_ref().is_some_and(|c| {
-                delivery
-                    .requests()
-                    .iter()
-                    .all(|request| c.completed.contains(request))
-            });
-            (delivery.current, delivery.correction_pending) = delivery_freshness(&tx, &delivery)?;
-            tx.execute("INSERT INTO interaction_deliveries(id,result_id,request_id,human_id,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'reserved',?5,?6)",params![id,result_id,delivery.request_id,human,serde_json::to_string(&delivery)?,self.instance_id])?;
-            for request in delivery.requests() {
-                tx.execute(
-                    "INSERT INTO interaction_delivery_requests VALUES(?1,?2)",
-                    params![id, request],
-                )?;
-            }
-            deliveries.push(delivery);
-        }
+        let deliveries = result_on(
+            &tx,
+            &self.instance_id,
+            root_id,
+            human,
+            local_turn,
+            thread,
+            turn,
+            item,
+            text,
+            capture,
+            allow_unreported,
+        )?;
         tx.commit()?;
         Ok(deliveries)
+    }
+
+    pub(crate) fn interaction_ready_telegram_deliveries(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        project_entry: bool,
+    ) -> Result<Vec<Delivery>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query = conn.prepare(
+            "SELECT d.doc FROM interaction_public_deliveries d
+             JOIN users u ON u.tg_user_id=d.human_id AND u.allowed=1
+             WHERE d.human_id=?1 AND d.phase='reserved'
+               AND json_extract(d.doc,'$.telegram_publication_selected')=1
+               AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=d.id)
+               AND (json_type(d.doc,'$.origin.message_id')='integer' OR
+                    (?2 AND json_extract(d.doc,'$.origin.chat_id')=?3
+                        AND json_extract(d.doc,'$.origin.thread_id')=?4))
+             ORDER BY d.rowid LIMIT 32",
+        )?;
+        let docs = query.query_map(
+            params![human, project_entry, entry.chat_id, entry.thread_id],
+            |row| row.get::<_, String>(0),
+        )?;
+        docs.map(|doc| Ok(serde_json::from_str(&doc?)?)).collect()
+    }
+
+    /// Release the first reservation only when the relay attested that the
+    /// operation never crossed its commit boundary.
+    pub(crate) fn interaction_first_part_not_submitted(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE interaction_deliveries SET phase='reserved',
+               doc=json_set(doc,'$.phase','reserved','$.telegram_publication_selected',1)
+             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='sending'
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3)
+               AND message_id IS NULL
+               AND (SELECT count(*) FROM interaction_delivery_parts p WHERE p.delivery_id=?1)=1
+               AND EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=?1
+                          AND p.part=0 AND p.message_id IS NULL)",
+            params![id, human, self.instance_id],
+        )? == 1;
+        if changed {
+            tx.execute(
+                "DELETE FROM interaction_delivery_parts WHERE delivery_id=?1 AND part=0",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// This transaction is the last check before transmission may begin.
     pub fn interaction_begin_delivery(&self, id: &str, human: i64) -> Result<Option<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let raw:Option<String>=tx.query_row("SELECT d.doc FROM interaction_public_deliveries d JOIN users u ON u.tg_user_id=d.human_id WHERE d.id=?1 AND d.human_id=?2 AND u.allowed=1 AND d.phase='reserved' AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=d.id)",params![id,human],|r|r.get(0)).optional()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw:Option<String>=tx.query_row("SELECT d.doc FROM interaction_public_deliveries d JOIN users u ON u.tg_user_id=d.human_id WHERE d.id=?1 AND d.human_id=?2 AND u.allowed=1 AND d.phase='reserved' AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3) AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=d.id)",params![id,human,self.instance_id],|r|r.get(0)).optional()?;
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -400,7 +581,8 @@ impl Store {
         (d.current, d.correction_pending) = delivery_freshness(&tx, &d)?;
         d.phase = "preparing".into();
         tx.execute(
-            "UPDATE interaction_deliveries SET phase='preparing',doc=?2,instance_id=?3 WHERE id=?1",
+            "UPDATE interaction_deliveries SET phase='preparing',
+                doc=json_set(?2,'$.telegram_publication_selected',1),instance_id=?3 WHERE id=?1",
             params![id, serde_json::to_string(&d)?, self.instance_id],
         )?;
         tx.commit()?;
@@ -448,17 +630,21 @@ impl Store {
         human: i64,
         message: Option<i64>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let phase: String = conn.query_row(
-            "SELECT phase FROM interaction_deliveries WHERE id=?1 AND human_id=?2",
-            params![id, human],
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let phase: String = tx.query_row(
+            "SELECT phase FROM interaction_deliveries WHERE id=?1 AND human_id=?2
+             AND (instance_id=?3 OR ?4)
+             AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3)",
+            params![id, human, self.instance_id, message.is_some()],
             |r| r.get(0),
         )?;
         if matches!(phase.as_str(), "delivered" | "withheld") {
             return Ok(());
         }
         if phase == "preparing" && message.is_none() {
-            conn.execute("UPDATE interaction_deliveries SET phase='reserved' WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts WHERE delivery_id=?1)",[id])?;
+            tx.execute("UPDATE interaction_deliveries SET phase='reserved' WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts WHERE delivery_id=?1)",[id])?;
+            tx.commit()?;
             return Ok(());
         }
         if !matches!(phase.as_str(), "sending" | "uncertain") {
@@ -467,13 +653,13 @@ impl Store {
             ));
         }
         let confirmed_phase = if let Some(message) = message {
-            let received:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_delivery_parts WHERE delivery_id=?1 AND message_id=?2)",params![id,message],|r|r.get(0))?;
+            let received:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_delivery_parts WHERE delivery_id=?1 AND message_id=?2)",params![id,message],|r|r.get(0))?;
             if !received {
                 return Err(anyhow!(
                     "Result completion requires a retained part receipt"
                 ));
             }
-            let raw: String = conn.query_row(
+            let raw: String = tx.query_row(
                 "SELECT doc FROM interaction_deliveries WHERE id=?",
                 [id],
                 |r| r.get(0),
@@ -487,7 +673,8 @@ impl Store {
         } else {
             "uncertain"
         };
-        conn.execute("UPDATE interaction_deliveries SET phase=?2,message_id=COALESCE(?3,message_id) WHERE id=?1",params![id,confirmed_phase,message])?;
+        tx.execute("UPDATE interaction_deliveries SET phase=?2,message_id=COALESCE(?3,message_id) WHERE id=?1",params![id,confirmed_phase,message])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -502,8 +689,8 @@ impl Store {
         pending_text: &str,
     ) -> Result<Option<(Delivery, String)>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let raw:Option<String>=tx.query_row("SELECT doc FROM interaction_public_deliveries WHERE id=?1 AND human_id=?2 AND phase IN ('preparing','sending') AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?2 AND allowed=1)",params![id,human],|r|r.get(0)).optional()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw:Option<String>=tx.query_row("SELECT doc FROM interaction_public_deliveries WHERE id=?1 AND human_id=?2 AND phase IN ('preparing','sending') AND instance_id=?3 AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?2 AND allowed=1) AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3)",params![id,human,self.instance_id],|r|r.get(0)).optional()?;
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -525,6 +712,24 @@ impl Store {
         Ok(Some((d, selected)))
     }
 
+    pub(crate) fn interaction_can_publish_part(
+        &self,
+        id: &str,
+        human: i64,
+        part: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_public_deliveries d
+              JOIN users u ON u.tg_user_id=d.human_id AND u.allowed=1
+              JOIN interaction_delivery_parts p ON p.delivery_id=d.id AND p.part=?3 AND p.message_id IS NULL
+              WHERE d.id=?1 AND d.human_id=?2 AND d.phase='sending' AND d.instance_id=?4
+                AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?4))",
+            params![id, human, part, self.instance_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn interaction_part_receipt(
         &self,
         id: &str,
@@ -533,10 +738,11 @@ impl Store {
         message: i64,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (raw, phase): (String, String) = tx.query_row(
-            "SELECT doc,phase FROM interaction_deliveries WHERE id=?1 AND human_id=?2",
-            params![id, human],
+            "SELECT doc,phase FROM interaction_deliveries WHERE id=?1 AND human_id=?2
+             AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3)",
+            params![id, human, self.instance_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if !matches!(phase.as_str(), "sending" | "uncertain") {
@@ -703,9 +909,17 @@ impl Store {
         human: i64,
     ) -> Result<crate::interaction::SourceInput> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw:String=conn.query_row("SELECT s.doc FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|r.get(0))?;
-        Ok(serde_json::from_str(&raw)?)
+        source_on(&conn, id, human)
     }
+}
+
+pub(super) fn source_on(
+    conn: &Connection,
+    id: &str,
+    human: i64,
+) -> Result<crate::interaction::SourceInput> {
+    let raw:String=conn.query_row("SELECT s.doc FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|r.get(0))?;
+    Ok(serde_json::from_str(&raw)?)
 }
 
 #[cfg(test)]
@@ -725,6 +939,7 @@ mod tests {
     fn admit(s: &Store, target: &SessionRecord, event: i64, relation: R) -> Instruction {
         s.interaction_admit(
             &SourceInput {
+                telegram_files: vec![],
                 tribu_source: None,
                 transcription: None,
                 channel: "fixture".into(),
@@ -745,6 +960,118 @@ mod tests {
         .unwrap()
         .0
     }
+    #[test]
+    fn a_routed_original_keeps_its_admitted_target_execution() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let target = target(&store, 7);
+        let original = admit(&store, &target, 11, R::New);
+        let request = TurnRequest {
+            session_key: target.key,
+            from_user_id: 100,
+            prompt: original.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let selected = original.target_execution.as_ref().unwrap();
+        assert_eq!(selected.native_session.as_deref(), Some("native-7"));
+        assert!(
+            store
+                .interaction_target_execution_allowed(&original)
+                .unwrap()
+        );
+
+        store
+            .set_session_codex_thread(target.key, "new-writer")
+            .unwrap();
+        store
+            .set_session_codex_thread(target.key, "native-7")
+            .unwrap();
+        let retried = admit(&store, &target, 11, R::New);
+        assert_eq!(retried.id, original.id);
+        assert_eq!(retried.target_execution.as_ref(), Some(selected));
+        assert!(
+            !store
+                .interaction_target_execution_allowed(&retried)
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_turn_started_mode(target.id, &request, Some(&original.id))
+                .is_err()
+        );
+
+        assert!(!store.get_session(target.key).unwrap().unwrap().busy);
+
+        let later = admit(&store, &target, 12, R::New);
+        assert!(store.interaction_target_execution_allowed(&later).unwrap());
+        store
+            .record_turn_started_mode(target.id, &request, Some(&later.id))
+            .unwrap();
+    }
+
+    #[test]
+    fn queued_targets_can_materialize_the_first_writer_in_the_same_generation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(8));
+        let target = store.ensure_session(key, 100, &defaults).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET force_fresh_thread=1 WHERE id=?1",
+                [target.id],
+            )
+            .unwrap();
+        let first = admit(&store, &target, 13, R::New);
+        let second = admit(&store, &target, 14, R::New);
+        assert!(
+            first
+                .target_execution
+                .as_ref()
+                .unwrap()
+                .native_session
+                .is_none()
+        );
+        store.set_session_codex_thread(key, "first-native").unwrap();
+        assert!(store.interaction_target_execution_allowed(&first).unwrap());
+        assert!(store.interaction_target_execution_allowed(&second).unwrap());
+        let local = store
+            .record_turn_started_mode(
+                target.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: second.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+                Some(&second.id),
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, "wrong-native")
+            .unwrap();
+        assert!(store.bind_codex_turn(local, "wrong-native").is_err());
+        assert_eq!(
+            store
+                .get_session(key)
+                .unwrap()
+                .unwrap()
+                .codex_thread_id
+                .as_deref(),
+            Some("first-native")
+        );
+    }
+
     fn accept(s: &Store, target: &SessionRecord, i: &Instruction) -> i64 {
         let local = s
             .record_turn_started(
@@ -917,6 +1244,7 @@ mod tests {
             .unwrap();
         s.set_session_codex_thread(entry, "entry-native").unwrap();
         let source = SourceInput {
+            telegram_files: vec![],
             tribu_source: None,
             transcription: None,
             channel: "fixture".into(),
@@ -1008,7 +1336,7 @@ mod tests {
                 .as_deref(),
             Some("original")
         );
-        assert!(s.interaction_recover(&i.id, 100).unwrap());
+        assert!(s.interaction_recover(&i.id, 100, None).unwrap());
         s.interaction_bind_epoch(&i.id, 100, "later").unwrap();
         assert_eq!(
             s.interaction_instruction(&i.id, 100)
@@ -1158,6 +1486,121 @@ mod tests {
             "reserved"
         );
         assert!(s.interaction_begin_delivery(&id, 100).unwrap().is_some());
+    }
+
+    #[test]
+    fn telegram_recovery_uses_only_selected_proven_unsent_parts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let conversation = target(&store, 7);
+        let a = admit(&store, &conversation, 1, R::New);
+        let b = admit(&store, &conversation, 2, R::New);
+        let local_a = accept(&store, &conversation, &a);
+        let local_b = accept(&store, &conversation, &b);
+        let selected = reserve(&store, &conversation, &a, local_a, "selected");
+        let unselected = reserve(&store, &conversation, &b, local_b, "unselected");
+        let entry = SessionKey::new(100, Some(1));
+        let ready = || {
+            store
+                .interaction_ready_telegram_deliveries(100, entry, true)
+                .unwrap()
+                .into_iter()
+                .map(|delivery| delivery.id)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(ready().is_empty());
+        assert!(
+            store
+                .interaction_begin_delivery(&selected.id, 100)
+                .unwrap()
+                .is_some()
+        );
+        assert!(ready().is_empty());
+        assert!(
+            store
+                .interaction_reserve_part(&selected.id, 100, 0, "first", "pending")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .interaction_first_part_not_submitted(&selected.id, 100)
+                .unwrap()
+        );
+        assert_eq!(ready(), vec![selected.id.clone()]);
+        assert!(
+            store
+                .interaction_begin_delivery(&selected.id, 100)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .interaction_reserve_part(&selected.id, 100, 0, "first", "pending")
+                .unwrap()
+                .is_some()
+        );
+        store
+            .interaction_finish_delivery(&selected.id, 100, None)
+            .unwrap();
+        assert!(
+            !store
+                .interaction_first_part_not_submitted(&selected.id, 100)
+                .unwrap()
+        );
+        assert!(ready().is_empty());
+        assert_eq!(
+            store
+                .interaction_delivery(&unselected.id, 100)
+                .unwrap()
+                .unwrap()
+                .phase,
+            "reserved"
+        );
+        assert!(
+            store
+                .interaction_begin_delivery(&unselected.id, 100)
+                .unwrap()
+                .is_some()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE app_instance_lock SET instance_id='fixture-replacement' WHERE key='main'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE interaction_deliveries SET instance_id='fixture-replacement' WHERE id=?1",
+                [&unselected.id],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .interaction_reserve_part(&unselected.id, 100, 0, "stale", "pending")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .interaction_can_publish_part(&unselected.id, 100, 0)
+                .unwrap()
+        );
+        assert!(
+            store
+                .interaction_finish_delivery(&unselected.id, 100, None)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .interaction_delivery(&unselected.id, 100)
+                .unwrap()
+                .unwrap()
+                .phase,
+            "preparing"
+        );
     }
 
     #[test]

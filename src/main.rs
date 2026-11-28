@@ -6,6 +6,7 @@ mod codex_history;
 mod commands;
 mod config;
 mod control_client;
+mod execution;
 mod files;
 mod interaction;
 mod limits;
@@ -54,6 +55,16 @@ async fn main() -> Result<()> {
     } else {
         config::Config::load
     };
+    if gateway && first == Some("--preflight") {
+        anyhow::ensure!(args.len() == 3, "Usage: daimon-gateway --preflight CONFIG");
+        let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
+        if store::Store::preflight_receiving(&config)? {
+            println!("Gateway profile and selected Reports record are readable.");
+        } else {
+            println!("Gateway profile is readable. No selected Reports record exists.");
+        }
+        return Ok(());
+    }
     if first == Some("--controller") {
         if args.len() != 4 {
             anyhow::bail!(
@@ -144,7 +155,9 @@ fn owner_control_command(args: &[String]) -> Option<String> {
     match args[3].as_str() {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
-        | "heartbeat" | "topics" | "goal" | "workflow" | "creation" => Some(args[3..].join(" ")),
+        | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" => {
+            Some(args[3..].join(" "))
+        }
         _ => None,
     }
 }

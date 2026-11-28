@@ -53,6 +53,11 @@ legacy streaming-transcription route and retain the separately qualified OpenAI
 transcription profile. This changes no native model or other conversation.
 
 The canonical stream emits validated mono24kHz PCM16 before response completion.
+Realtime inherits the read-aloud instruction from the session. The response
+does not repeat it or select a different voice. With no saved delivery
+override, the built-in voice uses the provider's default voice settings.
+OpenAI's maintained [speech route](https://developers.openai.com/api/docs/guides/text-to-speech)
+uses Realtime for this model.
 Verified cache hits reuse the exact completed source/voice identity without a
 global scan. Admission, prepared media, retention and unknown outcomes remain
 bounded as described below. Saved Live voices keep their own compatible WAV
@@ -250,8 +255,11 @@ They never send native Stop, interrupt a worker or discard its original reply.
 Hidden/deactivated views pause playback; return/reconnect refreshes sources without
 automatically resuming audio. A stopped or replaced selection owns a generation
 fence so late synthesis and stale source checks cannot control a newer selection.
-The next part is requested only after the selected audio actually ends and is
-validated again before playback. A changed source requires a new selection.
+During the last two seconds of ordinary buffered playback, the browser can
+verify the next part if it has already received and checked the complete audio.
+Automatic continuation uses that exact source check for up to 2.4 seconds after
+it returns. First play, explicit resume and an expired check require a fresh
+read. A changed source requires a new selection.
 
 Complete audio remains in the private server cache for an authorized reconnect;
 browser audio URLs are temporary and released on Stop/page exit. No browser
@@ -291,7 +299,11 @@ rendering performs one inventory/prune/reservation pass under the existing
 budget lock, without calling the provider. Protected payloads and active writers'
 maximum sizes remain accounted. A verified cache hit checks only its own source,
 private payload, format and digest, then refreshes last use; it cannot allocate
-new audio and does not scan unrelated receipts. Age expiry is opportunistic on
+new audio and does not scan unrelated receipts. The buffered endpoint
+authorizes before selecting the source and before delivering it. If the
+cache-only lookup misses, it also obtains fresh authorization before
+generation. Protected original storage and streaming keep their existing
+pre-effect authorization. Age expiry is opportunistic on
 new generation or explicit cleanup, not a scheduled wall-clock deletion. The
 same cleanup can be explicitly run with:
 
@@ -333,8 +345,9 @@ owners and are not recursively removed by this mechanism.
 
 The existing source/revision-fenced browser player owns one cancelable waiting
 state, including silence when no audio element is active. Initial timing is
-180 ms between chunks, 450 ms between replies and 1200 ms after a live question.
-These are pacing defaults to qualify with actual hearing, not a latency SLO.
+60 ms between verified buffered parts of an ordinary reply, 180 ms at other
+chunk boundaries, 450 ms between replies and 1200 ms after a live question.
+Provider, transfer and source-verification latency can extend these waits.
 Question speech takes FIFO priority over queued ordinary replies without
 interrupting a segment already playing. The question remains available in the
 visible request area; its contextual reply reference is advisory. Ordinary
@@ -484,15 +497,14 @@ revision and access are rechecked before every emitted frame. The existing
 original-audio retention stores those exact PCM bytes with explicit format MIME;
 it does not fabricate a WAV header for an unfinished capture.
 
-The canonical browser player schedules PCM directly through Web Audio without a
-transcode, waiting for120ms of received audio (or known completion), with at most
-half a second scheduled ahead and three prepared players. Each stream remains
-bounded to8MiB including its eventual WAV header,16MiB wire and145seconds. Pause,
-seek, mute, source teardown and cancellation use the existing Conversation player
-controls. Cancellation stops that reader/provider process and never retries.
-A completed verified PCM stream can supply a WAV from the same bytes for existing
-playback recovery. User-gesture unlocking is separate from provider completion;
-a browser refusing output offers the existing Play action rather than hanging.
+Canonical Conversation accumulates each bounded PCM part through the same
+authenticated stream. It checks sequence, format and terminal hash, then plays
+one WAV through the browser media element. No user-agent heuristic chooses the
+player. An authenticated continuation header can start one exact next part
+during preparation, using the existing two synthesis slots. The same source
+and revision stay attached to the player, and cancellation closes the reader
+without retry. Delivery gaps can delay the start of a part, but cannot drain
+it as it plays. Native live voice has its own playback path.
 Saved GPT-Live voice readings keep their frozen nonstreaming route until their
 own progressive adapter is qualified; enabling the default stream cannot
 silently read a selected voice through the default voice. A progressive transport
@@ -509,7 +521,7 @@ reading; actual wording/pronunciation still needs hearing acceptance.
 
 The authenticated audio API accepts `speech_provider: "openai"` alongside the
 canonical source/revision/offset. Missing or unsupported profiles refuse. A
-client requires the matching `X-Speech-Provider` receipt. Under the hood exposes
+client requires the matching `X-Speech-Provider` receipt. Conversation settings exposes
 an explicit Conversation services choice only where both the speech route and
 native `voice.transcription_profiles.openai` are configured. The default remains
 the existing service. Selecting OpenAI also selects the existing GPT-Live +
@@ -589,7 +601,10 @@ provider/fallback, native dialogue or turn detection is configured on this route
 The authenticated `/api/interaction/voice/openai/live` socket reuses the existing
 Origin/actor/CSRF/binding checks, the exact interaction-only Home/device POST
 allowlist, fresh authorization, voice maintenance fence,
-two-capture capacity and120second audio/140second connection bounds. It streams
+two-capture capacity and120second audio/140second connection bounds. Admission
+checks identity and CSRF once, then resolves the exact Conversation binding.
+Provider readiness, interim previews and final receipt delivery retain their
+fresh authorization checks. The socket streams
 only to a transcription session with no assistant response/tools. Existing mono
 16kHz preview PCM is deterministically resampled to24kHz across packet boundaries;
 the new capture retains that exact16kHz PCM as its canonical WAV original.
@@ -715,6 +730,14 @@ hearing are separate acceptance from source/HTTP/queue fixtures.
 
 ## Editing a live dictation draft
 
+Prepared dictation reads the recognizer continuously while authorizing the
+next browser update. Each partial is a complete transcript snapshot. A newer
+snapshot can replace one still waiting to be displayed. The final transcript
+supersedes outstanding previews and gets a fresh access and binding check
+before the exact WAV-linked receipt is stored. Audio input, receipt identity
+and the manual Send action are unchanged.
+
+
 Touching or typing in an editable live-caption composer pauses its current PCM
 capture and visible countdown. **Continue listening** resumes the same recorder
 and recognition socket, puts the cursor at the end and appends subsequent words
@@ -771,15 +794,21 @@ readers already have no recognizer or fallback; preserving old model names in
 those retained receipts does not activate a provider. Do not clear uncertain
 attempts or rewrite old source IDs to hide incomplete recognition.
 
-`tests/conversation_pcm_browser.py` exercises the real canonical shell and player
-with controlled Spanish source parts and finite PCM transport. It checks exact
-source offsets, nonzero browser output for each part and next-part preparation
-before the current part ends. The existing180ms within-reply pacing remains;
-measured source qualification produced roughly245ms between parts including
-playback scheduling. This is a software continuity check, not provider latency
-or physical hearing acceptance. `tests/pcm_speech_browser.py` separately covers
+`tests/conversation_pcm_browser.py` exercises the real canonical shell with a
+ten-part batch of short and long Spanish source parts and varied PCM delivery
+delays. It checks exact offsets and nonzero browser output, reports the first
+request-to-output time and p95 for intra-part elapsed time and inter-part gaps,
+and checks the continuation is requested before the current part ends. This
+qualifies browser continuity under controlled transport. Provider output may
+already contain pauses, and the fixture cannot verify physical hearing. `tests/pcm_speech_browser.py` separately covers
 pause silence, resume, cancellation, prepared-player bounds and exact-byte WAV
 recovery. Neither fixture opens a microphone or calls a provider.
+
+
+For buffered WAV, an exact successor may start preparing as soon as the
+authorized response headers identify its boundary. The current WAV still
+completes digest and canonical-source verification before playback. The
+existing second-lookahead limit and pause/Stop ownership apply.
 
 
 For operational rollback of progressive playback, keep the new compatible
@@ -805,3 +834,8 @@ deleted to regain capacity. For newly enabled child readers,4096entries bounds
 receipt payloads to128MiB plus bounded directory/lock overhead, separately from
 the64MiB disposable audio budget. Existing irreplaceable receipts remain protected
 when changing a limit; measured receiving occupancy must be recorded.
+
+The byte inventory opens speech receipts for potential audio payloads and
+active renders. It uses each existing render lock to confirm inactivity before
+skipping receipt-only jobs. Completed WAV and MP3 payloads, active reservations
+and uncertain effects keep their existing accounting and ownership checks.

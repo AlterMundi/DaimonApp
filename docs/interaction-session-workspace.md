@@ -127,6 +127,14 @@ history and can be paged again. Switching session/view, losing the grant or
 resetting the binding clears this window. The shared adaptive header reacts to
 intentional scroll in either conversation view, never programmatic follow alone.
 
+For an active portable topic, the selected Conversation reads completed human
+exchanges from the existing Gateway journal, scoped to the actual harness,
+owner and current logical generation. It includes ordinary Claude replies that
+were also returned to the general conversation. Portable Raw currently exposes
+the same exchanges as the ordinary view. An explicitly selected work report appears as an assistant message with no
+synthetic user message. Other dependency inputs and results retain their frozen
+audience in either mode.
+
 ## Qualification and receiving
 
 - `tests/dashboard_session_view.py`: complete/partial append, replacement,
@@ -179,8 +187,9 @@ attachment, microphone and Send controls; notices remain in the upward popover
 without expanding the input or changing its draft. Compact-header mode also hides the pending/status lane; reverse scrolling
 restores it without changing its content or pending tasks.
 
-Routing maps and saved-input routing-path disclosures remain in Under the hood,
-without per-message map shortcuts or routing details in the conversation.
+The routing monitor and its graph are retired from Conversation. The
+`conversation-under-the-hood` tag preserves the previous implementation and
+the existing receiver still owns the retained routing evidence.
 
 Session rows use one compact line for the title and four borderless reply, pin,
 mute and solo controls, followed by the readable status. Each control has a
@@ -248,3 +257,13 @@ The saved-input reader uses the existing refresh cadence independently of
 reply, question and playback reads. An unchanged message stays in place when
 its status updates. Checking a saved message reports whether it is still
 queued and uses the existing read-only input endpoint.
+
+## Claude subscription limits
+
+The session runtime reads the selected Claude subscription’s current five-hour
+and weekly windows without submitting model work. The composer shows the
+five-hour reset when that window is exhausted. A rejected native turn retains
+the provider’s typed quota outcome with the original message and projects it
+to both Conversation and Telegram. An exact refusal before any assistant work
+does not hide the previous completed native session from continuation. Unknown
+effects remain unresolved and no input is automatically resubmitted.

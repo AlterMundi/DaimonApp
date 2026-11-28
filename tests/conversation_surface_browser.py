@@ -65,25 +65,34 @@ try:
         if(route==='interaction/draft')return draftRead(body);
         if(route==='interaction/inputs'&&body){
           const {binding,...original}=body;
-          const receipt={...original,entry_binding,phase:'accepted'};
+          const receipt={...original,entry_binding,phase:window.fixtureInitialPhase || (original.target==='claude'?'matrix_received':'accepted')};
           fixtureInputs.push(receipt);
+          if(window.fixtureHoldAck)await new Promise(resolve=>window.fixtureReleaseAck=resolve);
           if(window.fixtureLoseAck)throw Error('Controlled lost acknowledgement');
           return receipt;
         }
         if(route.startsWith('interaction/inputs?'))return{binding:'b'.repeat(64),entry_binding,csrf:'fixture',more:false,
           items:fixtureInputs.map(({entry_binding,...receipt},index)=>({...receipt,sequence:index+1,native_binding_current:true})),
           ...(route.includes('draft=text')?{conversation_draft:{...await draftRead(),owner:'a'.repeat(64)}}:{})};
+        if(route.includes('/trace/claude-reply?offset=')){
+          const [id, offsetText]=route.split('interaction/inputs/')[1].split('/trace/claude-reply?offset=');
+          const offset=Number(offsetText),text=fixtureFullReply.slice(offset,offset+2048);
+          return {id,source:'claude-reply',text,offset,next_offset:offset+text.length<fixtureFullReply.length?offset+text.length:null};
+        }
         if(route.startsWith('interaction/inputs/')){
-          const receipt=fixtureInputs.find(input=>route.endsWith(input.id));
+          const receipt=fixtureInputs.find(input=>route.endsWith(input.id)) ?? (route.endsWith(window.fixtureStatusOnly?.id)?window.fixtureStatusOnly:undefined);
           if(!receipt)throw Error('No fixture receipt');
+          if(window.fixtureHoldInputStatus){
+            return await new Promise(resolve=>window.fixtureReleaseInputStatus=resolve);
+          }
           return window.fixtureWrongEntry?{...receipt,entry_binding:[100,{chat_id:100,thread_id:9},28,'wrong-native']}:receipt;
         }
-        const items=route.startsWith('interaction?')?['integrator_answer','worker_result'].map((kind,index)=>({
+        const items=route.startsWith('interaction?')?['integrator_answer','worker_result','matrix_visibility'].map((kind,index)=>({
           id:'fixture-'+kind,kind,label:kind,sequence:index,revision:'a'.repeat(64),
           preview:index?'Other session fixture':'General conversation fixture',observed_at:'2026-11-25T01:00:00Z',
           current:true,native_binding_current:true
         })):[];
-        return{binding:'b'.repeat(64),csrf:'fixture',items,newest:{delivery:0,native:0},more:false,can_speak:true,can_download_files:true,goal_controls:[]};
+        return{binding:'b'.repeat(64),csrf:'fixture',items,newest:{delivery:0,native:0},more:false,can_speak:true,can_download_files:true,can_select_claude:true,goal_controls:[]};
       };
       window.fixtureUI=Conversation.mount({api,headers:()=>({'X-Dashboard-CSRF':'fixture'}),setCsrf(){},modeChanged(){},standalone:true});fixtureUI.identity('human:fixture:one');fixtureUI.authenticated();return fixtureUI.refresh();
     }'''
@@ -103,7 +112,7 @@ try:
      field=frame.locator('#conversation-message');assert field.input_value()=='Draft before reload ñ 🧭'
      assert frame.evaluate('fixtureInputs.length')==0
     assert synced.value.json()['text']=='Draft before reload ñ 🧭'
-    other=browser.new_page(viewport={'width':width,'height':800});other.goto(child_origin+'/?view=conversation&client=standalone')
+    other=browser.new_page(viewport={'width':width,'height':800});other.goto(child_origin+'/?view=conversation&client=standalone&target=claude')
     other.wait_for_function('!!window.Conversation');other.evaluate(mount)
     assert other.locator('#conversation-message').input_value()=='Draft before reload ñ 🧭'
     assert other.evaluate('fixtureInputs.length')==0
@@ -118,19 +127,84 @@ try:
     frame.get_by_role('button',name='Use other draft').click()
     assert field.input_value()=='Other client edits'
     page.unroute('**/fixture-draft')
+    assert frame.locator('#conversation-target').count()==0
+    assert other.get_by_label('Talk to').count()==0
+    other.evaluate("window.fixtureInitialPhase='retained'")
+    other.locator('#conversation-message').fill('Private Claude fixture original')
+    other.locator('#conversation-compose').evaluate('(form)=>form.requestSubmit()')
+    other.wait_for_function('fixtureInputs.length===1')
+    retained=other.evaluate('fixtureInputs[0]')
+    other.evaluate('delete window.fixtureInitialPhase')
+    assert 'target' not in retained and retained['text']=='Private Claude fixture original'
+    assert not ({'files','reply','playback','visual'} & set(retained))
+    card=other.locator(f'[data-input-id="{retained["id"]}"]')
+    other.evaluate("fixtureInputs[0].target='claude'; fixtureInputs[0].phase='claude_unconfirmed'; fixtureUI.refresh(true)")
+    status=card.get_by_text("Claude Code’s reply could not be confirmed. Your message is saved.")
+    status.wait_for()
+    other.evaluate('window.fixtureHoldInputStatus=true')
+    card.get_by_role('button',name='Check status').click()
+    other.wait_for_function('typeof window.fixtureReleaseInputStatus==="function"')
+    other.evaluate("fixtureInputs[0].phase='matrix_received'; fixtureUI.refresh(true)")
+    # The actual return can be observed by an earlier-started status request
+    # after a later history snapshot has already refreshed the pending card.
+    assert status.is_visible()
+    other.evaluate("""()=>{
+      window.fixtureHoldInputStatus=false;
+      window.fixtureReleaseInputStatus({...fixtureInputs[0],phase:'matrix_replied',
+        claude_reply:{text:'Private Claude fixture reply',message_id:crypto.randomUUID()}});
+    }""")
+    reply=other.locator(f'[data-claude-reply-to="{retained["id"]}"]')
+    reply.get_by_text('Private Claude fixture reply',exact=True).wait_for(timeout=5000)
+    assert reply.get_by_text('Claude Code',exact=True).is_visible()
+    other.evaluate('fixtureUI.refresh(true)')
+    assert not status.is_visible()
+    assert reply.count()==1
+    assert card.get_by_text('You',exact=True).is_visible()
+    assert card.get_by_text('Private Claude fixture reply',exact=True).count()==0
+    assert card.evaluate('(element)=>element.nextElementSibling.dataset.claudeReplyTo')==retained['id']
+    record=other.locator('[data-source-id="fixture-matrix_visibility"]')
+    assert record.count()==1
+    other.locator('#conversation-message').fill('Direct Claude fixture original')
+    other.locator('#conversation-compose').evaluate('(form)=>form.requestSubmit()')
+    other.wait_for_function('fixtureInputs.length===2')
+    direct=other.evaluate('''()=>{
+      const original=fixtureInputs.at(-1);
+      window.fixtureFullReply='A piece of the direct reply. '.repeat(180)+'End of direct reply.';
+      original.target='claude';
+      original.phase='claude_replied';
+      original.claude_reply={text:fixtureFullReply.slice(0,2048),message_id:original.id,next_offset:2048};
+      fixtureUI.refresh(true);
+      return original.id;
+    }''')
+    direct_reply=other.locator(f'[data-claude-reply-to="{direct}"]')
+    direct_reply.get_by_role('button',name='Read full reply').click()
+    direct_reply.get_by_text('End of direct reply.',exact=False).wait_for()
+    assert direct_reply.get_by_role('button',name='Read full reply').is_hidden()
     other.close()
     page.wait_for_function("messages.some(m=>m.type==='ready')",timeout=5000)
+    frame.evaluate('window.fixtureHoldAck=true')
     frame.locator('#conversation-files').set_input_files({'name':'fixture.txt','mimeType':'text/plain','buffer':b'synthetic attached original'});frame.wait_for_function("document.querySelector('#conversation-files-state').textContent.includes('selected')");frame.locator('#conversation-message').fill('Exact fixture human words');frame.locator('#conversation-compose').evaluate('(form)=>form.requestSubmit()')
     frame.wait_for_function('fixtureInputs.length===1')
     original=frame.evaluate('fixtureInputs[0]');assert original['text']=='Exact fixture human words' and len(original['files'])==2 and original['files'][0]['name']=='fixture.txt'
     assert page.evaluate("messages.filter(m=>m.type==='prepare')[0].id")==original['id']
     assert page.evaluate("messages.findIndex(m=>m.type==='prepare')<messages.findIndex(m=>m.fixture==='file-start')"),'Context must precede the canonical text attachment upload'
+    field.press('End');field.press('Backspace');field.press('Enter')
+    assert field.input_value()=='Exact fixture human words'
+    assert frame.evaluate('fixtureInputs.length')==1
+    frame.evaluate('window.fixtureHoldAck=false;window.fixtureReleaseAck()')
     frame.wait_for_function("document.querySelector('#conversation-message').value==='' && !document.querySelector('#conversation-send').disabled")
     assert not frame.get_by_text('This message may already have been sent.').is_visible()
     frame.evaluate('window.fixtureLoseAck=true')
     field.fill('Kept while acknowledgement is missing');frame.locator('#conversation-compose').evaluate('(form)=>form.requestSubmit()')
     frame.get_by_text('This message may already have been sent.').wait_for()
     assert field.input_value()=='Kept while acknowledgement is missing'
+    field.press('End');field.press('Backspace');field.press('Enter')
+    assert field.input_value()=='Kept while acknowledgement is missing'
+    frame.locator('#conversation-compose').evaluate('''form=>{
+      form.querySelector('textarea').value='Kept while acknowledgement is missin';
+      form.requestSubmit();
+    }''')
+    assert frame.evaluate('fixtureInputs.length')==2
     frame.evaluate('fixtureUI.refresh(true)')
     frame.wait_for_function("document.querySelector('#conversation-message').value==='' && !document.querySelector('#conversation-send').disabled")
     assert frame.evaluate('fixtureInputs.length')==2
@@ -156,6 +230,21 @@ try:
     frame.wait_for_function("document.querySelector('#conversation-message').value==='' && !document.querySelector('#conversation-send').disabled")
     assert frame.evaluate('fixtureInputs.length')==3
     prior_messages=page.evaluate('messages.length');frame.locator('#conversation-files').set_input_files({'name':'voice-notes.txt','mimeType':'text/plain','buffer':b'synthetic voice attachment'});frame.wait_for_function("document.querySelector('#conversation-files-state').textContent.includes('selected')");frame.locator('#conversation-talk').click();frame.wait_for_function('mediaRequests===1')
+    discard=frame.get_by_role('button',name='Discard recording',exact=True)
+    discard.wait_for()
+    frame.locator('#conversation-runtime').evaluate("(label)=>{label.hidden=false;label.textContent='Codex · gpt-6.2-sol · medium';}")
+    for replying in (False,True):
+     frame.locator('#conversation-focus').evaluate('(focus,replying)=>{focus.hidden=!replying;}',replying)
+     cross=discard.bounding_box()
+     send=frame.locator('#conversation-send').bounding_box()
+     attachment=frame.locator('#conversation-visual > summary').bounding_box()
+     runtime=frame.locator('#conversation-runtime').bounding_box()
+     gap=send['x']-cross['x']-cross['width']
+     assert cross['width']==44 and cross['height']==44 and 10<=gap<=20,(cross,send,gap)
+     assert abs(cross['y']+cross['height']/2-send['y']-send['height']/2)<2,(cross,send)
+     assert attachment['x']+attachment['width']<=cross['x'],(cross,attachment)
+     assert runtime and runtime['x']+runtime['width']<=cross['x'],(cross,runtime)
+    frame.locator('#conversation-focus').evaluate('(focus)=>{focus.hidden=true;}')
     frame.locator('#conversation-send').click();page.wait_for_function("messages.some(m=>m.type==='status'&&m.phase==='accepted'&&m.id===messages.filter(p=>p.type==='prepare').at(-1).id)",timeout=5000)
     assert posts and posts[-1]['files'][-1]['name']=='holodeck-situation.json'
     assert page.evaluate("messages.filter(m=>m.type==='prepare').at(-1).id")==posts[-1]['id']
@@ -163,6 +252,36 @@ try:
     geometry=frame.locator('#conversation-compose').bounding_box();assert geometry['width']<=width and geometry['y']+geometry['height']<=701,geometry
     assert not errors,errors
     assert page.evaluate("!JSON.stringify(messages).includes('Draft before reload')")
+    frame.evaluate('window.fixtureLoseAck=true')
+    frame.locator('#conversation-message').fill('Recover the same original after reloading')
+    frame.locator('#conversation-compose').evaluate('(form)=>form.requestSubmit()')
+    frame.get_by_text('This message may already have been sent.').wait_for()
+    frozen=frame.evaluate('fixtureInputs.at(-1)')
+    page.reload();frame=page.frames[1];frame.wait_for_function('!!window.Conversation');frame.evaluate(mount)
+    warning=frame.get_by_text('This message may already have been sent.')
+    warning.wait_for()
+    assert frame.evaluate('fixtureInputs.length')==0
+    warning.locator('..').get_by_role('button',name='Retry this same message').click()
+    frame.wait_for_function('fixtureInputs.length===1 && document.querySelector("#conversation-message").value===""')
+    assert frame.evaluate('fixtureInputs[0]')==frozen
+    assert not page.evaluate("messages.some(m=>m.type==='prepare')")
+    frame.evaluate('window.fixtureLoseAck=true')
+    text='Read the confirmed message even outside the current history window.'
+    frame.locator('#conversation-message').fill(text)
+    frame.locator('#conversation-compose').evaluate('(form)=>form.requestSubmit()')
+    frame.get_by_text('This message may already have been sent.').wait_for()
+    status_only=frame.evaluate('''()=>{const {id,entry_binding,phase}=fixtureInputs.at(-1);
+      return {id,entry_binding,phase,received_at:'2026-11-25T01:01:00Z'};}''')
+    page.reload();frame=page.frames[1];frame.wait_for_function('!!window.Conversation');frame.evaluate(mount)
+    frame.evaluate('(receipt)=>window.fixtureStatusOnly=receipt',status_only)
+    warning=frame.get_by_text('This message may already have been sent.')
+    warning.wait_for()
+    message=frame.locator('#conversation-timeline [data-input-id="'+status_only['id']+'"]')
+    assert message.count()==0
+    warning.locator('..').get_by_role('button',name='Check message status').click()
+    message.get_by_text(text,exact=True).wait_for()
+    assert not warning.is_visible()
+    assert frame.evaluate('fixtureInputs.length')==0
     results.append({'width':width,'text_original_id':original['id'],'synthetic_audio_original_id':posts[-1]['id'],'composer_visible':True,'draft_reloaded_and_synced':True,'private_payload_to_parent':False});page.close()
   finally:browser.close()
 finally:

@@ -1,7 +1,9 @@
 //! Original authenticated conversation inputs, independent of Telegram updates.
 //! Capturing text is not native acceptance; uncertain transport is never replayed.
+mod portable;
 use super::*;
 use anyhow::bail;
+pub(super) use portable::portable_controller_input_on;
 use serde::{Deserialize, Serialize};
 
 /// Untrusted client media progress attached to one original, never hearing proof.
@@ -88,6 +90,18 @@ pub struct ConversationInput {
     pub epoch: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_matrix: Option<PrivateMatrixSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) portable: Option<portable::Selection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) private_matrix_host_access: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) paired_actor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_matrix_origin: Option<PrivateMatrixOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) private_matrix_reply: Option<crate::store::WeOriginal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tribu_source: Option<crate::interaction::TribuSource>,
     /// Retained voice-layer exchange, separate from an admitted work request.
     /// The identifier groups originals; it is not provider or execution authority.
@@ -112,15 +126,42 @@ pub struct ConversationInput {
     pub voice_failure: Option<crate::voice::VoiceFailureDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ConversationReply>,
+    /// Text digest of an exact owned result observed at original capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_text_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback: Option<ConversationPlayback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<ConversationFocus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<ConversationRouting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_limit: Option<crate::interaction::SubscriptionLimit>,
     pub phase: String,
     pub local_turn: Option<i64>,
     pub retired: bool,
+}
+
+enum SelectedRoute {
+    PairedOriginal,
+    Signed(PrivateMatrixSelection, bool),
+    Portable(portable::Selection),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateMatrixSelection {
+    pub sender: crate::interaction::MatrixDestination,
+    pub recipient: crate::interaction::MatrixDestination,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateMatrixOrigin {
+    pub message_id: String,
+    pub message_hash: String,
+    pub receipt_event_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +226,26 @@ impl ConversationVoice {
     }
 }
 impl ConversationInput {
+    pub(crate) fn selected_claude_goal(&self) -> bool {
+        self.paired_actor
+            && !self.retired
+            && self.voice.is_none()
+            && self.tribu_source.is_none()
+            && self.foreground_dialogue.is_none()
+            && self.foreground_delegation.is_none()
+            && self.visual.is_none()
+            && self.files.is_empty()
+            && self.playback.is_none()
+            && self.reply.as_ref().is_some_and(|reply| {
+                !reply.context_only
+                    && reply
+                        .source
+                        .strip_prefix("session:")
+                        .is_some_and(|id| !id.contains('/'))
+            })
+            && crate::interaction::native_claude_goal(&self.text)
+    }
+
     pub fn foreground_context(&self) -> String {
         self.foreground_delegation.as_ref().map_or_else(String::new, |value| format!(
             "[Voice foreground formulation]\n{}\nThe formulation is an assistant-authored derivative of these exact retained human originals, not a human quotation, extra authority or completed work. Source text and chronology remain authoritative; incorporate later human corrections. This request is delegated to the existing integrator, which owns routing and final return. Ordinary foreground conversation does not start worker tasks.\n\n",
@@ -338,23 +399,90 @@ pub(super) fn read_on(conn: &Connection, id: &str, human: i64) -> Result<Convers
     let mut input: ConversationInput = serde_json::from_str(&doc)?;
     input.phase = phase;
     input.local_turn = local_turn;
-    input.retired = retired;
+    input.retired = if input.portable.is_some() {
+        !portable::current_on(conn, &input)?
+    } else {
+        retired
+    };
     if let Some(route) = input.routing.as_mut()
         && let Some(instruction) = &route.instruction
     {
-        route.phase = conn
+        let selected: Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                "SELECT phase,json_extract(doc,'$.subscription_limit') FROM interaction_instructions WHERE id=?1",
                 [instruction],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .unwrap_or_else(|| "unavailable".into());
+            .optional()?;
+        if let Some((phase, limit)) = selected {
+            route.phase = phase;
+            route.subscription_limit = limit.as_deref().map(serde_json::from_str).transpose()?;
+        } else {
+            route.phase = "unavailable".into();
+        }
     }
     Ok(input)
 }
 
+fn projected_phase_on<'a>(
+    conn: &Connection,
+    input: &'a ConversationInput,
+    writer: &str,
+) -> Result<&'a str> {
+    let Some(origin) = input.private_matrix_origin.as_ref() else {
+        return Ok(&input.phase);
+    };
+    if input.phase != "matrix_received" {
+        return Ok(&input.phase);
+    }
+    let attempt: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT phase, json_extract(doc,'$.instance')=?5
+            FROM interaction_matrix_requests
+            WHERE human_id=?1 AND entry_session=?2 AND source_channel='/we' AND source_event=?3
+                AND (claude_input=?4 OR claude_input IS NULL)",
+            params![
+                input.human,
+                input.session,
+                origin.message_id,
+                input.id,
+                writer
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(
+        match attempt
+            .as_ref()
+            .map(|(phase, current)| (phase.as_str(), *current))
+        {
+            Some(("rejected", _) | ("starting", false)) => "claude_rejected",
+            Some(
+                ("provider_uncertain" | "return_uncertain" | "result_retained", _)
+                | ("provider_exposed" | "returning" | "delivered", false),
+            ) => "claude_unconfirmed",
+            _ => &input.phase,
+        },
+    )
+}
+
 /// Historical inspection never grants admission or refreshes a voice transcript.
+// A paired human's original in an owned portable topic can also be shown in
+// their integrating conversation. The admitted route fixes the actual source
+// and target. Raw Telegram traffic from unrelated topics stays scoped locally.
+const DIRECT_PORTABLE_TELEGRAM_ORIGINAL: &str = "EXISTS(
+    SELECT 1 FROM interaction_sources x
+    JOIN interaction_instructions r ON r.input_id=x.id
+    JOIN sessions w ON w.id=r.session_id
+    WHERE x.update_id=i.update_id AND x.human_id=?1 AND w.creator_user_id=?1
+      AND x.channel LIKE 'telegram:%' AND x.origin_chat=?2 AND w.chat_id=x.origin_chat
+      AND w.thread_id=x.origin_thread AND x.origin_message IS NOT NULL
+      AND x.origin_thread=COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)
+      AND x.origin_message=json_extract(i.payload_json,'$.message.message_id')
+      AND json_extract(r.doc,'$.target_execution.harness') IN ('claude','antigravity','goose')
+      AND json_type(x.doc,'$.tribu_source') IS NOT 'object'
+      AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id))";
+
 fn trace_original_on(
     conn: &Connection,
     human: i64,
@@ -368,19 +496,23 @@ fn trace_original_on(
         if update_id < 0 || update_id.to_string() != value {
             bail!("Invalid Telegram input identity");
         }
-        let (raw, phase): (String, String) = conn.query_row(
-            "SELECT payload_json,status FROM incoming_updates WHERE update_id=?1",
-            [update_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        let (raw, phase, portable): (String, String, bool) = conn.query_row(
+            &format!(
+                "SELECT payload_json,status,{DIRECT_PORTABLE_TELEGRAM_ORIGINAL}
+                      FROM incoming_updates i WHERE update_id=?3"
+            ),
+            params![human, entry.chat_id, update_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let update: crate::telegram::Update = serde_json::from_str(&raw)?;
         let message = update.message.context("No original message")?;
+        let origin_thread = message.message_thread_id.unwrap_or(0);
         if message
             .from
             .as_ref()
             .is_none_or(|u| u.id != human || u.is_bot)
             || message.chat.id != entry.chat_id
-            || message.message_thread_id.unwrap_or(0) != entry.thread_id
+            || (origin_thread != entry.thread_id && (!portable || message.text.is_none()))
         {
             bail!("Telegram original is outside this owned entry");
         }
@@ -405,7 +537,7 @@ fn trace_original_on(
             )
         };
         return Ok(
-            json!({"id":id,"text":text,"voice":voice,"phase":phase,"retired":retired,"routing":null,"channel_kind":"telegram","source_event":value,"update_id":update_id}),
+            json!({"id":id,"text":text,"voice":voice,"phase":phase,"retired":retired,"routing":null,"channel_kind":"telegram","source_event":value,"update_id":update_id,"origin_thread":origin_thread}),
         );
     }
     let input = read_on(conn, id, human)?;
@@ -418,6 +550,9 @@ fn trace_original_on(
 }
 
 pub(super) fn eligible_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
+    if input.private_matrix.is_some() || input.portable.is_some() {
+        bail!("Original belongs to its selected harness delivery path");
+    }
     if input.foreground_dialogue.is_some() && input.foreground_delegation.is_none() {
         bail!("Foreground conversation has not been delegated as work");
     }
@@ -427,7 +562,7 @@ pub(super) fn eligible_on(conn: &Connection, input: &ConversationInput) -> Resul
     eligible_binding_on(conn, input)
 }
 
-fn eligible_binding_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
+pub(super) fn eligible_binding_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
     let (session, native) = super::presentation::entry_on(conn, input.human, input.entry)?;
     if input.retired
         || session != input.session
@@ -438,6 +573,27 @@ fn eligible_binding_on(conn: &Connection, input: &ConversationInput) -> Result<(
     {
         bail!("Original conversation input binding or admission generation retired");
     }
+    validate_source_attachments(conn, input)
+}
+
+/// An already admitted worker instruction carries its own immutable routing
+/// receipt. Its direct portable source still has to belong to the live owner,
+/// generation and admission epoch, even after the integrating turn settles.
+pub(super) fn eligible_dispatched_source_on(
+    conn: &Connection,
+    input: &ConversationInput,
+    writer: &str,
+) -> Result<()> {
+    if input.portable.is_none() {
+        return eligible_on(conn, input);
+    }
+    if !portable::admitted_on(conn, input, writer)? {
+        bail!("Portable source binding or admission generation retired");
+    }
+    validate_source_attachments(conn, input)
+}
+
+fn validate_source_attachments(conn: &Connection, input: &ConversationInput) -> Result<()> {
     crate::files::attachments(
         std::path::Path::new(conn.path().context("File storage unavailable")?),
         &input.files,
@@ -510,19 +666,28 @@ impl Store {
         )?;
         // These are retained source identities, not live foreign keys. Retire
         // monotonically even when a binding or grant is subsequently restored.
-        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS conversation_input_binding_retired AFTER UPDATE OF codex_thread_id,force_fresh_thread,creator_user_id ON sessions BEGIN
+        let continuity = super::conversation_entry::CODEX_PROJECT_CONTINUATION;
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS conversation_input_binding_retired;
+            CREATE TRIGGER conversation_input_binding_retired AFTER UPDATE OF codex_thread_id,force_fresh_thread,creator_user_id ON sessions
+            WHEN NOT ({continuity}) BEGIN
             UPDATE conversation_inputs SET retired=1 WHERE session_id=NEW.id AND (native_thread IS NOT NEW.codex_thread_id OR NEW.force_fresh_thread=1 OR human_id!=NEW.creator_user_id); END;
             CREATE TRIGGER IF NOT EXISTS conversation_input_session_deleted AFTER DELETE ON sessions BEGIN UPDATE conversation_inputs SET retired=1 WHERE session_id=OLD.id; END;
-            CREATE TRIGGER IF NOT EXISTS conversation_input_owner_revoked AFTER UPDATE OF allowed ON users WHEN NEW.allowed=0 BEGIN UPDATE conversation_inputs SET retired=1 WHERE human_id=NEW.tg_user_id; END;")?;
+            CREATE TRIGGER IF NOT EXISTS conversation_input_owner_revoked AFTER UPDATE OF allowed ON users WHEN NEW.allowed=0 BEGIN UPDATE conversation_inputs SET retired=1 WHERE human_id=NEW.tg_user_id; END; COMMIT;"))?;
         // A held reply may not silently adopt an unrelated native replacement or
         // a restored ownership grant. Initial native establishment is compatible;
         // fresh human inputs can select the current logical session after renewal.
-        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS conversation_focus_binding_retired AFTER UPDATE OF codex_thread_id,force_fresh_thread,creator_user_id ON sessions
-            WHEN (OLD.codex_thread_id IS NOT NULL AND OLD.codex_thread_id IS NOT NEW.codex_thread_id) OR NEW.force_fresh_thread=1 OR OLD.creator_user_id!=NEW.creator_user_id BEGIN
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS conversation_focus_binding_retired;
+            CREATE TRIGGER conversation_focus_binding_retired AFTER UPDATE OF codex_thread_id,force_fresh_thread,creator_user_id ON sessions
+            WHEN ((OLD.codex_thread_id IS NOT NULL AND OLD.codex_thread_id IS NOT NEW.codex_thread_id)
+                OR NEW.force_fresh_thread=1 OR OLD.creator_user_id!=NEW.creator_user_id)
+              AND NOT ({continuity}) BEGIN
             UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=NEW.id AND phase IN ('preparing','retained','queued','awaiting_target'); END;
             CREATE TRIGGER IF NOT EXISTS conversation_focus_session_deleted AFTER DELETE ON sessions BEGIN
-            UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=OLD.id AND phase IN ('preparing','retained','queued','awaiting_target'); END;")?;
-        conn.execute("UPDATE conversation_inputs SET phase=CASE WHEN phase IN ('sending','steering') THEN 'uncertain' WHEN phase='preparing' THEN 'preparation_unconfirmed' ELSE 'retained_unsent' END WHERE instance_id!=?1 AND phase IN ('retained','queued','sending','steering','preparing')",[&self.instance_id])?;
+            UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=OLD.id AND phase IN ('preparing','retained','queued','awaiting_target'); END; COMMIT;"))?;
+        let recovery = conn.unchecked_transaction()?;
+        portable::recover_retired_writer(&recovery, &self.instance_id)?;
+        recovery.execute("UPDATE conversation_inputs SET phase=CASE WHEN phase IN ('sending','steering') THEN 'uncertain' WHEN phase='preparing' THEN 'preparation_unconfirmed' ELSE 'retained_unsent' END WHERE instance_id!=?1 AND phase IN ('retained','queued','sending','steering','preparing')",[&self.instance_id])?;
+        recovery.commit()?;
         Ok(())
     }
 
@@ -702,10 +867,190 @@ impl Store {
         visual: Option<crate::visual::VisualSelection>,
         playback: Option<ConversationPlayback>,
         files: Vec<crate::files::FileReference>,
+        paired_actor: bool,
     ) -> Result<(ConversationInput, bool)> {
-        self.capture_original(
-            human, entry, binding, id, text, None, true, reply, visual, playback, None, files,
+        self.capture_original_mode(
+            human,
+            entry,
+            binding,
+            id,
+            text,
+            None,
+            true,
+            reply,
+            visual,
+            playback,
+            None,
+            files,
+            None,
+            None,
+            paired_actor.then_some(SelectedRoute::PairedOriginal),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conversation_private_matrix_capture(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        text: &str,
+        sender: &crate::interaction::MatrixDestination,
+        recipient: &crate::interaction::MatrixDestination,
+        host_access: bool,
+    ) -> Result<(ConversationInput, bool)> {
+        use crate::interaction::MatrixDestination::Body;
+        sender.validate()?;
+        recipient.validate()?;
+        anyhow::ensure!(
+            matches!(sender, Body { .. })
+                && matches!(recipient, Body { .. })
+                && sender.being() == recipient.being()
+                && sender != recipient
+                && text.len() <= 16384,
+            "Invalid private Matrix text or destination"
+        );
+        let thread_key =
+            serde_json::to_vec(&("interaction.private-claude/v1", binding, sender, recipient))?;
+        let selection = PrivateMatrixSelection {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            thread_id: Uuid::new_v5(&Uuid::NAMESPACE_OID, &thread_key).to_string(),
+        };
+        self.capture_original_mode(
+            human,
+            entry,
+            binding,
+            id,
+            text,
+            None,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            Some(SelectedRoute::Signed(selection, host_access)),
+        )
+    }
+
+    pub(crate) fn conversation_input_projected_phase<'a>(
+        &self,
+        input: &'a ConversationInput,
+    ) -> Result<&'a str> {
+        if input.phase != "matrix_received" {
+            return Ok(&input.phase);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        projected_phase_on(&conn, input, &self.instance_id)
+    }
+
+    /// Reserve before invoking the native sender. Recovery observes uncertainty.
+    pub(crate) fn conversation_private_matrix_claim(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        id: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let input = read_on(&tx, id, human)?;
+        anyhow::ensure!(
+            input.entry == entry && input.private_matrix.is_some(),
+            "Private Matrix original differs from selection"
+        );
+        if input.phase != "retained" {
+            return Ok(false);
+        }
+        eligible_binding_on(&tx, &input)?;
+        let changed = tx.execute(
+            "UPDATE conversation_inputs SET phase='sending' WHERE id=?1 AND human_id=?2 AND phase='retained' AND instance_id=?3",
+            params![id, human, self.instance_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn conversation_private_matrix_finish_unsent(
+        &self,
+        input: &ConversationInput,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='retained_unsent' WHERE id=?1 AND human_id=?2 AND session_id=?3 AND phase='retained' AND instance_id=?4 AND json_extract(doc,'$.private_matrix') IS NOT NULL",
+            params![input.id, input.human, input.session, self.instance_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn conversation_private_matrix_record_origin(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        id: &str,
+        receipt: Option<PrivateMatrixOrigin>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut input = read_on(&tx, id, human)?;
+        anyhow::ensure!(
+            input.entry == entry
+                && input.private_matrix.is_some()
+                && input.phase == "sending"
+                && input.private_matrix_origin.is_none(),
+            "Private Matrix original submission changed"
+        );
+        input.phase = if receipt.is_some() {
+            "matrix_received"
+        } else {
+            "uncertain"
+        }
+        .into();
+        input.private_matrix_origin = receipt;
+        anyhow::ensure!(tx.execute(
+            "UPDATE conversation_inputs SET phase=?1,doc=?2 WHERE id=?3 AND human_id=?4 AND phase='sending' AND instance_id=?5",
+            params![input.phase, serde_json::to_string(&input)?, id, human, self.instance_id],
+        )? == 1, "Private Matrix submission is no longer owned");
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn conversation_private_matrix_record_reply(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        id: &str,
+        reply: crate::store::WeOriginal,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut input = read_on(&tx, id, human)?;
+        let selection = input
+            .private_matrix
+            .as_ref()
+            .context("Private Matrix selection missing")?;
+        anyhow::ensure!(
+            input.entry == entry
+                && input.phase == "matrix_received"
+                && input.private_matrix_origin.is_some()
+                && input.private_matrix_reply.is_none()
+                && selection.thread_id == reply.thread_id
+                && matches!(&selection.recipient, crate::interaction::MatrixDestination::Body { embodiment_id, .. }
+                if embodiment_id == &reply.author),
+            "Private Matrix reply differs from selection"
+        );
+        input.phase = "matrix_replied".into();
+        input.private_matrix_reply = Some(reply);
+        anyhow::ensure!(tx.execute(
+            "UPDATE conversation_inputs SET phase=?1,doc=?2 WHERE id=?3 AND human_id=?4 AND phase='matrix_received' AND instance_id=?5",
+            params![input.phase, serde_json::to_string(&input)?, id, human, self.instance_id],
+        )? == 1, "Private Matrix reply is no longer owned");
+        tx.commit()?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -737,6 +1082,7 @@ impl Store {
             playback,
             capture_questions,
             files,
+            None,
             None,
             None,
         )
@@ -775,6 +1121,7 @@ impl Store {
             Vec::new(),
             None,
             Some((source, max_pending)),
+            None,
         )
     }
 
@@ -811,6 +1158,7 @@ impl Store {
             capture_questions,
             Vec::new(),
             Some(dialogue_id.into()),
+            None,
             None,
         )
     }
@@ -853,6 +1201,7 @@ impl Store {
             capture_questions,
             Vec::new(),
             Some(dialogue_id.into()),
+            None,
             None,
         )
     }
@@ -1102,7 +1451,17 @@ impl Store {
         files: Vec<crate::files::FileReference>,
         foreground_dialogue: Option<String>,
         tribu: Option<(crate::interaction::TribuSource, usize)>,
+        portable_route: Option<SelectedRoute>,
     ) -> Result<(ConversationInput, bool)> {
+        let (private_matrix, private_matrix_host_access, portable, paired_actor) =
+            match portable_route {
+                Some(SelectedRoute::Signed(selection, access)) => {
+                    (Some(selection), access, None, access)
+                }
+                Some(SelectedRoute::Portable(selection)) => (None, false, Some(selection), true),
+                Some(SelectedRoute::PairedOriginal) => (None, false, None, true),
+                None => (None, false, None, false),
+            };
         if let Some((source, max_pending)) = &tribu {
             source.validate(human)?;
             if source.input_id(entry) != id
@@ -1156,6 +1515,11 @@ impl Store {
             let input = read_on(&tx, id, human)?;
             if input.entry != entry
                 || input.tribu_source.as_ref() != tribu.as_ref().map(|(s, _)| s)
+                || !input.same_selected_route(
+                    private_matrix.as_ref(),
+                    private_matrix_host_access,
+                    portable.as_ref(),
+                )
                 || input.foreground_dialogue != foreground_dialogue
                 || input.visual != visual
                 || input.files != files
@@ -1218,6 +1582,23 @@ impl Store {
                 .map(|r| super::conversation_routing::reply_on(&tx, human, entry, r))
                 .transpose()?
         };
+        let reply_text_sha256 = if paired_actor {
+            reply
+                .as_ref()
+                .filter(|reply| reply.portable_quote_candidate())
+                .map(|reply| super::presentation::source_on(&tx, human, entry, &reply.source))
+                .transpose()?
+                .flatten()
+                .filter(|source| {
+                    source["kind"] == "worker_result"
+                        && reply
+                            .as_ref()
+                            .is_some_and(|reply| source["revision"] == reply.revision)
+                })
+                .and_then(|source| source["text_sha256"].as_str().map(ToOwned::to_owned))
+        } else {
+            None
+        };
         let mut question_versions =
             super::conversation_requests::capture_questions_on(&tx, human, entry)?;
         if let Some(limit) = &capture_questions {
@@ -1234,6 +1615,12 @@ impl Store {
             native,
             epoch: super::stopping::admission_epoch_on(&tx, entry)?,
             text: text.into(),
+            private_matrix,
+            portable,
+            private_matrix_host_access,
+            paired_actor,
+            private_matrix_origin: None,
+            private_matrix_reply: None,
             tribu_source: tribu.map(|(source, _)| source),
             foreground_dialogue: foreground_dialogue.clone(),
             foreground_delegation: None,
@@ -1244,6 +1631,7 @@ impl Store {
             voice: voice.clone(),
             voice_failure: None,
             reply,
+            reply_text_sha256,
             playback,
             focus,
             routing: None,
@@ -1265,6 +1653,7 @@ impl Store {
                 "retained"
             }
             .into(),
+            subscription_limit: None,
             local_turn: None,
             retired: false,
         };
@@ -1628,7 +2017,9 @@ impl Store {
                     original["channel_kind"].as_str(),
                     original["update_id"].as_i64(),
                     entry.chat_id,
-                    entry.thread_id
+                    original["origin_thread"]
+                        .as_i64()
+                        .unwrap_or(entry.thread_id)
                 ],
                 |row| {
                     Ok((
@@ -1704,6 +2095,7 @@ impl Store {
                 "forwarded_original":instruction.text.chars().take(2048).collect::<String>(),
                 "forwarded_next_offset":(instruction.text.chars().count()>2048).then_some(2048),"transport_phase":phase,
                 "native_acceptance":phase=="accepted","target_available":available,
+                "subscription_limit":instruction.subscription_limit,
                 "results":results,"more_results":more_results,"results_cursor":result_cursor}),
             );
         }
@@ -1734,8 +2126,12 @@ impl Store {
         let original = trace_original_on(&conn, human, entry, id)?;
         let text = if source == "original" {
             original["text"].as_str().unwrap_or_default().to_owned()
+        } else if source == "claude-reply" && original["channel_kind"] == "conversation" {
+            read_on(&conn, id, human)?
+                .portable_reply(&conn)?
+                .context("No retained native result")?
         } else {
-            let raw:String=conn.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources o ON o.id=i.input_id WHERE i.id=?1 AND o.event_id=?2 AND o.human_id=?3 AND ((?4='conversation' AND o.channel='conversation') OR (?4='telegram' AND o.channel LIKE 'telegram:%' AND o.update_id=?5 AND o.origin_chat=?6 AND o.origin_thread=?7))",params![source,original["source_event"].as_str(),human,original["channel_kind"].as_str(),original["update_id"].as_i64(),entry.chat_id,entry.thread_id],|r|r.get(0))?;
+            let raw:String=conn.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources o ON o.id=i.input_id WHERE i.id=?1 AND o.event_id=?2 AND o.human_id=?3 AND ((?4='conversation' AND o.channel='conversation') OR (?4='telegram' AND o.channel LIKE 'telegram:%' AND o.update_id=?5 AND o.origin_chat=?6 AND o.origin_thread=?7))",params![source,original["source_event"].as_str(),human,original["channel_kind"].as_str(),original["update_id"].as_i64(),entry.chat_id,original["origin_thread"].as_i64().unwrap_or(entry.thread_id)],|r|r.get(0))?;
             let instruction: Instruction = serde_json::from_str(&raw)?;
             if instruction.human_id != human {
                 bail!("Trace instruction owner changed");
@@ -1770,7 +2166,9 @@ impl Store {
         let (session, native) = super::presentation::entry_on(&conn, human, entry)?;
         let comparison = if before { "<" } else { ">" };
         let order = if before { "DESC" } else { "ASC" };
-        let mut query=conn.prepare(&format!("SELECT i.update_id,g.id,g.captured_at FROM incoming_updates i LEFT JOIN original_ingress_order g ON g.channel='telegram' AND g.event_id=CAST(i.update_id AS TEXT) WHERE json_extract(i.payload_json,'$.message.from.id')=?1 AND json_extract(i.payload_json,'$.message.from.is_bot')=0 AND json_extract(i.payload_json,'$.message.chat.id')=?2 AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)=?3 AND (json_type(i.payload_json,'$.message.text')='text' OR json_type(i.payload_json,'$.message.voice')='object') AND i.update_id{comparison}?4 ORDER BY i.update_id {order} LIMIT 9"))?;
+        let mut query=conn.prepare(&format!("SELECT i.update_id,g.id,g.captured_at FROM incoming_updates i LEFT JOIN original_ingress_order g ON g.channel='telegram' AND g.event_id=CAST(i.update_id AS TEXT) WHERE json_extract(i.payload_json,'$.message.from.id')=?1 AND json_extract(i.payload_json,'$.message.from.is_bot')=0 AND json_extract(i.payload_json,'$.message.chat.id')=?2 AND ((COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)=?3 AND
+          (json_type(i.payload_json,'$.message.text')='text' OR json_type(i.payload_json,'$.message.voice')='object'))
+          OR (json_type(i.payload_json,'$.message.text')='text' AND {DIRECT_PORTABLE_TELEGRAM_ORIGINAL})) AND i.update_id{comparison}?4 ORDER BY i.update_id {order} LIMIT 9"))?;
         let rows = query
             .query_map(
                 params![
@@ -1848,12 +2246,18 @@ impl Store {
             )?;
             let mut item = serde_json::json!({
                 "received_at":received_at,"id":id,"sequence":sequence,"capture_order":capture,"ordering_unknown":capture.is_none(),"preview":input.text.chars().take(1000).collect::<String>(),
-                "phase":input.phase,"local_turn":input.local_turn,"retired":input.retired,"files":input.files,"visual":input.visual,"voice":input.voice,"routing":input.routing,"playback":input.playback,"continuation":super::conversation_routing::continuation_on(&conn,human,entry,&input)?,
+                "phase":projected_phase_on(&conn,&input,&self.instance_id)?,"subscription_limit":input.subscription_limit,"local_turn":input.local_turn,"retired":input.retired,"files":input.files,"visual":input.visual,"voice":input.voice,"routing":input.routing,"playback":input.playback,"continuation":super::conversation_routing::continuation_on(&conn,human,entry,&input)?,
                 "clarifiable":input.phase=="awaiting_target" && eligible_on(&conn,&input).is_ok(),
-                "native_binding_current":input.native==native,
+                "native_binding_current":if input.portable.is_some() { !input.retired } else { input.native==native },
             });
             if let Some(dialogue) = &input.foreground_dialogue {
                 item["foreground_dialogue"] = serde_json::json!(dialogue);
+            }
+            if input.targets_claude() {
+                item["target"] = serde_json::json!("claude");
+            }
+            if let Some(reply) = input.reply_view(&conn)? {
+                item["claude_reply"] = reply;
             }
             items.push(item);
         }
@@ -1981,8 +2385,35 @@ impl Store {
         id: &str,
         event: ConversationInputEvent,
     ) -> Result<ConversationInput> {
+        self.conversation_input_event_with_parent(human, id, event, None)
+    }
+
+    pub(crate) fn conversation_direct_input_accepted(
+        &self,
+        human: i64,
+        id: &str,
+        local: i64,
+        key: SessionKey,
+        physical: &str,
+        bot: i64,
+    ) -> Result<ConversationInput> {
+        self.conversation_input_event_with_parent(
+            human,
+            id,
+            ConversationInputEvent::Accepted { local_turn: local },
+            Some((key, physical, bot)),
+        )
+    }
+
+    fn conversation_input_event_with_parent(
+        &self,
+        human: i64,
+        id: &str,
+        event: ConversationInputEvent,
+        parent: Option<(SessionKey, &str, i64)>,
+    ) -> Result<ConversationInput> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut tx = conn.transaction()?;
         let input = read_on(&tx, id, human)?;
         if let ConversationInputEvent::Accepted { local_turn } = event
             && matches!(
@@ -2044,6 +2475,17 @@ impl Store {
         let updated = read_on(&tx, id, human)?;
         if phase == "accepted" {
             super::topic_publications::conversation_accepted_on(&tx, &updated)?;
+            if let (Some(local), Some((key, physical, bot))) = (local, parent) {
+                self.retain_direct_parent(
+                    &mut tx,
+                    key,
+                    human,
+                    local,
+                    physical,
+                    &format!("conversation:{id}"),
+                    bot,
+                )?;
+            }
         }
         tx.commit()?;
         Ok(updated)
@@ -2092,7 +2534,24 @@ impl Store {
         if super::workflows::native_only_on(&conn, local)? {
             return Ok(false);
         }
-        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t LEFT JOIN sessions s ON s.id=t.session_id JOIN conversation_returns p ON p.native_thread=COALESCE(t.native_thread_id,s.codex_thread_id) AND p.human_id=t.from_user_id WHERE t.id=?1 AND p.source_input LIKE 'telegram:%')",[local],|r|r.get(0))?)
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t LEFT JOIN sessions s ON s.id=t.session_id
+             JOIN conversation_returns p ON p.native_thread=COALESCE(t.native_thread_id,s.codex_thread_id)
+                AND p.human_id=t.from_user_id
+             WHERE t.id=?1 AND p.source_input LIKE 'telegram:%' AND t.private_handoff=0
+               AND (NOT EXISTS (
+                 SELECT 1 FROM interaction_instructions i JOIN interaction_session_authors a ON a.input_id=i.input_id
+                 WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+               ) OR EXISTS (
+                 SELECT 1 FROM interaction_direct_parents direct
+                 JOIN interaction_instructions i ON i.id=direct.instruction
+                 JOIN interaction_sources src ON src.id=i.input_id
+                 WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+                   AND i.phase='accepted' AND src.human_id=t.from_user_id
+                   AND p.source_input='telegram:'||src.update_id
+               )))",
+            [local], |r|r.get(0),
+        )?)
     }
 
     pub fn conversation_turn_return(&self, local_turn: i64) -> Result<bool> {
@@ -4113,6 +4572,247 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn private_matrix_pins_destination_and_keeps_unconfirmed_submission_on_restart() {
+        use crate::interaction::MatrixDestination;
+        let (file, store, key, binding) = setup();
+        let body = |name: &str| MatrixDestination::Body {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: format!("embodiment:{name}"),
+        };
+        let sender = body("sender");
+        let receiver = body("claude");
+        let id = Uuid::now_v7().to_string();
+        let (input, fresh) = store
+            .conversation_private_matrix_capture(
+                100,
+                key,
+                &binding,
+                &id,
+                "Exact input",
+                &sender,
+                &receiver,
+                false,
+            )
+            .unwrap();
+        assert!(fresh);
+        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
+        assert!(
+            store
+                .conversation_private_matrix_capture(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "Exact input",
+                    &sender,
+                    &body("other"),
+                    false,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_private_matrix_capture(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "Exact input",
+                    &sender,
+                    &receiver,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_private_matrix_claim(100, key, &id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .conversation_private_matrix_claim(100, key, &id)
+                .unwrap()
+        );
+        drop(store);
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (seen, fresh) = store
+            .conversation_private_matrix_capture(
+                100,
+                key,
+                &binding,
+                &id,
+                "Exact input",
+                &sender,
+                &receiver,
+                false,
+            )
+            .unwrap();
+        assert!(!fresh);
+        assert_eq!(seen.phase, "uncertain");
+        assert_eq!(seen.private_matrix, input.private_matrix);
+        assert!(
+            !store
+                .conversation_private_matrix_claim(100, key, &id)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn private_claude_resumes_only_the_latest_confirmed_native_session_after_restart() {
+        use crate::interaction::{ForegroundEngine, MatrixDestination};
+        use crate::store::{MatrixAuthor, WeOriginal, WePhase};
+        use serde_json::json;
+        let (file, store, key, binding) = setup();
+        let body = |name: &str| MatrixDestination::Body {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: format!("embodiment:{name}"),
+        };
+        let sender = body("sender");
+        let receiver = body("claude");
+        let source = MatrixAuthor {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: "embodiment:claude".into(),
+        };
+        let start = |store: &Store| {
+            let id = Uuid::now_v7().to_string();
+            let (input, _) = store
+                .conversation_private_matrix_capture(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "Synthetic input",
+                    &sender,
+                    &receiver,
+                    true,
+                )
+                .unwrap();
+            let selection = input.private_matrix.as_ref().unwrap();
+            let original = WeOriginal {
+                schema: "daimon-gateway.matrix-we-original/v1".into(),
+                event_id: Uuid::now_v7().to_string(),
+                author: "embodiment:sender".into(),
+                thread_id: selection.thread_id.clone(),
+                receipt_event_id: Uuid::now_v7().to_string(),
+                text: input.text.clone(),
+            };
+            assert!(
+                store
+                    .conversation_private_matrix_claim(100, key, &id)
+                    .unwrap()
+            );
+            store
+                .conversation_private_matrix_record_origin(
+                    100,
+                    key,
+                    &id,
+                    Some(PrivateMatrixOrigin {
+                        message_id: original.event_id.clone(),
+                        receipt_event_id: original.receipt_event_id.clone(),
+                        message_hash: "a".repeat(64),
+                    }),
+                )
+                .unwrap();
+            let attempt = store
+                .we_start(
+                    100,
+                    key,
+                    ForegroundEngine::Claude,
+                    source.clone(),
+                    json!({"fixture": "body"}),
+                    original.clone(),
+                    Some(&input),
+                )
+                .unwrap()
+                .unwrap();
+            let native = attempt.resume.as_ref().map_or_else(
+                || Uuid::new_v4().to_string(),
+                |prior| prior.session_id.clone(),
+            );
+            let declare_exposure = || {
+                store.we_transition(
+                    100,
+                    key,
+                    &attempt,
+                    WePhase::Starting,
+                    WePhase::ProviderExposed,
+                    json!({"native_session_id": native, "native_session_scope": "a".repeat(64)}),
+                )
+            };
+            if attempt.resume.is_some() {
+                // Simulate another Gateway taking the SQLite writer lease
+                // after selection but before this old worker's commit.
+                let conn = rusqlite::Connection::open(file.path()).unwrap();
+                conn.execute(
+                    "UPDATE app_instance_lock SET instance_id='successor' WHERE key='main'",
+                    [],
+                )
+                .unwrap();
+                assert!(!declare_exposure().unwrap());
+                conn.execute(
+                    "UPDATE app_instance_lock SET instance_id=?1 WHERE key='main'",
+                    [&store.instance_id],
+                )
+                .unwrap();
+            }
+            assert!(declare_exposure().unwrap());
+            (id, original, attempt, native)
+        };
+        let (id, original, attempt, native) = start(&store);
+        assert!(attempt.resume.is_none());
+        let reply = WeOriginal {
+            schema: original.schema,
+            event_id: Uuid::now_v7().to_string(),
+            author: source.embodiment_id.clone(),
+            thread_id: original.thread_id,
+            receipt_event_id: Uuid::now_v7().to_string(),
+            text: "Synthetic reply".into(),
+        };
+        for (from, to, outcome) in [
+            (
+                WePhase::ProviderExposed,
+                WePhase::Returning,
+                json!({"text": reply.text}),
+            ),
+            (
+                WePhase::Returning,
+                WePhase::Delivered,
+                json!({"message_id": reply.event_id}),
+            ),
+        ] {
+            assert!(
+                store
+                    .we_transition(100, key, &attempt, from, to, outcome)
+                    .unwrap()
+            );
+        }
+        store
+            .conversation_private_matrix_record_reply(100, key, &id, reply)
+            .unwrap();
+        drop(store);
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (interrupted_id, _, continuation, _) = start(&store);
+        assert_eq!(continuation.resume.as_ref().unwrap().session_id, native);
+        assert_ne!(continuation.session_id, attempt.session_id);
+        // Lose the process after authorization. The next original must not
+        // reopen the transcript that may contain the interrupted turn.
+        drop(store);
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let lost = store
+            .conversation_input_read(100, key, &interrupted_id)
+            .unwrap();
+        assert_eq!(lost.phase, "matrix_received");
+        assert_eq!(
+            store.conversation_input_projected_phase(&lost).unwrap(),
+            "claude_unconfirmed"
+        );
+        let (_, _, successor, _) = start(&store);
+        assert!(successor.resume.is_none());
+        assert_ne!(successor.session_id, continuation.session_id);
     }
 
     #[test]

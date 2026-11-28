@@ -5,9 +5,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+// A physical turn with only attributed coordination inputs belongs to the
+// native journal, including when it runs in the public conversation's thread.
+pub(super) const ONLY_INTERNAL_HANDOFF: &str = "t.private_handoff=1 OR (EXISTS(
+    SELECT 1 FROM interaction_instructions i JOIN interaction_session_authors a ON a.input_id=i.input_id
+      WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id)
+    AND NOT EXISTS(SELECT 1 FROM interaction_instructions i
+      WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+      AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=i.input_id)))";
+
 // Worker progress is visible only through the return selection retained when
 // this native item was first observed. Later direct input never widens its scope.
-const NATIVE_VISIBILITY: &str = "t.from_user_id=?3 AND s.creator_user_id=?3 AND
+const NATIVE_VISIBILITY: &str = "t.execution_harness='codex' AND t.from_user_id=?3 AND s.creator_user_id=?3 AND
     ((t.session_id=?2 AND m.native_thread=?4 AND (m.phase IN ('commentary','final_answer') OR m.phase IS NULL))
       OR (EXISTS(SELECT 1 FROM conversation_inputs c
           WHERE c.id=m.presentation_input AND c.human_id=?3 AND c.session_id=?2
@@ -46,7 +55,7 @@ pub(super) fn heartbeat_progress_on(
         let mut q = conn.prepare(&format!(
             "SELECT m.rowid FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn
              JOIN sessions s ON s.id=t.session_id WHERE m.rowid>?1 AND t.session_id<>?2
-             AND m.phase='commentary' AND {NATIVE_VISIBILITY}
+             AND m.phase='commentary' AND {NATIVE_VISIBILITY} AND NOT COALESCE(m.internal_handoff, ({ONLY_INTERNAL_HANDOFF}))
              ORDER BY m.rowid LIMIT 4"
         ))?;
         Ok(
@@ -82,6 +91,18 @@ pub(super) fn heartbeat_progress_on(
     }
     Ok((next, offers))
 }
+
+// A topic exchange can be visible in the entry without changing its original
+// return address or creating a second delivery.
+const DELIVERY_ENTRY_SCOPE: &str = r#"(json_extract(d.doc,'$.origin.chat_id')=?3
+    AND json_extract(d.doc,'$.origin.thread_id')=?4 OR EXISTS(
+      SELECT 1 FROM topic_publications p JOIN sessions entry ON entry.id=p.session_id
+      WHERE p.source=d.result_id AND p.human_id=d.human_id
+        AND p.kind='portable_entry_exchange'
+        AND d.rowid=(SELECT min(first.rowid) FROM interaction_public_deliveries first
+           WHERE first.result_id=d.result_id AND first.human_id=d.human_id)
+        AND entry.chat_id=?3 AND entry.thread_id=?4 AND entry.creator_user_id=d.human_id
+    ))"#;
 
 pub(super) fn entry_on(conn: &Connection, human: i64, entry: SessionKey) -> Result<(i64, String)> {
     conn.query_row(
@@ -159,7 +180,7 @@ impl Store {
         if !super::workflows::native_visible_on(&conn, local)? {
             return Ok(false);
         }
-        let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN native_collections n ON n.local_turn=t.id WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.native_thread_id=?4 AND t.status='running' AND t.completed_at IS NULL)",params![local,session,human,thread],|r|r.get(0))?;
+        let valid:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM turns t JOIN native_collections n ON n.local_turn=t.id WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.native_thread_id=?4 AND t.status='running' AND t.completed_at IS NULL AND NOT ({ONLY_INTERNAL_HANDOFF}))"),params![local,session,human,thread],|r|r.get(0))?;
         if !valid {
             return Ok(false);
         }
@@ -197,8 +218,8 @@ impl Store {
         if !super::workflows::native_visible_on(&conn, local)? {
             return Ok(false);
         }
-        let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.native_thread_id=?4 AND t.status='running' AND t.completed_at IS NULL)
-            AND NOT EXISTS(SELECT 1 FROM interaction_native_messages WHERE native_thread=?4 AND native_turn=?5 AND item_id=?6)",params![local,session,human,thread,physical,item],|r|r.get(0))?;
+        let valid:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.native_thread_id=?4 AND t.status='running' AND t.completed_at IS NULL AND NOT ({ONLY_INTERNAL_HANDOFF}))
+            AND NOT EXISTS(SELECT 1 FROM interaction_native_messages WHERE native_thread=?4 AND native_turn=?5 AND item_id=?6)"),params![local,session,human,thread,physical,item],|r|r.get(0))?;
         if !valid {
             return Ok(false);
         }
@@ -545,7 +566,7 @@ impl Store {
             JOIN interaction_sources x ON x.id=r.input_id
             JOIN sessions s ON s.id=r.session_id
             WHERE d.rowid{comparison}?1 AND d.human_id=?2 AND r.human_id=?2 AND x.human_id=?2
-            AND s.creator_user_id=?2 AND json_extract(d.doc,'$.origin.chat_id')=?3 AND json_extract(d.doc,'$.origin.thread_id')=?4
+            AND s.creator_user_id=?2 AND {DELIVERY_ENTRY_SCOPE}
             ORDER BY d.rowid {order} LIMIT 9"
         ))?;
         let deliveries = stmt
@@ -562,7 +583,7 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT m.rowid FROM interaction_native_messages m
             JOIN turns t ON t.id=m.local_turn JOIN sessions s ON s.id=t.session_id
-            WHERE m.rowid{comparison}?1 AND {NATIVE_VISIBILITY}
+            WHERE m.rowid{comparison}?1 AND {NATIVE_VISIBILITY} AND NOT COALESCE(m.internal_handoff, ({ONLY_INTERNAL_HANDOFF}))
             ORDER BY m.rowid {order} LIMIT 9"
         ))?;
         let natives = stmt
@@ -743,7 +764,7 @@ impl Store {
         // audible during later work only through its ordinary canonical record.
         let canonical: Option<i64> = conn.query_row(
             &format!("SELECT m.rowid FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn JOIN sessions s ON s.id=t.session_id
-                WHERE m.native_thread=?4 AND m.native_turn=?5 AND m.item_id=?6 AND t.session_id=?2 AND {NATIVE_VISIBILITY}"),
+                WHERE m.native_thread=?4 AND m.native_turn=?5 AND m.item_id=?6 AND t.session_id=?2 AND {NATIVE_VISIBILITY} AND NOT COALESCE(m.internal_handoff, ({ONLY_INTERNAL_HANDOFF}))"),
             params![0,session,human,native,fields[1],fields[2]],|r|r.get(0)).optional()?;
         let text = if let Some(row) = canonical {
             let source = source_on(&conn, human, entry, &format!("native:{row}"))?
@@ -802,9 +823,14 @@ impl Store {
         revision: &str,
         offset: usize,
     ) -> Result<Value> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        // Resolve the entry, source and visibility in one committed snapshot.
+        let mut reader = self
+            .presentation_reader
+            .lock()
+            .expect("presentation reader mutex poisoned");
+        let snapshot = reader.transaction()?;
         let mut source =
-            source_on(&conn, human, entry, id)?.context("Presentation source unavailable")?;
+            source_on(&snapshot, human, entry, id)?.context("Presentation source unavailable")?;
         if source["revision"].as_str() != Some(revision) {
             bail!("Presentation source revision changed");
         }
@@ -821,6 +847,7 @@ impl Store {
         source["offset"] = json!(offset);
         source["next_offset"] = if end < chars { json!(end) } else { Value::Null };
         source["schema"] = json!("telecodex.presentation-part/v1");
+        snapshot.commit()?;
         Ok(source)
     }
 }
@@ -846,7 +873,27 @@ pub(super) fn source_on(
     entry: SessionKey,
     id: &str,
 ) -> Result<Option<Value>> {
-    let (entry_session, entry_native) = entry_on(conn, human, entry)?;
+    source_with_project_lineage(conn, human, entry, id, None)
+}
+
+pub(super) fn project_source_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    id: &str,
+    project: SessionKey,
+) -> Result<Option<Value>> {
+    source_with_project_lineage(conn, human, entry, id, Some(project))
+}
+
+fn source_with_project_lineage(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    id: &str,
+    project: Option<SessionKey>,
+) -> Result<Option<Value>> {
+    let (entry_session, mut entry_native) = entry_on(conn, human, entry)?;
     let mut source = if let Some(publication) = id.strip_prefix("matrix-publication:") {
         let Some(source) = super::matrix::publication::source_on(conn, human, entry, publication)?
         else {
@@ -871,18 +918,50 @@ pub(super) fn source_on(
         source
     } else if let Some(id) = id.strip_prefix("delivery:") {
         let row:Option<(String,String,Option<String>,String,bool,String)>=conn.query_row(
-            "SELECT d.doc,d.phase,s.codex_thread_id,o.native_thread,s.force_fresh_thread,d.result_id FROM interaction_public_deliveries d
+            &format!("SELECT d.doc,d.phase,
+             CASE WHEN t.execution_harness<>'codex' THEN (
+               SELECT p.native_thread_id FROM turns p WHERE p.session_id=s.id AND p.from_user_id=?2
+               AND p.execution_harness=t.execution_harness AND p.execution_generation=g.generation
+               AND p.native_thread_id IS NOT NULL ORDER BY p.id DESC LIMIT 1
+             ) ELSE s.codex_thread_id END,
+             o.native_thread,
+             CASE WHEN t.execution_harness<>'codex' THEN COALESCE(t.execution_generation<>g.generation,1)
+               ELSE s.force_fresh_thread END,
+             d.result_id FROM interaction_public_deliveries d
              JOIN interaction_requests r ON r.id=d.request_id JOIN interaction_sources x ON x.id=r.input_id
              JOIN sessions s ON s.id=r.session_id JOIN interaction_results o ON o.id=d.result_id
+             JOIN turns t ON t.id=o.local_turn AND t.session_id=s.id
+             JOIN conversation_entry_generations g ON g.session_id=s.id
              WHERE d.id=?1 AND d.human_id=?2 AND r.human_id=?2 AND x.human_id=?2 AND s.creator_user_id=?2
-             AND json_extract(d.doc,'$.origin.chat_id')=?3 AND json_extract(d.doc,'$.origin.thread_id')=?4",
+             AND {DELIVERY_ENTRY_SCOPE}"),
              params![id,human,entry.chat_id,entry.thread_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
         let Some((doc, phase, current_native, result_native, force_fresh, result_id)) = row else {
             return Ok(None);
         };
         let delivery: crate::interaction::Delivery = serde_json::from_str(&doc)?;
         let (current, pending) = super::routing::delivery_freshness(conn, &delivery)?;
+        if (delivery.origin.chat_id != entry.chat_id
+            || delivery.origin.thread_id != entry.thread_id)
+            && pending
+        {
+            return Ok(None);
+        }
         let request_ids = delivery.requests().to_vec();
+        // Preserve the exact cited revision without promoting the ancestor to
+        // the current routing target in the ordinary presentation reader.
+        let current_native = if project == Some(delivery.target)
+            && super::project_checkpoint::ancestor_session_on(
+                conn,
+                delivery.target,
+                human,
+                &result_native,
+            )?
+            .is_some()
+        {
+            Some(result_native.clone())
+        } else {
+            current_native
+        };
         json!({"id":format!("delivery:{id}"),"kind":"worker_result","text":delivery.body,
             "request_id":delivery.request_id,"request_ids":request_ids,"result_id":result_id,"target":delivery.target,"current":current,
             "correction_pending":pending,"completed":delivery.completed,"delivery_phase":phase,
@@ -893,13 +972,35 @@ pub(super) fn source_on(
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| *n > 0)
     {
+        let mut ancestor = false;
+        if let Some(project) = project {
+            let native: Option<String> = conn
+                .query_row(
+                    "SELECT m.native_thread FROM interaction_native_messages m
+                 JOIN turns t ON t.id=m.local_turn JOIN sessions s ON s.id=t.session_id
+                 WHERE m.rowid=?1 AND s.chat_id=?2 AND s.thread_id=?3
+                   AND t.execution_harness='codex' AND t.from_user_id=?4 AND s.creator_user_id=?4",
+                    params![row, project.chat_id, project.thread_id, human],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(native) = native
+                && super::project_checkpoint::ancestor_session_on(conn, project, human, &native)?
+                    .is_some()
+            {
+                ancestor = true;
+                if project == entry {
+                    entry_native = native;
+                }
+            }
+        }
         let found = conn.query_row(&format!(
             "SELECT m.text,m.native_turn,m.item_id,m.phase,m.observed_at,
              t.session_id=?2 AND m.native_thread=?4,s.chat_id,s.thread_id,
-             s.codex_thread_id IS m.native_thread AND s.force_fresh_thread=0,t.id
+             (?5 OR (s.codex_thread_id IS m.native_thread AND s.force_fresh_thread=0)),t.id
              FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn
-             JOIN sessions s ON s.id=t.session_id WHERE m.rowid=?1 AND {NATIVE_VISIBILITY}"),
-             params![row,entry_session,human,entry_native],|r| {
+             JOIN sessions s ON s.id=t.session_id WHERE m.rowid=?1 AND {NATIVE_VISIBILITY} AND NOT COALESCE(m.internal_handoff, ({ONLY_INTERNAL_HANDOFF}))"),
+             params![row,entry_session,human,entry_native,ancestor],|r| {
                 let is_entry:bool=r.get(5)?;
                 let phase:Option<String>=r.get(3)?;
                 let phase=phase.as_deref().unwrap_or("final_answer");
@@ -1585,6 +1686,7 @@ mod tests {
         let (instruction, _) = store
             .interaction_admit(
                 &SourceInput {
+                    telegram_files: vec![],
                     tribu_source: None,
                     transcription: None,
                     channel: "fixture".into(),
@@ -1852,6 +1954,478 @@ mod tests {
     }
 
     #[test]
+    fn claude_uses_the_exact_paired_quote_across_delivery_status_changes() {
+        use crate::store::conversation_routing::ConversationReply;
+        use crate::store::routed_portable::claude_quoted_seed_on;
+
+        let (_file, store, entry, _, instruction, body) = setup();
+        let observed = store
+            .interaction_presentation_list(100, entry, 0, 0)
+            .unwrap();
+        let result = &observed["items"][0];
+        let reply = ConversationReply {
+            source: result["id"].as_str().unwrap().into(),
+            revision: result["revision"].as_str().unwrap().into(),
+            context_only: false,
+        };
+        let binding = {
+            let conn = store.conn.lock().unwrap();
+            entry_binding(&conn, 100, entry, entry_on(&conn, 100, entry).unwrap().0).unwrap()
+        };
+        let (original, _) = store
+            .conversation_input_capture_files(
+                100,
+                entry,
+                &binding,
+                &Uuid::now_v7().to_string(),
+                "Yes, do that.",
+                Some(reply.clone()),
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+
+        let original = store
+            .conversation_input_read(100, entry, &original.id)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let selected = source_on(&conn, 100, entry, &reply.source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            original.reply_text_sha256.as_deref(),
+            selected["text_sha256"].as_str()
+        );
+        let expected =
+            json!({"source":reply.source,"revision":reply.revision,"assistant":body.trim_end()});
+        assert_eq!(
+            claude_quoted_seed_on(&conn, &original, &reply, instruction.target).unwrap(),
+            Some(expected.clone())
+        );
+        conn.execute(
+            "UPDATE interaction_deliveries SET phase='delivered' WHERE id=?1",
+            [reply.source.strip_prefix("delivery:").unwrap()],
+        )
+        .unwrap();
+        let changed = source_on(&conn, 100, entry, &reply.source)
+            .unwrap()
+            .unwrap();
+        assert_ne!(changed["revision"], selected["revision"]);
+        assert_eq!(
+            claude_quoted_seed_on(&conn, &original, &reply, instruction.target).unwrap(),
+            Some(expected)
+        );
+
+        let foreign_topic = SessionKey::new(100, Some(8));
+        assert!(
+            claude_quoted_seed_on(&conn, &original, &reply, foreign_topic)
+                .unwrap()
+                .is_none()
+        );
+        let mut stale = original.clone();
+        stale.reply_text_sha256 = Some("0".repeat(64));
+        assert!(
+            claude_quoted_seed_on(&conn, &stale, &reply, instruction.target)
+                .unwrap()
+                .is_none()
+        );
+        conn.execute(
+            "UPDATE interaction_deliveries SET doc=json_set(doc,'$.body','Different text') WHERE id=?1",
+            [reply.source.strip_prefix("delivery:").unwrap()],
+        ).unwrap();
+        assert!(
+            claude_quoted_seed_on(&conn, &original, &reply, instruction.target)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn claude_preserves_a_selected_native_answer_in_the_same_topic() {
+        use crate::store::conversation_routing::ConversationReply;
+        use crate::store::routed_portable::claude_quoted_seed_on;
+
+        let (_file, store, entry, worker, _, _) = setup();
+        let key = worker.key;
+        let entry_binding = store
+            .interaction_presentation_list(100, entry, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let follow = Uuid::now_v7().to_string();
+        store
+            .conversation_input_capture(100, entry, &entry_binding, &follow, "Follow this work")
+            .unwrap();
+        let answer = "The selected Codex proposal is to keep the first layout.";
+        let local = store
+            .record_turn_started(
+                worker.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "Review the layout".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, "worker-native")
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            super::super::conversation_inputs::select_return_on(
+                &conn,
+                100,
+                "worker-native",
+                &follow,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_goal_controls
+                 VALUES ('native-goal',100,100,1,100,7,'acknowledged',?1,NULL,'fixture')",
+                [
+                    json!({"worker_execution":{"local":local,"native":"worker-native"}})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        for (item, phase, text) in [
+            (
+                "native-design-progress",
+                "commentary",
+                "Checking the layouts.",
+            ),
+            ("native-design-proposal", "final_answer", answer),
+        ] {
+            store
+                .record_native_message(
+                    local,
+                    "worker-native",
+                    "codex-design",
+                    item,
+                    Some(phase),
+                    text,
+                )
+                .unwrap();
+        }
+        store
+            .record_turn_finished(local, "completed", Some(answer))
+            .unwrap();
+
+        let capture_reply = |item: &str, kind: &str| {
+            let reply = {
+                let conn = store.conn.lock().unwrap();
+                let row: i64 = conn
+                    .query_row(
+                        "SELECT rowid FROM interaction_native_messages WHERE item_id=?1",
+                        [item],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let id = format!("native:{row}");
+                let selected = source_on(&conn, 100, entry, &id).unwrap().unwrap();
+                assert_eq!(selected["kind"], kind);
+                ConversationReply {
+                    source: id,
+                    revision: selected["revision"].as_str().unwrap().into(),
+                    context_only: false,
+                }
+            };
+            let (input, _) = store
+                .conversation_input_capture_files(
+                    100,
+                    entry,
+                    &entry_binding,
+                    &Uuid::now_v7().to_string(),
+                    "Yes, keep that.",
+                    Some(reply.clone()),
+                    None,
+                    None,
+                    vec![],
+                    true,
+                )
+                .unwrap();
+            let input = store
+                .conversation_input_read(100, entry, &input.id)
+                .unwrap();
+            assert_eq!(input.focus.as_ref().map(|focus| focus.target), Some(key));
+            let source = SourceInput {
+                channel: "conversation".into(),
+                event_id: input.id.clone(),
+                update_id: None,
+                human_id: 100,
+                target_sessions: vec![worker.id],
+                origin: ReturnRoute {
+                    chat_id: entry.chat_id,
+                    thread_id: entry.thread_id,
+                    message_id: None,
+                },
+                text: "Yes, keep that.".into(),
+                telegram_files: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let (routed, _) = store
+                .interaction_admit(&source, key, RequestRelation::New)
+                .unwrap();
+            (input, reply, source, routed)
+        };
+
+        let (input, reply, source, routed) =
+            capture_reply("native-design-proposal", "worker_result");
+        let expected = json!({"source":reply.source,"revision":reply.revision,"assistant":answer});
+        assert!(store.routed_claude_preserves_quote(&source, key).unwrap());
+        assert_eq!(
+            store
+                .routed_claude_history_seed(&routed, local, &json!({}))
+                .unwrap(),
+            Some(expected.clone())
+        );
+        let (progress, _, source, routed) =
+            capture_reply("native-design-progress", "worker_progress");
+        assert!(progress.reply_text_sha256.is_none());
+        assert!(!store.routed_claude_preserves_quote(&source, key).unwrap());
+        assert!(
+            store
+                .routed_claude_history_seed(&routed, local, &json!({}))
+                .unwrap()
+                .is_none()
+        );
+
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            claude_quoted_seed_on(&conn, &input, &reply, key).unwrap(),
+            Some(expected)
+        );
+        assert!(
+            claude_quoted_seed_on(&conn, &input, &reply, entry)
+                .unwrap()
+                .is_none()
+        );
+        conn.execute(
+            "UPDATE turns SET execution_generation='retired-generation' WHERE id=?1",
+            [local],
+        )
+        .unwrap();
+        assert!(
+            claude_quoted_seed_on(&conn, &input, &reply, key)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn claude_telegram_quote_uses_the_receipt_and_canonical_body() {
+        use crate::store::routed_portable::{
+            TelegramQuote, claude_telegram_quote_on, telegram_reply_message_on,
+        };
+        let (_file, store, entry, worker, instruction, body) = setup();
+        let conn = store.conn.lock().unwrap();
+        let (delivery, result): (String, String) = conn
+            .query_row(
+                "SELECT id,result_id FROM interaction_deliveries WHERE human_id=100",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE turns SET status='completed' WHERE session_id=?1",
+            [worker.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO interaction_delivery_parts(delivery_id,part,text,message_id)
+          VALUES(?1,0,'Receipt fragment',17)",
+            [&delivery],
+        )
+        .unwrap();
+        let source = SourceInput {
+            telegram_files: vec![],
+            tribu_source: None,
+            transcription: None,
+            channel: "telegram:fixture".into(),
+            event_id: "31".into(),
+            update_id: Some(31),
+            human_id: 100,
+            target_sessions: vec![worker.id],
+            origin: ReturnRoute {
+                chat_id: entry.chat_id,
+                thread_id: entry.thread_id,
+                message_id: Some(32),
+            },
+            text: "Yes, do that.".into(),
+        };
+        conn.execute("INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+          VALUES(31,?1,'processing','fixture','2026-11-27')", [json!({"message":{
+              "message_id":32,"message_thread_id":entry.thread_id,"chat":{"id":entry.chat_id},"from":{"id":100},
+              "reply_to_message":{"message_id":17,"text":"Untrusted nested copy"}
+          }}).to_string()]).unwrap();
+        assert_eq!(telegram_reply_message_on(&conn, &source).unwrap(), Some(17));
+        let TelegramQuote::Selected(seed) =
+            claude_telegram_quote_on(&conn, &source, instruction.target, 17).unwrap()
+        else {
+            panic!("An owned result with a confirmed receipt must resolve");
+        };
+        assert_eq!(seed["source"], format!("telegram-result:{result}"));
+        assert_eq!(seed["assistant"], body.trim_end());
+        assert_eq!(
+            claude_telegram_quote_on(&conn, &source, entry, 17).unwrap(),
+            TelegramQuote::Unrelated
+        );
+        let mut other_topic = source.clone();
+        other_topic.origin.thread_id = 99;
+        assert!(
+            telegram_reply_message_on(&conn, &other_topic)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            claude_telegram_quote_on(&conn, &other_topic, instruction.target, 17).unwrap(),
+            TelegramQuote::Unrelated
+        );
+
+        conn.execute(
+            "INSERT INTO interaction_delivery_parts(delivery_id,part,text,message_id) VALUES(?1,1,?2,18)",
+            params![delivery, format!("#Worker: {}", crate::interaction::WITHHELD_RESULT_NOTICE)],
+        ).unwrap();
+        assert_eq!(
+            claude_telegram_quote_on(&conn, &source, instruction.target, 18).unwrap(),
+            TelegramQuote::Unavailable
+        );
+        let local: i64 = conn
+            .query_row(
+                "SELECT local_turn FROM interaction_results WHERE id=?1",
+                [&result],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let publication: i64 = conn.query_row(
+            "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             VALUES(?1,?2,100,'portable_report',?3,?4,'sent','fixture') RETURNING id",
+            params![local,worker.id,&result,body.trim_end()], |row| row.get(0),
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO topic_publication_parts(publication,part,body,phase,message_id)
+                      VALUES(?1,0,'First part','sent',21)",
+            [publication],
+        )
+        .unwrap();
+        other_topic.origin.thread_id = instruction.target.thread_id;
+        assert_eq!(
+            claude_telegram_quote_on(&conn, &other_topic, instruction.target, 21).unwrap(),
+            TelegramQuote::Selected(seed.clone())
+        );
+        for (kind, session, message, origin) in [
+            ("portable_topic_exchange", worker.id, 22, &other_topic),
+            (
+                "portable_entry_exchange",
+                entry_on(&conn, 100, entry).unwrap().0,
+                23,
+                &source,
+            ),
+        ] {
+            let mirror: i64 = conn.query_row(
+                "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                 VALUES(?1,?2,100,?3,?4,?5,'sent','fixture') RETURNING id",
+                params![local,session,kind,result,format!("#Worker · update\n\n{}",body.trim_end())],
+                |r|r.get(0),
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO topic_publication_parts(publication,part,body,phase,message_id)
+                 VALUES(?1,0,'Projected exchange part','sent',?2)",
+                params![mirror, message],
+            )
+            .unwrap();
+            assert_eq!(
+                claude_telegram_quote_on(&conn, origin, instruction.target, message).unwrap(),
+                TelegramQuote::Selected(seed.clone())
+            );
+            let original: i64 = conn.query_row(
+                "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                 VALUES(?1,?2,100,?3,?4,'The human original only','sent','fixture') RETURNING id",
+                params![local,session,kind.replace("_exchange","_original"),result],
+                |r|r.get(0),
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO topic_publication_parts(publication,part,body,phase,message_id)
+                 VALUES(?1,0,'The human original only','sent',?2)",
+                params![original, message + 10],
+            )
+            .unwrap();
+            assert_eq!(
+                claude_telegram_quote_on(&conn, origin, instruction.target, message + 10).unwrap(),
+                TelegramQuote::Unrelated
+            );
+        }
+        conn.execute(
+            "UPDATE conversation_entry_generations SET generation='new' WHERE session_id=?1",
+            [worker.id],
+        )
+        .unwrap();
+        assert_eq!(
+            claude_telegram_quote_on(&conn, &source, instruction.target, 17).unwrap(),
+            TelegramQuote::Unavailable
+        );
+        assert_eq!(
+            claude_telegram_quote_on(&conn, &other_topic, instruction.target, 21).unwrap(),
+            TelegramQuote::Unavailable
+        );
+        drop(conn);
+        // The busy-path classifier must still reserve a separate run for a
+        // known quote even if its content is now unavailable.
+        assert!(
+            store
+                .routed_claude_preserves_quote(&source, instruction.target)
+                .unwrap()
+        );
+        assert!(!store.routed_claude_preserves_quote(&source, entry).unwrap());
+    }
+
+    #[test]
+    fn canonical_part_reads_committed_state_while_writer_is_held() {
+        let (_file, store, entry, _, _, _) = setup();
+        let list = store
+            .interaction_presentation_list(100, entry, 0, 0)
+            .unwrap();
+        let source = &list["items"][0];
+        let id = source["id"].as_str().unwrap();
+        let revision = source["revision"].as_str().unwrap();
+
+        std::thread::scope(|scope| {
+            let mut writer = store.conn.lock().unwrap();
+            let changing = writer.transaction().unwrap();
+            changing
+                .execute("UPDATE users SET allowed=0 WHERE tg_user_id=100", [])
+                .unwrap();
+
+            let (result, receive) = std::sync::mpsc::sync_channel(1);
+            let store_ref = &store;
+            scope.spawn(move || {
+                result
+                    .send(store_ref.interaction_presentation_part(100, entry, id, revision, 0))
+                    .unwrap();
+            });
+
+            let before_commit = receive.recv_timeout(std::time::Duration::from_secs(2));
+            changing.commit().unwrap();
+            drop(writer);
+            assert_eq!(before_commit.unwrap().unwrap()["revision"], revision);
+        });
+        assert!(
+            store
+                .interaction_presentation_part(100, entry, id, revision, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn canonical_result_parts_survive_reopen_without_mutating_delivery() {
         let (file, store, entry, _, _, body) = setup();
         let list = store
@@ -1923,6 +2497,7 @@ mod tests {
         store
             .interaction_admit(
                 &SourceInput {
+                    telegram_files: vec![],
                     tribu_source: None,
                     transcription: None,
                     channel: "fixture".into(),

@@ -37,7 +37,7 @@ pub(super) async fn companion_hint(
     app: &App,
     key: SessionKey,
     human: i64,
-    request: &crate::codex::DynamicToolRequest,
+    request: &crate::execution::ToolInvocation,
     args: serde_json::Value,
     closed: &CancellationToken,
 ) -> Result<serde_json::Value> {
@@ -72,8 +72,8 @@ pub(super) async fn companion_hint(
         key,
         human,
         local,
-        &request.thread_id,
-        &request.turn_id,
+        &request.native_session,
+        &request.native_turn,
         &hint.gesture,
         &hint.rest,
         pack,
@@ -204,6 +204,17 @@ pub(super) fn owner_read(app: &App, human: i64, args: &str) -> Result<serde_json
         ),
     }?;
     if result["schema"] == "telecodex.presentation-list/v1" {
+        result["can_select_claude"] = json!(
+            cfg.claude_foreground
+                .as_ref()
+                .is_some_and(|foreground| foreground.interaction_origin.is_some()
+                    || foreground.interaction_direct)
+        );
+        result["claude_requires_paired_actor"] = json!(
+            cfg.claude_foreground
+                .as_ref()
+                .is_some_and(|foreground| foreground.interaction_direct)
+        );
         let targets = cfg
             .targets
             .iter()

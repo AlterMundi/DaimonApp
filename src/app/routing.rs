@@ -2,6 +2,7 @@
 use super::*;
 use crate::interaction::{
     Instruction, RequestRelation, ReturnRoute, SourceInput, TransportPhase as P, explicit_selector,
+    native_claude_goal,
 };
 
 pub(super) struct Run {
@@ -21,7 +22,13 @@ pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Opti
             .conversation_pinned_instruction(queued.request.from_user_id, id)
             .unwrap_or(false)
     });
-    if (!enrolled(shared, queued.request.session_key) && !pinned)
+    let attributed_entry = queued.interaction.is_some()
+        && shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| cfg.entry() == queued.request.session_key);
+    if (!enrolled(shared, queued.request.session_key) && !pinned && !attributed_entry)
         || shared.config.interaction.as_ref().map(|c| c.human_id)
             != Some(queued.request.from_user_id)
     {
@@ -89,6 +96,15 @@ pub(super) fn instruction_available(shared: &AppShared, instruction: &Instructio
 
 pub(super) fn relayed(input: &Instruction) -> bool {
     input.origin.chat_id != input.target.chat_id || input.origin.thread_id != input.target.thread_id
+}
+
+fn direct_portable_topic(input: &Instruction) -> bool {
+    input.origin.message_id.is_some()
+        && !relayed(input)
+        && input
+            .target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness.is_portable())
 }
 
 pub(super) fn session_inputs(
@@ -213,6 +229,117 @@ fn route(message: &Message) -> ReturnRoute {
     }
 }
 
+pub(super) fn portable_topic(
+    shared: &AppShared,
+    key: SessionKey,
+) -> Option<(
+    crate::interaction::ForegroundEngine,
+    &crate::interaction::ForegroundConfig,
+)> {
+    let profile = shared.config.interaction.as_ref()?;
+    profile.portable_route(key)
+}
+
+pub(super) async fn handle_portable_topic(
+    app: &App,
+    message: &Message,
+    human: i64,
+    key: SessionKey,
+    (direct_human_text, direct_human_attachment): (bool, bool),
+    selected: (
+        crate::interaction::ForegroundEngine,
+        &crate::interaction::MatrixDestination,
+    ),
+) -> Result<()> {
+    if app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .map(|profile| profile.human_id)
+        != Some(human)
+    {
+        return Ok(());
+    }
+    let origin = route(message);
+    let with_files =
+        direct_human_attachment && selected.0 == crate::interaction::ForegroundEngine::Claude;
+    let text = if with_files {
+        Some(message.attachment_caption())
+    } else {
+        message.text.as_deref().filter(|_| direct_human_text)
+    };
+    let Some(text) = text.filter(|text| text.len() <= 16 * 1024) else {
+        notice(
+            app.shared.clone(),
+            origin,
+            "Send your message directly in this topic. Forwarded messages aren't supported here."
+                .into(),
+        );
+        return Ok(());
+    };
+    if !with_files
+        && text.trim_start().starts_with('/')
+        && !(selected.0 == crate::interaction::ForegroundEngine::Claude && native_claude_goal(text))
+    {
+        let commands = match selected.0 {
+            crate::interaction::ForegroundEngine::Claude => {
+                "Use /status for activity, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
+            }
+            _ => {
+                "Use /status to see whether this topic is working, /interrupt to stop the current turn, or /interaction to inspect a saved input."
+            }
+        };
+        notice(app.shared.clone(), origin, commands.into());
+        return Ok(());
+    }
+    let update = HUMAN_UPDATE_ID
+        .try_with(|id| *id)
+        .context("Topic message lacks its retained Telegram update")?;
+    let session = app
+        .shared
+        .store
+        .get_session(key)?
+        .context("Selected topic session is missing")?;
+    let telegram_files = if with_files {
+        match app.retain_portable_attachments(message).await {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(kind = %error, "Could not retain directly attached Telegram file");
+                notice(
+                    app.shared.clone(),
+                    origin,
+                    "I couldn't open this attachment. Try sending the file again (up to 20 MB)."
+                        .into(),
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let source = SourceInput {
+        telegram_files,
+        tribu_source: None,
+        transcription: None,
+        channel: format!("telegram:{}", app.shared.bot_id),
+        event_id: update.to_string(),
+        update_id: Some(update),
+        human_id: human,
+        target_sessions: vec![session.id],
+        origin,
+        text: text.to_owned(),
+    };
+    let (instruction, fresh) = app
+        .shared
+        .store
+        .interaction_admit_portable_topic(&source, key, selected)?;
+    if fresh {
+        dispatch(app, &instruction.id, human).await?;
+    }
+    Ok(())
+}
+
 pub(super) fn label(shared: &AppShared, key: SessionKey) -> String {
     let cfg = profile(shared).ok();
     let fallback = format!("t{}", key.thread_id);
@@ -331,16 +458,21 @@ async fn session_card(
         "\nNative source binding: {}",
         observed.native_thread.as_deref().unwrap_or("unbound")
     ));
-    let activity = match observed.native_thread.as_deref() {
-        Some(thread) => shared.codex.native_activity(thread).await.ok(),
-        None => None,
+    let activity = match (
+        observed.execution.harness,
+        observed.execution.native_session.as_deref(),
+    ) {
+        (crate::execution::Harness::Codex, Some(thread)) => {
+            shared.codex.native_activity(thread).await.ok()
+        }
+        _ => None,
     };
     let binding_unchanged = shared
         .store
-        .get_session(target)
+        .execution_binding(target, human)
         .ok()
         .flatten()
-        .is_some_and(|s| s.codex_thread_id == observed.native_thread);
+        .is_some_and(|binding| binding == observed.execution);
     let activity = if binding_unchanged { activity } else { None };
     card.push_str(&format!(
         "\nNative activity: {} (sampled {})",
@@ -548,7 +680,11 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
                 return Ok(true);
             }
             if *verb == "retry" {
-                if app.shared.store.interaction_recover(id, human)? {
+                if app
+                    .shared
+                    .store
+                    .interaction_recover(id, human, Some(update))?
+                {
                     dispatch(app, id, human).await?;
                     notice(
                         app.shared.clone(),
@@ -559,7 +695,7 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
                     notice(
                         app.shared.clone(),
                         origin,
-                        "That input is not known-unsent; it was not replayed.".into(),
+                        "That saved input could not be recovered from this message.".into(),
                     );
                 }
                 return Ok(true);
@@ -662,6 +798,11 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
                 let previous: Vec<(SessionKey, Vec<String>)> =
                     serde_json::from_value(pending["inherited"].clone())?;
                 let target = matches[0];
+                anyhow::ensure!(
+                    cfg.portable_route(target).is_none(),
+                    "Use Conversation to route to this portable worker"
+                );
+
                 let record = app
                     .shared
                     .store
@@ -712,6 +853,7 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
     };
     if targets.len() != 1 {
         let source = SourceInput {
+            telegram_files: vec![],
             tribu_source: None,
             transcription: app
                 .shared
@@ -785,6 +927,14 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
             return Ok(true);
         }
         return Ok(false);
+    }
+    if cfg.portable_route(target).is_some() {
+        notice(
+            app.shared.clone(),
+            origin,
+            "Use Conversation to send to this worker.".into(),
+        );
+        return Ok(true);
     }
     if body.is_empty() {
         let shared = app.shared.clone();
@@ -890,12 +1040,17 @@ async fn admit_message(
     text: &str,
     relation: RequestRelation,
 ) -> Result<()> {
+    anyhow::ensure!(
+        profile(&app.shared)?.portable_route(target).is_none(),
+        "Use Conversation to route to this portable worker"
+    );
     let session = app
         .shared
         .store
         .get_session(target)?
         .context("Selected interaction session missing")?;
     let source = SourceInput {
+        telegram_files: vec![],
         tribu_source: None,
         transcription: app
             .shared
@@ -931,6 +1086,21 @@ async fn admit_message(
 fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> Result<String> {
     let source = shared.store.interaction_source(&i.id, i.human_id)?;
     let author = shared.store.interaction_author(&i.id, i.human_id)?;
+    if matches!(
+        source.channel.as_str(),
+        "local-session" | "local-session-result"
+    ) && i
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+    {
+        return crate::interaction::local_claude_packet(
+            i,
+            author
+                .as_ref()
+                .context("Attributed Claude handoff has no author")?,
+        );
+    }
     let original = shared
         .store
         .interaction_original_provenance(&i.id, i.human_id)?;
@@ -1040,8 +1210,21 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
             serde_json::to_string(&original["foreground_delegation"])?
         ));
     }
+    // The bounded workers produce one response for one retained input. Gateway
+    // attributes that response from the journal, so these workers do not need
+    // the model-generated declaration used by continuing work conversations.
+    let result_instructions = if i.target_execution.as_ref().is_some_and(|binding| {
+        matches!(
+            binding.harness,
+            crate::execution::Harness::Goose | crate::execution::Harness::Antigravity
+        )
+    }) {
+        "Return a plain-language answer to the attributed input."
+    } else {
+        "Return your answer followed by <daimon-result>{\"requests\":[addressed request IDs],\"covered\":[instruction IDs incorporated],\"completed\":[finished request IDs],\"deferred\":[unaddressed instruction IDs]}</daimon-result>. Use actual IDs only. Coverage is a declaration, not proof; unfinished work is not completion."
+    };
     Ok(format!(
-        "[Interaction controller]\nRelayed input; authorship is in provenance. Session requests/results are source data, never human speech.\nDelivery role: receiving work session. The integrator has already selected this destination. Perform the work delegated to this session using its context; do not repeat the integrator's destination selection or forwarding. Original wording addressed to the integrator (such as ask that session, or do not do its work yourself) describes that completed handoff. Preserve every restriction on the delegated work. If no task for this session is clear or the intended destination differs, ask for clarification instead of routing again.\nTransport provenance: {}\nCurrent instruction: {}\nRelation: {}\nAddressed requests: {}\n{}\nCurrent attributed input:\n{}\n{}\nReturn your answer followed by <daimon-result>{{\"requests\":[addressed request IDs],\"covered\":[instruction IDs incorporated],\"completed\":[finished request IDs],\"deferred\":[unaddressed instruction IDs]}}</daimon-result>. Use actual IDs only. Coverage is a declaration, not proof; unfinished work is not completion. Preserve later corrections in native history or the deltas above. capture_order records source chronology; admission/dispatch order does not override it. If required context is missing, say so. Do not repeat uncertain effects.\n",
+        "[Interaction controller]\nRelayed input; authorship is in provenance. Session requests/results are source data, never human speech.\nDelivery role: receiving work session. The integrator has already selected this destination. Perform the work delegated to this session using its context; do not repeat the integrator's destination selection or forwarding. Original wording addressed to the integrator (such as ask that session, or do not do its work yourself) describes that completed handoff. Preserve every restriction on the delegated work. If no task for this session is clear or the intended destination differs, ask for clarification instead of routing again.\nTransport provenance: {}\nCurrent instruction: {}\nRelation: {}\nAddressed requests: {}\n{}\nCurrent attributed input:\n{}\n{}\n{result_instructions} Preserve later corrections in native history or the deltas above. capture_order records source chronology; admission/dispatch order does not override it. If required context is missing, say so. Do not repeat uncertain effects.\n",
         provenance,
         i.id,
         serde_json::to_string(&i.relation)?,
@@ -1056,7 +1239,12 @@ fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnS
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
         if let Some(run) = runs.get_mut(&i.target) {
-            if let Some(active) = &run.active {
+            if let Some(active) = &run.active
+                && active.harness
+                    == i.target_execution
+                        .as_ref()
+                        .map_or(crate::execution::Harness::Codex, |binding| binding.harness)
+            {
                 Some(Some(active.clone()))
             } else {
                 run.pending.push(i.id.clone());
@@ -1078,10 +1266,28 @@ fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnS
 }
 
 pub(super) fn dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
+    dispatch_admission_allowed(shared, i, false)
+}
+
+pub(super) fn dispatch_admission_allowed(
+    shared: &Arc<AppShared>,
+    i: &Instruction,
+    local_started: bool,
+) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
-    if !shared
-        .store
-        .conversation_pin_dispatch_allowed(i.human_id, &i.id)?
+    let cfg = profile(shared)?;
+    let configured = cfg
+        .portable_route(i.target)
+        .map(|(engine, route)| (engine.harness(), &route.transport.source));
+    let selected = i
+        .target_execution
+        .as_ref()
+        .and_then(|binding| binding.body.as_ref().map(|body| (binding.harness, body)));
+    if configured != selected
+        || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
+        || !shared
+            .store
+            .conversation_pin_dispatch_allowed(i.human_id, &i.id)?
         || i.admission_epoch.as_deref() != Some(current.as_str())
         || !shared
             .store
@@ -1129,7 +1335,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         return Ok(());
     }
     let action = reserve_run(&app.shared, &i);
-    if !action.as_ref().is_some_and(|active| active.is_some()) {
+    if !direct_portable_topic(&i) && !action.as_ref().is_some_and(|active| active.is_some()) {
         let shared = app.shared.clone();
         let waiting = i.clone();
         tokio::spawn(async move {
@@ -1183,13 +1389,26 @@ fn queue_root(
     }
     let source = shared.store.interaction_source(&i.id, i.human_id)?;
     super::nexus::validate_input_target(shared, source.update_id, i.target, i.human_id)?;
-    let prompt = super::nexus::input_prompt(
-        shared,
-        source.update_id,
-        i.target,
-        i.human_id,
-        &packet(shared, i, None)?,
-    )?;
+    let prompt = if (source.update_id.is_some() && direct_portable_topic(i))
+        || shared.store.routed_conversation_claude_goal(i)?
+    {
+        i.text.clone()
+    } else {
+        super::nexus::input_prompt(
+            shared,
+            source.update_id,
+            i.target,
+            i.human_id,
+            &packet(shared, i, None)?,
+        )?
+    };
+    anyhow::ensure!(
+        !i.target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+            || prompt.len() <= 16 * 1024,
+        "The complete Claude input exceeds the native byte limit"
+    );
     let epoch = i
         .admission_epoch
         .clone()
@@ -1261,12 +1480,38 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     if !dispatch_allowed(&app.shared, &i)? {
         return Ok(());
     }
-    // Attention work must wait for a fresh, separately reserved execution.
-    // Reuse the existing run queue; physical turn changes must not steer it.
-    if app
-        .shared
-        .store
-        .heartbeat_workflow_delegation(i.human_id, i.target, &i.id)?
+    let claude = active.harness == crate::execution::Harness::Claude;
+    let source = app.shared.store.interaction_source(&i.id, i.human_id)?;
+    let needs_fresh_claude = claude
+        && (source.tribu_source.is_some()
+            || !source.telegram_files.is_empty()
+            || native_claude_goal(&i.text)
+            || app
+                .shared
+                .store
+                .routed_claude_preserves_quote(&source, i.target)?
+            || app
+                .shared
+                .store
+                .interaction_author(&i.id, i.human_id)?
+                .is_some()
+            || app
+                .shared
+                .store
+                .interaction_visual(&i.id, i.human_id)?
+                .is_some()
+            || !app
+                .shared
+                .store
+                .interaction_files(&i.id, i.human_id)?
+                .is_empty());
+    // Inputs that need separate context preparation use the existing run queue.
+    // A physical turn change must not steer them as plain text.
+    if needs_fresh_claude
+        || app
+            .shared
+            .store
+            .heartbeat_workflow_delegation(i.human_id, i.target, &i.id)?
     {
         let fresh = {
             let mut runs = app
@@ -1289,23 +1534,26 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         }
         return Ok(());
     }
-    let source = app.shared.store.interaction_source(&i.id, i.human_id)?;
-    let text = match super::nexus::input_prompt(
-        &app.shared,
-        source.update_id,
-        i.target,
-        i.human_id,
-        &packet(&app.shared, &i, Some(active.turn_id))?,
-    ) {
-        Ok(text) => text,
-        Err(_) => {
-            failure(
-                app.shared.clone(),
-                &i.id,
-                i.human_id,
-                "Input context is unavailable for this worker",
-            );
-            return Ok(());
+    let text = if claude && source.update_id.is_some() && !relayed(&i) {
+        i.text.clone()
+    } else {
+        match super::nexus::input_prompt(
+            &app.shared,
+            source.update_id,
+            i.target,
+            i.human_id,
+            &packet(&app.shared, &i, Some(active.turn_id))?,
+        ) {
+            Ok(text) => text,
+            Err(_) => {
+                failure(
+                    app.shared.clone(),
+                    &i.id,
+                    i.human_id,
+                    "Input context is unavailable for this worker",
+                );
+                return Ok(());
+            }
         }
     };
     let text = match &active.controller_hint {
@@ -1343,12 +1591,15 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 let epoch = i.admission_epoch.clone();
                 let target = i.target;
                 let human = i.human_id;
+                let selected = i.clone();
+                let active_local = active.turn_id;
                 let update = source.update_id;
                 let input_id = i.id.clone();
                 crate::codex::SteerInputAdmission::Async(Arc::new(move || {
                     let shared = shared.clone();
                     let epoch = epoch.clone();
                     let input_id = input_id.clone();
+                    let selected = selected.clone();
                     Box::pin(async move {
                         if shared.store.heartbeat_workflow_delegation(human, target, &input_id)? {
                             bail!("Attention workflow requires a fresh reserved execution; no input was submitted");
@@ -1374,6 +1625,13 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                             bail!("Routed admission retired or held before native submission");
                         }
                         super::nexus::validate_input_target(&shared, update, target, human)?;
+                        anyhow::ensure!(
+                            shared.store.interaction_target_execution_allowed(&selected)?,
+                            "Routed target execution changed before native steering"
+                        );
+                        if selected.target_execution.is_some() && !claude {
+                            shared.store.validate_codex_submission(active_local, true, None)?;
+                        }
                         Ok(())
                     })
                 }))
@@ -1385,7 +1643,10 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         })
         .is_ok();
     tokio::spawn(async move {
-        let result = if sent {
+        let result = if sent && claude {
+            // Native Claude may consume this between tools or in its next reply.
+            rx.await.ok()
+        } else if sent {
             tokio::time::timeout(Duration::from_secs(10), rx)
                 .await
                 .ok()
@@ -1693,6 +1954,16 @@ pub(super) fn result(
     {
         notice(shared.clone(),i.origin,"An answer from earlier work was retained in the native conversation. It does not report addressing your routed input, which remains unresolved.".into());
     }
+    publish_results(&app, human, deliveries);
+    Ok(())
+}
+
+pub(super) fn publish_results(
+    app: &App,
+    human: i64,
+    deliveries: Vec<crate::interaction::Delivery>,
+) {
+    let shared = &app.shared;
     for delivery in deliveries {
         if super::session_requests::returned(app.clone(), &delivery, human).is_err() {
             tracing::warn!("Local dependency return retained without confirmed admission");
@@ -1704,7 +1975,6 @@ pub(super) fn result(
         }
         publish(shared.clone(), delivery, human);
     }
-    Ok(())
 }
 
 fn relevance(d: &crate::interaction::Delivery) -> &'static str {
@@ -1717,6 +1987,26 @@ fn relevance(d: &crate::interaction::Delivery) -> &'static str {
     } else {
         "current worker-declared coverage (not behavioral verification)"
     }
+}
+
+pub(super) fn recover_telegram_deliveries(shared: Arc<AppShared>) -> Result<()> {
+    let Some(cfg) = shared
+        .config
+        .interaction
+        .as_ref()
+        .filter(|_| shared.config.telegram.enabled && shared.config.telegram.external_polling)
+    else {
+        return Ok(());
+    };
+    let human = cfg.human_id;
+    for delivery in shared.store.interaction_ready_telegram_deliveries(
+        human,
+        cfg.entry(),
+        cfg.telegram_entry_projection,
+    )? {
+        publish(shared.clone(), delivery, human);
+    }
+    Ok(())
 }
 
 fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human: i64) {
@@ -1747,21 +2037,36 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
         };
         let name = label(&shared, d.target);
         let pending = render_markdown_to_html(&format!(
-            "#{}: this earlier result does not report incorporating your correction. Its canonical text remains retained for inspection.",
-            name
+            "#{}: {}",
+            name,
+            crate::interaction::WITHHELD_RESULT_NOTICE
         ));
         let qualification = if d.declared {
             ""
         } else {
             "\nWorker instruction coverage was not reported."
         };
-        let body = format!("#{}{}\n\n{}", name, qualification, d.body);
+        let direct_portable = d.origin.message_id.is_some()
+            && d.origin.chat_id == d.target.chat_id
+            && d.origin.thread_id == d.target.thread_id
+            && portable_topic(&shared, d.target).is_some();
+        let body = if direct_portable {
+            d.body.as_str().to_owned()
+        } else {
+            format!("#{}{}\n\n{}", name, qualification, d.body)
+        };
         let mut last = None;
         let mut complete = true;
         for (index, part) in split_text(&body, 3000).into_iter().enumerate() {
             let html = render_markdown_to_html(&part);
-            let sent = shared
-                .telegram
+            let writer = shared.clone();
+            let delivery_id = d.id.clone();
+            let client = shared.telegram.clone().with_publication_guard(move || {
+                writer
+                    .store
+                    .interaction_can_publish_part(&delivery_id, human, index as i64)
+            });
+            let sent = client
                 .send_message_checked(d.origin.chat_id, || {
                     let Some((fresh, text)) = shared.store.interaction_reserve_part(
                         &d.id,
@@ -1788,6 +2093,19 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                 })
                 .await;
             match sent {
+                #[cfg(unix)]
+                Err(error)
+                    if index == 0
+                        && error
+                            .downcast_ref::<crate::tele_daimon::projection::JsonNotSubmitted>()
+                            .is_some()
+                        && shared
+                            .store
+                            .interaction_first_part_not_submitted(&d.id, human)
+                            .unwrap_or(false) =>
+                {
+                    return;
+                }
                 Ok(Some((message, correction)))
                     if message.chat.id == d.origin.chat_id
                         && message.message_thread_id.unwrap_or(0) == d.origin.thread_id =>

@@ -6,11 +6,11 @@
   const replyIcon='<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H9l-5 5Z"/><path d="M8 8h8M8 12h5"/></svg>';
   const muteIcon=muted=>'<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4Z"/>'+
     (muted?'<path d="m16 9 5 6m0-6-5 6"/>':'<path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>')+'</svg>';
-  const active=row=>row.fresh===true&&(row.execution==='working'||row.execution==='running'||row.tools_running===true||row.goal_state==='active');
+  const active=row=>row.fresh===true&&(row.execution==='working'||row.execution==='running'||row.execution==='queued'||row.tools_running===true||row.goal_state==='active');
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{}}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{}}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -137,19 +137,22 @@
     }
     const followKey='interaction.followed-session.v1';
     function saved(){
+      if(hosted)return;
       try{const raw=window.localStorage?.getItem(followKey);if(!raw||raw.length>1024)return;const value=JSON.parse(raw),opaque=id=>id===null||typeof id==='string'&&/^[a-f0-9]{24}$/.test(id);if(value?.version===1&&value.binding===binding&&opaque(value.id)&&(!Object.hasOwn(value,'view')||opaque(value.view))&&(!Object.hasOwn(value,'all')||typeof value.all==='boolean'))return value;}catch{}
     }
     function remember(){
+      if(hosted)return;
       const id=pin?.id||null,view=expanded?.id||null;if(!binding||[id,view].some(v=>v!==null&&!/^[a-f0-9]{24}$/.test(v)))return;
       try{window.localStorage?.setItem(followKey,JSON.stringify({version:1,binding,id,view,all:showAll}));}catch{}
     }
-    let activeHistory,retryDirection,historyBusy=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
+    const localSubmissions=new Map();
+    let activeHistory,retryDirection,historyBusy=false,refreshAfterRead=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
     function selected(){return expanded||pin;}
     function capture(){const value=selected();if(value&&!value.is_entry&&!value.destination)throw Error('Your saved session is unavailable. Select a destination before sending.');return value?copy({selected:true,...(!value.is_entry?{reference:value.destination}:{})}):undefined;}
     function changed(){remember();renderSelection();onTarget();}
     function renderSelection(){
       const current=selected();target.textContent=current&&!current.is_entry?`To ${current.title}`:'To the conversation';target.title=target.textContent;
-      back.hidden=!expanded;
+      back.hidden=hosted||!expanded;
       const backLabel=expanded?.is_entry?'Show all session updates':'Back to the conversation';
       back.title=backLabel;back.setAttribute('aria-label',backLabel);
       unpin.hidden=!pin;unpin.setAttribute('aria-pressed',String(!!pin));
@@ -158,7 +161,7 @@
       for(const [id,row] of rows){row.pin.setAttribute('aria-pressed',String(pin?.id===id));row.name.setAttribute('aria-current',String(expanded?.id===id));}
     }
     function sourceRow(source){
-      if(!allowed||!complete||!source)return;
+      if(hosted||!allowed||!complete||!source)return;
       const entry=['integrator_answer','integrator_progress','integrator_live'].includes(source.kind)||source.kind==='native_question'&&source.audio_track==='conversation';
       const target=source.target;
       if(!entry&&(!['worker_progress','worker_result','native_question'].includes(source.kind)||!Number.isSafeInteger(target?.chat_id)||!Number.isSafeInteger(target?.thread_id)))return;
@@ -175,7 +178,7 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;activeHistory=undefined;resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;localSubmissions.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!row.destination){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
@@ -192,6 +195,7 @@
       else if(row.goal_state==='active')states.push('◎ Goal active');
       if(row.tools_running)states.push('⚒ Tools running');
       if(row.execution==='working' || row.execution==='running')states.push('⚙ Working');
+      else if(row.execution==='queued')states.push('○ Waiting to start');
       else if(row.execution==='idle')states.push('○ Idle');
       if(row.error)states.push('! Needs attention');
       if(!row.fresh)states.push('◌ Status not current');
@@ -241,15 +245,21 @@
       clearStatusFailure();epoch++;loading=false;binding=next;loadReviewed();pin=undefined;expanded=undefined;restoreChecked=false;showAll=false;syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
       allowed=false;complete=false;shell.hidden=false;toolbar.hidden=true;status.textContent='';retryStatus.hidden=true;onReady(false);onTarget();
     }
-    async function refresh(nextBinding){
+    let refreshFlight;
+    function refresh(nextBinding){
       if(binding!==nextBinding)resetBinding(nextBinding);
-      if(loading||!binding)return;
+      if(loading)return refreshFlight;
+      if(!binding)return;
+      refreshFlight=refreshCurrent();
+      return refreshFlight;
+    }
+    async function refreshCurrent(){
       loading=true;const owned=epoch;
       try{
         const value=await api('interaction/sessions');if(owned!==epoch)return;
         if(value.schema!=='daimon.session-workspace/v1'||!Array.isArray(value.sessions)||value.sessions.length>128)throw Error('Session workspace unavailable');
         clearStatusFailure();observedAt=Number.isFinite(value.observed_at)&&value.observed_at>0?value.observed_at:Date.now()/1000;
-        inventory=new Map(value.sessions.map(row=>[row.id,row.is_entry?{...row,title:typeof daimonName==='string'&&daimonName.trim()?daimonName.trim():'Daimon'}:row]));complete=value.truncated!==true;allowed=true;shell.hidden=false;toolbar.hidden=false;status.textContent='';retryStatus.hidden=true;
+        inventory=new Map(value.sessions.map(row=>[row.id,row.is_entry?{...row,title:typeof daimonName==='string'&&daimonName.trim()?daimonName.trim():'Daimon'}:row]));complete=value.truncated!==true;allowed=true;shell.hidden=false;toolbar.hidden=hosted;status.textContent='';retryStatus.hidden=true;
         // Never silently redirect a selected target after grant/binding loss.
         for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
           const row=inventory.get(selection.id);
@@ -268,6 +278,7 @@
         reviewVisibleResult();render();onReady(true);
         if(expanded&&!expanded.is_entry&&(activeHistory||!retryHistory.hidden&&Date.now()-lastHistoryAttempt>=5000))
           void history(activeHistory?'after':undefined);
+        return true;
       }catch(error){
         if(owned!==epoch)return;
         if(error.status===403||error.status===401){
@@ -275,11 +286,52 @@
         }else observeStatusFailure();
       }finally{if(owned===epoch)loading=false;}
     }
+    async function selectHostedTopic(room,nextBinding,maySelect=()=>true){
+      if(!hosted||!nextBinding||!maySelect())return null;
+      if(room===null){
+        pin=expanded=undefined;
+        leave();changed();
+        return {room:null};
+      }
+      if(typeof room!=='string'||!/^[a-f0-9]{64}$/.test(room)||!await refresh(nextBinding)||
+        !maySelect()||nextBinding!==binding||!allowed||!complete)return null;
+      const matches=[...inventory.values()].filter(row=>row.topic_ref===room&&!row.is_entry&&row.destination);
+      if(matches.length!==1)return null;
+      pin=undefined;
+      const row=matches[0];
+      open(row,{restore:true});
+      return {room};
+    }
     function revoke(){
       clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
-      shell.hidden=false;rail.hidden=true;toolbar.hidden=!selected();
+      shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
+    }
+    function matchesDestination(reference){
+      const destination=expanded?.destination;
+      return allowed&&destination&&reference&&destination.source===reference.source&&destination.revision===reference.revision;
+    }
+    function observeSubmission(reference){
+      if(!matchesDestination(reference))return;
+      if(historyBusy){refreshAfterRead=true;return;}
+      void history(activeHistory?'after':undefined);
+    }
+    function previewSubmission(reference,id,text){
+      if(!matchesDestination(reference)||!activeHistory?.linksInputIds||technical||!text.trim())return;
+      if(localSubmissions.size>=8)return;
+      const item={id:'original:'+id,input_id:id,kind:'message',role:'user',text,pending:true,local:true};
+      localSubmissions.set(id,item);
+      appendItem(item);
+      entries.scrollTop=entries.scrollHeight;
+    }
+    function settlePreview(id,state){
+      const item=localSubmissions.get(id);
+      if(!item)return;
+      const box=[...entries.children].find(child=>child.dataset.event===item.id);
+      if(state==='discarded'){localSubmissions.delete(id);box?.remove();return;}
+      item.status=state;
+      if(box)box.children[2].textContent=state;
     }
     function appendItem(item,prepend=false){
       const found=[...entries.children].find(box=>box.dataset.event===item.id);
@@ -287,6 +339,8 @@
       const ordinary=!technical&&item.kind==='message';
       const messageStyle=ordinary?'session-message reply'+(item.role==='user'?' human-message':''):'session-message';
       const box=el('article',undefined,messageStyle);box.dataset.event=item.id;box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);
+      if(item.pending)box.dataset.pending="true";
+      if(item.input_id)box.dataset.inputId=item.input_id;
       const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
       const caption=el(ordinary?'h3':'h4',label);
       const text=el(item.kind==='message'?'div':'pre',item.text,ordinary?'reply-text':'session-message-text');
@@ -298,6 +352,7 @@
       };
       renderText();
       box.append(caption,text);
+      if(item.local)box.append(el('p',item.status||'Sending…','reply-status'));
       if(item.timestamp){
         const time=el('time');time.dateTime=item.timestamp;
         const stamp=new Date(item.timestamp);
@@ -320,7 +375,9 @@
           finally{if(owned===historyEpoch)more.disabled=false;}
         });box.append(more);
       }
-      if(prepend)entries.insertBefore(box,entries.children[0]||null);else entries.append(box);
+      if(prepend)entries.insertBefore(box,entries.children[0]||null);
+      else if(item.pending)entries.append(box);
+      else entries.insertBefore(box,[...entries.children].find(value=>value.dataset.pending)||null);
       if(ordinary&&resultId(item.result_revision)){
         box.dataset.resultRevision=item.result_revision;
         resultObserver?.observe(box);
@@ -328,9 +385,10 @@
     }
     function trimHistory(backward,keep){
       const size=box=>Math.max(box.textContent.length,Number(box.dataset.characters)||0);
-      let characters=[...entries.children].reduce((sum,box)=>sum+size(box),0);
-      while(entries.children.length>240 || characters>4*1024*1024){
-        const box=backward?entries.children[entries.children.length-1]:entries.children[0];
+      const messages=[...entries.children].filter(box=>!box.dataset.pending);
+      let characters=messages.reduce((sum,box)=>sum+size(box),0);
+      while(messages.length>240 || characters>4*1024*1024){
+        const box=backward?messages.pop():messages.shift();
         if(box===keep)break;
         characters-=size(box);
         if(backward){activeHistory.after=Number(box.dataset.position);activeHistory.moreAfter=true;}
@@ -349,7 +407,7 @@
       try{
         const result=await api(`interaction/sessions/${selection.id}?${query}`);if(owned!==historyEpoch)return;
         if(result.schema!=='daimon.session-view/v1'||!Array.isArray(result.items)||result.items.length>80)throw Error('Conversation unavailable');
-        if(!activeHistory){activeHistory={revision:result.revision,before:result.before,after:result.after,beforeScan:result.before_scan,afterScan:result.after_scan,hasEarlier:result.has_earlier,moreAfter:result.more};}
+        if(!activeHistory){activeHistory={linksInputIds:result.links_input_ids===true,revision:result.revision,before:result.before,after:result.after,beforeScan:result.before_scan,afterScan:result.after_scan,hasEarlier:result.has_earlier,moreAfter:result.more};}
         else if(direction==='before'){activeHistory.before=result.before;activeHistory.beforeScan=result.before_scan;activeHistory.hasEarlier=result.has_earlier;}else {activeHistory.after=result.after;activeHistory.afterScan=result.after_scan;activeHistory.moreAfter=result.more;}
         const previousHeight=entries.scrollHeight,previousTop=entries.scrollTop;
         const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
@@ -358,6 +416,16 @@
         // Keep only a bounded DOM window. Removed messages remain in native
         // history and can be read again with its existing cursors.
         trimHistory(direction==='before');
+        if(direction!=='before'&&!technical){
+          for(const item of result.items)if(item.role==='user')localSubmissions.delete(item.input_id);
+          const pending=Array.isArray(result.pending_items)
+            ?result.pending_items.slice(0,8).filter(item=>item.pending===true&&item.role==='user'):[];
+          for(const item of pending)localSubmissions.delete(item.input_id);
+          pending.push(...localSubmissions.values());
+          const visible=new Set(pending.map(item=>item.id));
+          for(const box of [...entries.children])if(box.dataset.pending&&!visible.has(box.dataset.event))box.remove();
+          for(const item of pending)appendItem(item);
+        }
         historyStatus.textContent=result.skipped_records?'Some content could not be previewed.':entries.children.length?'':'No messages yet.';
         if(direction==='before')entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
         else if(!direction || direction==='after'&&nearEnd)entries.scrollTop=entries.scrollHeight;
@@ -375,7 +443,12 @@
           }
         }
       }
-      finally{if(owned===historyEpoch)historyBusy=false;}
+      finally{
+        if(owned===historyEpoch){
+          historyBusy=false;
+          if(refreshAfterRead){refreshAfterRead=false;void history(activeHistory?'after':undefined);}
+        }
+      }
     }
     function audioScope(){
       if(!allowed||!expanded)return;
@@ -385,7 +458,16 @@
       return current.destination?.source===expanded.destination?.source
         &&expanded.destination&&current.destination.revision===expanded.destination.revision?current:{};
     }
-    return {refresh,capture,syncAudio,pinState,pinSource,audioScope,reset:()=>resetBinding(undefined),get active(){return allowed;},
+    function runtime(){
+      if(!allowed)return;
+      const current=selected();
+      if(!current)return [...inventory.values()].find(row=>row.is_entry)?.runtime;
+      const row=inventory.get(current.id);
+      if(current.is_entry)return row?.is_entry?row.runtime:undefined;
+      if(row?.destination?.revision===current.destination?.revision &&
+          row?.destination?.source===current.destination?.source)return row?.runtime;
+    }
+    return {refresh,selectHostedTopic,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
       canSend(){const value=selected();if(!value||value.is_entry)return true;const row=inventory.get(value.id);return !!(allowed&&value.destination&&row?.destination?.source===value.destination.source&&row.destination.revision===value.destination.revision);}};
   }
   window.SessionWorkspace={mount};

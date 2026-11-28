@@ -18,7 +18,22 @@ window.Conversation = (() => {
     element.title=date.toLocaleString(locale,{dateStyle:"full",timeStyle:"long",hour12:false});
   }
   function mount({api, headers, setCsrf, modeChanged, telegram, readOnly=false, standalone=false, onUnauthorized}) {
-    const hostSurface=window.ConversationSurface?.create();
+    let hostedTopic;
+    const hostSurface=window.ConversationSurface?.create({
+      readTopics:readOnly?undefined:room=>api('interaction/sessions?'+new URLSearchParams({
+        projection:'holodeck',...(room?{room}:{})
+      })),
+      selectTopic:readOnly?undefined:async(room,current)=>{
+        const allowed=()=>current()&&!posting&&!captureBusy&&!transcriptPreview&&
+          !voiceMode?.active&&!microphone?.ownsSend?.()&&!attachedFiles?.hasFiles();
+        const result=await workspace?.selectHostedTopic?.(room,binding,allowed);
+        if(!result)return null;
+        hostedTopic=room||undefined;
+        voiceContext=undefined;
+        draftState?.setTopic(hostedTopic);
+        return result;
+      },
+    });
     const timing=readOnly?undefined:window.ConversationTiming?.mount();
     const liveUsage=window.PublicLiveUsage?.mount($('#conversation-live-usage'));
     let canFiles=false,filesConnected=true;
@@ -151,12 +166,10 @@ window.Conversation = (() => {
     });
     // Reuse the same presence renderer in the fixed header, freeing conversation space.
     if(standalone){
-      const presence=$("#conversation-companion"),identity=$("header .identity"),tools=$("header .header-tools"),beacon=$("#conversation-sound-toggle");
+      const presence=$("#conversation-companion"),identity=$("header .identity");
       if(presence && identity)identity.append(presence);
       const build=$("#client-build"),name=$("#conversation-companion .companion-name");
       if(build && name)name.before(build);
-      if(tools && beacon){tools.insertBefore(beacon,tools.firstChild);beacon.title="Session sound · Beacon";}
-      $("#conversation-sound").append($("#conversation-sound-controls"),$("#conversation-sound-feedback"));
       const compose = $("#conversation-compose"), playback = $("#conversation-audio-tools");
       const dock = node("div"); dock.id = "conversation-dock";
       const bar = node("div"); bar.id = "conversation-compose-bar";
@@ -165,7 +178,6 @@ window.Conversation = (() => {
     }
     const avatarWorkshop=standalone&&!readOnly?window.AvatarWorkshopUI?.mount({api,headers}):undefined;
     const companion=standalone?window.ConversationCompanion?.mount({onArtisticRest:rest=>avatarWorkshop?.artisticRest(rest)}):undefined;
-    const sound=window.ConversationSound?.mount({api,unauthorized:failed,getAuthority:fileCredential,onState:value=>companion?.sonic?.(value)});
     let headerSignal,headerSignalAt=-Infinity;
     const headerMotion=window.matchMedia?.('(prefers-reduced-motion: reduce)');
     try{if(standalone)headerSignal=window.ConversationVoiceMode?.signalSurface?.(document.querySelector('header'));}catch{/* Optional feedback cannot affect voice. */}
@@ -187,21 +199,14 @@ window.Conversation = (() => {
     document.addEventListener('visibilitychange',()=>{if(document.hidden)clearHeaderSignal();});
     window.addEventListener('pagehide',clearHeaderSignal);
     headerMotion?.addEventListener?.('change',()=>{if(headerMotion.matches)clearHeaderSignal();});
-    const presentState=(patch,updateVoice=true)=>{showHeaderSignal(patch);if(Object.hasOwn(patch,'outputLevel')){avatarWorkshop?.speechLevel?.(patch.outputLevel);hostSurface?.playback(patch.outputLevel);}else if(patch.playback&&patch.playback!=='playing')hostSurface?.playback(0);companion?.update(patch);sound?.update(patch);if(updateVoice)voiceMode?.update(patch);};
-    let inspectorReturnFocus;
-    if(standalone){
-      const inspector=$("#conversation-diagnostics"),inspectButton=$("#conversation-inspect");
-      inspector.open=false;inspectButton.hidden=false;
-      inspector.setAttribute("role","region");inspector.setAttribute("aria-label","Under the hood");
-      const placeInspector=()=>{const header=$("header");if(header?.getBoundingClientRect)inspector.style.setProperty("--inspector-top",`${header.getBoundingClientRect().bottom+8}px`);};
-      inspectButton.addEventListener("click",()=>{inspector.open=!inspector.open;placeInspector();if(inspector.open)inspector.querySelector?.("summary")?.focus?.();});
-      inspector.addEventListener("toggle",()=>{inspectButton.setAttribute("aria-expanded",String(inspector.open));if(inspector.open)placeInspector();else {const target=inspectorReturnFocus||inspectButton;inspectorReturnFocus=undefined;target.focus?.({preventScroll:true});}});
-      document.addEventListener("keydown",event=>{if(event.key==="Escape" && inspector.open){inspector.open=false;inspectButton.focus?.();}});
-      window.addEventListener("resize",placeInspector);
-      if(window.ResizeObserver)new window.ResizeObserver(placeInspector).observe($("header"));
-      const apps=$(".apps-return");if(apps){apps.title="Apps";apps.setAttribute("aria-label","Apps");}
-      placeInspector();
+    const presentState=(patch,updateVoice=true)=>{showHeaderSignal(patch);if(Object.hasOwn(patch,'outputLevel')){avatarWorkshop?.speechLevel?.(patch.outputLevel);hostSurface?.playback(patch.outputLevel);}else if(patch.playback&&patch.playback!=='playing')hostSurface?.playback(0);companion?.update(patch);if(updateVoice)voiceMode?.update(patch);};
+    const settings=$("#conversation-settings"), settingsButton=$("#conversation-settings-open");
+    if(settingsButton && settings){
+      settingsButton.hidden=readOnly;
+      settingsButton.addEventListener("click",()=>settings.showModal());
     }
+    const decisionDialog=$("#conversation-goal-review"), decisionButton=$("#conversation-goals-open");
+    decisionButton?.addEventListener("click",()=>decisionDialog?.showModal());
     const budgetView=$("#conversation-coordination"),budgetRefresh=$("#conversation-coordination-refresh"),budgetStatus=$("#conversation-coordination-status"),budgetEpisodes=$("#conversation-coordination-episodes");
     let canBudgets=false,budgetLoading=false,budgetControlBusy=false;
     const pendingBudgetControls=new Map();
@@ -320,9 +325,12 @@ window.Conversation = (() => {
       if(readOnly || posting || draft.value.trim())return false;
       pendingNavigation?.close(false);voiceMode?.close();voiceContext=undefined;selectFocus({source:`task:${task.id}`,revision:task.revision,context_only:true},`${task.label} · ${task.title}`);return true;
     }});
-    const goalControls=window.GoalControls?.mount({api,getBinding:()=>binding,readOnly,onChoose:message=>{
+    const goalControls=window.GoalControls?.mount({api,getBinding:()=>binding,readOnly,onAvailable:available=>{
+      if(decisionButton)decisionButton.hidden=!available;
+      if(!available && decisionDialog?.open)decisionDialog.close();
+    },onChoose:message=>{
       if(readOnly || posting || draft.value.trim())return false;
-      pendingNavigation?.close(false);voiceMode?.close();clearFocus();voiceContext=undefined;draft.value=message;draftState?.change(message);draft.focus?.();compose.scrollIntoView?.({block:"nearest"});return true;
+      decisionDialog?.close?.();pendingNavigation?.close(false);voiceMode?.close();clearFocus();voiceContext=undefined;draft.value=message;draftState?.change(message);draft.focus?.();compose.scrollIntoView?.({block:"nearest"});return true;
     }});
     if(standalone && !readOnly && !hostSurface){
       const inflight=new Map();
@@ -351,7 +359,7 @@ window.Conversation = (() => {
     }
     if(standalone && !readOnly)pendingNavigation=window.AttentionCarousel?.mount({
       line:$("header .header-tools"),panel:$("#conversation-attention"),localOnly:true,onChange:count=>voiceMode?.attention(count),
-      getItems:()=>[...(requestControls.attentionItems?.()||[]),...(taskControls?.attentionItems?.()||[]),...(goalControls?.attentionItems?.()||[]),...internalAttentionItems()]
+      getItems:()=>[...(requestControls.attentionItems?.()||[]),...(taskControls?.attentionItems?.()||[]),...internalAttentionItems()]
     });
     const attachedFiles = readOnly ? undefined : window.FileInput?.mount({headers,getBinding:()=>binding,unauthorized:failed,maxFiles:8-(hostSurface?.reservedFiles||0),maxBytes:40*1024*1024-(hostSurface?.reservedBytes||0)});
     const visual = readOnly ? undefined : window.VisualInput?.mount({headers,getBinding:()=>binding,unauthorized:failed});
@@ -377,16 +385,8 @@ window.Conversation = (() => {
       transcriptPreview.text=value.text;input.value=value.text;
       input.scrollTop=input.scrollHeight;if(value.resumed){input.focus?.();input.setSelectionRange?.(input.value.length,input.value.length);}
     }
-    const microphone = readOnly ? undefined : window.VoiceInput?.mount({api,headers,beforeOriginal:hostSurface?value=>hostSurface.prepare(value):undefined,onOriginalAttempt:value=>hostSurface?.attempt?.(value),onOriginalDiscard:value=>hostSurface?.discard?.(value),getBinding:()=>binding,onTranscript:previewTranscript,canEditDraft:()=>lastVoiceCapabilities?.can_download_files===true,onTiming:(id,stage,detail)=>{timing?.mark(id,stage,detail);hostSurface?.status({id,phase:stage},true);},onInput:(value,version)=>{if(editedPreview?.id===value.id&&editedPreview.binding===binding){if(draft.value===editedPreview.text)draft.value=editedPreview.draft;editedPreview=undefined;}hostSurface?.status(value);retainedCorrection(value);voiceSession?.release(value.id);voiceMode?.update({sent:true});inputCard(value);if(timeline)timeline.scrollTop=timeline.scrollHeight;if(version===focusVersion)clearFocus();},getReply:()=>{const reference=inputReference();return reference&&({reference,version:focusVersion});},getPlayback:()=>playbackContext(true),getTranscriptionProfile:()=>conversationServices==='openai'?(lastVoiceCapabilities?.can_openai_live_result?'openai-live':'openai'):(lastVoiceCapabilities?.can_previous_live_result?'previous-live':lastVoiceCapabilities?.voice_services_default==='openai'?'previous':undefined),getCaptureQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,getFiles:()=>attachedFiles?.capture(),onFilesSent:refs=>attachedFiles?.consumed(refs),getVisual:()=>visual?.captureForVoice?visual.captureForVoice():visual?.capture(),onVisualSent:reference=>visual?.consumed(reference),pauseAudio:beginVoiceCapture,getLevelSink:value=>hostSurface?.microphoneSink(value),onLevel:value=>{if(!value)hostSurface?.silenceMicrophone();presentState({inputLevel:value});},onActivity:(value,detail)=>{captureBusy=voiceMode?.active&&voiceModePrevious?.continuous?!!voiceSession?.floor:value;presentState({capture:detail?.phase,uploading:detail?.uploading,transcribing:detail?.transcribing,pending:detail?.pending,message:detail?.message,remaining:detail?.remaining});if(!captureBusy){if(voiceEnabled && active?.interrupted)toggle.disabled=!blobUrl;drainVoice();}},unauthorized:failed,telegram,onLocalDiscard:id=>voiceSession?.release(id)});
-    const graph = readOnly || standalone ? window.RoutingGraph?.mount({inspect:selection=>{
-      const card=selection.input?inputs.get(selection.input):cards.get(selection.source);
-      if(!card)return;
-      if(selection.input){$("#conversation-sent").open=true;card.trace.open=true;readTrace(card);}
-      if(timeline && card.source?.kind==="worker_progress")$("#conversation-diagnostics").open=true;
-      (selection.input?card.trace:card.box).scrollIntoView({block:"nearest"});
-    }}) : undefined;
+    const microphone = readOnly ? undefined : window.VoiceInput?.mount({api,headers,beforeOriginal:hostSurface?value=>hostSurface.prepare(value):undefined,onOriginalAttempt:value=>hostSurface?.attempt?.(value),onOriginalDiscard:value=>hostSurface?.discard?.(value),getBinding:()=>binding,onTranscript:previewTranscript,canEditDraft:()=>lastVoiceCapabilities?.can_download_files===true,onTiming:(id,stage,detail)=>{timing?.mark(id,stage,detail);hostSurface?.status({id,phase:stage},true);},onInput:(value,version)=>{if(editedPreview?.id===value.id&&editedPreview.binding===binding){if(draft.value===editedPreview.text)draft.value=editedPreview.draft;editedPreview=undefined;}hostSurface?.status(value);retainedCorrection(value);voiceSession?.release(value.id);voiceMode?.update({sent:true});inputCard(value);if(timeline)timeline.scrollTop=timeline.scrollHeight;if(version===focusVersion)clearFocus();},getReply:()=>{const reference=inputReference();return reference&&({reference,version:focusVersion});},getPlayback:()=>playbackContext(true),getTranscriptionProfile:()=>conversationServices==='openai'?(lastVoiceCapabilities?.can_openai_live_result?'openai-live':'openai'):(lastVoiceCapabilities?.can_previous_live_result?'previous-live':lastVoiceCapabilities?.voice_services_default==='openai'?'previous':undefined),canFinalizeOpenAIFile:()=>lastVoiceCapabilities?.can_openai_conversation===true,getCaptureQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,getFiles:()=>attachedFiles?.capture(),onFilesSent:refs=>attachedFiles?.consumed(refs),getVisual:()=>visual?.captureForVoice?visual.captureForVoice():visual?.capture(),onVisualSent:reference=>visual?.consumed(reference),pauseAudio:beginVoiceCapture,getLevelSink:value=>hostSurface?.microphoneSink(value),onLevel:value=>{if(!value)hostSurface?.silenceMicrophone();presentState({inputLevel:value});},onActivity:(value,detail)=>{captureBusy=voiceMode?.active&&voiceModePrevious?.continuous?!!voiceSession?.floor:value;presentState({capture:detail?.phase,uploading:detail?.uploading,transcribing:detail?.transcribing,pending:detail?.pending,message:detail?.message,remaining:detail?.remaining});if(!captureBusy){if(voiceEnabled && active?.interrupted)toggle.disabled=!blobUrl;drainVoice();}},unauthorized:failed,telegram,onLocalDiscard:id=>voiceSession?.release(id)});
     document.body.classList.toggle("standalone-conversation",standalone);
-    if(graph){$("#conversation-flow").hidden=false;$("#conversation-flow").open=readOnly;}
     const timeline = standalone ? $("#conversation-timeline") : undefined;
     const headerBehavior=timeline?window.ConversationHeader?.mount({timeline}):undefined;
     const responseDraft=node("article",undefined,"reply response-draft");
@@ -405,15 +405,10 @@ window.Conversation = (() => {
         else $("#conversation-answers").append(responseDraft);
       }
     }
-    const historyTools=timeline?node("div",undefined,"conversation-tools timeline-history"):undefined;
     if(timeline){
-      const diagnostics=$("#conversation-diagnostics");
-      diagnostics.open=false;
-      diagnostics.querySelector?.(".conversation-diagnostics-content")?.prepend($("#conversation-observation"));
-      timeline.hidden=false;$("#conversation-replies").hidden=false;$("#conversation-sent").hidden=false;
-      $("#conversation-inputs-older").textContent="Earlier messages";
-      historyTools.append($("#conversation-inputs-older"),$("#conversation-older"),$("#conversation-telegram-older"));
-      diagnostics.querySelector?.(".conversation-diagnostics-content")?.append(historyTools);
+      timeline.hidden=false;
+      $("#conversation-history").hidden=true;
+      $("#conversation-refresh").hidden=true;
     }
     function atTimelineEnd() {return !!timeline && !followingSpeech() && timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<80;}
     function arrangeTimelineReplies() {
@@ -448,7 +443,11 @@ window.Conversation = (() => {
         if(!anchor || anchor===box)continue;
         if(!groups.has(anchor))groups.set(anchor,[]);groups.get(anchor).push(box);attached.add(box);
       }
-      const ordered=chronological.filter(box=>!attached.has(box)).flatMap(box=>[box,...(groups.get(box)||[])]);
+      const claudeReplies=new Map(chronological.filter(box=>box.dataset.claudeReplyTo)
+        .map(box=>[box.dataset.claudeReplyTo,box]));
+      const ordered=chronological.filter(box=>!attached.has(box) && !box.dataset.claudeReplyTo)
+        .flatMap(box=>[box,...(groups.get(box)||[])])
+        .flatMap(box=>claudeReplies.has(box.dataset.inputId)?[box,claudeReplies.get(box.dataset.inputId)]:[box]);
       // Move existing nodes only: expanded text, media, focus and drafts stay intact.
       ordered.forEach((box,index)=>{if(timeline.children[index]!==box)timeline.insertBefore(box,timeline.children[index]||null);});
     }
@@ -464,7 +463,6 @@ window.Conversation = (() => {
       arrangeTimelineReplies();
       if(nearEnd)timeline.scrollTop=timeline.scrollHeight;
     }
-    let graphCursor=0;
     const cards = new Map(),progressCards=new Map(),settledProgress=new Map(),replyAnchors=new Map();
     // Device-local audio attention, scoped to this conversation binding. No
     // transcript, labels, native work state or playback backlog is persisted.
@@ -596,28 +594,7 @@ window.Conversation = (() => {
       }
       throw Error("Complete message unavailable. Try again.");
     }
-    const foregroundCards=new Map();let foregroundBefore=0,foregroundNewest=0,foregroundReading=false;
-    const foregroundOlder=$("#conversation-foreground-older");foregroundOlder.hidden=true;
-    historyTools?.append(foregroundOlder);
-    const voiceHistoryPanel=node('section',undefined,'voice-history-controls');voiceHistoryPanel.hidden=true;voiceHistoryPanel.append(node('h3','Voice history'));$('#conversation-diagnostics .conversation-diagnostics-content')?.append(voiceHistoryPanel);
-    const codexHistoryOlder=node('button','Earlier voice conversation');codexHistoryOlder.type='button';codexHistoryOlder.hidden=true;
-    const codexHistoryTools=node('div',undefined,'conversation-tools timeline-history');codexHistoryTools.hidden=true;
-    codexHistoryTools.dataset.timelineTime='-Infinity';codexHistoryTools.dataset.timelineKey='voice-history';
-    codexHistoryTools.append(codexHistoryOlder);voiceHistoryPanel.append(codexHistoryTools);let retryCodexHistoryOlder=false;
-    codexHistoryOlder.addEventListener('click',async()=>{
-      const selected=binding,scroll=timeline?.scrollTop,height=timeline?.scrollHeight,older=retryCodexHistoryOlder;
-      try{await codexVoiceSession?.restoreHistory(older);}catch{}
-      finally{if(older&&timeline&&binding===selected){timeline.scrollTop=scroll+timeline.scrollHeight-height;headerBehavior?.syncScroll?.();}}
-    });
-    const publicHistoryOlder=node('button','Earlier voice conversation');publicHistoryOlder.type='button';publicHistoryOlder.hidden=true;
-    const publicHistoryTools=node('div',undefined,'conversation-tools timeline-history');publicHistoryTools.hidden=true;
-    publicHistoryTools.dataset.timelineTime='-Infinity';publicHistoryTools.dataset.timelineKey='voice-history-public';
-    publicHistoryTools.append(publicHistoryOlder);voiceHistoryPanel.append(publicHistoryTools);let retryPublicHistoryOlder=false;
-    publicHistoryOlder.addEventListener('click',async()=>{
-      const selected=binding,scroll=timeline?.scrollTop,height=timeline?.scrollHeight,older=retryPublicHistoryOlder;
-      try{await publicLiveSession?.restoreHistory(older,true);}catch{}
-      finally{if(older&&timeline&&binding===selected){timeline.scrollTop=scroll+timeline.scrollHeight-height;headerBehavior?.syncScroll?.();}}
-    });
+    const foregroundCards=new Map();let foregroundReading=false;
     function foregroundCard(value){
       if(!value||value.kind!=="voice_foreground"||value.speaker!=="assistant"||typeof value.text!=="string"||value.text.length>16384)return;
       const derived=value.derived_caption,caption=!!(derived?.draft===true&&typeof derived.parent_source==="string"&&derived.parent_source.length<=128);
@@ -631,14 +608,14 @@ window.Conversation = (() => {
       setReplyText(card.body,shown.text);card.status.textContent=approximate?"Recovered voice transcript — approximate; it may contain errors.":shown.closed&&!shown.text&&shown.generated_bytes>0?"Voice response — transcript unavailable.":shown.interrupted?"Speech interrupted. The text includes generated words you may not have heard.":shown.closed?"Assistant voice conversation.":"Speaking…";
       const observed=new Date((card.original||shown).observed_at*1000).toISOString();messageTime(card.time,observed);placeInTimeline(card.box,'foreground:'+key,observed);
     }
-    async function foregroundHistory(older=false){
+    async function foregroundHistory(){
       if(foregroundReading)return;foregroundReading=true;
-      try{const value=await api(`interaction/foreground?before=${older?foregroundBefore:0}`);const previousNewest=foregroundNewest;for(const item of value.items){foregroundCard(item);foregroundNewest=Math.max(foregroundNewest,item.cursor||0);}
-        if(older||!foregroundBefore||value.more&&value.before>previousNewest){foregroundBefore=value.before;foregroundOlder.hidden=!value.more;}}
-      catch(error){if(error.status===401||error.status===403)failed(error);}
+      try{
+        const value=await api("interaction/foreground?before=0");
+        for(const item of value.items)foregroundCard(item);
+      }catch(error){if(error.status===401||error.status===403)failed(error);}
       finally{foregroundReading=false;}
     }
-    foregroundOlder.addEventListener('click',()=>foregroundHistory(true));
     function copyButton(read){
       const button=node("button","Copy");button.type="button";button.className="message-copy";
       button.setAttribute("aria-label","Copy message text");button.setAttribute("aria-live","polite");
@@ -747,11 +724,48 @@ window.Conversation = (() => {
       const text=card.value.text || card.originalText || card.value.preview;
       hostSurface?.status(card.value);
       card.text.textContent=card.value.voice?(text?"Automatic voice transcript:\n"+text:"Original voice recording saved."):text;
+      const reply=card.value.claude_reply;
+      if(typeof reply?.text==="string"){
+        if(!card.claudeBody){
+          card.claudeBox=node("article",undefined,"reply claude-message");
+          card.claudeBody=node("div",undefined,"reply-text");
+          card.claudeRead=node("button","Read full reply");card.claudeRead.type="button";
+          card.claudeRead.addEventListener("click",async()=>{
+            const owned=inputGeneration,id=card.value.id,message=card.value.claude_reply?.message_id;
+            const valid=()=>owned===inputGeneration && inputs.get(id)===card && card.value.claude_reply?.message_id===message;
+            card.claudeRead.disabled=true;
+            try{
+              card.claudeFull=await copyParts(async offset=>{
+                const part=await api(`interaction/inputs/${encodeURIComponent(id)}/trace/claude-reply?offset=${offset}`);
+                if(part.id!==id || part.source!=="claude-reply")throw Error("Reply changed");
+                return part;
+              },valid);
+              if(valid())renderInputText(card);
+            }catch(error){
+              if(valid()){card.claudeRead.textContent="Retry reading reply";if([401,403].includes(error.status))failed(error);}
+            }finally{card.claudeRead.disabled=false;}
+          });
+          card.claudeBox.append(node("h3","Claude Code"),card.claudeBody,card.claudeRead);
+          card.claudeBox.dataset.claudeReplyTo=card.value.id;
+        }
+        setReplyText(card.claudeBody,card.claudeFull??reply.text);
+        card.claudeRead.hidden=card.claudeFull!==undefined || !Number.isSafeInteger(reply.next_offset);
+        placeClaudeReply(card);
+      }
       if(inputNeedsText(card)){
         card.check.hidden=false;card.check.textContent=card.originalText?"Continue reading":"Read full message";
       }else {
         card.check.textContent="Check status";
-        card.check.hidden=readOnly || card.value.read_only===true || (["accepted","routed","answered"].includes(card.value.phase) && (!!card.value.text || card.originalOffset===null || Array.from(card.value.preview||"").length<1000));
+        card.check.hidden=readOnly || card.value.read_only===true || ((["accepted","routed","answered"].includes(card.value.phase) || claudeReplied(card.value.phase)) && (!!card.value.text || card.originalOffset===null || Array.from(card.value.preview||"").length<1000));
+      }
+    }
+    function placeClaudeReply(card){
+      if(!card.claudeBox || !card.box.parentNode)return;
+      if(timeline){
+        if(card.claudeBox.parentNode!==timeline)
+          placeInTimeline(card.claudeBox,`claude-reply:${card.value.id}`,card.value.received_at);
+      }else if(card.box.nextSibling!==card.claudeBox){
+        card.box.parentNode.insertBefore(card.claudeBox,card.box.nextSibling);
       }
     }
     async function readInputText(card,automatic=false){
@@ -811,15 +825,60 @@ window.Conversation = (() => {
 
     const inputs = new Map();
     const compose = $("#conversation-compose"), draft = $("#conversation-message"), send = $("#conversation-send");
+    const runtimeSummary=$("#conversation-runtime");
+    function syncRuntimeSummary(){
+      if(!runtimeSummary)return;
+      const runtime=workspace?.runtime?.();
+      const harness={codex:"Codex",claude:"Claude Code",antigravity:"Antigravity",goose:"Goose"}[runtime?.harness];
+      const claudeModel=runtime?.harness==="claude"
+        ? /^claude-(opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(runtime.model)
+        : null;
+      const modelNames={opus:"Opus",sonnet:"Sonnet",haiku:"Haiku"};
+      const model=claudeModel
+        ? `${modelNames[claudeModel[1]]} ${[claudeModel[2],claudeModel[3]].filter(Boolean).join(".")}`
+        : modelNames[runtime?.model]??runtime?.model;
+      const quota=runtime?.weekly_available_percent;
+      const seconds=Math.floor(runtime?.weekly_resets_at-Date.now()/1000);
+      const days=Math.floor(seconds/86400), hours=Math.floor(seconds/3600)%24;
+      const reset=seconds>0?(days>0?`${days}d${hours}h`:hours>0?`${hours}h`:`${Math.ceil(seconds/60)}m`):"";
+      const weekly=Number.isFinite(quota)&&quota>=0&&quota<=100
+        ? [`${Math.round(quota)}%`,reset].filter(Boolean).join(" "):undefined;
+      const limited=runtime?.session_available_percent===0 && runtime.session_resets_at>Date.now()/1000;
+      const shortReset=limited?new Date(runtime.session_resets_at*1000):null;
+      const shortLimit=shortReset ? "5h limit until "+shortReset.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "";
+      const text=harness?[harness,model,runtime.effort,weekly,shortLimit].filter(Boolean).join(" · "):"";
+      runtimeSummary.hidden=!text;
+      runtimeSummary.textContent=text;
+      runtimeSummary.title=text;
+    }
     const draftStatus=node('div',undefined,'conversation-tools composer-draft-notice'),draftNote=node('span'),draftPrimary=node('button'),draftOther=node('button','Use other draft');
     draftStatus.hidden=true;draftNote.setAttribute('role','status');draftPrimary.type=draftOther.type='button';
     draftStatus.append(draftNote,draftPrimary,draftOther);
     const draftState=readOnly?undefined:window.ConversationSurface?.mountDraft?.({field:draft,api,
       busy:()=>posting||captureBusy||!!transcriptPreview,
-      async check(id){
+      async check(id,text){
         const owned=inputGeneration,selected=inputBinding;
-        const receipt=await api(`interaction/inputs/${encodeURIComponent(id)}`);
-        if(owned===inputGeneration&&selected===inputBinding)return draftReceipt(receipt);
+        const result=await api(`interaction/inputs/${encodeURIComponent(id)}`);
+        if(owned!==inputGeneration||!selected||selected!==inputBinding||result.id!==id||!result.phase)return;
+        const receipt=draftReceipt(result);
+        if(receipt.binding!==selected)return;
+        // The exact confirmed original may no longer be in the loaded history
+        // window. Project it before the draft receipt releases the composer.
+        if(!latestComposerId)latestComposerId=id;
+        inputCard({...receipt,text},++inputObservation,selected);
+        return receipt;
+      },
+      async retry(original){
+        if(posting||captureBusy||!ready||original.binding!==binding||inputBinding!==binding)return;
+        const owned=inputGeneration;
+        const result=await api('interaction/inputs',original);
+        if(owned!==inputGeneration||result.id!==original.id||!result.phase)return;
+        const receipt=draftReceipt(result);
+        if(receipt.binding!==original.binding)return;
+        hostSurface?.status(result);
+        if(!latestComposerId)latestComposerId=original.id;
+        inputCard({...receipt,text:original.text},++inputObservation,original.binding);
+        return receipt;
       },
       show(state,primary,other){
         draftStatus.hidden=!state;
@@ -827,15 +886,28 @@ window.Conversation = (() => {
         const conflict=state==='conflict';
         draftNote.textContent=conflict?'Another device changed this draft.':'This message may already have been sent.';
         draftPrimary.textContent=conflict?'Keep this draft':'Check message status';draftPrimary.onclick=primary;
-        draftOther.hidden=!conflict;draftOther.onclick=other;
+        draftOther.textContent=conflict?'Use other draft':'Retry this same message';
+        draftOther.hidden=!other;draftOther.onclick=other;
       }});
     if(draftState)draft.after(draftStatus);
+    let submittedText;
+    // Keep a submitted draft intact until its original has an exact receipt.
+    // A live transcript has its own editing lifecycle.
+    const lockedDraft=()=>transcriptPreview?undefined:(submittedText??draftState?.lockedText());
     const pauseDraft=()=>{if(transcriptPreview&&microphone?.pauseEditing?.()){
       if(transcriptPreview.draft){draft.value=transcriptPreview.draft+'\n'+draft.value;transcriptPreview.draft='';transcriptPreview.text=draft.value;microphone.editDraft(draft.value);}
     }};
     draft.addEventListener('pointerdown',pauseDraft);
-    draft.addEventListener('beforeinput',pauseDraft);
-    draft.addEventListener('input',()=>{if(transcriptPreview){transcriptPreview.text=draft.value;microphone?.editDraft?.(draft.value);}else draftState?.change(draft.value);});
+    draft.addEventListener('beforeinput',event=>{
+      if(lockedDraft()!==undefined){event.preventDefault();return;}
+      pauseDraft();
+    });
+    draft.addEventListener('input',()=>{
+      const original=lockedDraft();
+      if(original!==undefined){if(draft.value!==original)draft.value=original;return;}
+      if(transcriptPreview){transcriptPreview.text=draft.value;microphone?.editDraft?.(draft.value);}
+      else draftState?.change(draft.value);
+    });
 
     const sharedText=readOnly?undefined:window.NativeSharedText?.mount({parent:compose,draft,onFiles:files=>attachedFiles.addFiles(files),getBinding:()=>binding,isBusy:()=>captureBusy||!!voiceMode?.active||!!microphone?.ownsSend()});
     const sendState = $("#conversation-send-state");
@@ -850,22 +922,36 @@ window.Conversation = (() => {
       sendState.setAttribute('data-attention',String(attention));
       syncComposerRecovery();
     }
+    const claudeReplied = phase => ["matrix_replied","claude_replied"].includes(phase);
+    const claudeFailure = phase => ["claude_rejected","claude_unconfirmed"].includes(phase);
     const savedWaiting=value=>value.routing ? value.routing.phase==="queued" : ["retained","queued"].includes(value.phase);
     function inputNotice(value){
       if(savedWaiting(value))return composerNotice('',false);
-      composerNotice(phaseText(value),['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','reselection'].includes(value.phase) || (!value.phase && !value.routing));
+      composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection'].includes(value.phase) || (!value.phase && !value.routing));
     }
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
-    let posting = false, inputCursor = 0, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
-    let telegramCursor=0,telegramNewest=0,telegramLoaded=false,telegramReading=false;
+    let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
+    let telegramNewest=0,telegramLoaded=false,telegramReading=false;
     const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
+      : value.subscription_limit ? subscriptionLimitText(value.subscription_limit)
+      : value.routing?.subscription_limit ? routeText(value.routing)
+      : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Saved. Claude Code did not receive this message.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
       : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
           accepted:"Sent to your conversation. Work may continue.", matrix_requested:"Saved for the selected daimon; awaiting its authorized execution and reply.",
           reselection:"This attempt did not submit the message. Select the image again, then send.", answered:"Answer recorded for the selected question. Work may continue.",
           retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
         || "Submission unconfirmed. Check status before sending this message again.";
+    function subscriptionLimitText(limit) {
+      const window=limit.window==="five_hour" ? "5-hour usage limit"
+        : ["seven_day","seven_day_opus","seven_day_sonnet"].includes(limit.window) ? "weekly usage limit" : "usage limit";
+      const reset=new Date(limit.resets_at*1000);
+      const when=Number.isFinite(limit.resets_at)&&Number.isFinite(reset.getTime())
+        ? " Resets "+reset.toLocaleString([], {dateStyle:"short",timeStyle:"short"})+"." : "";
+      return `Claude Code reached its ${window}. Your message is saved.${when}`;
+    }
     function routeText(route) {
+      if(route.subscription_limit)return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");
       return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[route.phase]||"route retained; inspect its current state.");
     }
@@ -875,8 +961,8 @@ window.Conversation = (() => {
       $("#conversation-focus-label").textContent=`Reply to ${label}`;$("#conversation-focus").hidden=false;
       draft.focus?.();compose.scrollIntoView?.({block:"nearest"});
     }
-    const workspace=standalone&&!readOnly&&!hostSurface?window.SessionWorkspace?.mount({timeline,api,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
-      onTarget:()=>{clearFocus();syncTitleControls();syncWorkspaceAudio();},
+    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
+      onTarget:()=>{clearFocus();syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
       focusComposer:()=>draft.focus?.({preventScroll:true}),onReply:selectFocus,
       audio:row=>{const key=workspaceAudioKey(row);return {muted:mutedSessions.has(key),solo:soloSessions.has(key),filtered:mutedSessions.size>0||soloSessions.size>0};},
       onAudio:(action,row)=>{
@@ -885,19 +971,18 @@ window.Conversation = (() => {
         else if(key&&action==="mute"){if(mutedSessions.has(key))mutedSessions.delete(key);else if(mutedSessions.size<256)mutedSessions.add(key);}
         else if(key&&action==="solo"){if(soloSessions.has(key))soloSessions.delete(key);else if(soloSessions.size<256)soloSessions.add(key);mutedSessions.clear();}
         audioFilterChanged();
-      },onReady:()=>{syncTitleControls();syncWorkspaceAudio();}
+      },onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();}
     }):undefined;
     function inputReference(){
       if(replyFocus)return replyFocus.reference;
       const selection=workspace?.capture();
-      return selection?selection.reference:voiceContext;
+      return selection?selection.reference:hostSurface?undefined:voiceContext;
     }
     function syncWorkspaceAudio(){
       const row=workspace?.audioScope?.();
       const next=row?(workspaceAudioKey(row)??null):undefined;
       if(next===workspaceAudioScope)return;
       workspaceAudioScope=next;
-      sound?.update({sessionScoped:next!==undefined});
       audioFilterChanged({persist:false,scopeChanged:true});
     }
     function workspaceAudioKey(row){
@@ -941,7 +1026,7 @@ window.Conversation = (() => {
     }
     function renderRetry(card) {
       const recovery=savedRecovery(card);
-      card.retry.hidden=readOnly || card.value.read_only===true || !card.value.binding || (!recovery && !!card.value.phase);
+      card.retry.hidden=readOnly || card.value.read_only===true || card.value.target==="claude" || !card.value.binding || (!recovery && !!card.value.phase);
       card.retry.textContent=recovery?`Try again with #${recovery.label}`:"Retry this same message";
       card.retry.disabled=!!card.retryBusy || !!card.retryNeedsCheck;
       if(card.retryNeedsCheck)card.check.hidden=false;
@@ -950,7 +1035,7 @@ window.Conversation = (() => {
     function syncComposerRecovery(){
       if(!composerCheck)return;
       const card=inputs.get(latestComposerId),value=card?.value;
-      const checkable=value&&!savedWaiting(value)&&(!value.phase||['uncertain','preparation_unconfirmed','retained_unsent'].includes(value.phase)||value.routing?.phase==='uncertain');
+      const checkable=value&&!savedWaiting(value)&&(!value.phase||['uncertain','claude_unconfirmed','preparation_unconfirmed','retained_unsent'].includes(value.phase)||value.routing?.phase==='uncertain');
       composerCheck.hidden=readOnly||posting||!checkable||value.binding!==binding;
       composerCheck.disabled=!!card?.checking;
       composerDismiss.hidden=readOnly||(!noticeAttention&&composerCheck.hidden);
@@ -973,17 +1058,16 @@ window.Conversation = (() => {
       canDecideRequests=false;
       liveUsage?.reset();
       voiceMode?.close();showResponseDraft();
-      companion?.reset();sound?.reset();goalControls?.reset();presentationProfile=undefined;replyAnchors.clear();
-      disableVoice();graph?.reset();graphCursor=0;timeline?.replaceChildren();
-      codexVoiceSession?.resetHistory?.();codexHistoryTools.hidden=codexHistoryOlder.hidden=true;voiceHistoryPanel.append(codexHistoryTools);
-      publicLiveSession?.resetHistory?.();publicHistoryTools.hidden=publicHistoryOlder.hidden=true;voiceHistoryPanel.append(publicHistoryTools);
-      foregroundCards.clear();foregroundBefore=foregroundNewest=0;foregroundOlder.hidden=true;
-      inputGeneration++; inputs.clear(); inputCursor = 0; inputNewest = 0; inputBinding = inputEntryBinding = undefined;
+      companion?.reset();goalControls?.reset();presentationProfile=undefined;replyAnchors.clear();
+      disableVoice();timeline?.replaceChildren();
+      codexVoiceSession?.resetHistory?.();
+      publicLiveSession?.resetHistory?.();
+      foregroundCards.clear();
+      inputGeneration++; inputs.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
       latestComposerId = undefined;syncComposerRecovery(); composerNotice("",false);clearFocus();routingChoices=[];
-      telegramCursor=0;telegramNewest=0;telegramLoaded=false;
+      telegramNewest=0;telegramLoaded=false;
       $("#conversation-inputs").replaceChildren();
-      $("#conversation-inputs-older").hidden = true;
-      $("#conversation-telegram-older").hidden=true;$("#conversation-telegram-state").textContent="";
+      $("#conversation-telegram-state").textContent="";
       sharedText?.reset();draft.disabled = true; send.disabled = true;
     }
     async function readTrace(card) {
@@ -995,8 +1079,6 @@ window.Conversation = (() => {
         const value=await api(`interaction/inputs/${encodeURIComponent(card.value.id)}/trace`);
         if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
         if(value.id!==card.value.id || value.schema!=="telecodex.conversation-trace/v1")throw new Error("Wrong routing observation");
-        graph?.trace(value);
-        if(graph && !card.trace.open)return;
         const original=node("section");
         original.append(node("h3",value.voice?"Voice transcript":"Original text"),node("p",value.text||"No transcript is confirmed yet.","reply-text"));
         traceTextMore(card,original,original.children[1],"original",value.text_next_offset);
@@ -1120,9 +1202,10 @@ window.Conversation = (() => {
         const trace=node("details",undefined,"routing-trace"),traceSummary=node("summary","Show routing path"),traceState=node("p","","note"),traceContent=node("div"),traceRefresh=node("button","Refresh route");
         traceRefresh.type="button";traceState.setAttribute("role","status");trace.append(traceSummary,traceState,traceContent,traceRefresh);
         if(timeline){box.classList.add?.("human-message");box.append(node("h3","You"));}
+        box.dataset.inputId=value.id;
         const time=node("time",undefined,"message-time");
         box.append(text,status,actions,routeBox,imageButton,imageView,...(timeline?[]:[trace]),time);
-        card = {box, text,time, imageButton,imageView,status, check, retry, value, observed,continueButton,routeBox,select,routeButton,routeNote,trace,traceSummary,traceState,traceContent,traceRefresh,traceText:new Map()};
+        card = {box,text,time,actions,imageButton,imageView,status,check,retry,value,observed,continueButton,routeBox,select,routeButton,routeNote,trace,traceSummary,traceState,traceContent,traceRefresh,traceText:new Map()};
         trace.addEventListener("toggle",()=>trace.open&&readTrace(card));
         traceRefresh.addEventListener("click",()=>readTrace(card));
         continueButton.addEventListener("click",()=>card.value.continuation&&selectFocus(card.value.continuation,`#${card.value.routing?.label||"session"}`));
@@ -1175,6 +1258,13 @@ window.Conversation = (() => {
             card.value.voice={...card.value.voice,...value.voice};
           }
         }
+        if (claudeReplied(value.phase) && typeof value.claude_reply?.text === "string" &&
+            !claudeReplied(card.value.phase)) {
+          card.value.phase = value.phase;
+          card.value.claude_reply = value.claude_reply;
+        } else if (claudeFailure(value.phase) && !claudeReplied(card.value.phase)) {
+          card.value.phase = value.phase;
+        }
         if(value.routing && (!card.value.routing || (value.routing.phase==="accepted" && card.value.routing.instruction===value.routing.instruction))){
           card.value.routing=value.routing;card.value.phase=value.phase;
           if(value.continuation)card.value.continuation=value.continuation;
@@ -1190,11 +1280,14 @@ window.Conversation = (() => {
         taskControls?.observeInput?.(card.value);
         renderRetry(card);
         if (card.value.id === latestComposerId) inputNotice(card.value);
-        renderRoute(card);graph?.input(card.value);inputActivity();return card;
+        renderRoute(card);inputActivity();return card;
       }
       // Native acceptance and retirement cannot be undone by a late snapshot.
-      if (["answered","matrix_requested","retained_unsent"].includes(card.value.phase) ||
+      if (["answered","matrix_requested","retained_unsent"].includes(card.value.phase) || claudeReplied(card.value.phase) ||
           (card.value.phase==="accepted" && !["answered","matrix_requested"].includes(value.phase))) value = {...value,phase:card.value.phase};
+      if (claudeFailure(card.value.phase) && ["retained","sending","matrix_received","claude_preparing","claude_running"].includes(value.phase)) {
+        value = {...value,phase:card.value.phase};
+      }
       if(card.value.routing) {
         // Destination selection is immutable, even if a later-started request
         // sampled an earlier database state before the route committed.
@@ -1248,8 +1341,9 @@ window.Conversation = (() => {
           placeInTimeline(card.box,`input:${card.value.id}`,received,followingLive);
         }else if(followingLive)timeline.scrollTop=timeline.scrollHeight;
       }else container.insertBefore(card.box, following || null);
+      placeClaudeReply(card);
       card.box.dataset.inputId=card.value.id;textObserver?.observe(card.box);queueText(card);
-      graph?.input(card.value);
+
       inputActivity();
       return card;
     }
@@ -1262,24 +1356,19 @@ window.Conversation = (() => {
       inputBinding = result.binding;
       inputEntryBinding = Array.isArray(result.entry_binding)&&result.entry_binding.length===4?result.entry_binding:undefined;
       setCsrf(result.csrf);routingChoices=result.routing_choices||[];
-      if(draftState && result.conversation_draft)draftState.bind(result.conversation_draft.owner,binding);
+      if(draftState && result.conversation_draft)draftState.bind(result.conversation_draft.owner,binding,hostedTopic);
       for (const value of result.items) inputCard(value, observation,value.native_binding_current===true?inputBinding:undefined);
       draftState?.observe(result.conversation_draft);
-      if (direction === "before" && remember) {
-        inputCursor = result.cursor || 0;
-        $("#conversation-inputs-older").hidden = !result.more;
-      }
       if (direction === "after" || (remember && !inputNewest)) inputNewest = Math.max(inputNewest, result.newest || 0);
       draft.disabled = readOnly; send.disabled = readOnly || posting;sharedText?.refresh();microphone?.syncControls?.();
       return result;
     }
-    async function telegramPage(before=0,direction="before",remember=true) {
+    async function telegramPage(before=0,direction="before") {
       const owned=inputGeneration,observation=++inputObservation;
       const result=await api(`interaction/telegram-inputs?before=${before}&direction=${direction}`);
       if(owned!==inputGeneration)return;
       if(result.binding!==binding || result.schema!=="telecodex.telegram-input-list/v1")throw new Error("Telegram observation binding changed");
       for(const value of result.items)inputCard(value,observation);
-      if(direction==="before" && remember){telegramCursor=result.cursor||0;$("#conversation-telegram-older").hidden=!result.more;}
       if(direction==="after" || !telegramLoaded)telegramNewest=Math.max(telegramNewest,result.newest||0);
       telegramLoaded=true;
       return result;
@@ -1291,19 +1380,14 @@ window.Conversation = (() => {
         if(!telegramLoaded)await telegramPage();
         else {
           let more=true;
-          for(let n=0;n<4 && more;n++){const page=await telegramPage(telegramNewest,"after",false);more=!!page?.more;if(n===3 && more)refreshAgain=true;}
-          if(owned===inputGeneration)await telegramPage(0,"before",false);
+          for(let n=0;n<4 && more;n++){const page=await telegramPage(telegramNewest,"after");more=!!page?.more;if(n===3 && more)refreshAgain=true;}
+          if(owned===inputGeneration)await telegramPage();
         }
         if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order. Historical inputs without that order are labelled separately.";
       }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";if(e.status===401)failed(e);}
       finally{telegramReading=false;}
     }
     $("#conversation-sent").addEventListener("toggle",()=>refreshTelegram());
-    $("#conversation-telegram-older").addEventListener("click",async()=>{
-      const button=$("#conversation-telegram-older");button.disabled=true;
-      try{await telegramPage(telegramCursor);}catch(e){$("#conversation-telegram-state").textContent="Earlier Telegram inputs unavailable; nothing was resent.";if([401,403].includes(e.status))failed(e);}
-      finally{button.disabled=false;}
-    });
     draft.addEventListener("keydown", event => {
       if(event.key!=="Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
         || event.isComposing || event.keyCode===229)return;
@@ -1312,12 +1396,16 @@ window.Conversation = (() => {
         if(typeof compose.requestSubmit==="function")compose.requestSubmit();else send.click();
       }
     });
+    function finishTextPost(){
+      submittedText=undefined;posting=false;draftState?.observe();
+      send.disabled=!inputBinding;microphone?.syncControls?.();syncComposerRecovery();
+    }
     compose.addEventListener("submit", async event => {
       event.preventDefault();
       if(microphone?.ownsSend?.())return microphone.submit();
       if (readOnly || posting || !ready || !binding || inputBinding !== binding) return;
       const text = draft.value;
-      if(draftState?.isUnconfirmed(text)){composerNotice('Check message status before sending these words again.');return;}
+      if(draftState?.hasUnconfirmed(text)){composerNotice('Check message status before sending another message.');return;}
       if (!text.trim() && !attachedFiles?.hasFiles() || text.includes("\0") || new TextEncoder().encode(text).length > 32768) {
         composerNotice("Write a message of at most 32 KiB."); return;
       }
@@ -1334,7 +1422,7 @@ window.Conversation = (() => {
       const context=inputReference();
       const reply=context&&JSON.parse(JSON.stringify(context)),playback=playbackContext();
       let selectedVisual,selectedFiles;
-      posting=true;send.disabled=true;
+      submittedText=text;posting=true;send.disabled=true;
       let contextPreparation;
       try {
         // Dispatch the host snapshot before any visual/file operation can yield.
@@ -1343,40 +1431,41 @@ window.Conversation = (() => {
         if(contextPreparation)selectedFiles=[...(selectedFiles||[]),...await contextPreparation];
         if((selectedFiles?.length||0)>8||(selectedFiles||[]).reduce((n,f)=>n+f.size,0)>40*1024*1024)throw Error('Attachments and world context exceed eight files or 40 MiB. Your draft is kept.');
       }
-      catch(e){hostSurface?.discard?.({id,binding:selectedBinding,reason:'preparation-failed'});posting=false;send.disabled=!inputBinding;microphone?.syncControls?.();composerNotice(e.message||"Select your image again.");return;}
-      if(owned!==inputGeneration || selectedBinding!==binding){hostSurface?.discard?.({id,binding:selectedBinding,reason:'preparation-failed'});posting=false;send.disabled=!inputBinding;return;}
+      catch(e){hostSurface?.discard?.({id,binding:selectedBinding,reason:'preparation-failed'});finishTextPost();composerNotice(e.message||"Select your image again.");return;}
+      if(owned!==inputGeneration || selectedBinding!==binding){hostSurface?.discard?.({id,binding:selectedBinding,reason:'preparation-failed'});finishTextPost();return;}
       posting = true; send.disabled = true; latestComposerId = id;
       inputCard({id,text,binding,reply,playback,visual:selectedVisual,files:selectedFiles,focusVersion:focusAtSubmit}, observation); if(timeline)timeline.scrollTop=timeline.scrollHeight; $("#conversation-sent").open = true;
       composerNotice("Sending…",false);
       try {
         hostSurface?.attempt?.({id,binding:selectedBinding});
-        draftState?.attempt(id,text);
-        const result = await api("interaction/inputs", {binding:selectedBinding, id, text,...(reply?{reply}:{}),...(selectedVisual?{visual:selectedVisual}:{}),...(selectedFiles?.length?{files:selectedFiles}:{}),...(playback?{playback}:{})});
+        const original={binding:selectedBinding,id,text,...(reply?{reply}:{}),...(selectedVisual?{visual:selectedVisual}:{}),...(selectedFiles?.length?{files:selectedFiles}:{}),...(playback?{playback}:{})};
+        draftState?.attempt(original);
+        workspace?.previewSubmission?.(reply,id,text);
+        const result=await api("interaction/inputs",original);
         if (owned !== inputGeneration) return;
         if(result.id!==id || result.binding!==undefined&&result.binding!==selectedBinding || !result.phase)throw Error('Wrong message receipt');
         hostSurface?.status(result);retainedCorrection(result);
         const confirmed = inputCard(result, observation,selectedBinding);
+        if(result.phase==="accepted"||result.phase==="routed"){
+          workspace?.settlePreview?.(id,result.routing?.phase==="queued"?"Saved. Waiting for this session.":"Message saved.");
+          workspace?.observeSubmission?.(reply);
+        }else workspace?.settlePreview?.(id,phaseText(confirmed.value));
         visual?.consumed(selectedVisual);attachedFiles?.consumed(selectedFiles);
         if(focusAtSubmit===focusVersion)clearFocus();
         if (draft.value === text) draft.value = "";
         inputNotice(confirmed.value);
       } catch (e) {
         if (owned !== inputGeneration) return;
-        if(e.visualReselection){draftState?.unsent(id);inputCard({id,phase:"reselection"},observation);composerNotice("Select the image again, then send. This attempt did not submit the message.");return;}
+        if(e.visualReselection){workspace?.settlePreview?.(id,"discarded");draftState?.unsent(id);inputCard({id,phase:"reselection"},observation);composerNotice("Select the image again, then send. This attempt did not submit the message.");return;}
         const retained = inputs.get(id)?.value;
+        workspace?.settlePreview?.(id,retained?.phase?phaseText(retained):"Submission unconfirmed.");
         if (id === latestComposerId) {
           if(retained?.phase)inputNotice(retained);
           else composerNotice("Submission unconfirmed. Check this message status; it will not be resent automatically.");
         }
         if (e.status === 401 || e.status === 403) failed(e);
-      } finally { posting = false; draftState?.observe();send.disabled = !inputBinding;microphone?.syncControls?.();syncComposerRecovery(); }
+      } finally { finishTextPost(); }
     });
-    $("#conversation-inputs-older").addEventListener("click", async () => {
-      const button = $("#conversation-inputs-older"); button.disabled = true;
-      try { await inputPage(inputCursor); } catch (e) { failed(e); }
-      finally { button.disabled = false; }
-    });
-
     const audioElement = $("#conversation-audio");
     const mountedAudio = standalone && window.NativeSpeechAudio?.mount(audioElement) || audioElement;
     const audio = window.PcmSpeech?.mount(mountedAudio)||mountedAudio;
@@ -1459,7 +1548,7 @@ window.Conversation = (() => {
       if(active===selected)followPlayback();
     }
     function followPlayback(force=false){
-      if(!followingSpeech() || $("#conversation-diagnostics").open)return;
+      if(!followingSpeech() || settings?.open || decisionDialog?.open)return;
       const card=followCard();
       if(!card || !timeline?.contains?.(card.box))return;
       const selected=active, viewport=timeline.getBoundingClientRect();
@@ -1497,7 +1586,7 @@ window.Conversation = (() => {
       selected.followed=true;
     }
     let enabled = false, ready = false, reading = false, binding, canListen = false, canStreamSpeech = false, canReportPlayback=false,canReportWordPosition=false,canLimitCaptureQuestions=false;
-    let newest = {delivery:0, native:0, matrix:0,inbox:0,responses:0,publications:0}, oldest = {delivery:0, native:0, matrix:0,inbox:0,responses:0,publications:0};
+    let newest = {delivery:0, native:0, matrix:0,inbox:0,responses:0,publications:0};
     let initialized = false, active, generation = 0, requestAbort, blobUrl, prefetched;
     function playerStatus() {
       if(nativeEnabled&&nativeVoiceSession?.active){
@@ -1731,7 +1820,7 @@ window.Conversation = (() => {
       const previous=speechWait;speechWait=undefined;
       clearTimeout(previous.timer);previous.resolve(false);
     }
-    function waitForSpeech(kind, source) {
+    function waitForSpeech(kind, source, delay = speechGaps[kind]) {
       cancelSpeechWait();
       const owned=generation;
       return new Promise(resolve=>{
@@ -1741,7 +1830,7 @@ window.Conversation = (() => {
           if(speechWait!==waiting)return;
           speechWait=undefined;
           resolve(generation===owned && enabled && playbackAllowed() && !captureBusy && !voiceSuspended);
-        },speechGaps[kind]);
+        },delay);
       });
     }
     async function nextSpokenReply(kind="reply", source) {
@@ -1793,7 +1882,7 @@ window.Conversation = (() => {
       voiceEnabled=false;voiceBusy=false;clearVoiceQueue();voiceFinalTimes.clear();voiceContext=undefined;voiceStatus();stop();
     }
     $("#conversation-voice-replies").addEventListener("click",()=>{
-      if(voiceEnabled || active && blobUrl && !audio.ended){sound?.disable();disableVoice();}else {
+      if(voiceEnabled || active && blobUrl && !audio.ended){disableVoice();}else {
         window.PcmSpeech?.unlock();enableVoice();
         if(captureBusy){voiceBusy=false;return;}
         if(active && blobUrl && !audio.ended){
@@ -1861,7 +1950,7 @@ window.Conversation = (() => {
         history.replaceState(null, "", url);
       }
       try { telegram?.BackButton?.[enabled ? "show" : "hide"]?.(); } catch (_) {}
-      if (!enabled) {pause("view"); sound?.reset(); microphone?.deactivate();}
+      if (!enabled) {pause("view");  microphone?.deactivate();}
       modeChanged(enabled, initial);
     }
     // api() aborts a request at its deadline. That is a connection interruption,
@@ -1898,7 +1987,12 @@ window.Conversation = (() => {
       }
       return listenTo(card.source,saved?.revision===card.source.revision?saved.offset:0);
     }
+    const matrixAddress=String.raw`dm:(?:being|identity):v[0-9]+:[A-Za-z0-9_-]+(?:/embodiment:[a-f0-9-]{36})?`;
+    const machineRoute=new RegExp(`^${matrixAddress} → ${matrixAddress}(?: · [0-9]+/[0-9]+)?\r?\n(?:\r?\n|↩ )`);
     function upsert(source) {
+      // The visibility writer's unresolved route header is transport data.
+      // Keep its full retained copy in the existing diagnostic reader.
+      const technicalVisibility=source.kind==="matrix_visibility"&&machineRoute.test(source.preview);
       // One visible card per signed event when both ordinary reply and inbox projections exist.
       const matrixEvent=source.kind==="matrix_result"?source.id.slice("matrix:".length):source.kind==="matrix_response"?source.handling?.outcome?.message_id:undefined;
       if(matrixEvent){const echo=cards.get(`matrix-inbox:${matrixEvent}`);if(echo){echo.box.remove();cards.delete(echo.source.id);}}
@@ -1923,7 +2017,7 @@ window.Conversation = (() => {
         actions.append(read, listen,reply,copyButton(()=>copySource(card))); box.append(title, status, body, actions, error,time);
         box.dataset.sequence = String(source.sequence);
         const following = [...container.children].find((item) => Number(item.dataset.sequence) < source.sequence);
-        if(!timeline || source.kind==="worker_progress")container.insertBefore(box, following || null);
+        if(!timeline || source.kind==="worker_progress" || technicalVisibility)container.insertBefore(box, following || null);
         card = {source, box, title, status, body, read, listen, error,time, offset:0, expanded:false};
         cards.set(source.id, card);
         reply.addEventListener("click",()=>selectFocus({source:card.source.id,revision:card.source.revision,...(["matrix_result","matrix_inbox","matrix_response"].includes(card.source.kind) || card.source.kind.startsWith("integrator_")?{context_only:true}:{})},card.source.label||"this session"));
@@ -1950,6 +2044,7 @@ window.Conversation = (() => {
       sessionTitle(card,source,integrator ? "Conversation" : source.label);
       const matrix=source.kind==="matrix_inbox"||source.kind==="matrix_response";
       const visibility=source.kind==="matrix_visibility";
+      card.box.classList.toggle("matrix-visibility-record",visibility);
       const deliveryPhase=source.handling?.phase;
       const delivery=source.handling?.outcome;
       const sendingBeing=delivery?.author?.being_ref;
@@ -1982,13 +2077,17 @@ window.Conversation = (() => {
             request_sha256:source.publication_request_sha256,part_index:source.part_index,part_count:source.part_count}:{})},null,2);
       }
       card.box.dataset.pending = String(!!source.correction_pending || source.native_binding_current === false);
-      card.listen.hidden = !canListen;
+      card.technicalVisibility = technicalVisibility;
+      card.listen.hidden = !canListen || technicalVisibility;
       if(source.current===false || source.correction_pending || source.native_binding_current===false
         || speechPositions.get(source.id)?.revision!==source.revision)forgetPosition(source);
       positionLabel(card);
-      if(!progress)graph?.result(source);
       sessionProgress(source);
-      if(source.kind!=="worker_progress"){
+      if(technicalVisibility){
+        textObserver?.unobserve(card.box);
+        const results=$("#conversation-results");
+        if(card.box.parentNode!==results)results.append(card.box);
+      }else if(source.kind!=="worker_progress"){
         placeInTimeline(card.box,source.id,source.observed_at,followingLive);
         if(textChanged)textObserver?.unobserve(card.box);
         textObserver?.observe(card.box);
@@ -1998,14 +2097,13 @@ window.Conversation = (() => {
       const value = await api(`interaction?${new URLSearchParams({...cursor, direction})}`);
       if (binding && value.binding !== binding) {
         draftState?.bind();
-        workspace?.reset();clearVoiceQueue();stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
-        newest = {delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0}; oldest = {delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0};
+        hostedTopic=undefined;workspace?.reset();clearVoiceQueue();stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        newest = {delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0};
         $("#conversation-answers").replaceChildren(); $("#conversation-results").replaceChildren();
       }
       if(standalone){
         const profile=value.presentation_profile==="explorer"?"explorer":"simple";
         if(profile!==presentationProfile){
-          $("#conversation-diagnostics").open=profile==="explorer";
           document.body.dataset.presentationProfile=profile;
           presentationProfile=profile;
         }
@@ -2069,14 +2167,26 @@ window.Conversation = (() => {
         if(reconciled?.skip)voiceSeen.add(voiceKey(source));
         else if(direction==="after")offerVoice(reconciled?.source||source);
       }
+      const next=voiceQueue[0];
+      // Prepare one confirmed reply while the timeline and question registry
+      // finish refreshing. Only drainVoice can make automatic speech audible.
+      if(direction==="after" && questionRefreshPending && next
+        && ["integrator_answer","worker_result"].includes(next.kind)
+        && voiceEnabled && !voiceSuspended && !voiceBusy && !active && !captureBusy
+        && !prefetched && !queuedPreparations.size && enabled && canListen && !canStreamSpeech
+        && playbackAllowed() && window.navigator?.onLine!==false && !sessionMuted(next)){
+        const offset=next.speech_start||0,controller=new AbortController();
+        const prepared={source:next,offset,controller};
+        prepared.result=requestAudio(next,offset,controller,nextOffset=>{
+          prepared.bufferedNext=nextOffset;
+          prepared.onBufferedPart?.(nextOffset);
+        }).then(value=>({value}),error=>({error}));
+        queuedPreparations.set(preparationKey(next,offset),prepared);
+      }
       playbackLabels();
       showResponseDraft(value.response_draft);
       if(active?.auto && !audio.paused && !active.verifying)prefetchNext(active);
-      for (const card of cards.values()) card.listen.hidden = !canListen;
-      if (direction === "before" && rememberHistory) {
-        oldest = value.cursor;
-        $("#conversation-older").hidden = !value.more;
-      }
+      for (const card of cards.values()) card.listen.hidden = !canListen || card.technicalVisibility;
       // Recent metadata may jump ahead of a backlog still being read forward.
       if (direction === "after" || (rememberHistory && !initialized)) {
         newest.delivery = Math.max(newest.delivery, value.newest.delivery);
@@ -2119,8 +2229,9 @@ window.Conversation = (() => {
       drainText();
       reading = true;questionRefreshPending=!readOnly;
       $("#conversation-refresh").disabled = true;
-      $("#conversation-older").disabled = true;
       try {
+        const previousBinding=binding;
+        if(previousBinding&&(!hostSurface||hostedTopic))void workspace?.refresh(previousBinding);
         if (!initialized) {
           newest = {delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0};
           await page({delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0}, "before");
@@ -2138,7 +2249,7 @@ window.Conversation = (() => {
         // Saved input receipts and transcripts have their own bounded reader.
         // Sound, questions and presentation must not hold their readback.
         saved ||= refreshSavedInputs();
-        void workspace?.refresh(binding);
+        if(binding!==previousBinding&&(!hostSurface||hostedTopic))void workspace?.refresh(binding);
         // Resolve current questions before starting newly observed speech. Input
         // history, Telegram and inspector reads do not gate useful playback.
         const questionsCurrent=readOnly || await requestControls.refresh();
@@ -2151,6 +2262,8 @@ window.Conversation = (() => {
           if(active?.source.kind==="native_question" && !current(active.source))
             stop("This question is no longer current. Refresh before answering.");
         }
+        $("#conversation-state").textContent = (standalone||hostSurface)&&cards.size ? "" : cards.size ? `${cards.size} ${cards.size===1?"reply":"replies"} available.`
+          : "No replies yet. Work can continue while this view is closed.";
         questionRefreshPending=!questionsCurrent;drainVoice();
         if (active && enabled && playbackAllowed()) {
           const selected = active, owned = generation;
@@ -2162,21 +2275,12 @@ window.Conversation = (() => {
             }
           }
         }
-        $("#conversation-state").textContent = hostSurface&&cards.size ? "" : cards.size ? `${cards.size} ${cards.size===1?"reply":"replies"} available.`
-          : "No replies yet. Work can continue while this view is closed.";
         if(!readOnly){await taskControls?.refresh();await internalControls?.refresh();}
         await refreshTelegram();
-        void sound?.refresh({observeOnly:standalone || $("#conversation-diagnostics").open});
         for(const card of inputs.values())if(card.trace.open)await readTrace(card);
-        if(graph){
-          const closed=[...inputs.values()].filter(card=>!card.trace.open);
-          for(let n=0;n<Math.min(6,closed.length);n++)await readTrace(closed[(graphCursor+n)%closed.length]);
-          graphCursor=closed.length?(graphCursor+6)%closed.length:0;
-          graph.flush();
-        }
         drainVoice();
       } catch (e) { failed(e); }
-      finally { reading = false; $("#conversation-refresh").disabled = false; $("#conversation-older").disabled = false;
+      finally { reading = false; $("#conversation-refresh").disabled = false;
         if(refreshAgain){refreshAgain=false;setTimeout(()=>refresh(true),0);}
       }
       await saved;
@@ -2219,7 +2323,30 @@ window.Conversation = (() => {
       if(active!==selected || generation!==owned)return;
       stopFailedSpeech(selected,"Audio decoding stopped. Your text and playback position remain available.");
     }
-    async function startPlayback() {
+    const continuationLeadSeconds = 2;
+    const continuationProofMaxMs = 2400;
+    function verifyBufferedContinuation(selected) {
+      const prepared = prefetched;
+      if (!selected?.auto || selected.segmentEnded || selected.verifying || (selected.streaming && !selected.usingBlob)
+        || selected.source.kind === "integrator_live" || selected.source.kind === "native_question"
+        || selected.next == null || selected.end !== selected.next || !prepared?.buffered
+        || prepared.source.id !== selected.source.id || prepared.source.revision !== selected.source.revision
+        || prepared.offset !== selected.next
+        || prepared.continuationCheck?.generation === generation || audio.paused || audio.muted
+        || document.hidden || window.navigator?.onLine===false || voiceSuspended || captureBusy
+        || !enabled || !playbackAllowed() || sessionMuted(selected.source)) return;
+      const remaining = audio.duration - audio.currentTime;
+      if (!Number.isFinite(remaining) || remaining <= 0 || remaining > continuationLeadSeconds) return;
+      prepared.continuationCheck = {
+        previous: selected,
+        generation,
+        binding,
+        result: part(prepared.source, prepared.offset)
+          .then(value=>({value,verifiedAt:performance.now()}),error=>({error}))
+      };
+    }
+
+    async function startPlayback(continuationCheck) {
       const selected = active;
       if (!selected || !blobUrl || !playbackAllowed() || !enabled || captureBusy
         || workspaceAudioScope!==undefined&&sessionMuted(selected.source)) return;
@@ -2230,9 +2357,16 @@ window.Conversation = (() => {
       // Unlock this element on a user gesture; source validation happens muted.
       try {
         const started = audio.play();
-        const check = part(selected.source, selected.offset);
-        let [,verified]=await Promise.all([started, check]);
+        const check = continuationCheck?.result || part(selected.source, selected.offset).then(value=>({value}));
+        const [,observed]=await Promise.all([started, check]);
         if (active !== selected || generation !== owned) return;
+        if(observed.error)throw observed.error;
+        let verified=observed.value;
+        if(continuationCheck && (continuationCheck.binding!==binding || document.hidden
+          || window.navigator?.onLine===false || performance.now()-observed.verifiedAt>continuationProofMaxMs)){
+          verified=await part(selected.source, selected.offset);
+          if(active!==selected || generation!==owned)return;
+        }
         async function validatePrefix(value){
           if(selected.end===undefined)return value;
           const chars=Array.from(value.text),count=selected.end-selected.offset;
@@ -2275,6 +2409,7 @@ window.Conversation = (() => {
         }catch{}
         followPlayback();
         prefetchNext(selected);
+        verifyBufferedContinuation(selected);
       } catch (e) {
         if (active !== selected || generation !== owned) return;
         selected.verifying = false;
@@ -2295,7 +2430,7 @@ window.Conversation = (() => {
         }
       }
     }
-    async function requestAudio(source,offset,controller){
+    async function requestAudio(source,offset,controller,onBufferedPart){
       const deadline=setTimeout(()=>controller.abort(),145000),speechProvider=conversationServices==='openai'?'openai':undefined;
       try{
         const response = await fetch("api/interaction/audio", {method:"POST",credentials:"same-origin",
@@ -2314,20 +2449,26 @@ window.Conversation = (() => {
           if(!canStreamSpeech || !window.SpeechStream?.available() || !["mp3","pcm_s16le"].includes(encoding))throw Error("Unexpected streaming audio");
           const nextHeader=response.headers.get("x-presentation-next-offset"),next=nextHeader===""?null:Number(nextHeader),end=Number(response.headers.get("x-presentation-end-offset"));
           if(!Number.isSafeInteger(end)||end<=offset||end>offset+1600||next!==null&&next!==end)throw Error("Invalid stream boundary");
-          const device=window.navigator;
-          const bufferedPcm=encoding==="pcm_s16le" && (device.userAgentData?.mobile===true
-            || /Android|iPhone|iPad|iPod/i.test(device.userAgent||"")
-            || device.platform==="MacIntel" && device.maxTouchPoints>1);
+          const bufferedPcm=encoding==="pcm_s16le";
           const streaming=window.SpeechStream.open(response,controller.signal,{bufferedPcm});
           const metadata={streaming,next,end,textHash:response.headers.get("x-presentation-text-sha256"),prefetch:true};
           if(!bufferedPcm)return metadata;
-          // Give the phone's media element one verified part. Provider gaps and
-          // delayed browser timers must not drain the player mid-part.
+          // Play one verified PCM part through the media element. Transport
+          // gaps and delayed browser timers cannot drain it mid-part.
+          onBufferedPart?.(next);
           const completed=await streaming.done;
           if(controller.signal.aborted)throw new DOMException("Audio preparation ended", "AbortError");
           if(!completed.complete || !completed.blob?.size)throw Error("Audio stopped before it was ready. The reply is still available to read.");
           return {...metadata,blob:completed.blob,usingBlob:true};
         }
+        const nextHeader=response.headers.get("x-presentation-next-offset"),next=nextHeader===""?null:Number(nextHeader);
+        if(next!==null && (!Number.isSafeInteger(next)||next<=offset))throw Error("Invalid audio continuation");
+        const endHeader=response.headers.get("x-presentation-end-offset"),end=endHeader?Number(endHeader):undefined;
+        if(end!==undefined && (!Number.isSafeInteger(end)||end<=offset||end>offset+1600||next!==null&&next!==end))throw Error("Invalid audio segment boundary");
+        const aheadHeader=response.headers.get("x-presentation-lookahead-offset"),lookahead=aheadHeader?Number(aheadHeader):undefined;
+        if(lookahead!==undefined && (next===null || !Number.isSafeInteger(lookahead) || lookahead<=next || lookahead>offset+1600))throw Error("Invalid audio lookahead boundary");
+        const prefetch=response.headers.get("x-presentation-prefetch")==="true";
+        if(prefetch && end!==undefined && !controller.signal.aborted)onBufferedPart?.(next);
         const stream = response.body.getReader(); const chunks = []; let length = 0;
         while (true) {
           const {value, done} = await stream.read(); if (done) break;
@@ -2339,24 +2480,23 @@ window.Conversation = (() => {
         const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()))]
           .map((byte) => byte.toString(16).padStart(2,"0")).join("");
         if (hash !== response.headers.get("x-audio-sha256")) throw new Error("Audio integrity check failed");
-        const nextHeader=response.headers.get("x-presentation-next-offset"),next=nextHeader===""?null:Number(nextHeader);
-        if(next!==null && (!Number.isSafeInteger(next)||next<=offset))throw Error("Invalid audio continuation");
-        const endHeader=response.headers.get("x-presentation-end-offset"),end=endHeader?Number(endHeader):undefined;
-        if(end!==undefined && (!Number.isSafeInteger(end)||end<=offset||end>offset+1600||next!==null&&next!==end))throw Error("Invalid audio segment boundary");
-        const aheadHeader=response.headers.get("x-presentation-lookahead-offset"),lookahead=aheadHeader?Number(aheadHeader):undefined;
-        if(lookahead!==undefined && (next===null || !Number.isSafeInteger(lookahead) || lookahead<=next || lookahead>offset+1600))throw Error("Invalid audio lookahead boundary");
-        return {blob,next,end,lookahead,textHash:response.headers.get("x-presentation-text-sha256"),prefetch:response.headers.get("x-presentation-prefetch")==="true"};
+        return {blob,next,end,lookahead,textHash:response.headers.get("x-presentation-text-sha256"),prefetch};
       }finally{clearTimeout(deadline);}
     }
-    function prefetchNext(selected){
-      if(!selected.prefetch || voiceSuspended || captureBusy || active!==selected || queuedPreparations.size || sessionMuted(selected.source))return;
+    function prefetchNext(selected,next=selected.next,ready=selected.prefetch){
+      if(!ready || voiceSuspended || captureBusy || active!==selected || queuedPreparations.size || sessionMuted(selected.source))return;
       if(selected.source.kind!=="integrator_live"){
-        if(selected.next===null)return;
+        if(next===null)return;
         const prepare=offset=>{
           const controller=new AbortController(),source=selected.source,waiting={controller,source,offset};
-          waiting.result=requestAudio(source,offset,controller).then(value=>({value}),error=>({error}));return waiting;
+          waiting.result=requestAudio(source,offset,controller).then(value=>{
+            waiting.buffered=!!value.blob&&(!value.streaming||value.usingBlob);
+            if(waiting===prefetched)verifyBufferedContinuation(active);
+            return {value};
+          },error=>({error}));
+          return waiting;
         };
-        if(!prefetched)prefetched=prepare(selected.next);
+        if(!prefetched)prefetched=prepare(next);
         // Only finalized WAV Live readings advertise the second exact boundary.
         // Two future preparations share the existing server's two slots; no
         // guessed offsets, recursive expansion or retry of an unknown attempt.
@@ -2389,11 +2529,20 @@ window.Conversation = (() => {
       if(captureBusy)return;
       const key=preparationKey(source,offset);
       const prepared=queuedPreparations.get(key) || (prefetched?.source?.id===source.id && prefetched.source.revision===source.revision && prefetched.offset===offset?prefetched:undefined);
+      const proof=prepared?.continuationCheck;
+      const continuationCheck=chain===active && chain?.segmentEnded && proof?.previous===chain
+        && proof.generation===generation && proof.binding===binding && !document.hidden
+        && window.navigator?.onLine!==false ? proof : undefined;
       const following=prepared?.following;
       if(following)prepared.controller.signal.removeEventListener("abort",prepared.abortFollowing);
       if(prepared===prefetched)prefetched=undefined;
       queuedPreparations.delete(key);
-      if(!chain?.queued){cancelPreparedMessage(source);for(let n=voiceQueue.length-1;n>=0;n--)if(sameNative(voiceQueue[n],source))removeQueued(n);}
+      if(!chain?.queued){
+        cancelPreparedMessage(source);
+        for(let n=voiceQueue.length-1;n>=0;n--){
+          if(sameMessage(voiceQueue[n],source))removeQueued(n);
+        }
+      }
       if(!chain?.queued){interruptedTurns.delete(source.native_turn);skippedMessages.delete(messageKey(source));liveSpeech?.continueSource(source);voiceSuspended=false;}
       stop();
       // Transfer the already owned successor after teardown, which must still
@@ -2410,7 +2559,14 @@ window.Conversation = (() => {
       requestAbort = prepared?.controller||new AbortController();
       const controller = requestAbort;playbackLabels();
       try {
-        const result=prepared?await prepared.result:{value:await requestAudio(source,offset,controller)};
+        const onBufferedPart=next=>{
+          if(source.kind!=="integrator_live" && enabled && playbackAllowed())prefetchNext(selected,next,true);
+        };
+        if(prepared){
+          prepared.onBufferedPart=onBufferedPart;
+          if(prepared.bufferedNext!==undefined)onBufferedPart(prepared.bufferedNext);
+        }
+        const result=prepared?await prepared.result:{value:await requestAudio(source,offset,controller,onBufferedPart)};
         if(result.error)throw result.error;
         const {blob,...metadata}=result.value;
         if(active!==selected || generation!==owned)return;
@@ -2421,7 +2577,7 @@ window.Conversation = (() => {
         if(active!==selected)return;
         audio.src = blobUrl;
         toggle.disabled = false;
-        return await startPlayback();
+        return await startPlayback(continuationCheck);
       } catch (e) {
         if (active !== selected || generation !== owned) return;
         stop();voiceBusy=false;
@@ -2434,7 +2590,7 @@ window.Conversation = (() => {
     audio.addEventListener("error",()=>{void audioDecodeFailed();});
     audio.addEventListener("nativefocusloss",()=>pause("audio-focus"));
     audio.addEventListener("pause",()=>{if(active && !active.verifying && !requestAbort){playLabel("Play audio");playerStatus();presentState({playback:undefined});}});
-    audio.addEventListener("timeupdate",()=>followPlayback());
+    audio.addEventListener("timeupdate",()=>{followPlayback();verifyBufferedContinuation(active);});
     audio.addEventListener("playing",()=>{
       if(active && !active.verifying && !audio.muted){if(active.queued)timing?.source(active.source,true);playLabel("Pause audio");playerStatus();presentState({playback:"playing"});}
     });
@@ -2446,7 +2602,11 @@ window.Conversation = (() => {
       rememberPosition();
       if (selected.next !== null) {
         audioState("A short pause before continuing…");
-        if(await waitForSpeech("chunk",selected.source)){
+        // A verified buffered part already contains its own speech cadence.
+        // Leave a short handoff while the same reply's next part is prepared.
+        const bufferedBoundary = (!selected.streaming || selected.usingBlob)
+          && selected.source.kind !== "integrator_live" && selected.end === selected.next;
+        if(await waitForSpeech("chunk",selected.source,bufferedBoundary?60:speechGaps.chunk)){
           const result=await listenTo(selected.source,selected.next,selected);
           if(result?.failed && result.generation===generation && !active)nextSpokenReply("reply",selected.source);
         }
@@ -2475,14 +2635,6 @@ window.Conversation = (() => {
     $("#conversation-open").addEventListener("click", () => setMode(true));
     $("#conversation-back").addEventListener("click", () => setMode(false));
     $("#conversation-refresh").addEventListener("click", () => refresh(true));
-    $("#conversation-older").addEventListener("click", async () => {
-      if (reading) return;
-      reading = true;
-      $("#conversation-older").disabled = true;
-      try { await page(oldest, "before"); }
-      catch (e) { failed(e); }
-      finally { reading = false; $("#conversation-older").disabled = false; }
-    });
     document.addEventListener("visibilitychange", () => {
       if(document.hidden){if(!playbackAllowed())pause("hidden");return;}
       if(standalone && voiceEnabled && !voiceSuspended && enabled && ready){
@@ -2526,7 +2678,7 @@ window.Conversation = (() => {
     }
     telegram?.onEvent?.("deactivated", pause);
     telegram?.BackButton?.onClick?.(() => setMode(false));
-    if(standalone){$("#conversation-back").hidden=true;$("#conversation-telegram-older").hidden=true;}
+    if(standalone)$("#conversation-back").hidden=true;
     if(readOnly){document.body.classList.toggle("monitor-mode",true);$("#conversation-sent").open=true;}
     if(standalone&&!readOnly&&microphone)legacyVoiceSession=window.ContinuousConversation?.create({
       headers,getBinding:()=>binding,getQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,
@@ -2560,9 +2712,6 @@ window.Conversation = (() => {
     if(standalone&&!readOnly&&microphone)codexVoiceSession=window.CodexConversation?.create({
       headers,getBinding:()=>binding,
       onCaption:text=>voiceMode?.update({caption:text}),
-      onHistory:value=>{codexHistoryTools.hidden=codexHistoryOlder.hidden=!value.more&&!value.error;voiceHistoryPanel.hidden=codexHistoryTools.hidden&&publicHistoryTools.hidden;codexHistoryOlder.disabled=value.loading===true;
-        codexHistoryOlder.textContent=value.error?'Retry voice history':'Earlier voice conversation';
-        retryCodexHistoryOlder=value.error?value.older===true:true;},
       onItem:value=>{
         if(!value||!value.item||!['user','assistant'].includes(value.item.role)||typeof value.item.text!=='string'||value.item.text.length>16384)return;
         const key='codex:'+value.visit+':'+value.item.id;
@@ -2634,8 +2783,6 @@ window.Conversation = (() => {
       }
       publicLiveSession=window.PublicLiveConversation.create({headers,getBinding:()=>binding,getBackend:()=>voiceChoice==='gpt-live-native'?'native':undefined,
         onUsage:value=>{if(value.binding===binding)liveUsage?.observe(value);},
-        onHistory:value=>{publicHistoryTools.hidden=publicHistoryOlder.hidden=!value.more&&!value.error;voiceHistoryPanel.hidden=codexHistoryTools.hidden&&publicHistoryTools.hidden;publicHistoryOlder.disabled=value.loading===true;
-          publicHistoryOlder.textContent=value.error?'Retry voice history':'Earlier voice conversation';retryPublicHistoryOlder=value.error?value.older===true:true;},
         onCaption:text=>{if(isPublicLive()&&voiceMode?.active)voiceMode.update({caption:text});},
         onItem:value=>{speech=renderPublicTranscript([value],speech);},
         onHistoryItems:values=>{
@@ -2672,7 +2819,7 @@ window.Conversation = (() => {
         if(voiceEngine)voiceEngine.disabled=true;
         voiceModePrevious={enabled:voiceEnabled,suspended:voiceSuspended,continuous:continuousEnabled};
         if(continuousEnabled)microphone.continuousOwner(true);
-        conversationOnly=true;stop();audioFilterChanged();enableVoice();sound?.update({conversationOnly:true});
+        conversationOnly=true;stop();audioFilterChanged();enableVoice();
       },
       onSpeak:({avatarEntry=false}={})=>voiceModePrevious?.continuous?
         (voiceSession===publicLiveSession?publicLiveSession?.start({avatarEntry}):voiceSession?.start()):
@@ -2689,7 +2836,7 @@ window.Conversation = (() => {
         const direct=voiceModePrevious?.continuous, owner=binding, observed=inputGeneration,publicVoice=voiceSession===publicLiveSession;
         let held;
         if(direct){held=voiceSession?.hold();microphone.continuousOwner(false);void microphone.reviewContinuous(voiceSession?.originals||[]);captureBusy=false;}
-        else held=microphone?.hold();conversationOnly=false;sound?.update({conversationOnly:false});
+        else held=microphone?.hold();conversationOnly=false;
         if(voiceModePrevious?.enabled){voiceSuspended=voiceModePrevious.suspended;voiceStatus();}
         else disableVoice();
         voiceModePrevious=undefined;presentState({outputLevel:0},false);audioFilterChanged();companion?.update({});
@@ -2710,7 +2857,7 @@ window.Conversation = (() => {
       }
     });
     setMode(initialMode(), true, false);
-    return {refresh, pause, identity:value=>hostSurface?.identity(value), stop:()=>{sound?.disable();disableVoice();},
+    return {refresh, pause, identity:value=>hostSurface?.identity(value), stop:disableVoice,
       unauthenticated() { hostSurface?.disconnect();ready=false; failed({status:401,message:document.documentElement.dataset.sharedAuth==='true'?"Sign in again to reconnect.":"Open your conversation access file to reconnect."}); },
       authenticated() { ready = true; $("#conversation-open").disabled = false; }};
   }

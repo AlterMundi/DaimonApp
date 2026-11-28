@@ -120,6 +120,10 @@ The receiving backend checks `/access/identity` on that exact home, matches its
 verified human to the existing native receiving human, and enforces the same
 interaction-only permissions. Expiry and revocation stay with shared auth.
 
+The adapter reuses a bounded set of idle TLS connections. Every identity lookup
+still sends the current browser session cookie to the selected Home. It retains
+no identity response or cookie at the transport layer and follows no redirects.
+
 Enable the receiving adapter with `[shared_auth]`, `enabled = true`, an exact
 `home_origin`, and `entry_path = "/interaction/"`. Add that exact home to
 `additional_origins`. The selected proxy strips only the entry prefix, preserves
@@ -164,8 +168,11 @@ actual paired-human sign-in and a real offered approval remain separate evidence
 `alerts_access = true` optionally adds a read-only operational-alert list at
 `GET /api/interaction/alerts`. It defaults to false. The Conversation badge and
 list reuse the same receiving Alerts projection and attention rules as Sessions
-and the Apps menu. Existing SSE invalidations include receiving alert changes;
-subscribing does not initiate observation. Opening the badge is explicit and
+and the Apps menu. The shared SSE carries separate `alerts` and `conversation`
+invalidations. A conversation update skips the Alerts read, and an Alert
+observation skips the conversation refresh. The first authorized event on
+connect or reconnect includes both available channels. Subscribing does not
+initiate observation. Opening the badge is explicit and
 leaves the draft and playback nodes intact. Shared-home access cannot acknowledge
 incidents or invoke Sessions controls, and existing device grants are unchanged.
 This grant does not activate model attention or automatic incident handling.
@@ -175,6 +182,9 @@ endpoint without requiring a Read reply click. Intersection-driven reads use at
 most two automatic readers and do not block the next text/voice input. Completed
 text is kept only in the current page; ordinary metadata refresh does not fetch
 it again. Changed source revisions cannot apply late text to their replacement.
+Part reads retry a short network or gateway interruption within the existing
+request deadline. Every retry keeps the same revision and offset; a changed
+revision or a submission follows its existing recovery path.
 Hidden pages stop starting further parts and resume pending reads in foreground.
 Very long answers retain Continue reading after the bounded automatic expansion;
 manual reading remains available when the browser lacks intersection observation.

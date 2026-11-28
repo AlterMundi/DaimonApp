@@ -41,7 +41,9 @@ from matrix_operator import inbox as operator_inbox
 from matrix_operator import receive as operator_receive
 from matrix_operator import respond as operator_respond
 from matrix_operator import send as operator_send
+from matrix_operator import we_baseline as operator_we_baseline
 from matrix_operator import we_conversation as operator_we_conversation
+from matrix_operator import we_origin as operator_we_origin
 from tests.test_execution_instruction import request
 
 from tests import test_dm025_client as client_fixtures
@@ -1791,6 +1793,9 @@ class AdapterTests(unittest.TestCase):
 
 
 class AuthenticatedWeHostTests(unittest.TestCase):
+    deliver_followup = False
+    after_return_intake = None
+
     def test_exact_original_and_signed_same_thread_return(self):
         import socketserver
         import tempfile
@@ -1823,7 +1828,9 @@ class AuthenticatedWeHostTests(unittest.TestCase):
         def deliver(payload, **kwargs):
             return_attempts.append(kwargs["correlation_id"])
             receipt = sdk.lane("legion", at_ms=now + 15).intake(payload)
-            if len(return_attempts) > 1:
+            if self.after_return_intake is not None:
+                self.after_return_intake()
+            if len(return_attempts) > 1 and not self.deliver_followup:
                 raise PeerTransportAmbiguous("outcome lost")
             return receipt
 
@@ -1841,6 +1848,22 @@ class AuthenticatedWeHostTests(unittest.TestCase):
                 ("observation", b"o" * 32, ["runtime.status", "we.conversation.page"]),
             )
         }
+        # The selected SDK asks its egress controller for the signed private
+        # pair before resolving the sealed audience. The fixture transport below
+        # calls only the two in-process siblings and never publishes an echo.
+        private_pair = {author, body}
+
+        def private_sibling_addressee(sender, addressees):
+            if len(addressees) == 1 and {sender, addressees[0]} == private_pair:
+                return addressees[0]
+            return None
+
+        egress = SimpleNamespace(
+            private_sibling_addressee=private_sibling_addressee,
+            mixed_private_sibling_audience=lambda sender, addressees: (
+                len(addressees) > 1 and any({sender, recipient} == private_pair for recipient in addressees)
+            ),
+        )
         service = HostedWeave(
             sdk.ledger_b,
             sdk.signers["daimonmatrix"],
@@ -1849,7 +1872,7 @@ class AuthenticatedWeHostTests(unittest.TestCase):
             "dm:runtime:v1:" + "W" * 43,
             "gateway-we-test",
             scopes=ScopeResolver(sdk.ledger_b, clock=lambda: now + 10),
-            peer_context=SimpleNamespace(configured=peer, authority=sdk.authority,
+            peer_context=SimpleNamespace(configured=peer, egress=egress, authority=sdk.authority,
                                          local_origin=sdk.ledger_b.local_origin),
             we_lane=sdk.lane("daimonmatrix", at_ms=now + 10),
         )
@@ -1936,6 +1959,61 @@ class AuthenticatedWeHostTests(unittest.TestCase):
             row["subject"] == "communication" and row["payload"]["body"]["text"] == uncertain["text"]
             for row in sdk.ledger_a.conversation_evidence()
         ))
+        return_attempts.clear()
+        authored = dict(
+            source=source, body=selected["body"], request_id=str(uuid.uuid4()),
+            thread_id=str(uuid.uuid4()), text="An original retained by Interaction",
+        )
+        baseline = operator_we_baseline(
+            {"source": source, "thread_id": authored["thread_id"]}, client, timeout=5,
+        )
+        self.assertEqual(baseline["body"], authored["body"])
+        for wrong, recipient in (
+            (authored, body),
+            (dict(authored, body=dict(authored["body"], manifest_hash="c" * 64)), author),
+        ):
+            with self.assertRaises(MatrixExecutionError):
+                operator_we_origin(wrong, client, timeout=5, recipient=recipient)
+        self.assertEqual(return_attempts, [])
+        result = operator_we_origin(authored, client, timeout=5, recipient=author)
+        self.assertEqual(result["schema"], "daimon-gateway.matrix-we-origin/v1")
+        self.assertEqual(result["state"], "delivered")
+        self.assertEqual(result["thread_id"], authored["thread_id"])
+        self.assertEqual(return_attempts, [authored["request_id"]])
+        _, page = client.invoke("we.conversation.page", {
+            "cursor": baseline["cursor"], "limit": 4, "thread_id": authored["thread_id"],
+        })
+        self.assertTrue(any(row["event_id"] == result["message_id"]
+                            for row in page["result"]["entries"]))
+        received = next(
+            row for row in sdk.ledger_a.conversation_evidence()
+            if row["event_id"] == result["message_id"]
+        )
+        self.assertEqual(received["origin"]["embodiment_id"], body)
+        self.assertEqual(received["payload"]["body"]["text"], authored["text"])
+        self.assertEqual(received["payload"]["intent"]["thread_id"], authored["thread_id"])
+        if not hasattr(service.we_lane, "retained_delivery"):
+            return  # Verify the old compatible transport without the new lookup.
+
+        return_attempts.clear()
+        lost = dict(authored, request_id=str(uuid.uuid4()), text="Lose the outer acknowledgement")
+        invoke = NativeOwnerClient.invoke
+
+        def lose_converse_response(current, method, params):
+            response = invoke(current, method, params)
+            if method == "we.converse":
+                raise OSError("fixture lost the outer acknowledgement")
+            return response
+
+        with patch.object(NativeOwnerClient, "invoke", lose_converse_response):
+            recovered = operator_we_origin(lost, client, timeout=5, recipient=author)
+        self.assertEqual(recovered["state"], "delivered")
+        self.assertEqual(return_attempts, [lost["request_id"]])
+        self.assertEqual(recovered["thread_id"], lost["thread_id"])
+        self.assertEqual(
+            sdk.ledger_a.event(recovered["receipt_event_id"])["payload"]["message_ref"]["event_id"],
+            recovered["message_id"],
+        )
 
 
 class AuthenticatedGroupHostTests(unittest.TestCase):
