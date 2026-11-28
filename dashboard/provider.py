@@ -383,7 +383,8 @@ class Provider:
                 is_entry=chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id']
                 runtime=runtime_view(entry_runtime if is_entry else runtimes.get(row['key']))
                 observation=portable_status.get(row['key'])
-                if isinstance(observation,dict) and observation.get('session')==row['session']:
+                portable_view=isinstance(observation,dict) and observation.get('session')==row['session']
+                if portable_view:
                     execution=observation.get('execution')
                     sampled=observation.get('observed_at')
                     selected_runtime=runtime_view(observation.get('runtime'))
@@ -399,6 +400,7 @@ class Provider:
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,
                     'results_review':'unknown','result_available':available,'destination':destinations.get(row['key']),
+                    'view_available':portable_view,
                     'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':entry_latest if chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id'] else latest_replies.get(row['key']),
                     'is_entry':is_entry})

@@ -56,6 +56,23 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     holdHistory(){let release;held=new Promise(resolve=>{release=resolve;});return release;}};
 }
 (async()=>{
+  const readOnly=boot(),portableId='7'.repeat(24);
+  readOnly.setSessions(readOnly.getSessions().map(row=>row.id==='b'?{
+    ...row,id:portableId,title:'Portable work',destination:null,latest_reply:null,
+    view_available:true,fresh:true,execution:'working',runtime:{harness:'antigravity'}
+  }:row));
+  await readOnly.control.refresh('binding');
+  readOnly.byText('Portable work').click();await tick();
+  assert.equal(readOnly.timeline.hidden,true);
+  assert(readOnly.reads.some(route=>route.startsWith('interaction/sessions/'+portableId+'?')));
+  assert.equal(readOnly.control.audioScope().audio_key,'100:7');
+  assert.equal(readOnly.control.runtime().harness,'antigravity');
+  assert.equal(readOnly.control.canSend(),false);
+  assert.throws(()=>readOnly.control.capture());
+  readOnly.byLabel('Back to the conversation').click();
+  assert.equal(readOnly.control.canSend(),true);
+  assert.equal(readOnly.timeline.hidden,false);
+
   const hosted=boot({hosted:true});
   const topic='e'.repeat(64);
   hosted.setSessions(hosted.getSessions().map(row=>row.id==='b'?{...row,topic_ref:topic}:row));

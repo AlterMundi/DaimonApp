@@ -470,6 +470,11 @@ timeout_seconds=5
         j.wait(lambda: j.has('Antigravity completed the fixture.', 77), seconds=155)
         assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness='antigravity'",
                      (binding['conversation_id'],)) == [('completed',)]
+        workspace = j.read('input', 'workspace')['result']
+        status = workspace['portable_status']['100:77']
+        assert status['session'] == binding['conversation_id']
+        assert status['execution'] == 'idle'
+        assert {k: status['runtime'][k] for k in selected} == selected
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         assert j.topic_calls == 1

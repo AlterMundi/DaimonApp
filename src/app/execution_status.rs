@@ -253,12 +253,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         }
     }
     let mut portable_status = serde_json::Map::new();
-    for target in &config.targets {
-        let key = SessionKey::new(config.chat_id, Some(target.topic_id));
-        let Some((engine, _)) = config.portable_route(key) else {
+    for session in app.shared.store.list_chat_sessions(config.chat_id)? {
+        let key = session.key;
+        let Some(binding) = app.shared.store.execution_binding(key, human)? else {
             continue;
         };
-        let Some(binding) = app.shared.store.execution_binding(key, human)? else {
+        let Some((engine, _)) = super::routing::portable_topic(&app.shared, key) else {
             continue;
         };
         let Some((_, runtime)) = profiles.iter().find(|(candidate, _)| *candidate == engine) else {
@@ -274,9 +274,14 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
             (None, 0) => "idle",
             (None, _) => "queued",
         };
+        let mut status = runtime.for_topic(Some(binding.conversation_id));
+        if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
+            status["model"] = json!(selected.model);
+            status["effort"] = json!(selected.effort);
+        }
         portable_status.insert(
             format!("{}:{}", key.chat_id, key.thread_id),
-            json!({"session":binding.conversation_id,"runtime":runtime.for_topic(Some(binding.conversation_id)),"execution":execution,
+            json!({"session":binding.conversation_id,"runtime":status,"execution":execution,
                 "observed_at":Utc::now().timestamp_millis() as f64 / 1000.0}),
         );
     }

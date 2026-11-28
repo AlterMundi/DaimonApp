@@ -148,10 +148,12 @@
     const localSubmissions=new Map();
     let activeHistory,retryDirection,historyBusy=false,refreshAfterRead=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
     function selected(){return expanded||pin;}
+    const canOpen=row=>!!(row&&(row.is_entry||row.destination||row.view_available===true));
     function capture(){const value=selected();if(value&&!value.is_entry&&!value.destination)throw Error('Your saved session is unavailable. Select a destination before sending.');return value?copy({selected:true,...(!value.is_entry?{reference:value.destination}:{})}):undefined;}
     function changed(){remember();renderSelection();onTarget();}
     function renderSelection(){
-      const current=selected();target.textContent=current&&!current.is_entry?`To ${current.title}`:'To the conversation';target.title=target.textContent;
+      const current=selected();target.textContent=current&&!current.is_entry
+        ?(current.readOnly?`Viewing ${current.title}`:`To ${current.title}`):'To the conversation';target.title=target.textContent;
       back.hidden=hosted||!expanded;
       const backLabel=expanded?.is_entry?'Show all session updates':'Back to the conversation';
       back.title=backLabel;back.setAttribute('aria-label',backLabel);
@@ -181,10 +183,10 @@
     function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;localSubmissions.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
-      if(!row.destination){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
-      expanded={id:row.id,title:row.title,destination:copy(row.destination),audio_key:row.audio_key};
+      if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
+      expanded={id:row.id,title:row.title,destination:copy(row.destination),audio_key:row.audio_key,readOnly:!row.destination};
       technical=false;syncView();clearHistory();view.hidden=false;timeline.hidden=true;heading.textContent=row.title;
-      showRail(false);changed();if(!restore)focusComposer();void history();
+      showRail(false);changed();if(!restore){if(expanded.readOnly)entries.focus?.();else focusComposer();}void history();
     }
     function annotate(row){
       const states=[];
@@ -263,6 +265,10 @@
         // Never silently redirect a selected target after grant/binding loss.
         for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
           const row=inventory.get(selection.id);
+          if(selection.readOnly){
+            if(row?.view_available!==true)status.textContent='The selected session is unavailable.';
+            continue;
+          }
           if(!row?.destination || row.destination.source!==selection.destination?.source || row.destination.revision!==selection.destination?.revision)
             status.textContent='Your selected session changed. Select it again before sending; the current destination has not been replaced.';
         }
@@ -270,9 +276,9 @@
           restoreChecked=true;const previous=saved();showAll=typeof previous?.all==='boolean'?previous.all:value.default_filter==='all';syncScope();
           if(previous?.id){const row=inventory.get(previous.id);pin=row?.destination&&!row.is_entry?{id:row.id,title:row.title,destination:copy(row.destination)}:{id:previous.id,title:'Unavailable saved session'};}
           const viewId=previous?.view,viewRow=inventory.get(viewId);
-          if(viewRow?.is_entry||viewRow?.destination)open(viewRow,{restore:true});
+          if(canOpen(viewRow))open(viewRow,{restore:true});
           else if(viewId)expanded={id:viewId,title:'Unavailable saved session'};
-          if((pin&&!pin.destination)||(expanded&&!expanded.is_entry&&!expanded.destination))status.textContent='Your saved session is unavailable. Select a destination before sending.';
+          if((pin&&!pin.destination)||(expanded&&!expanded.is_entry&&!expanded.destination&&!expanded.readOnly))status.textContent='Your saved session is unavailable. Select a destination before sending.';
           renderSelection();onTarget();
         }
         reviewVisibleResult();render();onReady(true);
@@ -295,7 +301,7 @@
       }
       if(typeof room!=='string'||!/^[a-f0-9]{64}$/.test(room)||!await refresh(nextBinding)||
         !maySelect()||nextBinding!==binding||!allowed||!complete)return null;
-      const matches=[...inventory.values()].filter(row=>row.topic_ref===room&&!row.is_entry&&row.destination);
+      const matches=[...inventory.values()].filter(row=>row.topic_ref===room&&!row.is_entry&&canOpen(row));
       if(matches.length!==1)return null;
       pin=undefined;
       const row=matches[0];
@@ -490,6 +496,7 @@
       const current=inventory.get(expanded.id);
       if(!current)return {};
       if(current.is_entry===true&&expanded.is_entry===true)return current;
+      if(expanded.readOnly)return current.view_available===true?current:{};
       return current.destination?.source===expanded.destination?.source
         &&expanded.destination&&current.destination.revision===expanded.destination.revision?current:{};
     }
@@ -499,6 +506,7 @@
       if(!current)return [...inventory.values()].find(row=>row.is_entry)?.runtime;
       const row=inventory.get(current.id);
       if(current.is_entry)return row?.is_entry?row.runtime:undefined;
+      if(current.readOnly)return row?.view_available===true?row.runtime:undefined;
       if(row?.destination?.revision===current.destination?.revision &&
           row?.destination?.source===current.destination?.source)return row?.runtime;
     }
