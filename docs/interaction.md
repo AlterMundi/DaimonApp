@@ -334,6 +334,9 @@ from implicit replay. If the current session cannot be resumed, an exact retaine
 paired original from the preceding interrupted Claude turn can accompany the
 last completed exchanges as historical context. The context marks the interruption
 and carries no authority to replay the original or repeat unresolved work.
+A definitively rejected quota attempt that never reached native admission
+does not hide the preceding interrupted original. An intervening completed or
+uncertain turn still ends that predecessor search.
 If Gateway cannot recover a required quoted answer or
 cannot replace a missing session with its bounded context, it retains the
 original without submitting it. Conversation shows the reason on that route.
