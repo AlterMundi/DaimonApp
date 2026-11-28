@@ -1205,17 +1205,32 @@ impl Store {
                 JOIN sessions s ON s.id=old.session_id
                 JOIN conversation_entry_generations g ON g.session_id=s.id
                 JOIN users h ON h.tg_user_id=s.creator_user_id
+                JOIN interaction_session_requests request ON request.id=?8 AND request.human_id=h.tg_user_id
+                  AND request.caller_chat=s.chat_id AND request.caller_topic=s.thread_id
+                  AND request.parent_instruction=?7 AND request.target_instruction=?9
+                  AND request.phase IN ('requested','returned')
                 WHERE old.id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND h.tg_user_id=?5
                   AND h.allowed=1 AND old.from_user_id=?5 AND live.from_user_id=?5
                   AND old.session_id=live.session_id AND old.execution_generation=g.generation
                   AND live.execution_generation=g.generation AND live.status='running'
+                  AND old.execution_harness='claude' AND live.execution_harness='claude'
+                  AND json_extract(old.execution_body,'$.beingRef')=json_extract(live.execution_body,'$.beingRef')
+                  AND json_extract(old.execution_body,'$.embodimentId')=json_extract(live.execution_body,'$.embodimentId')
+                  AND json_extract(old.execution_body,'$.incarnationId')=json_extract(live.execution_body,'$.incarnationId')
                   AND old.native_thread_id=?6
                   AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=?7))",
             params![current_local, parent.local_turn, selected.caller.chat_id, selected.caller.thread_id,
-                selected.human, selected.caller_native, selected.parent_instruction],
+                selected.human, selected.caller_native, selected.parent_instruction, selected.id, selected.target_instruction],
             |row| row.get(0),
         )?;
-        if !bound {
+        if !bound
+            || coordination_root_with(&conn, selected.human, &parent, current_return_parent_on)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let helper = instruction_on(&conn, &selected.target_instruction, selected.human)?;
+        if !current_bound_turn_on(&conn, &helper)? {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
@@ -1925,7 +1940,22 @@ mod tests {
             );
             assert!(store.read_portable_session_result(&chosen, local).unwrap().is_none());
             result(&store, &onward_owner, &helper);
+            let helper_generation = |new_generation: Option<&str>| {
+                let conn = store.conn.lock().unwrap();
+                let old: String = conn.query_row(
+                    "SELECT generation FROM conversation_entry_generations WHERE session_id=?",
+                    [onward_owner.id], |r| r.get(0),
+                ).unwrap();
+                if let Some(next) = new_generation {
+                    conn.execute("UPDATE conversation_entry_generations SET generation=?1 WHERE session_id=?2",
+                        params![next, onward_owner.id]).unwrap();
+                }
+                old
+            };
             let canonical = store.read_portable_session_result(&chosen, local).unwrap().unwrap();
+            let original_generation = helper_generation(Some("replacement"));
+            assert!(store.read_portable_session_result(&chosen, local).unwrap().is_none());
+            helper_generation(Some(&original_generation));
             assert_eq!(canonical["kind"], "session_result");
             assert!(canonical["result_id"].is_string());
             assert!(store.read_portable_session_result(&chosen, -1).unwrap().is_none());

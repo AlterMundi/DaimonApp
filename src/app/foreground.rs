@@ -86,15 +86,15 @@ impl Drop for OwnedProcessGroup {
 }
 
 #[cfg(unix)]
-fn attach_project_checkpoint(start: &mut Value, checkpoint: &str) -> Result<()> {
+fn attach_claude_context(start: &mut Value, field: &str, context: Value) -> Result<()> {
     // Match the worker-pipes.mjs frame limit, excluding the line terminator.
     const MAX_FRAME_BYTES: usize = 128 * 1024;
-    start["projectCheckpoint"] = json!(checkpoint);
+    start[field] = context;
     if serde_json::to_vec(start)?.len() > MAX_FRAME_BYTES {
         start
             .as_object_mut()
             .expect("worker start object")
-            .remove("projectCheckpoint");
+            .remove(field);
     }
     Ok(())
 }
@@ -104,9 +104,9 @@ fn attach_project_checkpoint(start: &mut Value, checkpoint: &str) -> Result<()> 
 fn checkpoint_yields_to_the_original_at_the_worker_frame_bound() {
     let mut start = json!({"text": "x".repeat(128 * 1024 - 100)});
     let original = start.clone();
-    attach_project_checkpoint(&mut start, &"\u{0001}".repeat(20)).unwrap();
+    attach_claude_context(&mut start, "projectCheckpoint", json!("\u{0001}".repeat(20))).unwrap();
     assert_eq!(start, original);
-    attach_project_checkpoint(&mut start, "Verified revision.").unwrap();
+    attach_claude_context(&mut start, "projectCheckpoint", json!("Verified revision.")).unwrap();
     assert_eq!(start["projectCheckpoint"], "Verified revision.");
 }
 
@@ -262,9 +262,6 @@ pub(in crate::app) async fn execute_worker(
             if let Some(history) = history_seed {
                 start["historySeed"] = history.clone();
             }
-            if let Some(interruption) = interruption {
-                start["interruption"] = interruption.clone();
-            }
             start["freshNativeSessionId"] = json!(fresh_native);
             start["resume"] = json!(resume.first());
             if resume.len() > 1 {
@@ -284,15 +281,19 @@ pub(in crate::app) async fn execute_worker(
                 start["controller"] = json!(true);
             }
             if let Some(checkpoint) = project_checkpoint {
-                attach_project_checkpoint(&mut start, checkpoint)?;
+                attach_claude_context(&mut start, "projectCheckpoint", json!(checkpoint))?;
             }
             anyhow::ensure!(
                 !project_checkpoint_required || start.get("projectCheckpoint").is_some(),
                 "Selected project recovery does not fit the Claude worker input"
             );
+            if let Some(interruption) = interruption {
+                attach_claude_context(&mut start, "interruption", interruption.clone())?;
+            }
             anyhow::ensure!(
                 !require_recovery_context
                     || start.get("historySeed").is_some()
+                    || start.get("interruption").is_some()
                     || start.get("projectCheckpoint").is_some(),
                 crate::store::ClaudeContextUnavailable
             );
