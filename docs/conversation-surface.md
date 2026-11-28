@@ -222,3 +222,12 @@ the active conversation recipient. The person's explicit response uses
 the existing request controls, exact revision and original receipt route.
 A question outside the canonical Conversation request audience remains
 with its owning session.
+
+## Toolbar recording startup
+
+Same-origin toolbar projections can observe the canonical microphone button's
+`data-capture-phase` and `data-capture-opening-error`. The opening error is empty
+until a failed attempt and is cleared on the next attempt. Codes are `timeout`,
+`access`, `device`, `image`, and `context`. The recorder abandons an unfinished
+opening after 20 seconds. It stops any late stream from that attempt and keeps
+the composer draft. This timeout applies before the recorder has started.
