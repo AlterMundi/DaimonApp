@@ -414,7 +414,8 @@ through the real owner socket. No real session, provider or service is operated.
 ## Expired explicit preparation
 
 An expired, never-claimed explicit intent can receive one fresh 900-second
-submission window. From the owning integrating controller, inspect the target
+submission window, including when startup retained that preparation as known
+unsent. From the owning integrating controller, inspect the target
 and call `goal_prepare` with the original input reference and exact retained
 binding, plan and reason. The observed goal revision must agree, and a later
 command, changed binding or withdrawn original prevents renewal. The control
