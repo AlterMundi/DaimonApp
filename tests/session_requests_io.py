@@ -122,8 +122,17 @@ def live_return(binary):
         assert provenance['original_human_author'] is None and provenance['author']['kind']=='session_result'
         j.internal_delivery('Selected dependency completed.')
         assert len(j.runs)==2
-        ok,status=j.tool(7,'session_requests',{});assert ok and status['requests'][0]['phase']=='returned'
-        ok,status=j.tool(7,'session_receive',{'request_id':admitted['request']['id']});assert ok and status['new_return_instruction'] is None
+        local_request=admitted['request']['id']
+        assert 'text' not in admitted['instruction']
+        ok,status=j.tool(7,'session_requests',{})
+        assert ok and status['latest_request_id']==local_request and 'requests' not in status
+        ok,status=j.tool(7,'session_requests',{'request_id':local_request})
+        assert ok and status['request']['phase']=='returned' and 'requests' not in status
+        ok,status=j.tool(7,'session_requests',{'list':True})
+        assert ok and status['requests'][0]['phase']=='returned'
+        ok,status=j.tool(7,'session_receive',{'request_id':admitted['request']['id']});assert ok and status['new_return_instruction'] is None and 'requests' not in status
+        ok,status=j.tool(7,'session_receive',{'request_id':local_request,'include_requests':True})
+        assert ok and status['new_return_instruction'] is None and status['requests'][0]['id']==local_request
         j.answer(7,'Original task completed with the attributed dependency.')
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_public_deliveries WHERE phase!='delivered'")==[(0,)] and j.has('Original task completed with the attributed dependency.',1),seconds=25)
         j.idle()

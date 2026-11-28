@@ -1445,8 +1445,13 @@ topic for its work, omit `report_to_topic`. This works across harnesses.
 If Gateway returns `topic_report_destination_unsupported` with
 `admitted: false` for an intended internal handoff, correct the call in the
 same turn with the original request ID and omit that flag.
-`session_requests` inspects the latest sixteen retained dependencies and
-reports each helper's transport phase and linked native turn status. A handoff
+Use `session_requests` with `request_id` to inspect a single retained
+dependency, its transport phase and linked native turn status. An empty call
+returns only the recent count and a latest ID. Use `list: true` for the
+latest sixteen dependencies. `session_receive` returns the selected record
+and canonical evidence, with the recent list available via
+`include_requests: true`. `session_request` acknowledges the admission
+without echoing the submitted text. A handoff
 retained before its first local turn after a writer rollover is no longer in
 the active queue. Under the existing owner authority, recover its frozen request
 with `daimon-gateway --control CONFIG input handoff-recover LOCAL_REQUEST_ID`.
