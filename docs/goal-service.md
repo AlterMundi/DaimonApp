@@ -411,6 +411,16 @@ Qualification: `cargo test --no-default-features scoped_maintenance` and
 `tests/scoped_maintenance_io.py` exercise private synthetic SQLite/native peers
 through the real owner socket. No real session, provider or service is operated.
 
+## Expired explicit preparation
+
+An expired, never-claimed explicit intent can receive one fresh 900-second
+submission window. From the owning integrating controller, inspect the target
+and call `goal_prepare` with the original input reference and exact retained
+binding, plan and reason. The observed goal revision must agree, and a later
+command, changed binding or withdrawn original prevents renewal. The control
+ID and prior deadline are retained. The prepare does not mutate native state.
+Read the renewed control, then use `goal_execute` for that same ID.
+
 ## Oversized legacy start recovery
 
 Native objectives are limited to 4000 Unicode characters; retain detailed task

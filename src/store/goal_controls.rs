@@ -820,6 +820,92 @@ impl Store {
             {
                 bail!("Goal intent is immutable");
             }
+            if let Some(reference) = reference
+                && actor.integrator
+                && value["phase"] == "prepared"
+                && value["result"].is_null()
+                && d["original"].is_object()
+                && d["proposal"] == false
+                && d["attempt"].is_null()
+                && d["ever_claimed"].is_null()
+                && d["submission_window_renewal"].is_null()
+                && d["expires_at"]
+                    .as_i64()
+                    .is_some_and(|deadline| deadline <= Utc::now().timestamp())
+            {
+                // The controller already verified the same expected native snapshot.
+                // Only re-arm the expired, never-submitted exact interpretation.
+                let mut renewed = value.clone();
+                let window = &mut renewed["intent"];
+                window["submission_window_renewal"] = json!({
+                    "previous_expires_at": d["expires_at"], "at": now_string(),
+                    "actor": {"native":actor.native,"physical":actor.physical,"local":actor.local}
+                });
+                window["expires_at"] = json!(Utc::now().timestamp() + 900);
+                eligible_on(&tx, actor.human, actor.key, &renewed)?;
+                let newer: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM interaction_goal_controls
+                     WHERE human_id=?1 AND target_chat=?2 AND target_topic=?3 AND id!=?4
+                       AND json_extract(doc,'$.authorization_order')>?5)",
+                    params![
+                        actor.human,
+                        target.chat_id,
+                        target.thread_id,
+                        id,
+                        d["authorization_order"].as_i64()
+                    ],
+                    |r| r.get(0),
+                )?;
+                let held: String = tx.query_row(
+                    "SELECT control_id FROM interaction_goal_inputs
+                     WHERE human_id=?1 AND source_kind=?2 AND source_event=?3",
+                    params![
+                        actor.human,
+                        if reference.update().is_some() {
+                            "telegram"
+                        } else {
+                            "conversation"
+                        },
+                        reference.event()
+                    ],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(
+                    !newer
+                        && held == id
+                        && d["original"]["input_ref"] == serde_json::to_value(reference)?,
+                    "Original goal authority changed"
+                );
+                if !d["original"]["relay"].is_object() {
+                    let (source, _) = super::dialogue::original_owned_on(
+                        &tx,
+                        actor.key,
+                        actor.human,
+                        actor.native,
+                        reference,
+                        "",
+                        false,
+                    )?;
+                    anyhow::ensure!(
+                        d["original"]["source"] == serde_json::to_value(&source)?
+                            && d["original"]["capture_order"]
+                                == serde_json::to_value(super::dialogue::original_order_on(
+                                    &tx, &source
+                                )?)?,
+                        "Original goal authority changed"
+                    );
+                }
+                anyhow::ensure!(
+                    !closed.is_cancelled(),
+                    "Goal controller expired before renewal"
+                );
+                tx.execute(
+                    "UPDATE interaction_goal_controls SET doc=?2,instance_id=?3 WHERE id=?1 AND phase='prepared'",
+                    params![id,renewed["intent"].to_string(),self.instance_id],
+                )?;
+                tx.commit()?;
+                return Ok((renewed, false));
+            }
             return Ok((value, false));
         }
         let source = reference

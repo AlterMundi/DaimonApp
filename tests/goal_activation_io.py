@@ -2,6 +2,7 @@
 """Goal activation and return through real controllers/collectors, synthetic native peers."""
 import copy
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -98,9 +99,11 @@ def qualify(binary):
             return ident
         submit('Please coordinate native goal work.')
         entry=j.access(1)
-        def prepare(action,selector,text,objective=None,followup=None):
-            ident=submit(text)
-            reference=next(v['input_ref'] for v in j.cli(entry,'inputs')['inputs'] if v['input_ref']==ident)
+        def prepare(action,selector,text,objective=None,followup=None,ident=None):
+            if ident is None:
+                ident=submit(text)
+                assert any(v['input_ref']==ident for v in j.cli(entry,'inputs')['inputs'])
+            reference=ident
             observed=j.cli(entry,'goal_inspect',{'selector':selector})
             return j.cli(entry,'goal_prepare',{'selector':selector,'target_binding':observed['target_binding'],'input_ref':reference,'reason':'Explicit synthetic human goal command','plan':{'action':action,'expected':observed['snapshot'],'objective':objective,'token_budget':None,'followup':followup}})['control']['id']
         initial_starts=sum(m.get('method')=='turn/start' and m.get('params',{}).get('threadId')=='native-topic-7' for m in j.rpc)
@@ -219,7 +222,27 @@ def qualify(binary):
         assert positive['result']['native_receipt']['activation']['kind']=='notStarted'
         j.revisions[alpha]+=1
         j.goals[alpha]['status']='blocked'
-        replacement=prepare('replace','Alpha','Replace the current Alpha goal with: Finish the remaining analysis.','Finish the remaining analysis.')
+        replacement_text='Replace the current Alpha goal with: Finish the remaining analysis.'
+        replacement_original=submit(replacement_text)
+        def prepare_replacement():
+            return prepare('replace','Alpha',replacement_text,'Finish the remaining analysis.',ident=replacement_original)
+        replacement=prepare_replacement()
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',1) WHERE id=?",(replacement,))
+        j.cli(entry,'goal_execute',{'id':replacement},ok=False)
+        assert prepare_replacement()==replacement
+        renewed=j.cli(entry,'goal_status',{'id':replacement})
+        assert renewed['phase']=='prepared' and renewed['result'] is None
+        assert renewed['intent']['submission_window_renewal']['previous_expires_at']==1
+        assert prepare_replacement()==replacement
+        assert j.cli(entry,'goal_status',{'id':replacement})['intent']['expires_at']==renewed['intent']['expires_at']
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',2) WHERE id=?",(replacement,))
+        assert prepare_replacement()==replacement
+        assert j.cli(entry,'goal_status',{'id':replacement})['intent']['expires_at']==2
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',?) WHERE id=?",
+                       (renewed['intent']['expires_at'],replacement))
         activation_count=sum(m.get('method')=='thread/goal/conditionalActivate' for m in j.rpc)
         j.cli(entry,'goal_execute',{'id':replacement})
         j.wait(lambda:j.row('SELECT phase FROM interaction_goal_controls WHERE id=?',(replacement,))==[('acknowledged',)])
