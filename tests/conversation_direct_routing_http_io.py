@@ -184,6 +184,7 @@ def qualify(binary):
             return len(routes)==2 and all(step['native_acceptance'] for step in routes)
         j.wait(fanout_running)
         observation=long_trace()
+        assert {step['target']['thread_id'] for step in observation['routes']}=={7,8}
         assert len(json.dumps(observation).encode())<262144
         before_read=j.row('SELECT count(*) FROM turns')
         def complete_text(source,part,next_offset):
