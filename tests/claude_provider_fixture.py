@@ -205,6 +205,10 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                         "selector": "general", "text": "This request must never be admitted.",
                     }}, '"kind":"session_request_rejected"'),
                 ]
+                if not returned_dependency.get("progress"):
+                    steps[0] = (CONTROLLER, {"operation": "session_receive", "arguments": {
+                        "request_id": returned_dependency["request_id"],
+                    }}, '"canonical_result":{')
             if distinct_request:
                 request = {"parent_instruction": self.server.current, "request_id": "fixture-general",
                            "selector": "general", "text": "Check the design summary for the current request."}

@@ -1598,6 +1598,8 @@ when a completed, current answer remains readable under the same owned topic
 generation and the original native request had been admitted. The read can
 succeed after a quota cut prevented the old caller from receiving a return.
 It does not submit a new return, assert delivery, or mark deferred work complete.
+A Claude turn opened by an attributed return can use this read with the same
+owned-topic and generation checks. It cannot reserve or dispatch another return.
 This adapter installs no polling or background model attention.
 
 `/self#Name` is a local conversation selector equivalent to `#Name` at the start
