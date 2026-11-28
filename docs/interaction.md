@@ -1582,7 +1582,12 @@ running the helper again. Already reserved or uncertain returns are inspected;
 they are not automatically replayed. Other known-unsent input recovery remains
 explicit. A paired Claude caller can use the same operation from its active
 native turn. The return follows the current scoped route into the same logical
-topic. This adapter installs no polling or background model attention.
+topic. For a paired Claude caller, the tool also returns `canonical_result`
+when a completed, current answer remains readable under the same owned topic
+generation and the original native request had been admitted. The read can
+succeed after a quota cut prevented the old caller from receiving a return.
+It does not submit a new return, assert delivery, or mark deferred work complete.
+This adapter installs no polling or background model attention.
 
 `/self#Name` is a local conversation selector equivalent to `#Name` at the start
 of a human message; it is not a Matrix scope or an alias for `/we` or `/tribe`.

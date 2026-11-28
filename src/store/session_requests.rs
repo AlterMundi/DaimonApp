@@ -1177,6 +1177,77 @@ impl Store {
         Ok(call)
     }
 
+    /// Read a completed dependency from the authenticated caller's current topic.
+    /// The old caller turn need not have completed. This read admits no input.
+    pub(crate) fn read_portable_session_result(
+        &self,
+        selected: &SessionRequest,
+        current_local: i64,
+    ) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if !matches!(selected.phase.as_str(), "requested" | "returned")
+            || current_epoch(&conn, selected.human)? != selected.epoch
+        {
+            return Ok(None);
+        }
+        let parent = instruction_on(&conn, &selected.parent_instruction, selected.human)?;
+        if parent.target != selected.caller
+            || !(parent.phase == crate::interaction::TransportPhase::Accepted
+                || (parent.phase == crate::interaction::TransportPhase::Uncertain
+                    && parent.native_input_accepted)
+                || (parent.phase == crate::interaction::TransportPhase::Submitting
+                    && parent.local_turn == Some(current_local)))
+        {
+            return Ok(None);
+        }
+        let bound: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns old JOIN turns live ON live.id=?1
+                JOIN sessions s ON s.id=old.session_id
+                JOIN conversation_entry_generations g ON g.session_id=s.id
+                JOIN users h ON h.tg_user_id=s.creator_user_id
+                WHERE old.id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND h.tg_user_id=?5
+                  AND h.allowed=1 AND old.from_user_id=?5 AND live.from_user_id=?5
+                  AND old.session_id=live.session_id AND old.execution_generation=g.generation
+                  AND live.execution_generation=g.generation AND live.status='running'
+                  AND old.native_thread_id=?6
+                  AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=?7))",
+            params![current_local, parent.local_turn, selected.caller.chat_id, selected.caller.thread_id,
+                selected.human, selected.caller_native, selected.parent_instruction],
+            |row| row.get(0),
+        )?;
+        if !bound {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT d.doc,r.id,r.native_thread,r.native_turn,r.item_id FROM interaction_deliveries d
+                JOIN interaction_results r ON r.id=d.result_id
+                WHERE d.request_id=?1 AND d.human_id=?2 ORDER BY d.rowid DESC LIMIT 16",
+        )?;
+        let mut rows = stmt.query(params![selected.target_instruction, selected.human])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+            if !delivery.completed || !delivery.covered.contains(&selected.target_instruction) {
+                continue;
+            }
+            let (current, correction) = super::routing::delivery_freshness(&conn, &delivery)?;
+            if current && !correction {
+                let text: String = delivery.body.chars().take(4000).collect();
+                return Ok(Some(json!({
+                    "kind":"session_result",
+                    "result_id":row.get::<_,String>(1)?,
+                    "topic":delivery.target,
+                    "native_thread":row.get::<_,String>(2)?,
+                    "native_turn":row.get::<_,String>(3)?,
+                    "item_id":row.get::<_,String>(4)?,
+                    "text_truncated":text.len()<delivery.body.len(),
+                    "text":text,
+                })));
+            }
+        }
+        Ok(None)
+    }
+
     /// Explicit recovery selects retained evidence, never another helper turn.
     pub fn interaction_session_recover(
         &self,
@@ -1852,7 +1923,13 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+            assert!(store.read_portable_session_result(&chosen, local).unwrap().is_none());
             result(&store, &onward_owner, &helper);
+            let canonical = store.read_portable_session_result(&chosen, local).unwrap().unwrap();
+            assert_eq!(canonical["kind"], "session_result");
+            assert!(canonical["result_id"].is_string());
+            assert!(store.read_portable_session_result(&chosen, -1).unwrap().is_none());
+            assert_eq!(store.read_portable_session_result(&chosen, local).unwrap(), Some(canonical));
             let resumed = store
                 .recover_selected_session_result(&chosen, &closed, Some(&profile))
                 .unwrap()

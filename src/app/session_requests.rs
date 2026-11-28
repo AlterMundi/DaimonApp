@@ -165,7 +165,11 @@ pub(super) fn tool_call(
                         Some(local)=>portable_list(local,None)?,
                         None=>app.shared.store.interaction_session_requests(key,human,&request.native_session)?,
                     };
-                    Ok(json!({"request":read_selected()?,"new_return_instruction":admitted,"requests":requests,"policy":"Only retained canonical evidence was selected. Existing returns are inspection-only, including uncertain transmission. No helper work was replayed."}))
+                    let retained=read_selected()?;
+                    let canonical_result=if let Some(local)=portable_local {
+                        app.shared.store.read_portable_session_result(&retained,local)?
+                    } else {None};
+                    Ok(json!({"request":retained,"canonical_result":canonical_result,"new_return_instruction":admitted,"requests":requests,"policy":"Only retained canonical evidence was selected. Existing returns are inspection-only, including uncertain transmission. No helper work was replayed."}))
                 }
                 "session_request"=>{
                     let Ok(args) = serde_json::from_value::<SendArgs>(args.arguments) else {
