@@ -10,6 +10,7 @@ pub(crate) enum Harness {
     Goose,
     Muse,
     Qwen,
+    #[serde(rename = "minimax")]
     MiniMax,
 }
 
