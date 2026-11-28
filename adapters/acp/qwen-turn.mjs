@@ -2,10 +2,10 @@ import { runAcpTurn, validateSessionId } from './turn.mjs';
 
 /** Run a turn using an owner-selected Qwen profile and an exact topic binding. */
 export async function runQwenTurn({
-  binary, cwd, env, mcpServers, nativeSessionId, text, beforeSubmit, signal,
+  binary, cwd, env, mcpServers, nativeSessionId, text, beforeSubmit, signal, foundationReading,
 }) {
   return runAcpTurn({
-    binary, args: ['--acp', '--no-telemetry'], cwd, env, text, beforeSubmit, signal,
+    binary, args: ['--acp', '--no-telemetry'], cwd, env, text, beforeSubmit, signal, foundationReading,
     unavailable: 'qwen_unavailable',
     openFailure: 'qwen_session_unconfirmed',
     allowLargeCommandList: true,

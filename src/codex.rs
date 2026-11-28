@@ -6479,6 +6479,22 @@ model = "ignored-tui-field"
     }
 
     #[test]
+    fn foundation_reading_is_application_context_without_changing_the_codex_original() {
+        let session = session_with_sandbox("workspace-write");
+        let mut request = review_request();
+        request.prompt = "Original request".into();
+        request.runtime_instructions = Some("Gateway foundation reading".into());
+        let params = build_turn_start_params("thread-1", &session, &request);
+        assert_eq!(params["input"], json!([{
+            "type": "text", "text": "Original request", "text_elements": [],
+        }]));
+        assert_eq!(
+            params["additionalContext"]["telecodex.runtime"],
+            json!({"kind": "application", "value": "Gateway foundation reading"})
+        );
+    }
+
+    #[test]
     fn runtime_context_preserves_long_multilingual_control_without_native_truncation() {
         for original in [
             String::new(),

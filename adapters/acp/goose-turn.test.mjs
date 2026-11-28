@@ -31,6 +31,10 @@ input.on('line', line => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'session/prompt') {
     if (params.sessionId !== sessionId) process.exit(2);
+    require('node:assert/strict').deepEqual(params.prompt, [
+      { type: 'text', text: 'Fixture foundation reading.' },
+      { type: 'text', text: 'Original 42' },
+    ]);
     appendFileSync(process.env.MARKER, 'provider\\n');
     if (process.env.OUTCOME === 'lost') process.exit(1);
     send({ method: 'session/update', params: {
@@ -55,6 +59,7 @@ input.on('line', line => {
   const run = (tools, beforeSubmit, outcome, reply) => runGooseTurn({
     binary, cwd, env: { MARKER: marker, TOOLS: tools, OUTCOME: outcome ?? '', REPLY: reply ?? '' },
     mcpServers: [], toolNames: [toolName], text: 'Original 42', beforeSubmit,
+    foundationReading: 'Fixture foundation reading.',
     signal: AbortSignal.timeout(5000),
   });
   const skills = await run(toolName, () => assert.fail('skill loader reached journal'), 'skills-on');

@@ -906,6 +906,30 @@ pub(super) async fn process_turn(
     } else {
         runner
     };
+    if !recovering
+        && !attributed_root
+        && shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| cfg.human_id == queued.request.from_user_id)
+        && queued.goal.is_none()
+        && queued.nexus.is_none()
+        && queued.merge.is_none()
+        && queued.stop_resume.is_none()
+        && queued.workflow_return.is_none()
+        && queued.tribu_admission.is_none()
+        && queued.request.review_mode.is_none()
+        && queued.request.attachments.is_empty()
+        && let Some(reading) =
+            super::foundation_reading::selected(session.id, &queued.request.prompt, &cancel).await
+    {
+        let context = runtime_request
+            .runtime_instructions
+            .get_or_insert_with(String::new);
+        context.push_str("\n\n");
+        context.push_str(&reading);
+    }
     let run =
         runner
             .run_turn(&session, &runtime_request, cancel.clone(), steer_rx, {

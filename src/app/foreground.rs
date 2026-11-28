@@ -33,6 +33,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
     pub require_recovery_context: bool,
+    pub foundation_reading: Option<&'a str>,
     pub text: &'a str,
     pub attachments: &'a [crate::models::LocalAttachment],
     pub body: Value,
@@ -178,6 +179,7 @@ pub(in crate::app) async fn execute_worker(
         project_checkpoint,
         project_checkpoint_required,
         require_recovery_context,
+        foundation_reading,
         text,
         attachments,
         body,
@@ -319,6 +321,15 @@ pub(in crate::app) async fn execute_worker(
                         }))
                         .collect::<Vec<_>>()
                 );
+            }
+        }
+        if let Some(reading) = foundation_reading {
+            start["foundationReading"] = json!(reading);
+            if serde_json::to_vec(&start)?.len() > 128 * 1024 {
+                start
+                    .as_object_mut()
+                    .expect("worker start object")
+                    .remove("foundationReading");
             }
         }
         send(&mut input, start).await?;
@@ -965,6 +976,7 @@ pub(super) async fn run_portable_turn(
                 project_checkpoint: None,
                 project_checkpoint_required: false,
                 require_recovery_context: false,
+                foundation_reading: None,
                 text: &input.text,
                 attachments: &[],
                 body: body.clone(),
@@ -1212,6 +1224,16 @@ pub(super) async fn run_routed_portable(
         } else {
             (None, None, None)
         };
+        let foundation_reading = if human_authored
+            && input.human_id == cfg.human_id
+            && !native_goal_command
+            && request.attachments.is_empty()
+            && (engine != ForegroundEngine::Antigravity || config.agy_cli)
+        {
+            super::foundation_reading::selected(session.id, &input.text, &cancel).await
+        } else {
+            None
+        };
         let mut missing_resume: Option<(String, Value)> = None;
         loop {
             let mut exposed = false;
@@ -1254,6 +1276,7 @@ pub(super) async fn run_routed_portable(
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
                     require_recovery_context: missing_resume.is_some(),
+                    foundation_reading: foundation_reading.as_deref(),
                     text: &request.prompt,
                     attachments: &request.attachments,
                     body: body.clone(),

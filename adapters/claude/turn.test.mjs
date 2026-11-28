@@ -173,7 +173,7 @@ test('fresh history quotes preserve the distinct current original at submission'
   const historySeed = { turn: 7, human: 'Review the layout.', assistant: 'I can update the layout next.' };
   const text = 'Yes, do that.';
   const outcome = await runClaudeTurn(options({
-    input: { ...input, text, historySeed },
+    input: { ...input, text, historySeed, foundationReading: 'Fixture foundation reading.' },
     beforeSubmit: () => true,
     query: ({ prompt, options: nativeOptions }) => ({
       async initializationResult() {
@@ -187,6 +187,7 @@ test('fresh history quotes preserve the distinct current original at submission'
           assert.equal(request.uuid, input.id);
           assert.deepEqual(request.message.content, [
             { type: 'text', text: 'Gateway historical context (JSON):\n' + JSON.stringify(historySeed) },
+            { type: 'text', text: 'Fixture foundation reading.' },
             { type: 'text', text },
           ]);
         }

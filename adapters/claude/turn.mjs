@@ -150,7 +150,7 @@ export async function runClaudeTurn({
   let content = input.attachments?.length
     ? [...(input.text ? [{ type: 'text', text: input.text }] : []), ...await attachmentBlocks(input.attachments)]
     : input.text;
-  if (input.historySeed || input.projectCheckpoint) {
+  if (input.historySeed || input.projectCheckpoint || input.foundationReading) {
     content = [
       ...(input.historySeed ? [
         { type: 'text', text: 'Gateway historical context (JSON):\n' + JSON.stringify(input.historySeed) },
@@ -158,6 +158,7 @@ export async function runClaudeTurn({
       ...(input.projectCheckpoint ? [
         { type: 'text', text: 'Gateway project checkpoint (JSON):\n' + JSON.stringify(input.projectCheckpoint) },
       ] : []),
+      ...(input.foundationReading ? [{ type: 'text', text: input.foundationReading }] : []),
       ...(typeof content === 'string' ? [{ type: 'text', text: content }] : content),
     ];
   }

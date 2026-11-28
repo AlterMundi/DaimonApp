@@ -16,7 +16,7 @@ export function validateSessionId(value) {
 export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
-  onInputAccepted, interruptSignal, allowLongTurn,
+  onInputAccepted, interruptSignal, allowLongTurn, foundationReading,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -24,6 +24,11 @@ export async function runAcpTurn({
   if (instructions !== undefined && (typeof instructions !== 'string'
       || !instructions.trim() || Buffer.byteLength(instructions) > 8 * 1024)) {
     throw new TypeError('Invalid ACP receiving guidance');
+  }
+  if (foundationReading !== undefined && (typeof foundationReading !== 'string'
+      || !foundationReading.trim() || foundationReading.includes('\0')
+      || Buffer.byteLength(foundationReading) > 5 * 1024)) {
+    throw new TypeError('Invalid ACP foundation reading');
   }
   const timeout = new AbortController();
   const deadline = setTimeout(() => timeout.abort(), DEADLINE_MS);
@@ -156,6 +161,7 @@ export async function runAcpTurn({
       sessionId: nativeSessionId,
       prompt: [
         ...(instructions ? [{ type: 'text', text: instructions }] : []),
+        ...(foundationReading ? [{ type: 'text', text: foundationReading }] : []),
         ...(text ? [{ type: 'text', text }] : []),
         ...images,
       ],

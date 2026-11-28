@@ -146,6 +146,7 @@ pub(super) async fn run_selected(
             project_checkpoint: None,
             project_checkpoint_required: false,
             require_recovery_context: false,
+            foundation_reading: None,
             text: &text,
             attachments: &[],
             body,

@@ -503,6 +503,7 @@ async function main() {
     const outputDirectory = first?.outputDirectory;
     const historySeed = first?.historySeed;
     const projectCheckpoint = first?.projectCheckpoint;
+    const foundationReading = first?.foundationReading;
     const validExchange = exchange => closed(exchange, ['turn', 'human', 'assistant', 'harness', 'nativeThread'])
       && ['codex', 'claude'].includes(exchange.harness)
       && typeof exchange.nativeThread === 'string' && exchange.nativeThread.length <= 128
@@ -546,7 +547,8 @@ async function main() {
       ...(topicId === undefined ? [] : ['topicId']),
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
-      ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
+      ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint']),
+      ...(foundationReading === undefined ? [] : ['foundationReading'])])
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
       || (topicId !== undefined && (!topicSelection || !fullAccess || workspace === undefined
@@ -562,6 +564,9 @@ async function main() {
           || !Number.isSafeInteger(historySeed.turn) || historySeed.turn < 1
           || ![historySeed.human, historySeed.assistant].every(text => typeof text === 'string' && text.trim())))
         || Buffer.byteLength(JSON.stringify(historySeed)) > 12 * 1024))
+      || (foundationReading !== undefined && (nativeGoalCommand
+        || typeof foundationReading !== 'string' || !foundationReading.trim()
+        || foundationReading.includes('\0') || Buffer.byteLength(foundationReading) > 5 * 1024))
       || (projectCheckpoint !== undefined && (!fullAccess || nativeGoalCommand
         || typeof projectCheckpoint !== 'string' || !projectCheckpoint.trim()
         || projectCheckpoint.includes('\0') || Buffer.byteLength(projectCheckpoint) > 8 * 1024))
@@ -810,7 +815,7 @@ async function main() {
         }
       },
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
-        historySeed: recoveredHistory,
+        historySeed: recoveredHistory, foundationReading,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
         binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,

@@ -246,6 +246,7 @@ async function main(path) {
     if (!closed(first, ['schema', 'type', 'inputId', 'sessionId', 'text', 'body',
       ...(topic ? ['workspace', 'resumeNativeSessionId', ...(!agy ? ['storeId'] : [])] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'attachments') ? ['attachments'] : []),
+      ...(first?.foundationReading === undefined ? [] : ['foundationReading']),
       ...(agy && first?.controller === true ? ['controller'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'selectedProfile') ? ['selectedProfile'] : [])])
         || first.schema !== schema || first.type !== 'start'
@@ -352,7 +353,7 @@ async function main(path) {
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],
         env: [{ name: 'DAIMON_OBSERVATION', value: JSON.stringify(binding) }],
       }],
-      toolNames: ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])], text: first.text,
+      toolNames: ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])], text: first.text, foundationReading: first.foundationReading,
       async beforeSubmit(nativeSessionId) {
         if ((agy && !UUID.test(nativeSessionId))
             || (first.resumeNativeSessionId && first.resumeNativeSessionId !== nativeSessionId)) return false;

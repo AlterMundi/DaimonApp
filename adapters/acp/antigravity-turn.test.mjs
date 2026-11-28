@@ -57,7 +57,7 @@ assert.equal(process.argv.includes('--sandbox'), process.env.FIXTURE_SANDBOX ===
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 let original;
 readline.createInterface({ input: process.stdin }).on('line', line => {
-  const { id, method, result } = JSON.parse(line);
+  const { id, method, result, params } = JSON.parse(line);
   if (method === 'initialize') {
     send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' } } });
   } else if (method === 'session/new') {
@@ -66,6 +66,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       { id: 'thought', category: 'thought_level', currentValue: 'medium' },
     ] } });
   } else if (method === 'session/prompt') {
+    assert.deepEqual(params.prompt, [
+      { type: 'text', text: 'Receiving body instructions.' },
+      { type: 'text', text: 'Fixture foundation reading.' },
+      { type: 'text', text: 'A synthetic prompt with a tool request.' },
+    ]);
     original = id;
     send({ id: 100, method: 'session/request_permission', params: {
       sessionId, toolCall: { name: process.env.FIXTURE_TOOL },
@@ -107,6 +112,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       env: { ...process.env, FIXTURE_SELECTION: selected, FIXTURE_TOOL: tool,
         FIXTURE_SANDBOX: String(nativeTools !== 'unrestricted'), FIXTURE_REPLY: interrupted ? 'interrupt' : long ? 'long' : 'short' },
       text: 'A synthetic prompt with a tool request.',
+      instructions: 'Receiving body instructions.',
+      foundationReading: 'Fixture foundation reading.',
       beforeSubmit: async id => { receipts.push(['submitted', id]); return true; },
       allowLongTurn: () => long === true,
       interruptSignal: interrupt.signal,

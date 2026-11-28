@@ -108,7 +108,7 @@ test('Qwen preserves native context across processes and honors the journal', {
   }
 });
 
-test('Qwen refuses malformed and conflicting load responses before submission', async () => {
+test('Qwen preserves separate foundation context and refuses invalid loads before submission', async () => {
   const home = await mkdtemp(join(tmpdir(), 'qwen-acp-load-'));
   const stub = join(home, 'qwen');
   try {
@@ -118,7 +118,7 @@ function send(message) {
   console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
 }
 createInterface({ input: process.stdin }).on('line', line => {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') {
     send({ id, result: {
       protocolVersion: 1, agentInfo: { name: 'qwen-code' },
@@ -133,6 +133,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     const result = mode === 'invalid' ? null : mode === 'foreign-id' ? { sessionId: 'other' } : {};
     send({ id, result });
+  } else if (method === 'session/prompt' && process.env.LOAD_FIXTURE === 'valid') {
+    require('node:assert/strict').deepEqual(params.prompt, [
+      { type: 'text', text: 'Fixture foundation reading.' },
+      { type: 'text', text: 'Test original' },
+    ]);
+    send({ method: 'session/update', params: { sessionId: 'selected', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Received' },
+    } } });
+    send({ id, result: { stopReason: 'end_turn' } });
   } else if (method === 'session/new' || method === 'session/prompt') {
     require('node:fs').writeFileSync('unexpected-foreground-operation', method);
     process.exit(2);
@@ -149,6 +158,13 @@ createInterface({ input: process.stdin }).on('line', line => {
       assert.deepEqual(result, { phase: 'not_submitted', reason: 'qwen_session_unconfirmed' });
       assert.equal(authorized, false);
     }
+    const result = await runQwenTurn({
+      binary: stub, cwd: home, nativeSessionId: 'selected', mcpServers: [], text: 'Test original',
+      foundationReading: 'Fixture foundation reading.',
+      env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LOAD_FIXTURE: 'valid' },
+      beforeSubmit: session => session === 'selected',
+    });
+    assert.deepEqual(result, { phase: 'completed', sessionId: 'selected', text: 'Received' });
     await assert.rejects(access(join(home, 'unexpected-foreground-operation')), { code: 'ENOENT' });
   } finally {
     await rm(home, { recursive: true, force: true });

@@ -207,3 +207,26 @@ Each additional capability has its own model and plan eligibility.
 Model Studio account operations may require separate console or OpenAPI
 authentication, as documented in the
 [Bailian installation guide](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/cli/installation).
+
+### Optional foundation reading
+
+The Gateway operator may select one owned topic using
+`DAIMON_FOUNDATION_READER_TOPIC` (Gateway session record ID) and
+`DAIMON_FOUNDATION_READER` (absolute executable path in the Gateway service
+environment, typically Matrix's `tools/monk.py`). Deploy the matching worker
+adapters before enabling those settings. The executable receives `prelude` as
+its sole argument and one text original on stdin. It emits an advisory reading
+on stdout, with empty output meaning nothing applies. Select the provider and
+local state explicitly in the reader environment. A cache miss can use one
+provider call. The integration has a twelve-second deadline and limits original
+text and reader output to 16 KiB and 4 KiB respectively. It does not add a
+post-turn call. Unset either value to disable the integration.
+
+Gateway uses Codex application context, a separate input block in the Claude
+worker, or a separate text block before the original in ACP `session/prompt`.
+Antigravity CLI and Goose use that shared ACP position. Qwen can receive the
+same block through its ACP wrapper when a caller supplies it. ACP text blocks
+have no privileged system role. The Antigravity SDK loopback worker, native
+steer, commands and non-human inputs do not use the reading. The original and
+its receipts are unchanged. An unavailable reader omits the reading and the
+turn continues.

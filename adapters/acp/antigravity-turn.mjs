@@ -10,7 +10,7 @@ function readSelection(state, category) {
 
 /** Use the paired agy account for one journaled native turn. */
 export async function runAntigravityTurn({
-  binary, cwd, env, model, effort, mcpServers = [], nativeSessionId, text, beforeSubmit, signal, interruptSignal, allowedTools = [], instructions, images, onInputAccepted, onToolPermission, allowLongTurn, nativeTools = "sandboxed",
+  binary, cwd, env, model, effort, mcpServers = [], nativeSessionId, text, beforeSubmit, signal, interruptSignal, allowedTools = [], instructions, images, onInputAccepted, onToolPermission, allowLongTurn, foundationReading, nativeTools = "sandboxed",
 }) {
   if (typeof model !== 'string' || !model || typeof effort !== 'string' || !effort) {
     throw new TypeError('Select the Antigravity model and reasoning effort');
@@ -20,7 +20,7 @@ export async function runAntigravityTurn({
   const args = ['acp', ...(unrestricted ? [] : ['--sandbox']),
     '--disable-telemetry', '--include-default-customizations=false'];
   return runAcpTurn({
-    binary, args, cwd, env, text, beforeSubmit, signal, interruptSignal, instructions, images, onInputAccepted, allowLongTurn,
+    binary, args, cwd, env, text, beforeSubmit, signal, interruptSignal, instructions, images, onInputAccepted, allowLongTurn, foundationReading,
     unavailable: 'antigravity_cli_unavailable',
     openFailure: 'antigravity_cli_session_unconfirmed',
     allowLargeCommandList: true,
