@@ -266,9 +266,9 @@ adoption remain separate from these retained results.
 
 A real human-selected blocked Realtime conversation is deliberately retained for
 later rescue acceptance. It is not resumed as a deployment or test convenience.
-No global Stop was authorized. No Oliva/Eko installation is changed without the
-human's prior consultation. Eko's current host is MEDUSA, not its stopped source
-container; resolve future authorized adoption from the maintained receiving map.
+No global Stop was authorized. Changing a peer installation requires following
+the applicable operator direction and resolving its current host through the
+maintained receiving map.
 
 Before capability activation, update the maintained shared skill and context used
 by all affected CompAII sessions; publish through AlterMundi/Skills. Capability

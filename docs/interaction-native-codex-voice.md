@@ -425,7 +425,7 @@ Reuse the selected652 native CI baseline; no Rust implementation changed.
 
 ## Initial receiving activation —5 November2026
 
-CompAII ITACA first exposed the separately selectable mode in UI `0976269baac7`,
+The primary receiver first exposed the separately selectable mode in UI `0976269baac7`,
 web source `a96d1910`, merged PR632. Its native receiving composition `d35949a5`
 retains selected heartbeat, Matrix, held-original and workspace behavior. Actual
 idle-scoped delivery preserved44session bindings, four active successor collectors
@@ -445,7 +445,7 @@ at voice idle while retaining the compatible native reader and current journals.
 ## Receiving async-question update —5 November2026
 
 [PR649](https://github.com/AlterMundi/DaimonApp/pull/649), source54014f82,
-merge3d40d3fa and exact CI42091995935 passed. CompAII ITACA selects receiving
+merge3d40d3fa and exact CI42091995935 passed. The primary receiver selects receiving
 native9de7f956, built on its exact prior d35949a5 composition with only the five
 native async-question files changed, plus web54014f82/UI fca27fce9778. The
 54,830,096byte default-feature binary has SHA256
