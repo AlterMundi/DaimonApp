@@ -391,6 +391,8 @@ if sys.argv[-1] == '--body-status':
 first = json.loads(sys.stdin.readline())
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
 session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
+if 'Continue this topic from Conversation.' in json.dumps(first):
+    assert first['resumeNativeSessionId'] == session
 def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
 respond({'type':'prepare_submission','nativeSessionId':session,
@@ -479,7 +481,9 @@ timeout_seconds=5
         assert {k: chosen['runtime'][k] for k in selected} == selected
         original = {"id": str(uuid.uuid4()), "binding": workspace["binding"],
                     "text": "Continue this topic from Conversation.", "reply": chosen["destination"]}
-        submitted = j.read('input', 'submit', json.dumps(original))['result']
+        # The owner-authenticated dashboard uses submit-human; ordinary
+        # submit is the restricted companion path without local host access.
+        submitted = j.read('input', 'submit-human', json.dumps(original))['result']
         assert submitted['routing']['target'] == {'chat_id': 100, 'thread_id': 77}
         j.wait(lambda: j.row(
             "SELECT count(*) FROM turns WHERE session_id=? AND execution_harness='antigravity' AND status='completed'",
@@ -493,7 +497,7 @@ timeout_seconds=5
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         assert j.topic_calls == 1
-        print('PASS one profiled empty topic, exact relay and binding readback, no native admission')
+        print('PASS profiled empty topic and paired Conversation send reusing the Telegram native session')
     finally:
         j.close()
 
