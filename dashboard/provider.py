@@ -305,6 +305,15 @@ class Provider:
                 suffix+=f' {publications}'
         return self.presentation(f'presentation {operation} {delivery} {native}'+suffix)
 
+    def conversation_commands(self, topic):
+        self.check_reply(topic)
+        if topic is not None and (topic.get('context_only') or not topic['source'].startswith('session:')):
+            raise ValueError('Select an owned topic')
+        result = self.presentation('input commands ' + json.dumps(topic, separators=(',', ':')))
+        if result.get('schema') != 'daimon.command-catalog/v1':
+            raise ProviderUnavailable('Command list unavailable')
+        return {key: result[key] for key in ('harness', 'available', 'native')}
+
     def session_workspace(self):
         """All owned session metadata, without opening native/model processes."""
         self.assert_binding()

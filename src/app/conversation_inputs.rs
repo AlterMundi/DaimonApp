@@ -416,6 +416,11 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         .interaction
         .as_ref()
         .context("Missing integrating entry")?;
+    if let Some(body) = args.strip_prefix("commands ") {
+        let reply: Option<crate::store::ConversationReply> = serde_json::from_str(body)?;
+        return super::execution_status::conversation_commands(app, human, cfg, reply.as_ref())
+            .await;
+    }
     if args == "workspace" {
         return super::execution_status::workspace(app, human, cfg).await;
     }

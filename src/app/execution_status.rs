@@ -188,6 +188,81 @@ pub(super) async fn portable_runtime(
     runtime
 }
 
+async fn observe_claude_commands(config: &InteractionConfig) -> Option<Vec<String>> {
+    let command = &config.foreground(ForegroundEngine::Claude)?.worker_command;
+    let index = command
+        .windows(2)
+        .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())?;
+    let mut child = tokio::process::Command::new(&command[0]);
+    child
+        .args(&command[1..index])
+        .args(["--observe-commands", &command[index + 1]])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(6), child.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() || output.stdout.len() > 9_000 {
+        return None;
+    }
+    let names: Vec<String> = serde_json::from_slice(&output.stdout).ok()?;
+    (names.len() <= 128
+        && names.iter().all(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte)
+                })
+        }))
+    .then_some(names)
+}
+
+pub(super) async fn conversation_commands(
+    app: &App,
+    human: i64,
+    config: &InteractionConfig,
+    reply: Option<&crate::store::ConversationReply>,
+) -> Result<Value> {
+    let store = &app.shared.store;
+    let entry = config.entry();
+    let before = store.conversation_request_binding(human, entry)?;
+    let key = store.conversation_command_topic(human, entry, reply)?;
+    let selected = store.interaction_profile(config)?;
+    let engine = selected.portable_route(key).map(|(engine, _)| engine);
+    let mut available = vec![json!({"name":"commands","description":"Show this topic’s commands"})];
+    let native = match engine {
+        Some(ForegroundEngine::Claude) => observe_claude_commands(&selected).await,
+        _ => None,
+    };
+    if reply.is_some_and(|reply| !reply.source.contains('/'))
+        && native
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|name| name == "goal"))
+    {
+        available.push(json!({"name":"goal","description":"Read or set the current Claude goal"}));
+    }
+    let after = store.conversation_request_binding(human, entry)?;
+    let key_now = store.conversation_command_topic(human, entry, reply)?;
+    let engine_now = store
+        .interaction_profile(config)?
+        .portable_route(key_now)
+        .map(|(engine, _)| engine);
+    if before["entry_binding"] != after["entry_binding"] || key != key_now || engine != engine_now {
+        bail!("Selected conversation changed");
+    }
+    Ok(json!({
+        "schema":"daimon.command-catalog/v1",
+        "entry_binding":after["entry_binding"],
+        "harness":engine.map_or("codex", ForegroundEngine::name),
+        "available":available,
+        "native":native,
+    }))
+}
+
 pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig) -> Result<Value> {
     let config = app.shared.store.interaction_profile(config)?;
     let mut view = app

@@ -1101,6 +1101,23 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             return JSONResponse(result,headers={'Cache-Control':'private, no-store'})
         return {**result,'default_filter':'all' if config.get('session_workspace',{}).get('default_filter')=='all' else 'recent'}
 
+    @app.get('/api/interaction/commands')
+    async def conversation_commands(request: Request, source: str|None=None, revision: str|None=None):
+        session = await authorize_async(request)
+        if (source is None) != (revision is None):
+            raise HTTPException(400, 'Select one topic')
+        topic = None if source is None else {'source': source, 'revision': revision}
+        require_pin_grant(session, topic)
+        try:
+            from starlette.concurrency import run_in_threadpool
+            result = await run_in_threadpool(provider.conversation_commands, topic)
+        except ValueError:
+            raise HTTPException(400, 'Select one topic') from None
+        except (KeyError, ProviderUnavailable, OSError, sqlite3.Error):
+            raise HTTPException(503, 'Command list unavailable') from None
+        require_pin_grant(await authorize_async(request), topic)
+        return JSONResponse(result, headers={'Cache-Control':'private, no-store'})
+
     @app.get('/api/interaction/sessions/{ident}')
     async def conversation_selected_session(request: Request,ident: str,technical: bool=False,
             revision: str|None=None,before: int|None=None,after: int|None=None,

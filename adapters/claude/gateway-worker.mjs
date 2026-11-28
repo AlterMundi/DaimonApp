@@ -460,6 +460,33 @@ async function observeRuntime(path, topicId) {
   }
 }
 
+async function observeCommands(path) {
+  const profile = await ownerProfile(path);
+  const deadline = AbortSignal.timeout(4500);
+  const env = await providerEnvironment(profile, deadline);
+  const { query } = await import(pathToFileURL(profile.sdk));
+  const abortController = new AbortController();
+  const cancel = () => abortController.abort();
+  deadline.addEventListener('abort', cancel, { once: true });
+  // The SDK can report its command metadata during initialization, before any prompt.
+  const native = query({ prompt: (async function* () {})(), options: {
+    abortController, env, cwd: profile.cwd, pathToClaudeCodeExecutable: profile.binary,
+    model: profile.model, effort: profile.effort, tools: [], settingSources: [],
+    persistSession: false, strictMcpConfig: true,
+  } });
+  try {
+    const { claude_code_version: version } = await native.initializationResult();
+    if (version !== profile.cliVersion) throw new Error('Selected Claude version changed');
+    const commands = (await native.supportedCommands())
+      .map(({name}) => typeof name === 'string' ? name.replace(/^\//, '') : '')
+      .filter(name => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name));
+    return [...new Set(commands)].sort().slice(0, 128);
+  } finally {
+    native.close();
+    deadline.removeEventListener('abort', cancel);
+  }
+}
+
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
   if (flag === '--check-profile' && extra.length === 0) {
@@ -472,6 +499,10 @@ async function main() {
     if (![sdk.query, sdk.createSdkMcpServer, sdk.tool].every(value => typeof value === 'function')) {
       throw new Error('Required Claude SDK exports are missing');
     }
+    return;
+  }
+  if (flag === '--observe-commands' && extra.length === 0) {
+    process.stdout.write(JSON.stringify(await observeCommands(path)) + '\n');
     return;
   }
   if (flag === '--observe-runtime' && extra.length <= 1) {

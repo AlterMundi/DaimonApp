@@ -3,6 +3,20 @@
 Product direction: [full roadmap and current continuous-voice plan](interaction-roadmap.md).
 Current execution: [DaimonApp issues](https://github.com/AlterMundi/DaimonApp/issues) and the [DaimonGateway milestone](https://github.com/AlterMundi/daimon-matrix/milestone/8).
 
+### Discover commands in Conversation
+
+Enter `/commands` in the message composer to read the command catalog for the
+current topic. The composer handles it locally without creating a message or
+opening a native turn. Gateway resolves the pinned or replied-to topic by its
+current owned reference and reports what Conversation exposes there.
+
+For Claude, the configured adapter also reads the installed Agent SDK’s
+built-in command names during initialization. It sends no prompt, persists no
+Claude session, and loads no user or project command definitions for this read.
+SDK discovery does not make a command executable from Conversation. Native
+actions are advertised separately and stay on their typed receiving paths.
+An unavailable adapter catalog leaves the local Conversation command visible.
+
 ### Create from a direct Telegram request relayed to General
 
 When `create.relayed_original` is `accepted-first-hop/v1`, General can

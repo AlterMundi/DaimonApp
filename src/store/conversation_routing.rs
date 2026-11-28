@@ -436,6 +436,20 @@ impl Store {
     }
 
     /// Current owned targets for an explicit UI pin, not router enrollment.
+    pub(crate) fn conversation_command_topic(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        reply: Option<&ConversationReply>,
+    ) -> Result<SessionKey> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(reply) = reply else { return Ok(entry) };
+        if reply.context_only || !reply.source.starts_with("session:") {
+            bail!("Select an owned topic");
+        }
+        Ok(reply_on(&conn, human, entry, reply)?.target)
+    }
+
     pub fn conversation_workspace_destinations(
         &self,
         human: i64,

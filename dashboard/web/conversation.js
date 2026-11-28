@@ -1015,8 +1015,55 @@ window.Conversation = (() => {
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");
       return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[route.phase]||"route retained; inspect its current state.");
     }
-    function clearFocus() {replyFocus=undefined;focusVersion++;$("#conversation-focus").hidden=true;}
+    const commandPanel=$("#conversation-commands"), commandList=$("#conversation-commands-list");
+    let commandRead=0;
+    function closeCommands(){
+      commandRead++;
+      commandPanel.hidden=true;
+      commandList.replaceChildren();
+    }
+    $("#conversation-commands-close").addEventListener("click",()=>{
+      closeCommands();
+      draft.focus();
+    });
+    async function showCommands(){
+      const read=++commandRead, owned=inputGeneration, version=focusVersion;
+      const context=inputReference();
+      const topic=context?.source?.startsWith("session:")?context:workspace?.capture()?.reference;
+      const query=topic?new URLSearchParams({source:topic.source,revision:topic.revision}):null;
+      const current=()=>read===commandRead && owned===inputGeneration && version===focusVersion;
+      commandPanel.hidden=false;
+      commandList.textContent="Loading commands…";
+      try {
+        const result=await api("interaction/commands"+(query?"?"+query:""));
+        if(!current())return;
+        const available=node("ul"), availableNames=new Set();
+        for(const command of result.available){
+          availableNames.add(command.name);
+          available.append(node("li",`/${command.name} · ${command.description}`));
+        }
+        commandList.replaceChildren(node("strong","Available in Conversation"),available);
+        if(result.harness==="claude"){
+          if(!Array.isArray(result.native)){
+            commandList.append(node("p","Claude Code’s command list is temporarily unavailable."));
+            return;
+          }
+          const native=result.native.filter(name=>!availableNames.has(name));
+          if(native.length)commandList.append(
+            node("strong","Reported by Claude Code"),
+            node("p","These commands are listed for reference. Conversation has no action for them yet."),
+            node("p",native.map(name=>`/${name}`).join(" · ")),
+          );
+        }
+      }catch(e){
+        if(!current())return;
+        commandList.textContent="Couldn’t load commands for this topic.";
+        if(e.status===401)failed(e);
+      }
+    }
+    function clearFocus() {closeCommands();replyFocus=undefined;focusVersion++;$("#conversation-focus").hidden=true;}
     function selectFocus(reference,label) {
+      closeCommands();
       replyFocus={reference:JSON.parse(JSON.stringify(reference)),label};focusVersion++;
       $("#conversation-focus-label").textContent=`Reply to ${label}`;$("#conversation-focus").hidden=false;
       draft.focus?.();compose.scrollIntoView?.({block:"nearest"});
@@ -1466,6 +1513,18 @@ window.Conversation = (() => {
       if(microphone?.ownsSend?.())return microphone.submit();
       if (readOnly || posting || !ready || !binding || inputBinding !== binding) return;
       const text = draft.value;
+      if(text.trim()==="/commands" && !attachedFiles?.hasFiles() && !visual?.hasImages()){
+        try {
+          draft.value="";
+          draft.dispatchEvent(new Event("input",{bubbles:true}));
+          await showCommands();
+        } catch {
+          draft.value=text;
+          draft.dispatchEvent(new Event("input",{bubbles:true}));
+          composerNotice("Select your topic again to see its commands.");
+        }
+        return;
+      }
       if(draftState?.hasUnconfirmed(text)){composerNotice('Check message status before sending another message.');return;}
       if (!text.trim() && !attachedFiles?.hasFiles() || text.includes("\0") || new TextEncoder().encode(text).length > 32768) {
         composerNotice("Write a message of at most 32 KiB."); return;
