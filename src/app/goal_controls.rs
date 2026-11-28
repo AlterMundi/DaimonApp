@@ -400,6 +400,7 @@ pub(super) async fn activate_control(
         // Re-resolving the worker here could change its local turn in flight.
         let (response, ack) = oneshot::channel();
         let sent = attached.sender.send(crate::codex::CodexSteerRequest {
+            attributed_context: None,
             tool_output: None,
             observation: None,
             images: vec![],

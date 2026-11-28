@@ -1,0 +1,33 @@
+# Parallel foundation reading
+
+The experimental Codex adapter starts the optional reader after the initial
+native input receipt commits. The first native provider request does not wait
+for the reader. The reader sees the retained original, including a direct
+Telegram original when Gateway can prove its exact native receipt. It does
+not see the composed native prompt, history, or workspace checkpoint.
+
+A nonempty reading can enter only that same active native turn, using the
+Codex App Server `turn/steer` request with `contextOnly: true`, the exact
+`expectedTurnId`, and an untrusted context item attributed to
+`foundation_monk`. It has no human input or client user message ID. Stop,
+maintenance, a changed binding, or a changed execution generation fence
+admission. When the turn completes before sending the reading, the currently
+implemented fallback is an attributed Telegram projection notice tied to
+the same turn. An unconfirmed native acknowledgment is recorded and never
+retried. A blank reading is silent. Reader failures and deadlines are
+recorded independently of the primary native turn.
+
+The adapter is off unless the receiving owner selects internal topic row IDs
+in `DAIMON_FOUNDATION_READER_TOPICS` and provides absolute paths in
+`DAIMON_FOUNDATION_READER` and `MONK_STATE`. Use a dedicated Monk runtime
+state directory. Gateway runs the selected command with `prelude`, bounded
+to a 65-second process lifetime, 16 KiB input, 4 KiB output and at most eight
+concurrent processes. It launches no recurring job. Remove the topic
+selection to disable it.
+
+This branch qualifies the Gateway-to-Codex contract with a synthetic native
+peer. Production canaries require the compatible App Server, durable retained
+reading and Conversation projection checks, and live evidence of provider
+uptake. Claude Agent SDK live human steering is ineligible for Monk because
+its provider request attributes that input to the human. Claude and the
+other harness adapters remain on their static body guidance.

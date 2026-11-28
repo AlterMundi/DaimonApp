@@ -393,6 +393,42 @@ pub(super) fn task_withdrawal_on(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn foundation_turn_eligible_on(
+    conn: &Connection,
+    key: SessionKey,
+    human: i64,
+    local: i64,
+    native_turn: &str,
+    epoch: &str,
+    status: &str,
+) -> Result<bool> {
+    if super::stopping::admission_epoch_on(conn, key)? != epoch
+        || super::stopping::fenced_on(conn, key)?
+        || super::maintenance_writer_held_on(conn, key)?
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON t.session_id=s.id
+         JOIN users u ON u.tg_user_id=s.creator_user_id
+         JOIN native_collections n ON n.local_turn=t.id
+         JOIN conversation_entry_generations g ON g.session_id=s.id
+         WHERE t.execution_harness='codex' AND t.execution_generation=g.generation
+         AND s.chat_id=?1 AND s.thread_id=?2 AND u.allowed=1 AND s.creator_user_id=?3
+         AND t.from_user_id=?3 AND t.id=?4 AND n.first_turn=?5 AND t.status=?6
+         AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0)",
+        params![
+            key.chat_id,
+            key.thread_id,
+            human,
+            local,
+            native_turn,
+            status
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn enqueue_on(
     conn: &Connection,
     local: i64,
@@ -708,6 +744,42 @@ impl Store {
         enqueue_on(&conn, local, "notice", &format!("collector:{local}"), text)
     }
 
+    pub(crate) fn foundation_turn_eligible(
+        &self,
+        key: SessionKey,
+        human: i64,
+        local: i64,
+        native_turn: &str,
+        epoch: &str,
+        status: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        foundation_turn_eligible_on(&conn, key, human, local, native_turn, epoch, status)
+    }
+
+    pub(crate) fn foundation_publication_notice(
+        &self,
+        local: i64,
+        key: SessionKey,
+        human: i64,
+        native_turn: &str,
+        epoch: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if !foundation_turn_eligible_on(&conn, key, human, local, native_turn, epoch, "completed")?
+        {
+            return Ok(false);
+        }
+        let source = format!("foundation:{local}:{epoch}");
+        enqueue_on(&conn, local, "notice", &source, text)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topic_publications WHERE local_turn=?1 AND source=?2 AND phase='ready')",
+            params![local, source],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn topic_projection_active(&self, local: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
@@ -759,6 +831,19 @@ impl Store {
             let Some((id, body, valid, kind, source, local_turn, direct)) = row else {
                 tx.commit()?;
                 return Ok(None);
+            };
+            let valid = if kind == "notice" && source.starts_with("foundation:") {
+                valid
+                    && source
+                        .strip_prefix(&format!("foundation:{local_turn}:"))
+                        .is_some_and(|epoch| {
+                            super::stopping::admission_epoch_on(&tx, key)
+                                .is_ok_and(|current| current == epoch)
+                        })
+                    && !super::stopping::fenced_on(&tx, key)?
+                    && !super::maintenance_writer_held_on(&tx, key)?
+            } else {
+                valid
             };
             tx.execute(
                 "UPDATE topic_publications SET phase=?2,instance_id=?3 WHERE id=?1",

@@ -462,6 +462,7 @@ pub(super) async fn process_turn(
     let controller_hint = controller_request.runtime_instructions;
 
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let foundation_sender = steer_tx.clone();
     let steered_files = Arc::new(SteeredFiles::default());
     if queued.request.review_mode.is_none() {
         let active = ActiveTurnSteerHandle {
@@ -946,6 +947,19 @@ pub(super) async fn process_turn(
                 let attach_native=queued.goal.as_ref().filter(|g|g.attach_turn.is_some()).and_then(|g|g.native_thread.clone());
                 let routing_app=app.clone();
                 let presentation_tx=presentation_tx.clone();
+                let foundation = std::sync::Arc::new(std::sync::Mutex::new(if !attaching
+                    && queued.goal.is_none()
+                    && queued.nexus.is_none()
+                    && queued.merge.is_none()
+                    && queued.stop_resume.is_none()
+                    && queued.workflow_return.is_none()
+                    && queued.tribu_admission.is_none()
+                    && queued.request.review_mode.is_none()
+                {
+                    super::foundation_reading::selected(session.id, &queued, direct_parent_start)
+                } else {
+                    None
+                }));
                 move |event| {
                     let historical_context=historical_context.clone();
                     let history_owner=history_owner.clone();
@@ -970,6 +984,8 @@ pub(super) async fn process_turn(
                     let conversation_native=conversation_native.clone();
                     let result_root=result_root.clone();
                     let routing_app=routing_app.clone();
+                    let foundation=foundation.clone();
+                    let foundation_sender=foundation_sender.clone();
                     let presentation_tx=presentation_tx.clone();
                     async move {
                         match event {
@@ -1133,6 +1149,10 @@ pub(super) async fn process_turn(
                                 if let Some(id)=interaction.as_deref() {shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Accepted,Some(&native_id))?;}
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,"resume_accepted",Some(turn_id),Some(&native_id))?;}
 
+                                if let Some(reading)=foundation.lock().expect("foundation reader mutex poisoned").take() {
+                                    super::foundation_reading::beside_turn(reading, shared.clone(), session_key,
+                                        turn_id, native_id.clone(), foundation_sender);
+                                }
                                 shared.store.merge_input_accepted(turn_id,&native_id)?;
                                 shared.store.nexus_input_accepted(turn_id,&native_id)?;
                                 super::topic_publications::wake(shared.clone(),session_key);

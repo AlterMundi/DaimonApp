@@ -519,7 +519,13 @@ pub struct NativeToolOutput {
     pub retain: bool,
 }
 
+pub struct NativeAttributedContext {
+    pub expected_turn_id: String,
+    pub text: String,
+}
+
 pub struct CodexSteerRequest {
+    pub attributed_context: Option<NativeAttributedContext>,
     pub tool_output: Option<NativeToolOutput>,
     pub observation: Option<NativeTerminalObservation>,
     pub images: Vec<std::path::PathBuf>,
@@ -2149,7 +2155,7 @@ where
     let mut queued_steers = VecDeque::new();
     if adopted_turn.is_none() && !cold_project {
         while let Ok(steer) = steer_rx.try_recv() {
-            if steer.observation.is_some() {
+            if steer.observation.is_some() || steer.attributed_context.is_some() {
                 let _=steer.response.send(Err(CodexSteerError::Rejected("No native writer is attached yet".into())));
                 continue;
             }
@@ -2372,6 +2378,11 @@ where
                             }
                         }
                         let _=steer.response.send(Ok(None));
+                        continue;
+                    }
+                    if let Some(context)=&steer.attributed_context
+                        && active_turn_id.as_deref()!=Some(context.expected_turn_id.as_str()) {
+                        reject_unsubmitted_steer(steer,anyhow!("Selected context turn is no longer active"))?;
                         continue;
                     }
                     if turn_completed && active_turn_id.is_none() {
@@ -2807,6 +2818,48 @@ where
             .send(Err(CodexSteerError::Rejected(error.to_string())));
         return Ok(());
     }
+    if let Some(context) = &steer.attributed_context {
+        if steer.response.is_closed() {
+            return Ok(());
+        }
+        if context.expected_turn_id != turn_id
+            || context.text.is_empty()
+            || context.text.len() > 4096
+            || steer.tool_output.is_some()
+            || !steer.text.is_empty()
+            || !steer.images.is_empty()
+            || steer.goal.is_some()
+            || steer.client_message_id.is_some()
+        {
+            reject_unsubmitted_steer(steer, anyhow!("Invalid attributed context steering"))?;
+            return Ok(());
+        }
+        let request_id = match process
+            .send_request(
+                "turn/steer",
+                build_foundation_steer_params(thread_id, context),
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = steer.response.send(Err(CodexSteerError::Undetermined(
+                    "Foundation context transport was not confirmed".into(),
+                )));
+                return Ok(());
+            }
+        };
+        pending_steers.insert(
+            request_id,
+            PendingSteer {
+                tool_output: false,
+                client_id: None,
+                expected_turn_id: turn_id.to_owned(),
+                response: steer.response,
+            },
+        );
+        return Ok(());
+    }
     if steer.tool_output.is_some()
         && (!steer.text.is_empty() || !steer.images.is_empty() || steer.goal.is_some())
     {
@@ -2851,6 +2904,18 @@ where
         },
     );
     Ok(())
+}
+
+fn build_foundation_steer_params(thread_id: &str, context: &NativeAttributedContext) -> Value {
+    json!({
+        "threadId": thread_id,
+        "expectedTurnId": context.expected_turn_id,
+        "input": [],
+        "contextOnly": true,
+        "additionalContext": {
+            "gateway.foundation_monk": {"kind":"untrusted","name":"foundation_monk","value":context.text}
+        }
+    })
 }
 
 /// Builds the documented `turn/steer` request payload for one active turn.
@@ -4601,6 +4666,7 @@ mod tests {
         let (response, received) = oneshot::channel();
         steer
             .send(CodexSteerRequest {
+                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],
@@ -5081,6 +5147,7 @@ mod tests {
             let (sender, receiver) = mpsc::unbounded_channel();
             let (reply, received) = oneshot::channel();
             let mut packet = Some(CodexSteerRequest {
+                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],
@@ -5194,6 +5261,7 @@ mod tests {
         let (response, received) = oneshot::channel();
         steer
             .send(CodexSteerRequest {
+                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],
@@ -5351,6 +5419,7 @@ mod tests {
             let (response, ack) = oneshot::channel();
             reject_unsubmitted_steer(
                 CodexSteerRequest {
+                    attributed_context: None,
                     tool_output: None,
                     observation: None,
                     images: vec![],
@@ -5448,6 +5517,7 @@ mod tests {
         for (goal, response) in [(None, human), (Some(restore), response)] {
             sender
                 .send(CodexSteerRequest {
+                    attributed_context: None,
                     tool_output: None,
                     observation: None,
                     images: vec![],
@@ -6534,6 +6604,24 @@ model = "ignored-tui-field"
                 "input": [{"type": "text", "text": "change direction"}],
                 "expectedTurnId": "turn-7",
             })
+        );
+    }
+
+    #[test]
+    fn foundation_steering_has_no_user_input_and_keeps_the_bound_turn() {
+        let packet = build_foundation_steer_params(
+            "thread",
+            &NativeAttributedContext {
+                expected_turn_id: "observed-turn".into(),
+                text: "An advisory reading.".into(),
+            },
+        );
+        assert_eq!(packet["input"], json!([]));
+        assert_eq!(packet["contextOnly"], true);
+        assert_eq!(packet["expectedTurnId"], "observed-turn");
+        assert_eq!(
+            packet["additionalContext"]["gateway.foundation_monk"],
+            json!({"kind":"untrusted","name":"foundation_monk","value":"An advisory reading."})
         );
     }
 

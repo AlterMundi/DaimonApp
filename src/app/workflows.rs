@@ -538,6 +538,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
         let shared = app.shared.clone();
         let (send, receive) = oneshot::channel();
         let packet = crate::codex::CodexSteerRequest {
+            attributed_context: None,
             tool_output: Some(output),
             observation: None,
             images: vec![],
