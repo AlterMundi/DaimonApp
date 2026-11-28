@@ -18,7 +18,8 @@ pub(super) fn portable_generation_matches_on(
            AND v.phase='committed')",
         params![update, human, target.chat_id, target.thread_id],
         |row| row.get(0),
-    ).map_err(Into::into)
+    )
+    .map_err(Into::into)
 }
 
 pub(super) fn content_on(
@@ -67,10 +68,15 @@ impl Store {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS interaction_voice_inputs(update_id INTEGER PRIMARY KEY REFERENCES incoming_updates(update_id),human_id INTEGER NOT NULL,session_id INTEGER NOT NULL,native TEXT,phase TEXT NOT NULL,text TEXT,source TEXT,instance_id TEXT NOT NULL);")?;
         let has_portable: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('interaction_voice_inputs')
-             WHERE name='portable_generation')", [], |row| row.get(0),
+             WHERE name='portable_generation')",
+            [],
+            |row| row.get(0),
         )?;
         if !has_portable {
-            conn.execute("ALTER TABLE interaction_voice_inputs ADD COLUMN portable_generation TEXT", [])?;
+            conn.execute(
+                "ALTER TABLE interaction_voice_inputs ADD COLUMN portable_generation TEXT",
+                [],
+            )?;
         }
         let continuity = super::conversation_entry::CODEX_PROJECT_CONTINUATION;
         conn.execute_batch(&format!("BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS voice_binding_retired;
@@ -85,7 +91,11 @@ impl Store {
         Ok(())
     }
     pub fn voice_begin(
-        &self, update: i64, key: SessionKey, human: i64, portable_topic: bool,
+        &self,
+        update: i64,
+        key: SessionKey,
+        human: i64,
+        portable_topic: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -105,10 +115,14 @@ impl Store {
             bail!("Voice adapter requires one original voice clip");
         }
         let generation: Option<String> = if portable_topic {
-            anyhow::ensure!(original.direct_human_attachment, "Portable voice requires a direct original");
+            anyhow::ensure!(
+                original.direct_human_attachment,
+                "Portable voice requires a direct original"
+            );
             Some(tx.query_row(
                 "SELECT generation FROM conversation_entry_generations WHERE session_id=?",
-                [session], |row| row.get(0),
+                [session],
+                |row| row.get(0),
             )?)
         } else {
             None
@@ -304,19 +318,27 @@ mod tests {
         let (_file, store, key, _) = setup();
         store.voice_begin(20, key, 100, true).unwrap();
         let proof = proof();
-        store.voice_commit(20, 100, "A spoken direction.", &proof).unwrap();
+        store
+            .voice_commit(20, 100, "A spoken direction.", &proof)
+            .unwrap();
         let connection = store.conn.lock().unwrap();
-        connection.execute(
-            "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
-            [json!({"id":123}).to_string()],
-        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
         let mut source = SourceInput {
             channel: "telegram:123".into(),
             event_id: "20".into(),
             update_id: Some(20),
             human_id: 100,
             target_sessions: vec![],
-            origin: ReturnRoute { chat_id: 100, thread_id: 1, message_id: Some(20) },
+            origin: ReturnRoute {
+                chat_id: 100,
+                thread_id: 1,
+                message_id: Some(20),
+            },
             text: "A spoken direction.".into(),
             telegram_files: vec![],
             telegram_album_members: Vec::new(),
@@ -324,17 +346,20 @@ mod tests {
             transcription: Some(proof.clone()),
         };
         let epoch = |source: &SourceInput| {
-            super::super::routed_portable::telegram_original_epoch(&connection, source, key).unwrap()
+            super::super::routed_portable::telegram_original_epoch(&connection, source, key)
+                .unwrap()
         };
         assert!(epoch(&source).is_some());
         source.transcription.as_mut().unwrap().audio_sha256 = "1".repeat(64);
         assert!(epoch(&source).is_none());
         source.transcription = Some(proof);
-        connection.execute(
-            "UPDATE conversation_entry_generations SET generation='replaced'
+        connection
+            .execute(
+                "UPDATE conversation_entry_generations SET generation='replaced'
              WHERE session_id=(SELECT session_id FROM interaction_voice_inputs WHERE update_id=20)",
-            [],
-        ).unwrap();
+                [],
+            )
+            .unwrap();
         assert!(epoch(&source).is_none());
     }
 

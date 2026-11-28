@@ -569,7 +569,7 @@ timeout_seconds = 45
 ```
 
 The host command budget includes the qualified SDK startup, not only socket I/O.
-An actual MEDUSA read took19.4seconds, with most time in SDK qualification and
+A read on a secondary receiving host took19.4seconds, with most time in SDK qualification and
 imports; a15second host cutoff could reject normal work before its result.
 Use a measured startup allowance within the existing1–60second range;45seconds
 is the ordinary example. This does not enlarge native inference budgets or

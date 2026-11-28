@@ -188,26 +188,32 @@ fn destination_on(
     let profile = super::creation::empty_topic_profile_on(conn, target, human)?;
     let (revision, native) = if let Some(profile) = profile {
         let generation = super::presentation::entry_binding(conn, human, target, id)?;
-        (digest(json!([
-            "portable-session-destination/v1",
-            human,
-            entry_binding,
-            id,
-            target,
-            generation,
-            profile,
-            epoch
-        ])), None)
+        (
+            digest(json!([
+                "portable-session-destination/v1",
+                human,
+                entry_binding,
+                id,
+                target,
+                generation,
+                profile,
+                epoch
+            ])),
+            None,
+        )
     } else if let Some(native) = native {
-        (digest(json!([
-            "session-destination/v1",
-            human,
-            entry_binding,
-            id,
-            target,
-            native,
-            epoch
-        ])), Some(native))
+        (
+            digest(json!([
+                "session-destination/v1",
+                human,
+                entry_binding,
+                id,
+                target,
+                native,
+                epoch
+            ])),
+            Some(native),
+        )
     } else {
         bail!("Selected session is unavailable for direct input");
     };
@@ -805,7 +811,10 @@ impl Store {
             .portable_route(target)
             .map(|(engine, config)| (engine, &config.transport.source, config.agy_cli));
         if pinned.is_some()
-            && input.focus.as_ref().is_some_and(|focus| focus.native.is_none())
+            && input
+                .focus
+                .as_ref()
+                .is_some_and(|focus| focus.native.is_none())
             && route.is_none()
         {
             bail!("Selected portable route is no longer available");

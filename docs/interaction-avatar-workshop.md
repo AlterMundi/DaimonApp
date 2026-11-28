@@ -273,7 +273,7 @@ remains separate. Real phone and artistic acceptance are still required.
 ## Receiving selection —6November2026
 
 All three registered living services now select the qualified31e70a0 common web
-composition: CompAII on ITACA, Eko on MEDUSA and Oliva in its active ITACA KVM.
+composition: two native receivers and one KVM receiver.
 Compatible overlays preserve each receiver's local Matrix adapter and private
 configuration. Actual local/public workshop entry and renderer bytes, existing
 owner entry reads, foreign-account refusal and service continuity passed. The

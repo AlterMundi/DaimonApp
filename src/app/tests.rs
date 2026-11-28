@@ -1226,7 +1226,10 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
     let active = store.get_session(key).unwrap().unwrap();
     assert!(active.busy);
-    assert_eq!(active.codex_thread_id.as_deref(), Some("older-native-thread"));
+    assert_eq!(
+        active.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
     assert_eq!(adopted["folder_ready"], true);
     assert_eq!(
         adopted["working_directory"],

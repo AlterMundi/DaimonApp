@@ -38,7 +38,10 @@ pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, CancellationToken
 }
 
 pub(super) async fn handle(
-    app: &App, message: &Message, human: i64, direct_attachment: bool,
+    app: &App,
+    message: &Message,
+    human: i64,
+    direct_attachment: bool,
 ) -> Result<bool> {
     let Some(config) = app.shared.config.voice.clone() else {
         return Ok(false);
@@ -81,7 +84,9 @@ pub(super) async fn handle(
     };
     let interruption_targets = snapshot(app).await;
     app.ensure_session(key, human)?;
-    app.shared.store.voice_begin(update, key, human, portable_topic)?;
+    app.shared
+        .store
+        .voice_begin(update, key, human, portable_topic)?;
     let app = app.clone();
     let message = message.clone();
     tokio::spawn(async move {

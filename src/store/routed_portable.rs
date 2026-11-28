@@ -131,7 +131,8 @@ impl Store {
         ])?;
         let mut members = Vec::new();
         while let Some(row) = rows.next()? {
-            let update = crate::telegram::Update::from_journal(&row.get::<_, String>(0)?, row.get(4)?)?;
+            let update =
+                crate::telegram::Update::from_journal(&row.get::<_, String>(0)?, row.get(4)?)?;
             if row.get::<_, String>(1)? != "received"
                 || row.get::<_, String>(2)? != self.instance_id
                 || row.get::<_, Option<String>>(3)?.as_deref() != Some(epoch.as_str())
@@ -212,7 +213,8 @@ fn telegram_original_epoch_on(
     {
         return Ok(None);
     }
-    let retained: Option<(String, String, String, Option<i64>, Option<String>)> = conn
+    type RetainedTelegramUpdate = (String, String, String, Option<i64>, Option<String>);
+    let retained: Option<RetainedTelegramUpdate> = conn
         .query_row(
             "SELECT i.payload_json, e.value, i.status, i.turn_id, i.media_group_id FROM incoming_updates i
          JOIN bot_state e ON e.key='stop_input_epoch:'||i.update_id
@@ -232,8 +234,9 @@ fn telegram_original_epoch_on(
             && source.telegram_files.is_empty()
             && original.direct_human_attachment
             && super::voice::portable_generation_matches_on(conn, update, target, source.human_id)?
-            && super::voice::content_on(conn, &original, source.human_id)
-                .is_ok_and(|(text, observed)| text == source.text && observed.as_ref() == Some(proof))
+            && super::voice::content_on(conn, &original, source.human_id).is_ok_and(
+                |(text, observed)| text == source.text && observed.as_ref() == Some(proof),
+            )
     } else {
         false
     };
@@ -532,7 +535,12 @@ pub(super) fn telegram_reply_on(
                 source.human_id,
                 bot.parse::<i64>().ok()
             ],
-            |row| Ok(TelegramReply { message_id: row.get(0)?, textless_bot_reference: row.get(1)? }),
+            |row| {
+                Ok(TelegramReply {
+                    message_id: row.get(0)?,
+                    textless_bot_reference: row.get(1)?,
+                })
+            },
         )
         .optional()?)
 }
@@ -632,6 +640,17 @@ fn claude_interruption_on(conn: &Connection, local: i64, body: &Value) -> Result
               AND json_extract(prior.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
               AND json_extract(prior.execution_body,'$.embodimentId')=json_extract(?2,'$.embodimentId')
               AND json_extract(prior.execution_body,'$.incarnationId')=json_extract(?2,'$.incarnationId')
+              AND NOT EXISTS (
+                  SELECT 1 FROM bot_state rejected_root
+                  JOIN interaction_instructions rejected
+                    ON rejected.id=json_extract(rejected_root.value,'$')
+                  WHERE rejected_root.key='execution_root:'||prior.id
+                    AND rejected.session_id=prior.session_id AND rejected.phase='rejected'
+                    AND json_extract(rejected.doc,'$.local_turn')=prior.id
+                    AND COALESCE(json_extract(rejected.doc,'$.native_input_accepted'),0)=0
+                    AND json_extract(rejected.doc,'$.native_turn') IS NULL
+                    AND json_type(rejected.doc,'$.subscription_limit')='object'
+              )
             ORDER BY prior.id DESC LIMIT 1
          )
          SELECT p.id,json_extract(x.doc,'$.text') FROM previous p
@@ -934,8 +953,11 @@ fn acp_scope(harness: Harness, workspace: &str, store_id: Option<&str>) -> Resul
     let workspace = Sha256::digest(workspace.as_bytes());
     match (harness, store_id) {
         (Harness::Antigravity, None) => Ok(format!("agy-cli/{workspace:x}")),
-        (Harness::Goose, Some(id)) if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) =>
-            Ok(format!("goose-acp/{id}/{workspace:x}")),
+        (Harness::Goose, Some(id))
+            if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) =>
+        {
+            Ok(format!("goose-acp/{id}/{workspace:x}"))
+        }
         _ => anyhow::bail!("Invalid ACP topic store"),
     }
 }
@@ -955,7 +977,9 @@ fn agy_return_matches_on(
         .as_str()
         .context("Return request missing")?;
     let progress = author["dependency_status"] == "progress";
-    if progress && !super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)? {
+    if progress
+        && !super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)?
+    {
         return Ok(false);
     }
     let body = body.to_string();
@@ -996,7 +1020,14 @@ impl Store {
         body: &Value,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        agy_return_matches_on(&conn, input, author, native, &acp_scope(Harness::Antigravity, workspace, None)?, body)
+        agy_return_matches_on(
+            &conn,
+            input,
+            author,
+            native,
+            &acp_scope(Harness::Antigravity, workspace, None)?,
+            body,
+        )
     }
 
     pub(crate) fn routed_portable_status(
@@ -1147,25 +1178,39 @@ impl Store {
                   AND NOT EXISTS (SELECT 1 FROM interaction_instructions i
                     WHERE i.session_id=p.session_id AND i.phase='rejected'
                     AND json_extract(i.doc,'$.local_turn')=p.id
-                    AND json_type(i.doc,'$.subscription_limit')='object')
+                    AND json_type(i.doc,'$.subscription_limit')='object'
+                    AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT p.native_thread_id
+                         OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT p.id))
              ), ranked AS (
                 SELECT *,row_number() OVER (PARTITION BY scope ORDER BY id DESC) AS position
                 FROM prior WHERE id>coalesce((SELECT max(id) FROM prior WHERE scope='resume_unavailable'),0)
              )
-             SELECT native_thread_id,scope FROM ranked
+             SELECT native_thread_id,scope,EXISTS(
+                 SELECT 1 FROM interaction_instructions q
+                 WHERE ranked.status='failed' AND q.phase IN ('rejected','uncertain')
+                   AND json_extract(q.doc,'$.local_turn')=ranked.id
+                   AND json_extract(q.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
+                   AND json_extract(q.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id
+               ) FROM ranked
              WHERE position=1
                AND (?3 OR NOT EXISTS(
                    SELECT 1 FROM prior exposed JOIN interaction_instructions i
                      ON json_extract(i.doc,'$.local_turn')=exposed.id
                    WHERE exposed.native_thread_id=ranked.native_thread_id AND exposed.scope=ranked.scope
                      AND (json_extract(i.doc,'$.native_claude_resume_fenced')=1
-                          OR (exposed.status='failed' AND i.phase='uncertain'))
+                          OR (exposed.status='failed' AND i.phase='uncertain'
+                              AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT exposed.native_thread_id
+                                   OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)))
                ))
                AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
-                   SELECT 1 FROM interaction_instructions i WHERE i.phase='cancelled'
-                     AND json_extract(i.doc,'$.local_turn')=ranked.id
-                     AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
-                     AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id
+                   SELECT 1 FROM interaction_instructions i
+                    WHERE json_extract(i.doc,'$.local_turn')=ranked.id
+                      AND ((i.phase='cancelled'
+                            AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
+                            AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id)
+                        OR (i.phase IN ('rejected','uncertain')
+                            AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
+                            AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
@@ -1176,6 +1221,7 @@ impl Store {
                 Ok(ClaudeContinuation {
                     session_id: row.get(0)?,
                     scope: row.get(1)?,
+                    quota_boundary: row.get(2)?,
                 })
             },
         )?;
@@ -1230,8 +1276,10 @@ impl Store {
             let Some(reply) = telegram_reply_on(&conn, source)? else {
                 return Ok(false);
             };
-            return Ok(claude_telegram_quote_on(&conn, source, target, reply.message_id)?
-                != TelegramQuote::Unrelated);
+            return Ok(
+                claude_telegram_quote_on(&conn, source, target, reply.message_id)?
+                    != TelegramQuote::Unrelated,
+            );
         }
         let original =
             super::conversation_inputs::read_on(&conn, &source.event_id, source.human_id)?;
@@ -1956,7 +2004,10 @@ impl Store {
         } else if current.phase == Phase::Submitting
             && outcome["phase"] == "interrupted"
             && current.target_execution.as_ref().is_some_and(|binding| {
-                matches!(binding.harness, Harness::Claude | Harness::Antigravity | Harness::Goose)
+                matches!(
+                    binding.harness,
+                    Harness::Claude | Harness::Antigravity | Harness::Goose
+                )
             })
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
         {
@@ -2006,6 +2057,22 @@ impl Store {
                     SET doc=json_set(doc,'$.subscription_limit',json(?2)) WHERE id=?1",
                     params![input.id, serde_json::to_string(&limit)?],
                 )?;
+                if matches!(phase, Phase::Rejected | Phase::Uncertain)
+                    && outcome["quotaResumeBound"] == true
+                    && crate::interaction::SubscriptionLimit::refused_before_work(outcome)
+                    && outcome["steerSubmitted"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                    && let Some(native) = current.native_thread.as_deref()
+                {
+                    // This qualifies the binding for a different original.
+                    // It neither settles this input nor authorizes replay.
+                    tx.execute(
+                        "UPDATE interaction_instructions
+                         SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?2,'turn',?3)) WHERE id=?1",
+                        params![input.id, native, local],
+                    )?;
+                }
             }
         }
         let missing = (outcome["reason"] == "claude_resume_session_missing")
@@ -2038,7 +2105,10 @@ impl Store {
         let goal_control_unavailable = current.phase == Phase::Queued
             && outcome["phase"] == "not_submitted"
             && outcome["reason"] == "claude_goal_control_unavailable"
-            && current.target_execution.as_ref().is_some_and(|target| target.harness == Harness::Claude);
+            && current
+                .target_execution
+                .as_ref()
+                .is_some_and(|target| target.harness == Harness::Claude);
         if goal_control_unavailable {
             tx.execute(
                 "UPDATE interaction_instructions SET doc=json_set(doc,'$.goal_control_unavailable',json('true')) WHERE id=?1",
@@ -2078,6 +2148,97 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_interruption_survives_a_definite_pre_admission_quota_refusal() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let original = "Finish the review from the retained checkpoint.";
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: original.into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let interrupted = store.record_turn_started(session.id, &request).unwrap();
+        let rejected = store.record_turn_started(session.id, &request).unwrap();
+        let active = store.record_turn_started(session.id, &request).unwrap();
+        let owner = json!({"beingRef":"being","embodimentId":"body","incarnationId":"current"});
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE turns SET native_thread_id='claude-native', execution_harness='claude',
+                execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?1),
+                execution_body=?2, status=CASE WHEN id=?3 THEN 'running' ELSE 'failed' END
+             WHERE session_id=?1",
+            params![session.id, owner.to_string(), active],
+        ).unwrap();
+        for (id, local, phase, channel, accepted) in [
+            ("earlier", interrupted, "uncertain", "telegram:123", true),
+            (
+                "quota-refusal",
+                rejected,
+                "rejected",
+                "local-session-result",
+                false,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO interaction_sources VALUES(?1,100,NULL,?2,?1,100,7,NULL,?3,?4)",
+                params![
+                    id,
+                    channel,
+                    json!({"text":original}).to_string(),
+                    now_string()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions VALUES(?1,?1,?2,?3,?4,?5,?6)",
+                params![
+                    id,
+                    session.id,
+                    local,
+                    phase,
+                    json!({
+                        "local_turn":local, "native_input_accepted":accepted,
+                        "subscription_limit":{"window":"seven_day"},
+                    })
+                    .to_string(),
+                    store.instance_id
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("execution_root:{local}"), json!(id).to_string()],
+            ).unwrap();
+        }
+        assert_eq!(
+            claude_interruption_on(&conn, active, &owner).unwrap(),
+            Some(json!({"turn":interrupted,"human":original})),
+        );
+
+        // Neither an uncertain intervening attempt nor a completed turn can be skipped.
+        for (phase, status) in [("uncertain", "failed"), ("accepted", "completed")] {
+            conn.execute(
+                "UPDATE interaction_instructions SET phase=?1 WHERE id='quota-refusal'",
+                [phase],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE turns SET status=?1 WHERE id=?2",
+                params![status, rejected],
+            )
+            .unwrap();
+            assert_eq!(claude_interruption_on(&conn, active, &owner).unwrap(), None);
+        }
+    }
 
     #[test]
     fn portable_activity_requires_native_acceptance_and_can_retire_after_completion() {
@@ -2649,10 +2810,20 @@ mod tests {
         let matches = |native, scope, body| {
             agy_return_matches_on(&conn, &input, &author, native, scope, body).unwrap()
         };
-        conn.execute("UPDATE sessions SET force_fresh_thread=1 WHERE id=?1", [topic.id]).unwrap();
-        conn.execute("UPDATE conversation_entry_generations SET generation='current' WHERE session_id=?1",
-                     [topic.id]).unwrap();
-        let selected = super::super::execution::binding_on(&conn, topic.key, 100).unwrap().unwrap().execution;
+        conn.execute(
+            "UPDATE sessions SET force_fresh_thread=1 WHERE id=?1",
+            [topic.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_entry_generations SET generation='current' WHERE session_id=?1",
+            [topic.id],
+        )
+        .unwrap();
+        let selected = super::super::execution::binding_on(&conn, topic.key, 100)
+            .unwrap()
+            .unwrap()
+            .execution;
         let mut parent = input.clone();
         parent.local_turn = Some(requesting_turn);
         parent.native_thread = Some(expected.clone());
@@ -2792,6 +2963,81 @@ mod tests {
             .unwrap();
         assert_eq!(scopes.len(), 1);
         assert_eq!(scopes[0].session_id, confirmed_native);
+
+        let (cut, quota_native) = record("failed", &first, &body);
+        let (following, _) = record("running", "", &body);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                VALUES('quota',100,'conversation','quota',100,7,'{}','2026-11-28')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                (id,input_id,session_id,sequence,phase,doc,instance_id)
+                VALUES('quota','quota',?1,?2,'uncertain',?3,'test')",
+                params![
+                    session.id,
+                    cut,
+                    json!({"local_turn":cut,"subscription_limit":{"window":"seven_day"}})
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        }
+        for (receipt, receipt_turn, expected) in [
+            (None, cut, false),
+            (Some("other-native"), cut, false),
+            (Some(quota_native.as_str()), cut - 1, false),
+            (Some(quota_native.as_str()), cut, true),
+        ] {
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?1,'turn',?2)) WHERE id='quota'",
+                params![receipt, receipt_turn],
+            ).unwrap();
+            let candidates = store
+                .routed_claude_continuations(following, &body, false)
+                .unwrap();
+            assert_eq!(
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.session_id == quota_native),
+                expected
+            );
+        }
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT phase FROM interaction_instructions WHERE id='quota'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "uncertain"
+        );
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id='quota'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .routed_claude_continuations(following, &body, false)
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.session_id == quota_native)
+        );
 
         record("failed", "resume_unavailable", &body);
         let (next, _) = record("running", "", &body);

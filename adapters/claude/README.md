@@ -325,7 +325,7 @@ author of the original. For authenticated paired-human turns, Gateway's
 verified original marker tells Claude to preserve that attribution. Matrix
 receipts identify their actual transport signer.
 
-On ITACA use a 30-second Matrix transport deadline for the private foreground
+Use a 30-second Matrix transport deadline for the private foreground
 origin and return. Native same-being fanout can finish a separate sibling's
 visibility attempt after the selected recipient has already acknowledged
 delivery. A shorter outer deadline can lose the selected receipt. Keep a

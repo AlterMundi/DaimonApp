@@ -233,7 +233,9 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
 pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
     // A portable-only topic may still be marked fresh for Codex. Its actual
     // native receipt and current generation establish the portable binding.
-    let portable = instruction.target_execution.as_ref()
+    let portable = instruction
+        .target_execution
+        .as_ref()
         .filter(|binding| binding.harness.is_portable() && instruction.native_input_accepted)
         .map(|binding| binding.harness.name());
     Ok(conn.query_row(
@@ -1938,28 +1940,52 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(store.read_portable_session_result(&chosen, local).unwrap().is_none());
+            assert!(
+                store
+                    .read_portable_session_result(&chosen, local)
+                    .unwrap()
+                    .is_none()
+            );
             result(&store, &onward_owner, &helper);
             let helper_generation = |new_generation: Option<&str>| {
                 let conn = store.conn.lock().unwrap();
-                let old: String = conn.query_row(
-                    "SELECT generation FROM conversation_entry_generations WHERE session_id=?",
-                    [onward_owner.id], |r| r.get(0),
-                ).unwrap();
+                let old: String = conn
+                    .query_row(
+                        "SELECT generation FROM conversation_entry_generations WHERE session_id=?",
+                        [onward_owner.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
                 if let Some(next) = new_generation {
                     conn.execute("UPDATE conversation_entry_generations SET generation=?1 WHERE session_id=?2",
                         params![next, onward_owner.id]).unwrap();
                 }
                 old
             };
-            let canonical = store.read_portable_session_result(&chosen, local).unwrap().unwrap();
+            let canonical = store
+                .read_portable_session_result(&chosen, local)
+                .unwrap()
+                .unwrap();
             let original_generation = helper_generation(Some("replacement"));
-            assert!(store.read_portable_session_result(&chosen, local).unwrap().is_none());
+            assert!(
+                store
+                    .read_portable_session_result(&chosen, local)
+                    .unwrap()
+                    .is_none()
+            );
             helper_generation(Some(&original_generation));
             assert_eq!(canonical["kind"], "session_result");
             assert!(canonical["result_id"].is_string());
-            assert!(store.read_portable_session_result(&chosen, -1).unwrap().is_none());
-            assert_eq!(store.read_portable_session_result(&chosen, local).unwrap(), Some(canonical));
+            assert!(
+                store
+                    .read_portable_session_result(&chosen, -1)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.read_portable_session_result(&chosen, local).unwrap(),
+                Some(canonical)
+            );
             let resumed = store
                 .recover_selected_session_result(&chosen, &closed, Some(&profile))
                 .unwrap()

@@ -2036,6 +2036,7 @@ impl Store {
              LEFT JOIN sessions s ON s.id=i.session_id
              LEFT JOIN users u ON u.tg_user_id=s.creator_user_id
              WHERE o.human_id=?1 AND o.event_id=?2
+               AND NOT EXISTS (SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)
                AND ((?3='conversation' AND o.channel='conversation') OR
                     (?3='telegram' AND o.channel LIKE 'telegram:%' AND o.update_id=?4 AND o.origin_chat=?5 AND o.origin_thread=?6))
              ORDER BY i.sequence LIMIT 6",
@@ -2165,7 +2166,7 @@ impl Store {
                 .portable_reply(&conn)?
                 .context("No retained native result")?
         } else {
-            let raw:String=conn.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources o ON o.id=i.input_id WHERE i.id=?1 AND o.event_id=?2 AND o.human_id=?3 AND ((?4='conversation' AND o.channel='conversation') OR (?4='telegram' AND o.channel LIKE 'telegram:%' AND o.update_id=?5 AND o.origin_chat=?6 AND o.origin_thread=?7))",params![source,original["source_event"].as_str(),human,original["channel_kind"].as_str(),original["update_id"].as_i64(),entry.chat_id,original["origin_thread"].as_i64().unwrap_or(entry.thread_id)],|r|r.get(0))?;
+            let raw:String=conn.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources o ON o.id=i.input_id WHERE i.id=?1 AND o.event_id=?2 AND o.human_id=?3 AND NOT EXISTS (SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) AND ((?4='conversation' AND o.channel='conversation') OR (?4='telegram' AND o.channel LIKE 'telegram:%' AND o.update_id=?5 AND o.origin_chat=?6 AND o.origin_thread=?7))",params![source,original["source_event"].as_str(),human,original["channel_kind"].as_str(),original["update_id"].as_i64(),entry.chat_id,original["origin_thread"].as_i64().unwrap_or(entry.thread_id)],|r|r.get(0))?;
             let instruction: Instruction = serde_json::from_str(&raw)?;
             if instruction.human_id != human {
                 bail!("Trace instruction owner changed");

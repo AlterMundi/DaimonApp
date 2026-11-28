@@ -1,7 +1,7 @@
 # Shared context between Live voice and Sol
 
 Current receiving status,3November2026: native and webPR566/source22ed3856
-are selected on CompAII ITACA after full CI41609604965. Native adoption preserved
+are selected on the primary receiving host after full CI41609604965. Native adoption preserved
 40session bindings,13goal definitions/budgets/monotonic accounting and4exact
 physical collector receipts. The subsequent idle web adoption verified75composed
 runtime files,21local/public assets and both generated shells. Four Python

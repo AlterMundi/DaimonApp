@@ -102,7 +102,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
           }
           assert.equal(options.systemPrompt.snapshot, false);
           assert.deepEqual(options.skills, ['compaii-shared:sample']);
-          assert.match(options.systemPrompt.append, /CompAII fixture · claude@itaca/);
+          assert.match(options.systemPrompt.append, /Design fixture · claude@fixture-host/);
           assert.ok(!options.systemPrompt.append.includes(${JSON.stringify(subscriptionEmail)}));
           return {
             async initializationResult() {
@@ -202,7 +202,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
       };
       const profile = {
         sdk, cwd: root, home: root, configurationDirectory: root, binary: cli, apiKeyFile, maxBudgetUsd: 0.10,
-        cliVersion: 'fixture-version', model: 'fixture-model', displayName: 'CompAII fixture · claude@itaca',
+        cliVersion: 'fixture-version', model: 'fixture-model', displayName: 'Design fixture · claude@fixture-host',
         hostTools: ['Read', 'Bash'], bodyGuidanceFile, sharedSkillsDirectory, skillResumeAnchor,
         topicModels: [{ topicId: '63', model: 'claude-fable-5-2', effort: 'high' }],
         matrixStatusCommand: [process.execPath, '-e', 'console.log(process.argv[1])',

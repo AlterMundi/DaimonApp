@@ -155,8 +155,7 @@ before continuing from the durable cursor. A connection reset, broken pipe
 or early EOF during the readiness read retries only that read for up to
 seven seconds. A missing owner, exhausted readiness retry or lost admission
 acknowledgement ends that adapter run. On systemd, configure the TeleDaimon
-unit with `Restart=always` and a bounded restart delay (ITACA uses three
-seconds). This also recovers an unexpected clean adapter exit. An explicit
+unit with `Restart=always` and a bounded restart delay (three seconds in the reference deployment). This also recovers an unexpected clean adapter exit. An explicit
 `systemctl stop` stays stopped, so an operator can qualify the Gateway with
 Telegram absent. After restart, verify the selected bot through the Gateway
 owner socket and read back the durable cursor before claiming recovery.
@@ -334,6 +333,12 @@ from implicit replay. If the current session cannot be resumed, an exact retaine
 paired original from the preceding interrupted Claude turn can accompany the
 last completed exchanges as historical context. The context marks the interruption
 and carries no authority to replay the original or repeat unresolved work.
+A definitively rejected quota attempt that never reached native admission
+does not hide the preceding interrupted original. An intervening completed or
+uncertain turn still ends that predecessor search. A terminal quota refusal
+can retain the same native binding for a later original when Claude echoed the
+exact input, showed no work and submitted no steers. This receipt preserves the
+prior input outcome and does not schedule or replay it.
 If Gateway cannot recover a required quoted answer or
 cannot replace a missing session with its bounded context, it retains the
 original without submitting it. Conversation shows the reason on that route.
@@ -1443,8 +1448,13 @@ topic for its work, omit `report_to_topic`. This works across harnesses.
 If Gateway returns `topic_report_destination_unsupported` with
 `admitted: false` for an intended internal handoff, correct the call in the
 same turn with the original request ID and omit that flag.
-`session_requests` inspects the latest sixteen retained dependencies and
-reports each helper's transport phase and linked native turn status. A handoff
+Use `session_requests` with `request_id` to inspect a single retained
+dependency, its transport phase and linked native turn status. An empty call
+returns only the recent count and a latest ID. Use `list: true` for the
+latest sixteen dependencies. `session_receive` returns the selected record
+and canonical evidence, with the recent list available via
+`include_requests: true`. `session_request` acknowledges the admission
+without echoing the submitted text. A handoff
 retained before its first local turn after a writer rollover is no longer in
 the active queue. Under the existing owner authority, recover its frozen request
 with `daimon-gateway --control CONFIG input handoff-recover LOCAL_REQUEST_ID`.
@@ -1568,9 +1578,10 @@ topic through the existing worker queue and capacity limit. The helper result is
 new human instruction. Original request and return references survive logical
 session renewal, while the original native executions stay in provenance.
 
-A scoped caller interruption or goal pause/clear withdraws future continuations
-and the existing accepted parent grants. It does not undo already accepted helper
-work or erase its canonical answer. Retired input generations cannot authorize a
+A topic's `/interrupt` ends its selected native turn and retains existing
+dependencies. A topic's `/stop` or goal pause/clear withdraws future continuations
+and the existing accepted parent grants. It preserves already accepted helper
+work and its canonical answer. Retired input generations cannot authorize a
 new request or return. Queued withdrawn context remains known unsent; in-flight
 uncertainty is not relabeled as cancellation. Existing completed returns remain
 historical evidence.
@@ -1587,6 +1598,8 @@ when a completed, current answer remains readable under the same owned topic
 generation and the original native request had been admitted. The read can
 succeed after a quota cut prevented the old caller from receiving a return.
 It does not submit a new return, assert delivery, or mark deferred work complete.
+A Claude turn opened by an attributed return can use this read with the same
+owned-topic and generation checks. It cannot reserve or dispatch another return.
 This adapter installs no polling or background model attention.
 
 `/self#Name` is a local conversation selector equivalent to `#Name` at the start

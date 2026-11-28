@@ -20,13 +20,17 @@ pub(super) fn empty_topic_profile_on(
     key: SessionKey,
     human: i64,
 ) -> Result<Option<EmptyTopicProfile>> {
-    let raw:Option<String>=conn.query_row(
-        "SELECT json_extract(c.doc,'$.context.empty_profile') FROM interaction_enrollments e
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(c.doc,'$.context.empty_profile') FROM interaction_enrollments e
          JOIN interaction_creations c ON c.id=e.creation_id
          JOIN sessions s ON s.id=e.session_id
          WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND e.human_id=?3",
-        params![key.chat_id,key.thread_id,human], |r| r.get::<_,Option<String>>(0),
-    ).optional()?.flatten();
+            params![key.chat_id, key.thread_id, human],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
     raw.map(|value| serde_json::from_str(&value).map_err(Into::into))
         .transpose()
 }

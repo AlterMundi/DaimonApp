@@ -208,7 +208,7 @@ class DashboardHTTP(unittest.TestCase):
     def test_explicit_openai_recording_route_refuses_missing_configuration_and_keeps_pin(self):
         from dashboard.companion import permitted
         csrf=self.login();retained=[]
-        self.provider.conversation_voice_submit=lambda meta,data: retained.append((meta,data)) or {'id':meta['id'],'phase':'preparing'}
+        self.provider.conversation_voice_submit=lambda meta,data,*,paired: retained.append((meta,data)) or {'id':meta['id'],'phase':'preparing'}
         self.provider.receiver={'voice':{}}
         headers={**self.headers,'x-dashboard-csrf':csrf,'content-type':'audio/webm',
                  'x-input-binding':'a'*64,'x-input-id':'10000000-0000-4000-8000-000000000001','x-audio-sha256':'b'*64}
@@ -241,7 +241,7 @@ class DashboardHTTP(unittest.TestCase):
 
     def test_voice_playback_context_is_bounded_advisory_metadata(self):
         csrf=self.login();retained=[]
-        self.provider.conversation_voice_submit=lambda metadata,data: retained.append((metadata,data)) or {'id':metadata['id'],'phase':'preparing'}
+        self.provider.conversation_voice_submit=lambda metadata,data,*,paired: retained.append((metadata,data)) or {'id':metadata['id'],'phase':'preparing'}
         hint={'source':'native:7','revision':'a'*64,'segment_offset':240,'position_millis':3700,'duration_millis':12000,'state':'interrupted'}
         headers={**self.headers,'x-dashboard-csrf':csrf,'content-type':'audio/webm','x-input-binding':'a'*64,'x-input-id':'10000000-0000-4000-8000-000000000001','x-audio-sha256':'b'*64,'x-playback-context':json.dumps(hint)}
         response=self.client.post('/api/interaction/voice',content=b'synthetic',headers=headers)
