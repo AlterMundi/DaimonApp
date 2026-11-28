@@ -410,7 +410,11 @@ def local_preparation_wait_stays_private(binary):
         _, admitted = j.request()
         j.wait(j.binding_held.is_set)
         assert j.instructions(8)[0][1] == 'queued'
-        assert admitted['instruction']['origin']['message_id'] is not None
+        # The tool receipt omits source payload. Verify the retained origin
+        # through the fixture journal before asserting that it stays private.
+        assert j.row("""SELECT s.origin_message IS NOT NULL FROM interaction_instructions i
+                         JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?""",
+                     (admitted['instruction']['id'],)) == [(1,)]
         # Allow the 10 s notice and Telegram's outbound pacing to elapse.
         threading.Event().wait(15)
         assert j.instructions(8)[0][1] == 'queued'
@@ -522,7 +526,7 @@ def cancelled_caller(binary):
         j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
         _,admitted=j.request()
         j.wait(lambda:j.instructions(8) and j.instructions(8)[0][1]=='accepted')
-        j.admit('#Alpha /interrupt',topic=1)
+        j.admit('/stop',topic=7)
         j.wait(lambda:j.row('SELECT phase FROM interaction_session_requests WHERE id=?',(admitted['request']['id'],))==[('withdrawn',)])
         j.answer(8,'Completed already accepted helper work after caller interruption.')
         j.wait(lambda:j.row('SELECT count(*) FROM interaction_deliveries')[0][0]>=1,seconds=25)
@@ -530,7 +534,7 @@ def cancelled_caller(binary):
         j.idle()
         assert len(j.instructions(7))==1
         assert len([r for r in j.rpc if r.get('method')=='turn/start' and r['params']['threadId']=='native-topic-7'])==source_starts+1
-        print('PASS scoped caller interruption withdraws automatic return and causal grant; completed accepted helper work remains canonical without restarting caller')
+        print('PASS scoped caller stop withdraws automatic return and causal grant; completed accepted helper work remains canonical without restarting caller')
     finally:j.close()
 
 

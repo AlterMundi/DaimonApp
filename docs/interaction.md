@@ -1575,9 +1575,10 @@ topic through the existing worker queue and capacity limit. The helper result is
 new human instruction. Original request and return references survive logical
 session renewal, while the original native executions stay in provenance.
 
-A scoped caller interruption or goal pause/clear withdraws future continuations
-and the existing accepted parent grants. It does not undo already accepted helper
-work or erase its canonical answer. Retired input generations cannot authorize a
+A topic's `/interrupt` ends its selected native turn and retains existing
+dependencies. A topic's `/stop` or goal pause/clear withdraws future continuations
+and the existing accepted parent grants. It preserves already accepted helper
+work and its canonical answer. Retired input generations cannot authorize a
 new request or return. Queued withdrawn context remains known unsent; in-flight
 uncertainty is not relabeled as cancellation. Existing completed returns remain
 historical evidence.
