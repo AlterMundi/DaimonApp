@@ -143,6 +143,7 @@ pub(super) async fn run_selected(
             selected_profile: None,
             output_directory: None,
             history_seed: None,
+            interruption: None,
             project_checkpoint: None,
             project_checkpoint_required: false,
             require_recovery_context: false,

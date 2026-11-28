@@ -533,6 +533,7 @@ async function main() {
     const topicId = first?.topicId;
     const outputDirectory = first?.outputDirectory;
     const historySeed = first?.historySeed;
+    const interruption = first?.interruption;
     const projectCheckpoint = first?.projectCheckpoint;
     const validExchange = exchange => closed(exchange, ['turn', 'human', 'assistant', 'harness', 'nativeThread'])
       && ['codex', 'claude'].includes(exchange.harness)
@@ -577,6 +578,7 @@ async function main() {
       ...(topicId === undefined ? [] : ['topicId']),
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
+      ...(interruption === undefined ? [] : ['interruption']),
       ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
@@ -593,6 +595,11 @@ async function main() {
           || !Number.isSafeInteger(historySeed.turn) || historySeed.turn < 1
           || ![historySeed.human, historySeed.assistant].every(text => typeof text === 'string' && text.trim())))
         || Buffer.byteLength(JSON.stringify(historySeed)) > 12 * 1024))
+      || (interruption !== undefined && (!fullAccess || nativeGoalCommand
+        || !closed(interruption, ['turn', 'human'])
+        || !Number.isSafeInteger(interruption.turn) || interruption.turn < 1
+        || typeof interruption.human !== 'string' || !interruption.human.trim()
+        || Buffer.byteLength(interruption.human) > 16 * 1024))
       || (projectCheckpoint !== undefined && (!fullAccess || nativeGoalCommand
         || typeof projectCheckpoint !== 'string' || !projectCheckpoint.trim()
         || projectCheckpoint.includes('\0') || Buffer.byteLength(projectCheckpoint) > 8 * 1024))
@@ -842,6 +849,7 @@ async function main() {
       },
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
         historySeed: recoveredHistory,
+        interruption: resume ? undefined : interruption,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
         binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,

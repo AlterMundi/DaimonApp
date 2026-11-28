@@ -171,9 +171,10 @@ test('portable pause and resume cannot replace a Claude goal condition', async (
 
 test('fresh history quotes preserve the distinct current original at submission', async () => {
   const historySeed = { turn: 7, human: 'Review the layout.', assistant: 'I can update the layout next.' };
+  const interruption = { turn: 8, human: 'Compare the two saved drafts.' };
   const text = 'Yes, do that.';
   const outcome = await runClaudeTurn(options({
-    input: { ...input, text, historySeed },
+    input: { ...input, text, historySeed, interruption },
     beforeSubmit: () => true,
     query: ({ prompt, options: nativeOptions }) => ({
       async initializationResult() {
@@ -185,8 +186,12 @@ test('fresh history quotes preserve the distinct current original at submission'
       async *[Symbol.asyncIterator]() {
         for await (const request of prompt) {
           assert.equal(request.uuid, input.id);
+          const context = request.message.content[1];
+          assert.match(context.text, /history only. Do not replay/);
+          assert.deepEqual(JSON.parse(context.text.split('\n')[1]), interruption);
           assert.deepEqual(request.message.content, [
             { type: 'text', text: 'Gateway historical context (JSON):\n' + JSON.stringify(historySeed) },
+            context,
             { type: 'text', text },
           ]);
         }

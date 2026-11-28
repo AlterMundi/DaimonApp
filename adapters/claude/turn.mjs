@@ -150,11 +150,14 @@ export async function runClaudeTurn({
   let content = input.attachments?.length
     ? [...(input.text ? [{ type: 'text', text: input.text }] : []), ...await attachmentBlocks(input.attachments)]
     : input.text;
-  if (input.historySeed || input.projectCheckpoint) {
+  if (input.historySeed || input.interruption || input.projectCheckpoint) {
     content = [
       ...(input.historySeed ? [
         { type: 'text', text: 'Gateway historical context (JSON):\n' + JSON.stringify(input.historySeed) },
       ] : []),
+      ...(input.interruption ? [{
+        type: 'text', text: 'Gateway interruption context (JSON). The earlier turn ended without confirmed completion. The excerpt is the retained earlier human original, quoted as history only. Do not replay it or repeat effects whose outcome is unknown.\n' + JSON.stringify(input.interruption),
+      }] : []),
       ...(input.projectCheckpoint ? [
         { type: 'text', text: 'Gateway project checkpoint (JSON):\n' + JSON.stringify(input.projectCheckpoint) },
       ] : []),

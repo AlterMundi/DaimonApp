@@ -616,6 +616,45 @@ pub(super) fn claude_telegram_quote_on(
     Ok(TelegramQuote::Selected(seed))
 }
 
+// This is carried only as historical context after a cold continuation.
+fn claude_interruption_on(conn: &Connection, local: i64, body: &Value) -> Result<Option<Value>> {
+    let previous: Option<(i64, String)> = conn.query_row(
+        "WITH previous AS (
+            SELECT prior.id, prior.session_id, prior.from_user_id, prior.status
+            FROM turns active
+            JOIN sessions owner ON owner.id=active.session_id AND owner.creator_user_id=active.from_user_id
+            JOIN users human ON human.tg_user_id=owner.creator_user_id AND human.allowed=1
+            JOIN conversation_entry_generations g ON g.session_id=active.session_id
+            JOIN turns prior ON prior.session_id=active.session_id AND prior.from_user_id=active.from_user_id
+            WHERE active.id=?1 AND active.status='running' AND active.execution_generation=g.generation
+              AND prior.id<active.id AND prior.execution_generation=g.generation
+              AND prior.execution_harness='claude' AND prior.native_thread_id IS NOT NULL
+              AND json_extract(prior.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
+              AND json_extract(prior.execution_body,'$.embodimentId')=json_extract(?2,'$.embodimentId')
+              AND json_extract(prior.execution_body,'$.incarnationId')=json_extract(?2,'$.incarnationId')
+            ORDER BY prior.id DESC LIMIT 1
+         )
+         SELECT p.id,json_extract(x.doc,'$.text') FROM previous p
+         JOIN sessions owner ON owner.id=p.session_id
+         JOIN bot_state root ON root.key='execution_root:'||p.id
+         JOIN interaction_instructions i ON i.id=json_extract(root.value,'$')
+              AND i.session_id=p.session_id AND i.phase='uncertain'
+         JOIN interaction_sources x ON x.id=i.input_id AND x.human_id=p.from_user_id
+         WHERE p.status='failed' AND json_extract(i.doc,'$.local_turn')=p.id
+           AND x.origin_chat=owner.chat_id
+           AND NOT EXISTS (SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
+           AND ((x.channel LIKE 'telegram:%' AND x.origin_thread=owner.thread_id)
+             OR (x.channel='conversation' AND EXISTS (
+                SELECT 1 FROM conversation_inputs original WHERE original.id=x.event_id
+                  AND original.human_id=p.from_user_id AND original.retired=0
+                  AND json_extract(original.doc,'$.paired_actor')=1)))
+           AND length(CAST(json_extract(x.doc,'$.text') AS BLOB)) BETWEEN 1 AND 16384",
+        params![local, body.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    Ok(previous.map(|(turn, human)| json!({"turn":turn,"human":human})))
+}
+
 fn claude_history_seed_on(conn: &Connection, local: i64, body: &Value) -> Result<Option<Value>> {
     owned_history_seed_on(conn, local, body, false, None)
 }
@@ -943,6 +982,7 @@ fn agy_return_matches_on(
 #[derive(Default)]
 pub(crate) struct RoutedStartupEvidence<'a> {
     pub history: Option<&'a Value>,
+    pub interruption: Option<&'a Value>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
 }
 
@@ -1371,6 +1411,15 @@ impl Store {
 
     /// Recover an exact quoted result, or the last completed paired exchange
     /// when the current input did not quote a specific message.
+    pub(crate) fn routed_claude_interruption(
+        &self,
+        local: i64,
+        body: &Value,
+    ) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        claude_interruption_on(&conn, local, body)
+    }
+
     pub(crate) fn routed_claude_history_seed(
         &self,
         input: &Instruction,
@@ -1505,6 +1554,13 @@ impl Store {
         }
         if let Some((project, entry)) = evidence.project
             && !project.current_on(&tx, entry, &current)?
+        {
+            return Ok(false);
+        }
+        if let Some(interruption) = evidence.interruption
+            && (harness != Harness::Claude
+                || !paired_host_access
+                || claude_interruption_on(&tx, local, body)?.as_ref() != Some(interruption))
         {
             return Ok(false);
         }

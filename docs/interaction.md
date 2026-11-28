@@ -330,7 +330,11 @@ Conversation shows the retained usage limit beside the original even when the
 message was sent through Telegram. The reset is shown only when available
 from the provider.
 An uncertain turn or a missing resume target protects the affected history
-from implicit replay. If Gateway cannot recover a required quoted answer or
+from implicit replay. If the current session cannot be resumed, an exact retained
+paired original from the preceding interrupted Claude turn can accompany the
+last completed exchanges as historical context. The context marks the interruption
+and carries no authority to replay the original or repeat unresolved work.
+If Gateway cannot recover a required quoted answer or
 cannot replace a missing session with its bounded context, it retains the
 original without submitting it. Conversation shows the reason on that route.
 Telegram reports it on the original message. An unmatched textless reference

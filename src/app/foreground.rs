@@ -30,6 +30,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub selected_profile: Option<&'a crate::interaction::EmptyTopicProfile>,
     pub output_directory: Option<&'a std::path::Path>,
     pub history_seed: Option<&'a Value>,
+    pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
     pub require_recovery_context: bool,
@@ -175,6 +176,7 @@ pub(in crate::app) async fn execute_worker(
         selected_profile,
         output_directory,
         history_seed,
+        interruption,
         project_checkpoint,
         project_checkpoint_required,
         require_recovery_context,
@@ -259,6 +261,9 @@ pub(in crate::app) async fn execute_worker(
             }
             if let Some(history) = history_seed {
                 start["historySeed"] = history.clone();
+            }
+            if let Some(interruption) = interruption {
+                start["interruption"] = interruption.clone();
             }
             start["freshNativeSessionId"] = json!(fresh_native);
             start["resume"] = json!(resume.first());
@@ -962,6 +967,7 @@ pub(super) async fn run_portable_turn(
                 selected_profile: None,
                 output_directory: None,
                 history_seed: None,
+                interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
                 require_recovery_context: false,
@@ -1212,6 +1218,13 @@ pub(super) async fn run_routed_portable(
         } else {
             (None, None, None)
         };
+        let interruption = if engine == ForegroundEngine::Claude
+            && routed_host_access && human_authored && !native_goal_command
+        {
+            store.routed_claude_interruption(local, &body)?
+        } else {
+            None
+        };
         let mut missing_resume: Option<(String, Value)> = None;
         loop {
             let mut exposed = false;
@@ -1251,6 +1264,7 @@ pub(super) async fn run_routed_portable(
                     output_directory: output_workspace.as_ref().map(|w| w.out_dir.as_path()),
                     selected_profile: selected_profile.as_ref(),
                     history_seed: history_seed.as_ref(),
+                    interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
                     require_recovery_context: missing_resume.is_some(),
@@ -1292,6 +1306,7 @@ pub(super) async fn run_routed_portable(
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
                         history: history_seed.as_ref(),
+                        interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
                     };
                     exposed = match store.expose_routed_portable(input, local, &body, &prepared, routed_host_access, evidence) {
@@ -1329,7 +1344,7 @@ pub(super) async fn run_routed_portable(
             let Some(scope) = missing_resume_scope(&outcome) else {
                 break Ok(outcome);
             };
-            if history_seed.is_none() && !usable_project {
+            if history_seed.is_none() && interruption.is_none() && !usable_project {
                 if !cancel.is_cancelled() {
                     outcome["contextUnavailable"] = json!(true);
                 }
