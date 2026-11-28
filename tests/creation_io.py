@@ -3,6 +3,7 @@
 All native, HTTP, user and model boundaries are synthetic.
 """
 import json
+import os
 import pathlib
 import sys
 import subprocess
@@ -375,11 +376,32 @@ def empty_profile_creation(binary):
                 profile = self.root / 'empty-profile.json'
                 profile.write_text(json.dumps({'adapter': 'agy', 'model': 'gemini-4-neon',
                                                'effort': 'medium', 'cwd': str(self.root)}))
+                worker = self.root / 'paired-agy-worker.py'
+                worker.write_text('''
+import json
+import sys
+import time
+first = json.loads(sys.stdin.readline())
+correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
+session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
+def respond(frame):
+    print(json.dumps({**correlation, **frame}), flush=True)
+respond({'type':'prepare_submission','nativeSessionId':session,
+         'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
+         'targetedInterrupt':True,'longTurn':True})
+decision = json.loads(sys.stdin.readline())
+assert decision['committed'] and decision['observeAcceptance'] and decision['longTurn']
+respond({'type':'input_accepted','nativeSessionId':session})
+time.sleep(float(sys.argv[1]))
+respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
+                                    'text':'Antigravity completed the fixture.'}})
+''')
+                delay = 135 if os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1' else 0
                 self.config.write_text(config + f"""
 [interaction.antigravity_foreground]
 interaction_direct=true
 agy_cli=true
-worker_command=["/usr/bin/false","--profile",{json.dumps(str(profile))}]
+worker_command=["/usr/bin/python3",{json.dumps(str(worker))},"{delay}","--profile",{json.dumps(str(profile))}]
 [interaction.antigravity_foreground.transport]
 command=["/usr/bin/false"]
 source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
@@ -438,6 +460,9 @@ timeout_seconds=5
         j.admit('/status', topic=77)
         j.wait(lambda: j.has('Antigravity is ', 77))
         assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
+        j.wait(lambda: j.has('Antigravity completed the fixture.', 77), seconds=155)
+        assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness='antigravity'",
+                     (binding['conversation_id'],)) == [('completed',)]
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         assert j.topic_calls == 1
