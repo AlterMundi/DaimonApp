@@ -845,7 +845,13 @@ class Publisher:
             entry['native_thread'] = native_thread
             self.save()
         if entry and native_thread and entry.get('native_thread') not in (None,native_thread):
-            return  # A newly routed topic cannot operate on the old card.
+            if not str(entry.get('turn')).startswith('portable:'):
+                return
+            # Retire the previous card with its own native receipt.
+            self.retire(key, entry, background=not requested)
+            entry = self.entries.get(key)
+            if entry:
+                return
         if entry and entry.get('turn') != turn and entry.get('message_id'):
             # Repost once for a new human request, rather than editing above it.
             self.retire(key, entry, background=not requested)

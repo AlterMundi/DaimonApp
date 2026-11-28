@@ -974,6 +974,40 @@ impl Store {
         )?)
     }
 
+    // Activity publishes only for an open, routed native turn. Cleanup of an
+    // existing card also needs its exact Telegram receipt in the caller.
+    pub(crate) fn validate_portable_activity(
+        &self,
+        key: SessionKey,
+        human: i64,
+        native: &str,
+        retiring: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sessions s
+                JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                JOIN turns t ON t.session_id=s.id AND t.from_user_id=s.creator_user_id
+                JOIN conversation_entry_generations g ON g.session_id=s.id
+                JOIN interaction_instructions i ON i.session_id=s.id
+                  AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND json_extract(i.doc,'$.target_execution.harness')=t.execution_harness
+                JOIN interaction_sources src ON src.id=i.input_id AND src.human_id=t.from_user_id
+                WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+                  AND t.native_thread_id=?4 AND t.execution_harness<>'codex'
+                  AND json_extract(i.doc,'$.native_input_accepted')=1
+                  AND (?5 OR (t.status='running' AND t.completed_at IS NULL
+                      AND t.execution_generation=g.generation
+                      AND i.instance_id=?6 AND i.phase='submitting'
+                      AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='stopped_turn:'||t.id))))",
+            params![key.chat_id, key.thread_id, human, native, retiring, self.instance_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(owned, "Selected Activity turn or native binding changed");
+        Ok(())
+    }
+
     pub(crate) fn begin_routed_portable(
         &self,
         input: &Instruction,
@@ -1983,6 +2017,98 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_activity_requires_native_acceptance_and_can_retire_after_completion() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "Prepare a design.".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let local = store.record_turn_started(session.id, &request).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET native_thread_id='agy-native',execution_harness='antigravity',
+                    execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?2)
+                 WHERE id=?1",
+                params![local, session.id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources VALUES('source',100,NULL,'conversation','test',100,7,NULL,'{}',?1)",
+                [now_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions VALUES('instruction','source',?1,1,'submitting',?2,?3)",
+                params![session.id, json!({
+                    "local_turn":local, "target_execution":{"harness":"antigravity"},
+                }).to_string(), store.instance_id],
+            ).unwrap();
+        }
+        assert!(
+            store
+                .validate_owned_binding(key, 100, "agy-native")
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "agy-native", false)
+                .is_err()
+        );
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true'))",
+            [],
+        ).unwrap();
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "agy-native", false)
+                .is_ok()
+        );
+        for (target, human, native) in [
+            (SessionKey::new(100, Some(8)), 100, "agy-native"),
+            (key, 101, "agy-native"),
+            (key, 100, "other-native"),
+        ] {
+            assert!(
+                store
+                    .validate_portable_activity(target, human, native, false)
+                    .is_err()
+            );
+            assert!(
+                store
+                    .validate_portable_activity(target, human, native, true)
+                    .is_err()
+            );
+        }
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET status='completed',completed_at=?1 WHERE id=?2",
+                params![now_string(), local],
+            )
+            .unwrap();
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "agy-native", false)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "agy-native", true)
+                .is_ok()
+        );
+    }
 
     #[test]
     fn settled_telegram_input_is_valid_only_for_its_exact_native_parent() {
