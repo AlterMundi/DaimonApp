@@ -29,6 +29,10 @@ histories, grants, destinations or pending work.
 - An owned portable topic can expose its conversation and audio filter without
   offering a direct input destination. Opening it labels the view explicitly
   and keeps the draft from being sent to another session.
+- An Antigravity topic created with an owner-selected profile also offers a
+  direct input destination. The reference is bound to the owned topic
+  generation, profile and admission epoch. It can be used before a native
+  session exists and does not change when the worker resumes that topic.
 - Audio in a single-conversation view follows that session and its mute setting.
   Leaving the view restores the existing mix without replaying skipped updates.
   The soundscape quiets while the single conversation is open.

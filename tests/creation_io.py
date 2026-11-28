@@ -475,6 +475,21 @@ timeout_seconds=5
         assert status['session'] == binding['conversation_id']
         assert status['execution'] == 'idle'
         assert {k: status['runtime'][k] for k in selected} == selected
+        chosen = next(row for row in workspace['items'] if row['audio_key'] == '100:77')
+        assert {k: chosen['runtime'][k] for k in selected} == selected
+        original = {"id": str(uuid.uuid4()), "binding": workspace["binding"],
+                    "text": "Continue this topic from Conversation.", "reply": chosen["destination"]}
+        submitted = j.read('input', 'submit', json.dumps(original))['result']
+        assert submitted['routing']['target'] == {'chat_id': 100, 'thread_id': 77}
+        j.wait(lambda: j.row(
+            "SELECT count(*) FROM turns WHERE session_id=? AND execution_harness='antigravity' AND status='completed'",
+            (binding['conversation_id'],)) == [(2,)], seconds=155)
+        assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
+                     (binding['conversation_id'],)) == [(1,)]
+        assert j.row("SELECT phase FROM conversation_inputs WHERE id=?", (original['id'],)) == [('routed',)]
+        final = json.loads(j.instructions(77)[-1][2])
+        assert final['native_input_accepted'] and final['target_execution']['harness'] == 'antigravity'
+        assert j.row("SELECT count(*) FROM interaction_results WHERE body='Antigravity completed the fixture.'") == [(2,)]
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         assert j.topic_calls == 1

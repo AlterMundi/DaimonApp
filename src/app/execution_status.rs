@@ -189,6 +189,7 @@ pub(super) async fn portable_runtime(
 }
 
 pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig) -> Result<Value> {
+    let config = app.shared.store.interaction_profile(config)?;
     let mut view = app
         .shared
         .store
@@ -203,7 +204,7 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
             .foreground(engine)
             .is_some_and(|profile| profile.interaction_direct)
         {
-            profiles.push((engine, portable_runtime(&app.shared, config, engine).await));
+            profiles.push((engine, portable_runtime(&app.shared, &config, engine).await));
         }
     }
     let codex = &app.shared.config.codex;
@@ -217,6 +218,10 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
                 .execution_binding(key, human)?
                 .map(|binding| binding.conversation_id);
             *runtime = current.for_topic(topic_id);
+            if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
+                runtime["model"] = json!(selected.model);
+                runtime["effort"] = json!(selected.effort);
+            }
             return Ok(());
         }
         if !runtime.is_object() {
@@ -253,12 +258,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         }
     }
     let mut portable_status = serde_json::Map::new();
-    for session in app.shared.store.list_chat_sessions(config.chat_id)? {
-        let key = session.key;
+    for target in &config.targets {
+        let key = SessionKey::new(config.chat_id, Some(target.topic_id));
         let Some(binding) = app.shared.store.execution_binding(key, human)? else {
             continue;
         };
-        let Some((engine, _)) = super::routing::portable_topic(&app.shared, key) else {
+        let Some((engine, _)) = config.portable_route(key) else {
             continue;
         };
         let Some((_, runtime)) = profiles.iter().find(|(candidate, _)| *candidate == engine) else {
