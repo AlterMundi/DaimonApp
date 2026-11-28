@@ -441,12 +441,14 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  await hosted.nodes.get('#conversation-voice-continue').handlers.click();
  await until(()=>hosted.transcripts.at(-1)?.resumed===true);
  assert.equal(hosted.transcripts.at(-1).text,'Edited words');
+ hosted.preparation().onPartial('First words and later');
+ assert.equal(hosted.transcripts.at(-1).text,'Edited words and later');
  await hosted.click();assert.equal(hosted.uploads.length,0,'The start control cannot submit');
  stop.click();await until(()=>hosted.button()['data-capture-phase']==='ready');
  assert.equal(hosted.uploads.length,0,'Stop and Send are independent');
  await hosted.nodes.get('#conversation-send').handlers.click();
  await until(()=>hosted.received.length===1);
- assert.equal(hosted.received.at(-1).text,'Edited words');
+ assert.equal(hosted.received.at(-1).text,'Edited words and later');
  const opening=boot(),slowPermission=opening.permission(),openingResult=opening.click();
  await until(()=>opening.mediaRequests()===1);
  assert.equal(opening.button()['data-capture-phase'],'permission');
