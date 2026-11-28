@@ -39,6 +39,7 @@ function boot(readOnly=false,standalone=false,options={}) {
         this.children.splice(at < 0 ? this.children.length : at, 0, child);
       },
       requestSubmit() {return this.handlers.submit?.({preventDefault(){}});},
+      dispatchEvent(event) {return this.handlers[event.type]?.(event);},
       click() {this.clicked=true;},remove() {this.removed=true;if(this.parentNode){const at=this.parentNode.children.indexOf(this);if(at>=0)this.parentNode.children.splice(at,1);this.parentNode=undefined;}},
       before(...nodes) {this.beforeNodes=nodes;}, pause() { this.paused = true; }, play() {this.paused=false;this.ended=false;return Promise.resolve();}, load() {},
     };
@@ -58,6 +59,10 @@ function boot(readOnly=false,standalone=false,options={}) {
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
   const api = async (route, body) => {
     const url = new URL(route, "https://fixture.invalid/");
+    if(url.pathname==="/interaction/commands"){
+      requests.push({commands:url.searchParams.get("source"),body});
+      return options.commandCatalog;
+    }
     if(url.pathname==="/interaction/coordination"){requests.push({budget:true,body});return options.budgetReport;}
     if(url.pathname==="/interaction/coordination/control"){
       requests.push({budgetControl:true,body});
@@ -172,7 +177,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   };
   const context = vm.createContext({performance:options.monotonic?{now:options.monotonic}:performance,crypto:require("node:crypto").webcrypto,Date:optionsForFixture.confirmNow===undefined?Date:class extends Date{static now(){return optionsForFixture.confirmNow;}},window:{navigator:{mediaSession,clipboard:options.copyRich?{write:async items=>{copied.push(await (await items[0].data['text/plain']).text());}}:{writeText:async text=>{if(options.copyDenied)throw Error("Clipboard permission denied");copied.push(text);}}},ClipboardItem:options.copyRich?class{constructor(data){this.data=data;}}:undefined,localStorage:options.followStorage?{getItem:key=>options.followStorage.get(key)??null,setItem:(key,value)=>options.followStorage.set(key,value)}:undefined,addEventListener(name,fn) {subscribe(windowEvents,name,fn);}}, document,
     location:{href:"https://fixture.invalid/?view=conversation"}, history:{replaceState() {}},
-    URL, URLSearchParams, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
+    URL, URLSearchParams, Event, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
     fetch:(_route, options) => {
       if(_route.startsWith('api/interaction/artifacts/'))return Promise.resolve(new Response(artifactPayload,{headers:{'Content-Type':artifactMime,'X-Artifact-Sha256':require('node:crypto').createHash('sha256').update(artifactPayload).digest('hex')}}));
       audioCalls.push(JSON.parse(options.body));
@@ -1620,13 +1625,26 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
 
   const telegramChat=boot(false,true);
-  telegramChat.telegramOriginals.set('telegram:42',{id:'telegram:42',preview:'A human Telegram message',phase:'completed',sequence:42,capture_order:500,received_at:'2024-01-01T00:00:05.500Z',origin_kind:'telegram',read_only:true});
+  telegramChat.telegramOriginals.set('telegram:42',{id:'telegram:42',preview:'A human Telegram message',phase:'completed',portable_phase:'steering',sequence:42,capture_order:500,received_at:'2024-01-01T00:00:05.500Z',origin_kind:'telegram',read_only:true});
   await telegramChat.ui.refresh();
   const telegramLane=telegramChat.nodes.get('#conversation-timeline'),telegramBubble=telegramLane.children.find(card=>card.dataset.timelineKey==='input:telegram:42');
   assert(telegramBubble,'Standalone chat includes Telegram input without opening diagnostics');
   assert.equal(telegramBubble.children[0].textContent,'You');
   assert.equal(telegramBubble.dataset.timelineTime,String(Date.parse('2024-01-01T00:00:05.500Z')));
+  assert.match(telegramBubble.children[2].textContent,/Waiting for the session to pick up this message/);
+  telegramChat.telegramOriginals.get('telegram:42').portable_phase='accepted';
   const telegramCount=telegramLane.children.length;await telegramChat.ui.refresh();assert.equal(telegramLane.children.length,telegramCount,'Refresh does not duplicate Telegram originals');
+  assert.match(telegramBubble.children[2].textContent,/Received by the session/);
+  Object.assign(telegramChat.telegramOriginals.get('telegram:42'),{portable_phase:'uncertain',native_tool_declined:true});
+  await telegramChat.ui.refresh();
+  assert.equal(telegramLane.children.length,telegramCount);
+  assert.match(telegramBubble.children[2].textContent,/session ended without a reply/);
+  Object.assign(telegramChat.telegramOriginals.get('telegram:42'),{
+    portable_phase:'rejected',native_tool_declined:false,subscription_limit:{window:null,resets_at:null},
+  });
+  await telegramChat.ui.refresh();
+  assert.equal(telegramLane.children.length,telegramCount);
+  assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
   assert(telegramChat.requests.filter(r=>r.telegram).every(r=>r.body===undefined),'Cross-surface observation never resubmits an original');telegramChat.ui.stop();
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
@@ -2528,4 +2546,23 @@ function boot(readOnly=false,standalone=false,options={}) {
   const receipt=JSON.parse(details.children[1].textContent);assert.equal(receipt.publication,id.slice('matrix-publication:'.length));assert.equal(receipt.request_sha256,'f'.repeat(64));assert.match(receipt.diagnostic,/not a human message/);
   assert.equal(f.originals.size,0,'Rendering a publication cannot submit a new human input');
   f.ui.stop();console.log('Matrix visibility: unchanged attributed speech and receipt; diagnostics only in collapsed details passed.');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
+(async()=>{
+  const reference={source:"session:12",revision:"a".repeat(64)};
+  const f=boot(false,true,{
+    workspace:{refresh(){},reset(){},syncAudio(){},pinState(){},canSend(){return true;},capture(){return {reference};}},
+    commandCatalog:{harness:"claude",available:[{name:"commands",description:"Show this topic’s commands"},{name:"goal",description:"Read the goal"}],native:["goal","compact"]},
+  });
+  await f.ui.refresh();
+  f.nodes.get("#conversation-message").value="/commands";
+  await f.nodes.get("#conversation-compose").handlers.submit({preventDefault(){}});
+  assert(f.requests.some(request=>request.commands===reference.source && request.body===undefined));
+  const panel=f.nodes.get("#conversation-commands-list");
+  assert.equal(panel.children[0].textContent,"Available in Conversation");
+  assert.equal(panel.children[1].children[1].textContent,"/goal · Read the goal");
+  assert.equal(panel.children.at(-1).textContent,"/compact");
+  assert.equal(f.originals.size,0,"Command discovery must not submit a native input");
+  f.ui.stop();
+  console.log("Topic commands: selected Claude catalogue, availability and read-only behavior passed.");
 })().catch(error=>{console.error(error);process.exitCode=1;});

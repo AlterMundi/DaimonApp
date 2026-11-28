@@ -191,7 +191,7 @@ class Originals(unittest.TestCase):
         from dashboard.media_retention import RetentionUnavailable
         c=Companion('runTest');c.setUp()
         try:
-            def full(*args):raise RetentionUnavailable('Original audio storage full; originals preserved')
+            def full(*args, paired):raise RetentionUnavailable('Original audio storage full; originals preserved')
             c.provider.conversation_voice_submit=full
             headers={**c.headers,'content-type':'audio/wav','x-input-binding':'a'*64,
                      'x-input-id':'22222222-2222-4222-8222-222222222222','x-audio-sha256':hashlib.sha256(b'x').hexdigest()}
@@ -209,7 +209,7 @@ class Originals(unittest.TestCase):
             for index in range(128):
                 p=root/str(index);p.write_bytes(b'original');p.chmod(0o600)
             entered=[]
-            def submit(metadata,data):
+            def submit(metadata,data,*,paired):
                 Provider.retain_voice_capture(root,metadata['id'],data,metadata['audio_sha256'])
                 entered.append(metadata['id'])
                 raise AssertionError('Full receiver cannot admit native work')

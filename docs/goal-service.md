@@ -10,6 +10,20 @@ authorized scope after an uncertain turn. The command has its own receipt.
 Reading or clearing the native goal leaves the original input and its outcome
 available for reconciliation. This path uses Claude's own evaluation loop.
 
+The pinned native interrupt fixture runs one actual Claude evaluation against a
+disposable loopback provider, interrupts the next iteration and reopens the
+same native session. Claude returned a successful terminal envelope with empty
+result text, along with the exact cancellation receipt for the queued correction.
+A standalone `/goal` returns the same active condition
+without any provider request, with status `not yet evaluated`. The next real
+input continues the work and invokes the evaluator again. This confirms
+condition persistence and a reset of the native evaluation baseline. An
+interrupt followed by a status query is therefore insufficient evidence for
+durable pause, cumulative accounting or a native resume operation. Keep the
+native objective intact and attach any portable accounting to the existing
+goal service and its exact execution receipts.
+[Claude goal restoration contract](https://code.claude.com/docs/en/goal#resume-with-an-active-goal)
+
 ## Implementation checkpoint
 
 The first implementation slice retains native failure evidence in the existing
@@ -396,6 +410,17 @@ this dependency's source-only qualification.
 Qualification: `cargo test --no-default-features scoped_maintenance` and
 `tests/scoped_maintenance_io.py` exercise private synthetic SQLite/native peers
 through the real owner socket. No real session, provider or service is operated.
+
+## Expired explicit preparation
+
+An expired, never-claimed explicit intent can receive one fresh 900-second
+submission window, including when startup retained that preparation as known
+unsent. From the owning integrating controller, inspect the target
+and call `goal_prepare` with the original input reference and exact retained
+binding, plan and reason. The observed goal revision must agree, and a later
+command, changed binding or withdrawn original prevents renewal. The control
+ID and prior deadline are retained. The prepare does not mutate native state.
+Read the renewed control, then use `goal_execute` for that same ID.
 
 ## Oversized legacy start recovery
 

@@ -13,7 +13,7 @@ class Element{
   focus(){this.focused=true;}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText}={}){
   const document={createElement:tag=>new Element(tag)},window={localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
@@ -37,10 +37,10 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     if(held){const hold=held;held=undefined;return hold;}
     if(historyFailures.length)throw Object.assign(Error('Synthetic replaced history'),{status:historyFailures.shift()});
     if(failHistory)throw Object.assign(Error('Synthetic history connection lost'),{status:typeof failHistory==='number'?failHistory:undefined});
-    return {schema:'daimon.session-view/v1',revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,links_input_ids:true};
+    return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,links_input_ids:true};
   }
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
+  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
     onAudio:(action,row)=>{audioCalls.push([action,row?.id]);if(action==='mute'){if(mutes.has(row.id))mutes.delete(row.id);else mutes.add(row.id);}if(action==='solo'){if(solos.has(row.id))solos.delete(row.id);else solos.add(row.id);}if(action==='reset'){mutes.clear();solos.clear();}control.syncAudio();}});
   const all=()=>{const result=[];const visit=n=>{result.push(n);n.children.forEach(visit);};visit(root);return result;};
@@ -56,6 +56,23 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     holdHistory(){let release;held=new Promise(resolve=>{release=resolve;});return release;}};
 }
 (async()=>{
+  const readOnly=boot(),portableId='7'.repeat(24);
+  readOnly.setSessions(readOnly.getSessions().map(row=>row.id==='b'?{
+    ...row,id:portableId,title:'Portable work',destination:null,latest_reply:null,
+    view_available:true,fresh:true,execution:'working',runtime:{harness:'antigravity'}
+  }:row));
+  await readOnly.control.refresh('binding');
+  readOnly.byText('Portable work').click();await tick();
+  assert.equal(readOnly.timeline.hidden,true);
+  assert(readOnly.reads.some(route=>route.startsWith('interaction/sessions/'+portableId+'?')));
+  assert.equal(readOnly.control.audioScope().audio_key,'100:7');
+  assert.equal(readOnly.control.runtime().harness,'antigravity');
+  assert.equal(readOnly.control.canSend(),false);
+  assert.throws(()=>readOnly.control.capture());
+  readOnly.byLabel('Back to the conversation').click();
+  assert.equal(readOnly.control.canSend(),true);
+  assert.equal(readOnly.timeline.hidden,false);
+
   const hosted=boot({hosted:true});
   const topic='e'.repeat(64);
   hosted.setSessions(hosted.getSessions().map(row=>row.id==='b'?{...row,topic_ref:topic}:row));
@@ -68,6 +85,21 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   assert.equal((await hosted.control.selectHostedTopic(null,'owned')).room,null);
   assert.equal(hosted.control.capture(),undefined);
   assert.equal(hosted.storage.has('interaction.followed-session.v1'),false);
+  const resultTopic=boot({hosted:true}),revision='d'.repeat(64),session='7'.repeat(24);
+  resultTopic.setSessions(resultTopic.getSessions().map(row=>row.id==='b'?{
+    ...row,id:session,topic_ref:topic,result_available:true,result_revision:revision
+  }:row));
+  resultTopic.resultHistory(revision);
+  let current=true;
+  const openedResult=await resultTopic.control.readHostedResult(topic,'owned',()=>current);
+  assert.equal(openedResult.item.text,'Retained answer');
+  assert.equal(resultTopic.control.capture(),undefined,'Opening a result leaves General as recipient');
+  assert.equal(await resultTopic.control.readHostedResult('c'.repeat(64),'owned',()=>true),null);
+  resultTopic.resultHistory('a'.repeat(64));
+  assert.equal(await resultTopic.control.readHostedResult(topic,'owned',()=>true),null,'Old canonical result is refused');
+  current=false;
+  assert.equal(await openedResult.part(0),null,'Leaving the room fences later reads');
+
 
   // Returning to a suspended view may fail one metadata read. Keep that normal
   // recovery quiet; a persistent failure uses the existing compact notice panel.
@@ -90,7 +122,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   quiet.failWorkspace(true);await quiet.control.refresh('binding');quiet.control.reset();quiet.advance(9000);
   assert.equal(quiet.byLabel('Retry session status').hidden,true,'Old binding notices cannot reappear after reset');
 
-  const saved=boot();await saved.control.refresh('binding');
+  const saved=boot({portableDeliveryText:phase=>({steering:'Waiting to enter',accepted:'Received by the session'})[phase]});await saved.control.refresh('binding');
   saved.byText('Busy work').click();await tick();
   const inputId='a1111111-1111-4111-8111-111111111111';
   const original={kind:'message',role:'user',id:'pending-original',input_id:inputId,text:'Please start the selected work',pending:true};
@@ -104,7 +136,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   assert.match(visible()[0].textContent,/Sending/);
   saved.control.settlePreview(inputId,'Message saved.');
   assert.match(visible()[0].textContent,/Message saved/);
-  saved.pending([original]);
+  saved.pending([{...original,portable_phase:"steering"}]);
   saved.control.observeSubmission(saved.reference(7,'b'));await tick();
   assert.equal(saved.reads.length,start,'A change to the selected revision fences the immediate refresh');
   saved.control.observeSubmission(saved.reference(7));await tick();
@@ -112,6 +144,13 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   assert.match(saved.reads.at(-1),/^interaction\/sessions\/b\?/);
   assert.equal(visible().length,1);
   assert.equal(visible()[0].dataset.event,'pending-original','The retained input replaces the local preview');
+  assert.match(visible()[0].textContent,/Waiting to enter/);
+  const pendingCard=visible()[0];
+  saved.pending([{...original,portable_phase:"accepted"}]);
+  saved.control.observeSubmission(saved.reference(7));await tick();
+  assert.equal(visible().length,1);
+  assert.equal(visible()[0],pendingCard,'A receipt updates the existing input card');
+  assert.match(visible()[0].textContent,/Received by the session/);
   saved.pending([]);saved.completed([{...original,id:'completed-original',pending:false,position:150,next_position:160}]);
   saved.control.observeSubmission(saved.reference(7));await tick();
   assert.equal(visible().length,1);

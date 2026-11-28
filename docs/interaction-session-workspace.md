@@ -26,6 +26,13 @@ histories, grants, destinations or pending work.
   composer. New input targets that conversation while it is open. The explicit
   pin remains independent. Back restores the ordinary timeline and its pinned
   destination, if any.
+- An owned portable topic can expose its conversation and audio filter without
+  offering a direct input destination. Opening it labels the view explicitly
+  and keeps the draft from being sent to another session.
+- An Antigravity topic created with an owner-selected profile also offers a
+  direct input destination. The reference is bound to the owned topic
+  generation, profile and admission epoch. It can be used before a native
+  session exists and does not change when the worker resumes that topic.
 - Audio in a single-conversation view follows that session and its mute setting.
   Leaving the view restores the existing mix without replaying skipped updates.
   The soundscape quiets while the single conversation is open.
@@ -71,6 +78,8 @@ An old hidden row does not clear an explicit pin, recording or draft. Observer
 refresh time alone never qualifies an idle session as recent. Existing
 fresh observer facts show work, tools, active/blocked goals and human action.
 Stale/unknown facts are explicit and color is accompanied by text/icons.
+Gateway resolves portable status from both operator-configured routes and
+owner-selected profiles retained when a topic was created.
 `result_available` means a retained final assistant message exists in that current
 native session. The rail clears its Result available label when the exact current
 result comes into view in the ordinary session conversation. A new final result

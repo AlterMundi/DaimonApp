@@ -416,6 +416,11 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         .interaction
         .as_ref()
         .context("Missing integrating entry")?;
+    if let Some(body) = args.strip_prefix("commands ") {
+        let reply: Option<crate::store::ConversationReply> = serde_json::from_str(body)?;
+        return super::execution_status::conversation_commands(app, human, cfg, reply.as_ref())
+            .await;
+    }
     if args == "workspace" {
         return super::execution_status::workspace(app, human, cfg).await;
     }
@@ -748,12 +753,16 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 .as_ref()
                 .is_some_and(|v| v.completed_transcription_command.is_some())
         );
+        result["voice_paired_actor"] = json!("v1");
         result["max_bytes"] = json!(crate::voice::MAX_BYTES);
         result["max_seconds"] = json!(120);
         return Ok(result);
     }
+    if let Some(body) = args.strip_prefix("voice submit-human ") {
+        return voice_submit(app, human, cfg.entry(), body, false, true).await;
+    }
     if let Some(body) = args.strip_prefix("voice submit ") {
-        return voice_submit(app, human, cfg.entry(), body, false).await;
+        return voice_submit(app, human, cfg.entry(), body, false, false).await;
     }
     if let Some(body) = args.strip_prefix("voice recover ") {
         #[derive(Deserialize)]
@@ -782,7 +791,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         if let Some(dialogue) = input.foreground_dialogue {
             payload["foreground_dialogue"] = json!(dialogue);
         }
-        return voice_submit(app, human, cfg.entry(), &payload.to_string(), true).await;
+        return voice_submit(app, human, cfg.entry(), &payload.to_string(), true, false).await;
     }
     if let Some((body, paired)) = args
         .strip_prefix("retry-human ")
@@ -1261,6 +1270,9 @@ async fn submit(app: App, input: ConversationInput) -> Result<()> {
     let Some(active) = slot.as_ref() else {
         return defer_and_enqueue(&app, &input, &worker, None, "steer_unavailable");
     };
+    if active.requires_human_turn(&app.shared.store)? {
+        return defer_and_enqueue(&app, &input, &worker, None, "private_turn");
+    }
     if offer_older_inputs(&app, &worker, active, input.entry, input.human)? {
         return defer_and_enqueue(&app, &input, &worker, None, "older_inputs_waiting");
     }
@@ -1300,6 +1312,9 @@ fn offer_older_inputs(
     entry: SessionKey,
     human: i64,
 ) -> Result<bool> {
+    if active.requires_human_turn(&app.shared.store)? {
+        return Ok(false);
+    }
     let ready = active
         .physical_turn
         .lock()
@@ -1358,6 +1373,7 @@ fn steer(
     let id = input.id.clone();
     let human = input.human;
     let entry = input.entry;
+    let local = active.turn_id;
     let retained_text = format!(
         "{}{}",
         input.rendered(),
@@ -1376,6 +1392,10 @@ fn steer(
                 let id = id.clone();
                 Box::pin(async move {
                     super::tribu::validate_conversation(&shared, human, entry, &id).await?;
+                    anyhow::ensure!(
+                        !shared.store.native_turn_private(local)?,
+                        "The human input requires its own turn"
+                    );
                     shared.store.conversation_input_validate(human, &id)
                 })
             },
@@ -1603,6 +1623,7 @@ async fn voice_submit(
     entry: SessionKey,
     body: &str,
     recover: bool,
+    paired_actor: bool,
 ) -> Result<Value> {
     use crate::store::ConversationVoice;
     let mut request: VoiceSubmit = serde_json::from_str(body)?;
@@ -1749,6 +1770,7 @@ async fn voice_submit(
             request.playback,
             request.capture_questions,
             request.files,
+            paired_actor,
         )?
     };
     if recover {

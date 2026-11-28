@@ -13,6 +13,13 @@ daemon response and returns only the authenticated body fields needed for
 admission. The Claude executable receives no Matrix key or binding path. The
 adapter owns no journal, queue or reply publisher.
 
+Stage the `adapters/claude/` worker with the relative modules
+`adapters/worker-pipes.mjs` and `adapters/owner-observation.mjs` from the same
+revision. Preserve that directory layout. The Gateway profile preflight
+does not load JavaScript imports. Use the staged worker path via
+`CLAUDE_TEST_WORKER_PATH` in the joined fixture to verify that the installed
+adapter loads and executes.
+
 The Agent SDK must finish initialization before the adapter reads the effective
 MCP inventory. The adapter checks the pinned CLI version, exact tools and
 in-process server provenance. It rechecks Matrix status before releasing the
@@ -65,8 +72,11 @@ commands and attributed handoffs retain their ordinary queued execution.
 The worker keeps the same native input stream open and sends an eligible input
 with its original UUID and Claude priority `next`. Claude reads it after the
 current tool calls, or in its next native turn if the current turn ends first.
-The completed result must echo the exact consumed UUIDs. Shared and separate
-replies retain their actual native result membership. Inputs known to have stayed
+A native status or reply frame that echoes the current original and a steered
+UUID records incorporation immediately. The paired human's new original can then parent a
+local session request within that running turn. The completed result still
+records the exact consumed UUIDs. Shared and separate replies retain their
+actual native result membership. Inputs known to have stayed
 outside the native stream can return to Gateway's queue. A write or execution with
 an unconfirmed outcome retains the original without replay. This path never
 requests an immediate interrupt.
@@ -173,6 +183,10 @@ another local request. An authenticated paired human can use Claude's native
 Claude topic selected. Gateway binds the command to the original and the
 selected topic. Quoted, voice-derived, attached, companion and session-authored
 inputs cannot invoke the native command through that Conversation path.
+The adapter supports native goal inspection, setting a condition and clearing
+it. It declines Gateway's `/goal pause` and `/goal resume` before native
+submission until those controls have a compatible implementation. A plain
+argument to Claude's native `/goal` command may replace the goal condition.
 Deploy and roll back the Gateway binary
 and Claude adapter together, since older workers reject the added start field.
 
@@ -356,8 +370,18 @@ profile. After the identity and catalog checks, the worker emits
 `prepare_submission` with the native session identity and current DMK
 authorization scope. Gateway records both and the exposure together in the
 existing journal before returning `submission_decision` with
-`committed: true`. Each `start` provides a fresh native UUID independent of the
-turn's correlation UUID. For a private Interaction conversation, Gateway can
+`committed: true`. When the worker advertises `inputAcceptance` and Gateway
+selects `observeAcceptance`, the worker emits one `input_accepted` frame
+only after the SDK echoes the exact original UUID in the selected native
+session. For ordinary paired inputs, Gateway also requires the worker to
+advertise `workAcceptance` and sends `requireWork`. An exact UUID in a
+status-only event can still establish attributed handoff acceptance. A paired
+input needs an exact root reply frame, so a terminal pre-work quota refusal
+retains its original classification. Gateway retains the accepted receipt
+apart from the result and Conversation can show the original as received while
+that native turn runs. Older workers can complete through the existing result
+path. Each `start` provides a fresh
+native UUID independent of the turn's correlation UUID. For a private Interaction conversation, Gateway can
 also offer the previous native UUID and scope. It selects that candidate
 only when the last exposed turn in the same
 conversation and Matrix thread returned a signed reply that Interaction
@@ -528,6 +552,17 @@ incorporates the original canonical result into the same Claude session.
 Run the following switches individually with `FOREGROUND_TEST_TELEGRAM_TOPIC=1`:
 
 - `FOREGROUND_TEST_TELEGRAM_FILES=1` for original photo bytes and reply routing.
+- `FOREGROUND_TEST_CLAUDE_TOPIC_VOICE=1` for Telegram and Conversation
+  voice notes reaching the same selected native session. Gateway retains
+  each original and the machine transcript with its clip digest. The
+  dashboard uses the Gateway capability `voice_paired_actor=v1` to preserve
+  paired authority for ordinary Conversation recordings. Companion
+  credentials and an older Gateway use the existing restricted submit path.
+- `FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS=1` for a native file write,
+  immutable result provenance, Telegram upload, and Conversation download
+  after exact native resume. The paired routed topic uses Gateway's existing
+  artifact store when enabled. Its per-turn output directory does not affect
+  the selected native session scope.
 - `FOREGROUND_TEST_CLAUDE_ADAPTER_RECOVERY=1` keeps Gateway running with
   TeleDaimon stopped and reads a routed Claude result in Conversation. It then
   starts the named TeleDaimon process, verifies one projection of the
@@ -538,10 +573,14 @@ Run the following switches individually with `FOREGROUND_TEST_TELEGRAM_TOPIC=1`:
   additional provider call and a retained refusal for an unpaired companion.
   Add `FOREGROUND_TEST_CLAUDE_GOAL_LIFECYCLE=completed` for goal creation and
   evaluation, or `=active` to leave a goal unresolved in the native session.
-  The active case verifies that a subsequent paired status or clear command
-  addresses that same session while the earlier turn remains uncertain.
+  The active case verifies that the pause and resume originals stay unsent with
+  an explicit unavailable control status, the existing objective stays
+  inspectable, and a subsequent clear addresses
+  that same session while the earlier turn remains uncertain.
   Both cases verify that resubmitting the same input ID does not run the goal
   again and that an unpaired browser cannot set a goal.
+- `FOREGROUND_TEST_TELEGRAM_GOAL_CONTROLS=1` checks the original-anchored
+  explanation for unsupported pause and resume without provider exposure.
 - `FOREGROUND_TEST_CLAUDE_WEB_QUOTE=1` and
   `FOREGROUND_TEST_CLAUDE_TELEGRAM_QUOTE=1` submit an exact reply to an older
   proposal while a newer request is still running in the same native session.
@@ -557,10 +596,23 @@ Run the following switches individually with `FOREGROUND_TEST_TELEGRAM_TOPIC=1`:
   exposure. The queued reply reaches a successor with the exact quote. The
   interrupted original remains uncertain, the late answer is withheld, and an
   exact retry of the interruption does not signal the successor.
-- `FOREGROUND_TEST_CLAUDE_WEB_FILES=1` for an authenticated paired photo sent
-  from the Conversation composer to a selected Claude topic. The provider
-  fixture checks the original image bytes and the human's provenance, with
-  and without a caption. The companion attempt is retained before exposure.
+- `FOREGROUND_TEST_CLAUDE_WEB_FILES=1` for an authenticated paired image and PDF
+  sent together from the Conversation composer to a selected Claude topic.
+  The provider fixture checks both originals in order and the human's
+  provenance, with and without a caption. The companion attempt is retained
+  before exposure.
+- `FOREGROUND_TEST_TELEGRAM_FILES=1` for direct Telegram photos and PDF documents
+  with exact retained bytes and a reply anchored to each original.
+- `FOREGROUND_TEST_TELEGRAM_ALBUM=1` for nine album members delivered in separate
+  Telegram polls. The real CLI sends the original images and captions in a
+  single provider request. Exact redelivery has no second effect, and a late
+  member starts a distinct turn in the same native session. Set
+  `FOREGROUND_TEST_TELEGRAM_ALBUM_PREDECESSOR` to the previous named Gateway
+  executable to qualify redelivery on the retained journal after a rollback.
+
+  Supported images and PDFs share a 4 MiB budget for inline native content. Larger
+  or unsupported files remain in the original attachment manifest for local reads
+  by a turn with file tools. Inline blocks are read from hash-verified originals.
 - `FOREGROUND_TEST_TELEGRAM_STEER=1` for Telegram and Conversation inputs
   delivered to the already-running Claude turn.
 - `FOREGROUND_TEST_TELEGRAM_QUOTA=1` for known rejection and its scoped notice.
@@ -584,3 +636,14 @@ Run the following switches individually with `FOREGROUND_TEST_TELEGRAM_TOPIC=1`:
   the previous exchange, checkpoint and current input at the Codex boundary.
 
 All Matrix identities, user input and provider output are synthetic.
+
+### Selecting a model for one owned topic
+
+The private worker profile can set `topicModels` to up to eight exact
+`{ topicId, model, effort }` entries. Select this release with the
+`--topic-models-v1` worker argument. Gateway supplies the verified local
+conversation ID as a string on new turns. The account, permissions, native
+resume scope and profile defaults remain the same. Originals without a
+Gateway topic ID use the normal profile. Remove an entry to restore its
+default on the next turn. The owner can pass the local topic ID after
+`--observe-runtime PROFILE` to read back the resolved Claude Code model.
