@@ -381,6 +381,13 @@ def empty_profile_creation(binary):
 import json
 import sys
 import time
+if sys.argv[-1] == '--body-status':
+    source = json.load(sys.stdin)['source']
+    assert source == {'being_ref':'dm:being:v1:'+'a'*43,'embodiment_id':'synthetic-agy'}
+    print(json.dumps({'schema':'dm.runtime.status/v1','integrity':'ok',
+        'being_ref':source['being_ref'],'manifest_hash':'a'*64,
+        'local_origin':{'incarnation_id':'fixture-incarnation','embodiment_id':source['embodiment_id']}}))
+    sys.exit(0)
 first = json.loads(sys.stdin.readline())
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
 session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
@@ -403,7 +410,7 @@ interaction_direct=true
 agy_cli=true
 worker_command=["/usr/bin/python3",{json.dumps(str(worker))},"{delay}","--profile",{json.dumps(str(profile))}]
 [interaction.antigravity_foreground.transport]
-command=["/usr/bin/false"]
+command=["/usr/bin/python3",{json.dumps(str(worker))}]
 source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
 timeout_seconds=5
 """)
