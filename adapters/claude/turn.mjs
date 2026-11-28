@@ -221,9 +221,10 @@ export async function runClaudeTurn({
       message: { role: 'user', content },
     };
     if (!steerEnabled()) return;
+    const closedForSteering = () => rootOutcome || throttle
+      || interruptSignal?.aborted || abortController.signal.aborted;
     for await (const next of steering.messages) {
-      if (rootOutcome || interruptSignal?.aborted || abortController.signal.aborted) return;
-      if (!await steering.admit() || rootOutcome || interruptSignal?.aborted || abortController.signal.aborted) return;
+      if (closedForSteering() || !await steering.admit() || closedForSteering()) return;
       submitted.add(next.id);
       outstanding.add(next.id);
       yield {

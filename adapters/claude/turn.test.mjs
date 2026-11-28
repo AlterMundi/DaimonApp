@@ -471,6 +471,39 @@ test('a completed root keeps the exact native cancellation of its queued steer',
   }
 });
 
+test('quota closes the root input lane before the native result frame', async () => {
+  const steer = { id: 'e12978de-0450-410f-99a2-149ab5c62f0f', text: 'Preserve this queued input.' };
+  const outcome = await runClaudeTurn(options({
+    beforeSubmit: () => true,
+    steering: {
+      messages: (async function* () { yield steer; })(),
+      admit: () => assert.fail('A quota-limited root may not admit another steer'),
+      ready: async () => {},
+      close() {},
+      result: () => assert.fail('Unsubmitted input cannot get a receipt'),
+    },
+    query: ({ prompt }) => ({
+      async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+      async mcpServerStatus() { return connected; },
+      async *[Symbol.asyncIterator]() {
+        const original = (await prompt.next()).value;
+        assert.equal(original.uuid, input.id);
+        const session_id = input.sessionId;
+        yield { type: 'rate_limit_event', session_id,
+          rate_limit_info: { status: 'rejected', rateLimitType: 'seven_day', resetsAt: 1795903200 } };
+        yield { type: 'assistant', session_id, parent_tool_use_id: null, error: 'rate_limit',
+          message: { model: '<synthetic>', content: [{ type: 'text', text: 'Provider quota status' }] } };
+        assert.equal((await prompt.next()).done, true);
+        yield { type: 'result', session_id, subtype: 'error_during_execution', is_error: true };
+      },
+      close() {},
+    }),
+  }));
+  assert.equal(outcome.phase, 'subscription_limited');
+  assert.deepEqual(outcome.steerSubmitted, []);
+  assert.equal(outcome.text, undefined);
+});
+
 test('a steer refused before being yielded is never claimed as submitted', async () => {
   const outcome = await runClaudeTurn(options({
     beforeSubmit: () => true,
