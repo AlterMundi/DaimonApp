@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Parallel Foundation Monk reading through Gateway and an exact synthetic native turn."""
+import json
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 
 from goal_controls_io import Controls
@@ -13,6 +16,20 @@ class Foundation(Controls):
 
     def handle_extra_rpc(self, message, send):
         params = message.get("params", {})
+        if (message.get("method") == "turn/start"
+                and params.get("clientUserMessageId", "").startswith("telegram:")
+                and params["threadId"] == "native-topic-7"
+                and params["input"][0]["text"].startswith(
+                    "Consider the foundation in this synthetic request: "
+                )):
+            thread = params["threadId"]
+            packets = self.packets.setdefault(thread, [])
+            turn = f"foundation-turn-{len(packets) + 1}"
+            self.runs[thread] = turn
+            packets.append(params)
+            send({"id": message["id"], "result": {"turn": {"id": turn}}})
+            self.broadcast(thread, "turn/started", {"turn": {"id": turn, "status": "inProgress"}})
+            return True
         if message.get("method") == "turn/steer" and params.get("contextOnly"):
             thread = params["threadId"]
             assert params["expectedTurnId"] == self.runs[thread]
@@ -34,7 +51,10 @@ def qualify(binary):
         local_topic, = j.row("SELECT id FROM sessions WHERE thread_id=7")[0]
         reader = j.root / "foundation-fixture"
         reader.write_text("""#!/usr/bin/python3
+import json
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 import time
 
@@ -43,7 +63,7 @@ text = sys.stdin.read()
 prefix = 'Consider the foundation in this synthetic request: '
 assert text.startswith(prefix)
 mode = text.removeprefix(prefix)
-assert mode in {'early', 'late', 'silence', 'error'}
+assert mode in {'early', 'late', 'late-retained', 'silence', 'error'}
 root = Path(__file__).parent
 (root / (mode + '.read')).write_text(text)
 if mode == 'error':
@@ -64,7 +84,7 @@ if mode != 'silence':
         j.start()
         j.allow_native_launch = True
         native = "native-topic-7"
-        for mode in ("early", "silence", "late", "error"):
+        for mode in ("early", "silence", "late", "late-retained", "error"):
             text = "Consider the foundation in this synthetic request: " + mode
             initial_calls = len(j.contexts)
             previous_packets = len(j.packets.get(native, []))
@@ -82,13 +102,37 @@ if mode != 'silence':
             j.wait(lambda: j.row("SELECT status FROM turns WHERE prompt=?", (text,)) == [("completed",)])
             if mode == "error":
                 j.wait(lambda: j.row("SELECT count(*) FROM audit_log WHERE action='foundation_reading_failed' AND json_extract(details_json,'$.reason')='process_failed'") == [(1,)])
-            if mode == "late":
+            if mode in ("late", "late-retained"):
+                if mode == "late-retained":
+                    # Simulate a turn with no selected Telegram publication.
+                    with sqlite3.connect(j.root / 'state.sqlite') as fixture:
+                        fixture.execute("DELETE FROM topic_projection_turns WHERE local_turn=(SELECT id FROM turns WHERE prompt=?)", (text,))
                 (j.root / (mode + ".ready")).touch()
-                j.wait(lambda: j.row("SELECT count(*) FROM topic_publications WHERE source LIKE 'foundation:%' AND body LIKE '%reading: late%'") == [(1,)])
+                phase = "sent" if mode == "late" else "retained"
+                j.wait(lambda: j.row("SELECT p.phase FROM topic_publications p JOIN turns t ON t.id=p.local_turn WHERE p.kind='foundation' AND t.prompt=?", (text,)) == [(phase,)])
+                rpc_count = len(j.rpc)
+                reply = subprocess.run(
+                    [j.binary, "--control", str(j.config), "topics", "notices", native],
+                    capture_output=True, text=True, check=True, timeout=20,
+                )
+                items = json.loads(reply.stdout)["result"]["items"]
+                notes = [item for item in items if item.get("author") == "foundation_monk"
+                         and item.get("native_turn") == j.runs[native]]
+                assert len(notes) == 1 and notes[0]["text"].endswith("reading: " + mode), (mode, j.runs[native], items)
+                assert len(j.rpc) == rpc_count
                 assert len(j.packets[native]) == previous_packets + 1
             if mode != "early":
                 assert len(j.contexts) == initial_calls
-        print("PASS parallel original, attributed exact-turn context, silence, reader failure, late notice without a new turn; synthetic native peer")
+        with sqlite3.connect(j.root / "state.sqlite") as fixture:
+            fixture.execute("UPDATE conversation_entry_generations SET generation=generation+1 WHERE session_id=?", (local_topic,))
+        reply = subprocess.run(
+            [j.binary, "--control", str(j.config), "topics", "notices", native],
+            capture_output=True, text=True, check=True, timeout=20,
+        )
+        notice_feed = json.loads(reply.stdout)["result"]
+        assert notice_feed["available"], "The owner still has the same native binding"
+        assert all(item.get("author") != "foundation_monk" for item in notice_feed["items"])
+        print("PASS parallel original, attributed exact-turn context, silence, reader failure, and scoped late notices with and without Telegram; synthetic native peer")
     finally:
         j.close()
 

@@ -11,11 +11,15 @@ Codex App Server `turn/steer` request with `contextOnly: true`, the exact
 `expectedTurnId`, and an untrusted context item attributed to
 `foundation_monk`. It has no human input or client user message ID. Stop,
 maintenance, a changed binding, or a changed execution generation fence
-admission. When the turn completes before sending the reading, the currently
-implemented fallback is an attributed Telegram projection notice tied to
-the same turn. An unconfirmed native acknowledgment is recorded and never
-retried. A blank reading is silent. Reader failures and deadlines are
-recorded independently of the primary native turn.
+admission. When the turn completes before sending the reading, Gateway retains
+an attributed notice linked to that exact native turn. The existing owner
+`topics notices` feed reads it with or without Telegram projection. A selected
+Telegram projection can publish the same retained notice. Storage is limited to
+one notice per originating turn (4 KiB of reading plus its label), deleted with
+the original Gateway turn. The feed exposes only the current execution generation.
+An unconfirmed native
+acknowledgment is recorded and never retried. A blank reading is silent. Reader
+failures and deadlines are recorded independently of the primary native turn.
 
 The adapter is off unless the receiving owner selects internal topic row IDs
 in `DAIMON_FOUNDATION_READER_TOPICS` and provides absolute paths in
@@ -26,8 +30,8 @@ concurrent processes. It launches no recurring job. Remove the topic
 selection to disable it.
 
 This branch qualifies the Gateway-to-Codex contract with a synthetic native
-peer. Production canaries require the compatible App Server, durable retained
-reading and Conversation projection checks, and live evidence of provider
+peer. Production canaries require the compatible App Server, Conversation
+projection checks, and live evidence of provider
 uptake. Claude Agent SDK live human steering is ineligible for Monk because
 its provider request attributes that input to the human. Claude and the
 other harness adapters remain on their static body guidance.
