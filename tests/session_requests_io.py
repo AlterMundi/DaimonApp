@@ -353,9 +353,12 @@ def one_slot_deferred_return(binary):
         j.broadcast('native-topic-7','item/completed',{'turnId':j.runs['native-topic-7'],'item':{'id':'internal-narration','type':'agentMessage','phase':'final_answer','text':'Original logical task resumed using returned evidence.\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_results WHERE body='Original logical task resumed using returned evidence.'")==[(1,)])
         hidden=j.internal_delivery('Original logical task resumed using returned evidence.')
-        # A genuine later human correction keeps its own public reply. Retained
-        # internal evidence must stay hidden even after this input joins the turn.
+        # The human correction gets a separate public execution after the
+        # private result collector reaches its exact native terminal.
         j.admit('#Alpha Correct the selected original requirement.',topic=1,reply=original)
+        j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='queued')
+        source_thread='native-topic-7'
+        j.broadcast(source_thread,'turn/completed',{'turn':{'id':j.runs[source_thread],'status':'completed'}})
         j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='accepted')
         j.internal_delivery('Original logical task resumed using returned evidence.')
         j.answer(7,'Corrected original task completed using internal evidence.',item='corrected-final')
