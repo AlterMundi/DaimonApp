@@ -10,6 +10,7 @@ pub(crate) enum Harness {
     Goose,
     Muse,
     Qwen,
+    MiniMax,
 }
 
 impl Harness {
@@ -25,6 +26,7 @@ impl Harness {
             Self::Goose => "goose",
             Self::Muse => "muse",
             Self::Qwen => "qwen",
+            Self::MiniMax => "minimax",
         }
     }
 }

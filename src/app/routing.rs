@@ -1445,6 +1445,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
                 | crate::execution::Harness::Antigravity
                 | crate::execution::Harness::Muse
                 | crate::execution::Harness::Qwen
+                | crate::execution::Harness::MiniMax
         )
     }) {
         "Return a plain-language answer to the attributed input."

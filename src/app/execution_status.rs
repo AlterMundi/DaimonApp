@@ -355,6 +355,7 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         ForegroundEngine::Goose,
         ForegroundEngine::Muse,
         ForegroundEngine::Qwen,
+        ForegroundEngine::MiniMax,
     ] {
         if config
             .foreground(engine)
