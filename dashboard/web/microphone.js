@@ -151,7 +151,7 @@ window.VoiceInput = (() => {
     const discard=document.querySelector('#conversation-voice-discard'), check=document.querySelector('#conversation-voice-check');
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
     const remaining=document.querySelector('#conversation-voice-remaining');
-    const OPENING_MILLIS=20000,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
+    const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=3000,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
     const recovery=recoveryStore();let restoreBinding,restoring=false,continuousOwned=false,recoveryFree=false,lastConfirmed;
     let captureOriginal;
     function originalAttempt(value){if(captureOriginal?.id===value.id)captureOriginal.attempted=true;try{onOriginalAttempt({id:value.id,binding:value.binding});}catch{}}
@@ -460,11 +460,31 @@ window.VoiceInput = (() => {
       onTiming(selection?.captureId,'ready');
       phase='finalizing';controls();
       try {
+        let contextMissing=false;
+        if(selection?.contextPreparation){
+          let contextTimer;
+          try{
+            const context=await Promise.race([selection.contextPreparation,
+              new Promise((_,reject)=>{contextTimer=setTimeout(()=>reject(Error('World context unavailable')),CONTEXT_WAIT_MILLIS);})]);
+            if(owned!==generation||binding!==getBinding())return;
+            const files=[...(selection.files||[]),...context];
+            if(files.length>8||files.reduce((n,file)=>n+file.size,0)>40*1024*1024)throw Error('Attachment capacity');
+            selection={...selection,files};
+          }catch{
+            if(owned!==generation||binding!==getBinding())return;
+            contextMissing=true;
+            if(captureOriginal?.id===selection.captureId&&!captureOriginal.attempted){
+              captureOriginal=undefined;
+              try{onOriginalDiscard({id:selection.captureId,binding,reason:'preparation-failed'});}catch{}
+            }
+          }finally{clearTimeout(contextTimer);}
+          selection={...selection,contextPreparation:undefined};
+        }
         if(!blob.size || blob.size>20*1024*1024)throw Error('Recording outside limits');
         const digest=await window.crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
         if(owned!==generation || binding!==getBinding())return;
         const audio_sha256=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join('');
-        const needsReview=!commit || captureStop==='audio_flush_unconfirmed' && !selection?.captureReviewed;
+        const needsReview=contextMissing || !commit || captureStop==='audio_flush_unconfirmed' && !selection?.captureReviewed;
         let dictation;
         if(edited){
           if(!previewText.trim()||new TextEncoder().encode(previewText).length>32768)throw Error('Edited message outside limits');
@@ -483,7 +503,9 @@ window.VoiceInput = (() => {
           if(owned!==generation || binding!==getBinding() || pending!==reviewed)return;
           phase='ready';commit=false;parts=[blob];
           readySelection={binding,selection:{...selection,transcriptionProfile,captureId:pending.id,captureStop:pending.captureStop,preparedText,captureReviewed:true}};
-          notice((attachmentsFull?'This recording and your edited draft are kept. Save the audio and reduce the original attachments before sending.':captureStop==='audio_flush_unconfirmed'
+          notice((attachmentsFull?'This recording and your edited draft are kept. Save the audio and reduce the original attachments before sending.':contextMissing
+            ?'The world context could not be attached. Your recording is kept. Send it without context or discard it.'
+            :captureStop==='audio_flush_unconfirmed'
             ?'The final audio buffer was not confirmed. The ending may be missing. Send this fragment or discard it.'
             :captureStop==='duration_limit'?'Recording stopped at 2:00. The ending may be incomplete. Send this part or discard it.'
             :'Voice mode ended. Review this recording before sending it, or discard it.')
@@ -512,19 +534,22 @@ window.VoiceInput = (() => {
           try{onLevel(value);}catch{/* Presentation cannot interrupt capture. */}
           try{levelSink?.(value);}catch{/* Frame delivery cannot interrupt capture. */}
         },clock);
-        // Start the host snapshot synchronously, before visual/file preparation.
+        // Freeze the host snapshot on this gesture. Recorder startup only
+        // waits for human attachments and the media device.
         let contextPreparation;
-        if(beforeOriginal){contextPreparation=Promise.resolve(beforeOriginal({id:selection.captureId,binding,modality:'audio',files:[]}));contextPreparation.catch(()=>{});}
+        if(beforeOriginal){
+          try{contextPreparation=Promise.resolve(beforeOriginal({id:selection.captureId,binding,modality:'audio',files:[]}));}
+          catch(error){contextPreparation=Promise.reject(error);}
+          contextPreparation.catch(()=>{});
+        }
         let selectedVisual;
         try {const candidate=conversational?undefined:getVisual();selectedVisual=candidate?.then?await candidate:candidate;}
         catch(_){if(owned===generation)cancelRecording('Selected image unavailable. Choose another image or remove it before recording.','preparation-failed','image');return;}
         if(owned!==generation||binding!==getBinding()||document.hidden)return;
         const fileCandidate=conversational?undefined:getFiles();let selectedFiles=fileCandidate?.then?await fileCandidate:fileCandidate;
-        if(contextPreparation){try{selectedFiles=[...(selectedFiles||[]),...await contextPreparation];}
-          catch{if(owned===generation)cancelRecording('World context was not confirmed. Your draft is kept; nothing was recorded or sent.','preparation-failed','context');return;}}
         if((selectedFiles?.length||0)>8||(selectedFiles||[]).reduce((n,f)=>n+f.size,0)>40*1024*1024)throw Error('Attachment capacity');
         if(owned!==generation||binding!==getBinding()||document.hidden)return;
-        const frozenSelection={...selection,visual:selectedVisual,files:selectedFiles,captureId:selection.captureId,ordinaryCapture:!conversational};
+        const frozenSelection={...selection,visual:selectedVisual,files:selectedFiles,contextPreparation,captureId:selection.captureId,ordinaryCapture:!conversational};
         onTiming(frozenSelection.captureId,'requested');
         const media=await window.navigator.mediaDevices.getUserMedia({audio:true,video:false});
         if(owned!==generation || binding!==getBinding() || document.hidden){for(const track of media.getTracks())track.stop();return;}
@@ -554,7 +579,7 @@ window.VoiceInput = (() => {
         });
         current.addEventListener('error',()=>{if(owned===generation)cancelRecording('Recording failed. Nothing was sent.');});
         current.addEventListener('stop',()=>finish(owned,binding,mime,frozenSelection));
-        current.start(250);clearTimeout(openingTimer);onTiming(frozenSelection.captureId,'started');phase='recording';if(!conversational&&hasTranscriptPreview){transcriptCapture={id:frozenSelection.captureId,binding,editable:canEditDraft()&&!!current.pause&&!!current.resume&&(frozenSelection.files?.length||0)<=6&&(frozenSelection.files||[]).reduce((n,f)=>n+f.size,0)<=20*1024*1024-65536};onTranscript({...transcriptCapture,active:true,text:'',editable:transcriptCapture.editable});}recordingStarted=clock();caption(previewUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();
+        current.start(250);clearTimeout(openingTimer);onTiming(frozenSelection.captureId,'started');phase='recording';if(!conversational&&hasTranscriptPreview){transcriptCapture={id:frozenSelection.captureId,binding,editable:canEditDraft()&&!!current.pause&&!!current.resume&&(frozenSelection.files?.length||0)+(contextPreparation?1:0)<=6&&(frozenSelection.files||[]).reduce((n,f)=>n+f.size,0)<=20*1024*1024-65536};onTranscript({...transcriptCapture,active:true,text:'',editable:transcriptCapture.editable});}recordingStarted=clock();caption(previewUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();
         keepScreenAwake();
         timer=setTimeout(()=>{if(owned===generation && ['recording','paused'].includes(current.state)){phase='finalizing';onTiming(frozenSelection.captureId,'ended');current.captureStop='duration_limit';current.stop();stopTracks();controls();}},RECORDING_MILLIS);
       } catch(error) {

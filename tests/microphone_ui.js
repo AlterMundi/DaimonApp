@@ -85,12 +85,36 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   const contextHold=deferred();let frozen;
   const surface=boot(live,memoryRecovery(),false,false,async value=>{frozen=value;return contextHold.promise;});
   await until(()=>surface.ui.canStartNative());const starting=surface.click();await until(()=>!!frozen);
-  assert.equal(surface.mediaRequests(),0,'Context is frozen before microphone permission');
+  await starting;
+  assert.equal(surface.mediaRequests(),1,'Context must not block the microphone');
   assert.equal(frozen.modality,'audio');assert.equal(frozen.binding,'original-binding');
-  contextHold.resolve([contextRef]);await starting;assert.equal(surface.devices.at(-1).captureId,frozen.id);
-  surface.ui.hold();await until(()=>surface.nodes.get('#conversation-recording-review').hidden===false);
+  assert.equal(surface.devices.at(-1).captureId,frozen.id);
+  surface.ui.hold();assert.equal(surface.uploads.length,0);
+  contextHold.resolve([contextRef]);await until(()=>surface.nodes.get('#conversation-recording-review').hidden===false);
   await surface.click();await until(()=>surface.received.length===1);
   assert.equal(surface.uploads.at(-1).headers['X-Input-Id'],frozen.id);assert.equal(surface.originals.get(frozen.id).files[0].sha256,contextRef.sha256);
+ }
+ for(const failed of ['refused','timeout']){
+  const context=deferred(),discards=[];let original;
+  const capture=boot(false,memoryRecovery(),false,false,request=>{
+    original=request;
+    return failed==='refused'?Promise.reject(Error('World unavailable')):context.promise;
+  },{discard:value=>discards.push(value)});
+  await until(()=>capture.ui.canStartNative());await capture.click();
+  assert.equal(capture.button()['data-capture-phase'],'recording');
+  capture.click();
+  if(failed==='timeout'){
+   await until(()=>capture.timers.some(timer=>timer.ms===3000&&!timer.closed));
+   capture.timers.find(timer=>timer.ms===3000&&!timer.closed).fn();
+  }
+  await until(()=>capture.button()['data-capture-phase']==='ready');
+  assert.match(capture.state(),/Send it without context/);
+  assert.deepEqual(discards.map(value=>value.id),[original.id]);
+  assert.equal(capture.uploads.length,0);
+  context.resolve([contextRef]);await capture.click();await until(()=>capture.received.length===1);
+  assert.equal(capture.uploads.length,1);
+  assert.equal(capture.received[0].id,original.id);
+  assert.equal(capture.received[0].files,undefined);
  }
  {
  for(const live of [false,true]){

@@ -231,3 +231,10 @@ until a failed attempt and is cleared on the next attempt. Codes are `timeout`,
 `access`, `device`, `image`, and `context`. The recorder abandons an unfinished
 opening after 20 seconds. It stops any late stream from that attempt and keeps
 the composer draft. This timeout applies before the recorder has started.
+
+Hosted audio captures the world snapshot at the gesture and starts the recorder
+while the snapshot is still being prepared. Finalization waits up to three
+seconds for the exact source. If it fails or times out, the original audio
+remains ready for review with its initial identity and human attachments. The
+composer asks for an explicit send without the world context and retires only
+the unused source reservation. Text uses its existing preparation path.
