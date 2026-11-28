@@ -151,7 +151,7 @@ window.VoiceInput = (() => {
     const discard=document.querySelector('#conversation-voice-discard'), check=document.querySelector('#conversation-voice-check');
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
     const remaining=document.querySelector('#conversation-voice-remaining');
-    const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=3000,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
+    const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
     const recovery=recoveryStore();let restoreBinding,restoring=false,continuousOwned=false,recoveryFree=false,lastConfirmed;
     let captureOriginal;
     function originalAttempt(value){if(captureOriginal?.id===value.id)captureOriginal.attempted=true;try{onOriginalAttempt({id:value.id,binding:value.binding});}catch{}}
@@ -346,13 +346,14 @@ window.VoiceInput = (() => {
       if(!frozen.avatarInterrupt||interruptionDelivered(value)){
         try{await recovery?.remove(frozen);if(recovery)recoveryFree=(await recovery.list()).length===0;}catch{recoveryFree=false;}
       }
-      notice(frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
+      const receipt=frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
         value.phase==='retained_unsent'?'Recording saved; no work was submitted. You can keep writing.':
         value.phase==='preparation_unconfirmed'?'Recording saved; transcription unconfirmed. Nothing was resubmitted.':
         value.phase==='preparing'?'Confirming transcript…':
         value.phase==='accepted'?'Recording confirmed and message sent.':
-        'Recording and automatic transcript saved. Work may continue.',value.retired || ['retained_unsent','preparation_unconfirmed'].includes(value.phase));
-      if(value.phase==='preparing'&&frozen.preparedText)caption(frozen.preparedText);
+        'Recording and automatic transcript saved. Work may continue.';
+      notice(receipt+(frozen.contextMissing?' World context was unavailable.':''),value.retired || ['retained_unsent','preparation_unconfirmed'].includes(value.phase));
+      if(value.phase==='preparing'&&frozen.preparedText&&!frozen.contextMissing)caption(frozen.preparedText);
       controls();
       if(!continuousOwned&&recovery)void restore();
     }
@@ -460,7 +461,7 @@ window.VoiceInput = (() => {
       onTiming(selection?.captureId,'ready');
       phase='finalizing';controls();
       try {
-        let contextMissing=false;
+        let contextMissing=selection?.contextMissing===true;
         if(selection?.contextPreparation){
           let contextTimer;
           try{
@@ -478,13 +479,13 @@ window.VoiceInput = (() => {
               try{onOriginalDiscard({id:selection.captureId,binding,reason:'preparation-failed'});}catch{}
             }
           }finally{clearTimeout(contextTimer);}
-          selection={...selection,contextPreparation:undefined};
+          selection={...selection,contextPreparation:undefined,contextMissing};
         }
         if(!blob.size || blob.size>20*1024*1024)throw Error('Recording outside limits');
         const digest=await window.crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
         if(owned!==generation || binding!==getBinding())return;
         const audio_sha256=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join('');
-        const needsReview=contextMissing || !commit || captureStop==='audio_flush_unconfirmed' && !selection?.captureReviewed;
+        const needsReview=!commit || captureStop==='audio_flush_unconfirmed' && !selection?.captureReviewed;
         let dictation;
         if(edited){
           if(!previewText.trim()||new TextEncoder().encode(previewText).length>32768)throw Error('Edited message outside limits');
@@ -494,7 +495,7 @@ window.VoiceInput = (() => {
           dictation={text:previewText,automatic,automaticFinal:!!preparedText,audio:reference('Original recording.'+(mime.includes('wav')?'wav':mime.includes('ogg')?'ogg':mime.includes('mp4')?'m4a':'webm'),mime,blob.size),transcript:reference('Automatic transcript.txt','text/plain',automaticBlob.size)};
 
         }
-        pending={dictation,transcriptionProfile,captureStop,id:selection?.captureId||window.crypto.randomUUID(),binding,audio_sha256,mime,blob,preparedText,reply:selection?.reference,focusVersion:selection?.version,visual:selection?.visual,files:selection?.files,playback:selection?.playback,captureQuestions:selection?.captureQuestions};
+        pending={dictation,transcriptionProfile,captureStop,id:selection?.captureId||window.crypto.randomUUID(),binding,audio_sha256,mime,blob,preparedText,reply:selection?.reference,focusVersion:selection?.version,visual:selection?.visual,files:selection?.files,playback:selection?.playback,captureQuestions:selection?.captureQuestions,...(contextMissing?{contextMissing:true}:{})};
         const attachmentsFull=dictation&&((selection?.files?.length||0)+2>8||blob.size+dictation.transcript.size+(selection?.files||[]).reduce((n,f)=>n+f.size,0)>40*1024*1024);
         if(attachmentsFull)pending.retentionBlocked=true;
         if(needsReview||attachmentsFull){
@@ -503,9 +504,7 @@ window.VoiceInput = (() => {
           if(owned!==generation || binding!==getBinding() || pending!==reviewed)return;
           phase='ready';commit=false;parts=[blob];
           readySelection={binding,selection:{...selection,transcriptionProfile,captureId:pending.id,captureStop:pending.captureStop,preparedText,captureReviewed:true}};
-          notice((attachmentsFull?'This recording and your edited draft are kept. Save the audio and reduce the original attachments before sending.':contextMissing
-            ?'The world context could not be attached. Your recording is kept. Send it without context or discard it.'
-            :captureStop==='audio_flush_unconfirmed'
+          notice((attachmentsFull?'This recording and your edited draft are kept. Save the audio and reduce the original attachments before sending.':captureStop==='audio_flush_unconfirmed'
             ?'The final audio buffer was not confirmed. The ending may be missing. Send this fragment or discard it.'
             :captureStop==='duration_limit'?'Recording stopped at 2:00. The ending may be incomplete. Send this part or discard it.'
             :'Voice mode ended. Review this recording before sending it, or discard it.')

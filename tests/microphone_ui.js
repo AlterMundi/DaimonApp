@@ -104,14 +104,13 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   assert.equal(capture.button()['data-capture-phase'],'recording');
   capture.click();
   if(failed==='timeout'){
-   await until(()=>capture.timers.some(timer=>timer.ms===3000&&!timer.closed));
-   capture.timers.find(timer=>timer.ms===3000&&!timer.closed).fn();
+   await until(()=>capture.timers.some(timer=>timer.ms===750&&!timer.closed));
+   capture.timers.find(timer=>timer.ms===750&&!timer.closed).fn();
   }
-  await until(()=>capture.button()['data-capture-phase']==='ready');
-  assert.match(capture.state(),/Send it without context/);
+  await until(()=>capture.received.length===1);
+  assert.match(capture.state(),/World context was unavailable/);
   assert.deepEqual(discards.map(value=>value.id),[original.id]);
-  assert.equal(capture.uploads.length,0);
-  context.resolve([contextRef]);await capture.click();await until(()=>capture.received.length===1);
+  context.resolve([contextRef]);
   assert.equal(capture.uploads.length,1);
   assert.equal(capture.received[0].id,original.id);
   assert.equal(capture.received[0].files,undefined);

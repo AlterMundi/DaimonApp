@@ -233,8 +233,9 @@ opening after 20 seconds. It stops any late stream from that attempt and keeps
 the composer draft. This timeout applies before the recorder has started.
 
 Hosted audio captures the world snapshot at the gesture and starts the recorder
-while the snapshot is still being prepared. Finalization waits up to three
-seconds for the exact source. If it fails or times out, the original audio
-remains ready for review with its initial identity and human attachments. The
-composer asks for an explicit send without the world context and retires only
-the unused source reservation. Text uses its existing preparation path.
+while the snapshot is still being prepared. An explicit Send waits up to 750
+milliseconds after finalizing the audio for the exact context. When context
+is unavailable, Conversation sends the same audio and human attachments once
+and reports the missing context after the regular receipt. An unused source
+reservation is retired separately through the existing source-only path.
+Text retains its existing preparation path.
