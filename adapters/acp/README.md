@@ -125,6 +125,16 @@ real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
 
+## Antigravity topic lifetime
+
+Paired Antigravity topic turns have a bounded startup and owner-acceptance
+handshake. Once Gateway durably accepts the selected native session, the
+compatible worker and ACP client release their startup timers. Work can then
+continue until the native turn finishes or the owner interrupts it. Private
+finite profiles and older workers keep their existing deadlines. A closed
+worker connection still cancels the child and an uncertain input is never
+sent again automatically.
+
 ## Declined tools in an Antigravity topic
 
 Antigravity defaults to sandboxed tools. An owner-selected topic profile can set

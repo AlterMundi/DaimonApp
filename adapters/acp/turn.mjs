@@ -3,7 +3,8 @@ import { addAbortListener, once } from 'node:events';
 
 import { acpFrames } from './frames.mjs';
 
-const MAX_TEXT = 16 * 1024;
+const MAX_INPUT_BYTES = 16 * 1024;
+const MAX_REPLY_BYTES = 64 * 1024;
 const DEADLINE_MS = 120_000;
 
 export function validateSessionId(value) {
@@ -15,17 +16,18 @@ export function validateSessionId(value) {
 export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
-  onInputAccepted, interruptSignal,
+  onInputAccepted, interruptSignal, allowLongTurn,
 }) {
-  if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_TEXT) {
+  if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
   }
   if (instructions !== undefined && (typeof instructions !== 'string'
       || !instructions.trim() || Buffer.byteLength(instructions) > 8 * 1024)) {
     throw new TypeError('Invalid ACP receiving guidance');
   }
-  const deadline = AbortSignal.timeout(DEADLINE_MS);
-  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const timeout = new AbortController();
+  const deadline = setTimeout(() => timeout.abort(), DEADLINE_MS);
+  const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
   let child;
   let closed;
   let cancellation;
@@ -144,6 +146,7 @@ export async function runAcpTurn({
     if (interruptSignal?.aborted) {
       return { phase: 'not_submitted', reason: 'native_interrupt_before_prompt' };
     }
+    if (allowLongTurn?.() === true) clearTimeout(deadline);
     exposed = true;
     reason = 'native_result_unconfirmed';
 
@@ -162,7 +165,7 @@ export async function runAcpTurn({
       const chunk = update.content.text;
       if (typeof chunk !== 'string') throw new Error('Invalid response text');
       answerBytes += Buffer.byteLength(chunk);
-      if (answerBytes > MAX_TEXT) throw new Error('ACP response exceeds bound');
+      if (answerBytes > MAX_REPLY_BYTES) throw new Error('ACP response exceeds bound');
       if (chunk.trim()) await acceptInput();
       answer += chunk;
     }, () => {
@@ -188,6 +191,7 @@ export async function runAcpTurn({
         sessionId: nativeSessionId }
       : { phase: 'not_submitted', reason };
   } finally {
+    clearTimeout(deadline);
     interruptListener?.[Symbol.dispose]();
     cancellation?.[Symbol.dispose]();
     clearTimeout(cancellationDeadline);

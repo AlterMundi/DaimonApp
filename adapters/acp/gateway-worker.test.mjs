@@ -70,7 +70,7 @@ async function runWorker(t, profile, text, beforeDecision, agy, controller) {
   const { nativeSessionId, ...correlation } = first;
   assert.ok(nativeSessionId);
   assert.deepEqual(correlation, { ...same, type: 'prepare_submission',
-    ...(agy ? { workspace: agy.workspace, inputAcceptance: true, workAcceptance: true } : {}) });
+    ...(agy ? { workspace: agy.workspace, inputAcceptance: true, workAcceptance: true, longTurn: true } : {}) });
   const committed = beforeDecision(nativeSessionId);
   await writeFrame(child.stdin, {
     ...same, type: 'submission_decision', committed,

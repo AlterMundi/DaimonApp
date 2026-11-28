@@ -320,6 +320,7 @@ async function main(path) {
     const interrupt = new AbortController();
     let providerUnavailable = false;
     let reportAcceptance = false;
+    let longTurn = false;
     let receipt;
     const controllerGrants = new Map();
     function accept(nativeSessionId) {
@@ -333,7 +334,7 @@ async function main(path) {
       nativeSessionId: first.resumeNativeSessionId ?? undefined,
       interruptSignal: topic ? interrupt.signal : undefined,
       ...(agy ? { model: profile.model, effort: profile.effort,
-        instructions, images, nativeTools: profile.nativeTools,
+        instructions, images, nativeTools: profile.nativeTools, allowLongTurn: () => longTurn,
         onInputAccepted: accept,
         async onToolPermission(nativeSessionId, toolCall) {
           if (toolCall.name !== 'mcp_matrix_' + CONTROLLER) return true;
@@ -372,17 +373,20 @@ async function main(path) {
         }
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission', nativeSessionId,
           ...(topic ? { workspace: profile.cwd, ...(!agy ? { storeId: first.storeId } : {}) } : {}),
-          ...(agy ? { inputAcceptance: true, workAcceptance: true } : {}),
+          ...(agy ? { inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
           ...(topic ? { targetedInterrupt: true } : {}) }, stop.signal);
         const decision = (await pipe.next()).value;
         const extensions = ['observeAcceptance', 'requireWork'].filter(field => agy && decision?.[field] === true);
         if (topic && decision?.targetedInterrupt === true) extensions.push('targetedInterrupt');
+        if (agy && decision?.longTurn === true) extensions.push('longTurn');
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed', ...extensions])
             || (decision.requireWork === true && decision.observeAcceptance !== true)
             || decision.schema !== schema || decision.type !== 'submission_decision'
             || decision.inputId !== first.inputId || decision.sessionId !== first.sessionId
             || decision.committed !== true) return false;
         reportAcceptance = decision.observeAcceptance === true;
+        longTurn = decision.longTurn === true;
+        if (longTurn) clearTimeout(deadline);
         async function* commands() {
           for await (const command of pipe) {
             if (decision.targetedInterrupt === true && command.type === 'interrupt'

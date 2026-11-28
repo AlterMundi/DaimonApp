@@ -77,7 +77,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       send({ id: original, error: { code: -32603, message: 'Fixture closed after a refused tool' } });
     } else {
       send({ method: 'session/update', params: { sessionId,
-        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } },
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: process.env.FIXTURE_REPLY === 'long' ? 'Done'.repeat(5000) : 'Done' } },
       } });
       send({ id: original, result: { stopReason: 'end_turn' } });
     }
@@ -85,25 +85,33 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 `, { mode: 0o700 });
 
+  const realTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    realTimer(callback, delay === 120_000 ? 1500 : delay, ...args));
   const scenarios = [
+    { nativeTools: 'unrestricted', tool: 'run_command', selected: 'allow', long: true },
     { nativeTools: undefined, tool: 'run_command', selected: 'reject' },
     { nativeTools: 'unrestricted', tool: 'run_command', selected: 'allow' },
     { nativeTools: 'unrestricted', tool: 'mcp_matrix_unselected', selected: 'reject' },
   ];
-  for (const { nativeTools, tool, selected } of scenarios) {
+  for (const { nativeTools, tool, selected, long } of scenarios) {
     const receipts = [];
     const outcome = await runAntigravityTurn({
       binary: server, cwd, model: 'gemini-4-neon', effort: 'medium', nativeTools,
       env: { ...process.env, FIXTURE_SELECTION: selected, FIXTURE_TOOL: tool,
-        FIXTURE_SANDBOX: String(nativeTools !== 'unrestricted') },
+        FIXTURE_SANDBOX: String(nativeTools !== 'unrestricted'), FIXTURE_REPLY: long ? 'long' : 'short' },
       text: 'A synthetic prompt with a tool request.',
       beforeSubmit: async id => { receipts.push(['submitted', id]); return true; },
-      onInputAccepted: async id => { receipts.push(['accepted', id]); },
+      allowLongTurn: () => long === true,
+      onInputAccepted: async id => {
+        receipts.push(['accepted', id]);
+        if (long) await new Promise(resolve => realTimer(resolve, 1800));
+      },
       signal: AbortSignal.timeout(5000),
     });
     assert.deepEqual(receipts, [['submitted', sessionId], ['accepted', sessionId]]);
     assert.deepEqual(outcome, selected === 'allow'
-      ? { phase: 'completed', sessionId, text: 'Done' }
+      ? { phase: 'completed', sessionId, text: long ? 'Done'.repeat(5000) : 'Done' }
       : { phase: 'uncertain', reason: 'native_tool_declined_without_reply', sessionId });
   }
 });

@@ -208,7 +208,7 @@ pub(in crate::app) async fn execute_worker(
     let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
-    let allow_long_turn =
+    let allow_long_claude_turn =
         engine == ForegroundEngine::Claude && (human_original || routed_host_access);
     let committed_long_turn = AtomicBool::new(false);
     let negotiated_interrupt = AtomicBool::new(false);
@@ -392,12 +392,22 @@ pub(in crate::app) async fn execute_worker(
                 }
             }
             let committed = commit(prepared)?;
+            let allow_long_agy_turn = committed
+                && agy.is_some()
+                && (human_original || routed_host_access)
+                && frame["longTurn"] == true;
             if committed {
                 native_session = Some(selected.to_owned());
-                committed_long_turn.store(allow_long_turn, Ordering::Relaxed);
+                committed_long_turn.store(
+                    allow_long_claude_turn || allow_long_agy_turn,
+                    Ordering::Relaxed,
+                );
             }
             let mut decision = json!({"schema":schema,"type":"submission_decision",
                 "inputId":id,"sessionId":session,"committed":committed});
+            if allow_long_agy_turn {
+                decision["longTurn"] = json!(true);
+            }
             observe_acceptance = committed
                 && acceptance.as_ref().is_some_and(|receipt| {
                     frame["inputAcceptance"] == true
