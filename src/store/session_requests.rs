@@ -231,17 +231,24 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
 }
 
 pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
+    // A portable-only topic may still be marked fresh for Codex. Its actual
+    // native receipt and current generation establish the portable binding.
+    let portable = instruction.target_execution.as_ref()
+        .filter(|binding| binding.harness.is_portable() && instruction.native_input_accepted)
+        .map(|binding| binding.harness.name());
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM turns t
             JOIN sessions s ON s.id=t.session_id
             JOIN conversation_entry_generations g ON g.session_id=s.id
             WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
-              AND t.execution_generation=g.generation AND s.force_fresh_thread=0
+              AND t.execution_generation=g.generation
+              AND (s.force_fresh_thread=0 OR t.execution_harness=?4)
               AND t.status IN ('running','completed'))",
         params![
             instruction.local_turn,
             instruction.target_session,
-            instruction.native_thread
+            instruction.native_thread,
+            portable
         ],
         |row| row.get(0),
     )? && super::interaction::target_execution_allowed_on(conn, instruction)?)

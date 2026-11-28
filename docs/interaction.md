@@ -379,6 +379,13 @@ body and catalog scope. Existing Codex threads remain distinct from portable
 native sessions. Changing a target's configured harness or body leaves prior
 instructions attached to their recorded destination.
 
+An Antigravity topic created with an owner-selected profile resolves that profile
+for automatic dependency returns too. Progress and completed results remain
+attributed context and may resume only the requesting native session, within
+its recorded workspace, body and current topic generation. A retained internal
+result must not produce a notice saying that the original human message was
+never submitted.
+
 ### Qualify a newly provisioned embodiment
 
 Run the same receiving checks for each selected harness. Use a disposable

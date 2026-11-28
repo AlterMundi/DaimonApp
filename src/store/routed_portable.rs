@@ -915,14 +915,19 @@ fn agy_return_matches_on(
     let call = author["local_request"]
         .as_str()
         .context("Return request missing")?;
+    let progress = author["dependency_status"] == "progress";
+    if progress && !super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)? {
+        return Ok(false);
+    }
     let body = body.to_string();
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM interaction_session_requests c
          JOIN interaction_instructions p ON p.id=c.parent_instruction
          JOIN turns t ON t.id=json_extract(p.doc,'$.local_turn')
          JOIN conversation_entry_generations g ON g.session_id=t.session_id
-         WHERE c.id=?1 AND c.human_id=?2 AND c.phase='returned'
-           AND json_extract(c.doc,'$.return_instruction')=?3
+         WHERE c.id=?1 AND c.human_id=?2
+           AND ((?8 AND c.phase='requested') OR
+                (NOT ?8 AND c.phase='returned' AND json_extract(c.doc,'$.return_instruction')=?3))
            AND json_extract(c.doc,'$.caller_native')=?4
            AND t.native_thread_id=?4 AND t.execution_native_scope=?5
            AND t.session_id=?6 AND t.execution_harness='antigravity'
@@ -930,7 +935,7 @@ fn agy_return_matches_on(
            AND json_extract(t.execution_body,'$.beingRef')=json_extract(?7,'$.beingRef')
            AND json_extract(t.execution_body,'$.embodimentId')=json_extract(?7,'$.embodimentId')
            AND json_extract(t.execution_body,'$.incarnationId')=json_extract(?7,'$.incarnationId'))",
-        params![call, input.human_id, input.id, native, scope, input.target_session, body],
+        params![call, input.human_id, input.id, native, scope, input.target_session, body, progress],
         |row| row.get(0),
     )?)
 }
@@ -2588,6 +2593,25 @@ mod tests {
         let matches = |native, scope, body| {
             agy_return_matches_on(&conn, &input, &author, native, scope, body).unwrap()
         };
+        conn.execute("UPDATE sessions SET force_fresh_thread=1 WHERE id=?1", [topic.id]).unwrap();
+        conn.execute("UPDATE conversation_entry_generations SET generation='current' WHERE session_id=?1",
+                     [topic.id]).unwrap();
+        let selected = super::super::execution::binding_on(&conn, topic.key, 100).unwrap().unwrap().execution;
+        let mut parent = input.clone();
+        parent.local_turn = Some(requesting_turn);
+        parent.native_thread = Some(expected.clone());
+        parent.target_execution = Some(crate::execution::ExecutionBinding {
+            harness: Harness::Antigravity,
+            native_session: None,
+            body: Some(crate::interaction::MatrixDestination::Body {
+                being_ref: "being".into(),
+                embodiment_id: "body".into(),
+            }),
+            ..selected
+        });
+        assert!(!super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());
+        parent.native_input_accepted = true;
+        assert!(super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());
         assert!(matches(Some(&expected), &scope, &body));
         assert!(!matches(None, &scope, &body));
         assert!(!matches(Some("other"), &scope, &body));
@@ -2599,6 +2623,7 @@ mod tests {
             [topic.id],
         )
         .unwrap();
+        assert!(!super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());
         assert!(!matches(Some(&expected), &scope, &body));
     }
 

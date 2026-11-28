@@ -1527,6 +1527,10 @@ pub(super) fn dispatch_admission_allowed(
             .is_some_and(|u| u.allowed)
     {
         finished(shared, i.target, &i.id, i.human_id);
+        if shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result" {
+            tracing::warn!(instruction = %i.id, "Attributed result was retained without native submission");
+            return Ok(false);
+        }
         notice(
             shared.clone(),
             i.origin.clone(),

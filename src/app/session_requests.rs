@@ -216,10 +216,11 @@ pub(super) fn returned(
     let Some(config) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
+    let config = app.shared.store.interaction_profile(config)?;
     if let Some(i) =
         app.shared
             .store
-            .interaction_session_return_scoped(&delivery.id, human, config)?
+            .interaction_session_return_scoped(&delivery.id, human, &config)?
     {
         tokio::spawn(async move {
             let _ = super::routing::dispatch(&app, &i.id, human).await;
