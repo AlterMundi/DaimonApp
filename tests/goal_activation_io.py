@@ -228,11 +228,11 @@ def qualify(binary):
             return prepare('replace','Alpha',replacement_text,'Finish the remaining analysis.',ident=replacement_original)
         replacement=prepare_replacement()
         with sqlite3.connect(j.root/'state.sqlite') as db:
-            db.execute("UPDATE interaction_goal_controls SET doc=json_set(doc,'$.expires_at',1) WHERE id=?",(replacement,))
+            db.execute("UPDATE interaction_goal_controls SET phase='retained_unsent',doc=json_set(doc,'$.expires_at',1) WHERE id=?",(replacement,))
         j.cli(entry,'goal_execute',{'id':replacement},ok=False)
         assert prepare_replacement()==replacement
         renewed=j.cli(entry,'goal_status',{'id':replacement})
-        assert renewed['phase']=='prepared' and renewed['result'] is None
+        assert renewed['phase']=='retained_unsent' and renewed['result'] is None
         assert renewed['intent']['submission_window_renewal']['previous_expires_at']==1
         assert prepare_replacement()==replacement
         assert j.cli(entry,'goal_status',{'id':replacement})['intent']['expires_at']==renewed['intent']['expires_at']

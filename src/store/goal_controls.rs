@@ -822,7 +822,10 @@ impl Store {
             }
             if let Some(reference) = reference
                 && actor.integrator
-                && value["phase"] == "prepared"
+                && matches!(
+                    value["phase"].as_str(),
+                    Some("prepared" | "retained_unsent")
+                )
                 && value["result"].is_null()
                 && d["original"].is_object()
                 && d["proposal"] == false
@@ -900,7 +903,7 @@ impl Store {
                     "Goal controller expired before renewal"
                 );
                 tx.execute(
-                    "UPDATE interaction_goal_controls SET doc=?2,instance_id=?3 WHERE id=?1 AND phase='prepared'",
+                    "UPDATE interaction_goal_controls SET doc=?2,instance_id=?3 WHERE id=?1 AND phase IN ('prepared','retained_unsent')",
                     params![id,renewed["intent"].to_string(),self.instance_id],
                 )?;
                 tx.commit()?;
