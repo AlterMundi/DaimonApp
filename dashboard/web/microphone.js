@@ -226,13 +226,28 @@ window.VoiceInput = (() => {
       }
       if(phase==='recording')countdownTimer=setTimeout(countdown,1000);
     }
+    const separateControls=document.body?.classList.contains('conversation-surface')===true;
+    const addControl=(label,action)=>{
+      if(!separateControls)return undefined;
+      const control=document.createElement('button');
+      control.type='button';control.textContent=label;control.hidden=true;
+      control.addEventListener('click',action);
+      button.parentElement.append(control);
+      return control;
+    };
+    const pauseButton=addControl('Pausar',()=>pauseCapture());
+    const stopButton=addControl('Detener',()=>hold());
     const microphoneIcon=button.querySelector?.('svg')?.cloneNode(true);
     const supported=()=>!!(window.isSecureContext && window.MediaRecorder && typeof window.MediaRecorder.isTypeSupported==='function' && window.navigator?.mediaDevices?.getUserMedia && window.crypto?.subtle);
     const ownsSend=()=>['permission','recording','editing','ready','finalizing'].includes(phase) || uploading || !!pending;
     let ownedSend=false;
     function syncSend(){
       const owned=ownsSend();button.hidden=owned;
-      if(send){send.type=owned?'button':'submit';send.textContent=pending?'Retry send':'Send';send.setAttribute('aria-label',pending?'Retry sending the same recording':owned?'Send voice message':'Send text message');
+      if(send){send.type=owned?'button':'submit';
+        const retry=!!pending&&phase!=='ready';
+        send.textContent=separateControls?(retry?'Reintentar envío':'Enviar'):(pending?'Retry send':'Send');
+        send.setAttribute('aria-label',separateControls?(retry?'Reintentar la misma grabación':owned?'Enviar audio':'Enviar mensaje'):
+          pending?'Retry sending the same recording':owned?'Send voice message':'Send text message');
         if(owned)send.disabled=button.disabled || !(['recording','editing','ready'].includes(phase)||pending);else if(ownedSend)send.disabled=!getBinding();}
       ownedSend=owned;
     }
@@ -246,21 +261,29 @@ window.VoiceInput = (() => {
     }
     function editDraft(text){if(phase!=='editing'||typeof text!=='string')return;edited ||= text!==previewText;previewText=text;editBase=text;editAnchor=rawTranscript.trim()?rawTranscript.trim().split(/\s+/).length:0;}
     function pauseEditing(){
-      if(phase!=='recording'||conversationCapture||!transcriptCapture||transcriptCapture.editable===false||!recorder?.pause||!recorder?.resume)return false;
+      if(!transcriptCapture||transcriptCapture.editable===false)return false;
+      return pauseCapture();
+    }
+    function canPause(){return phase==='recording'&&!conversationCapture&&!!recorder?.pause&&!!recorder?.resume;}
+    function pauseCapture(){
+      if(!canPause())return false;
       const owned=generation,current=recorder;phase='editing';clearTimeout(countdownTimer);notice('Listening paused. Edit your message, then continue.');controls();
       // The original physical deadline remains in force; editing never renews it.
-      pausePromise=Promise.resolve().then(()=>{if(owned===generation&&recorder===current)return current.pause();}).catch(()=>{if(owned===generation&&recorder===current)hold();});return true;
+      pausePromise=Promise.resolve().then(()=>{if(owned===generation&&recorder===current&&phase==='editing')return current.pause();}).catch(()=>{if(owned===generation&&recorder===current)hold();});return true;
     }
     async function continueEditing(){
       if(phase!=='editing'||document.hidden||!recorder||continuing)return false;
       continuing=true;if(continueButton)continueButton.disabled=true;
       const owned=generation,current=recorder;editBase=previewText;editAnchor=rawTranscript.trim()?rawTranscript.trim().split(/\s+/).length:0;
-      try{await pausePromise;if(owned!==generation||recorder!==current||phase!=='editing'||document.hidden)return false;await current.resume();if(owned!==generation||recorder!==current||phase!=='editing')return false;phase='recording';caption(current.transcriptionUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();onTranscript({...transcriptCapture,active:true,text:previewText,editable:true,resumed:true});return true;}
+      try{await pausePromise;if(owned!==generation||recorder!==current||phase!=='editing'||document.hidden)return false;await current.resume();if(owned!==generation||recorder!==current||phase!=='editing')return false;phase='recording';caption(current.transcriptionUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();if(transcriptCapture)onTranscript({...transcriptCapture,active:true,text:previewText,resumed:true});return true;}
       catch{hold();return false;}finally{continuing=false;if(continueButton)continueButton.disabled=document.hidden||continuing;}
     }
+    if(separateControls&&continueButton)continueButton.textContent='Continuar';
     continueButton?.addEventListener('click',()=>{void continueEditing();});
     function controls() {
       if(transcriptCapture&&!['recording','editing'].includes(phase)){const ended=transcriptCapture;transcriptCapture=undefined;onTranscript({...ended,active:false,edited,text:previewText});}
+      if(pauseButton){pauseButton.hidden=phase!=='recording'||conversationCapture;pauseButton.disabled=!canPause();}
+      if(stopButton)stopButton.hidden=conversationCapture||!['recording','editing'].includes(phase);
       if(continueButton){continueButton.hidden=phase!=='editing';continueButton.disabled=document.hidden||continuing;}
       box.hidden=!available;
       if(phase!=='recording'){clearTimeout(countdownTimer);if(remaining)remaining.hidden=phase!=='editing';}
@@ -645,7 +668,7 @@ window.VoiceInput = (() => {
       continuousOwned=value===true;
       if(!continuousOwned&&!ownsSend()&&recovery)void restore();
     }
-    button.addEventListener('click',()=>ownsSend()?submit():start());
+    button.addEventListener('click',()=>{if(!ownsSend())return start();if(!separateControls)return submit();});
     send?.addEventListener('click',()=>{if(ownsSend())return submit();});
     discard.addEventListener('click',()=>{
       if(noticeDismissible){notice('');controls();return;}

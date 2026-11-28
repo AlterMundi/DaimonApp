@@ -239,3 +239,10 @@ is unavailable, Conversation sends the same audio and human attachments once
 and reports the missing context after the regular receipt. An unused source
 reservation is retired separately through the existing source-only path.
 Text retains its existing preparation path.
+
+Holodeck may switch its existing same-origin frame to the composer-only
+presentation with the `data-holodeck-composer` body attribute. The
+Conversation instance and draft stay mounted. The canonical recorder exposes
+separate pause, continue, stop and send controls in the hosted view. Stop
+finalizes without sending. The existing live transcript becomes editable
+while paused and stays part of the same recording when it resumes.

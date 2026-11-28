@@ -15,7 +15,9 @@ function memoryRecovery(){
 function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,originalEvents={}){
  let now=1000;
  const nodes=new Map(),events={},timers=[],uploads=[],originals=new Map(),received=[],devices=[],activities=[],statusReads=[];
- const document={hidden:false,addEventListener(name,fn){events[name]=fn;},querySelector(name){if(!nodes.has(name))nodes.set(name,{hidden:false,disabled:false,textContent:'',handlers:{},setAttribute(k,v){this[k]=v;},addEventListener(n,f){this.handlers[n]=f;}});return nodes.get(name);}};
+ const splitControls=[];
+ const document={hidden:false,body:{classList:{contains:()=>originalEvents.hosted===true}},
+  createElement:()=>({addEventListener(_name,action){this.click=action;}}),addEventListener(name,fn){events[name]=fn;},querySelector(name){if(!nodes.has(name))nodes.set(name,{parentElement:{append(node){splitControls.push(node);}},hidden:false,disabled:false,textContent:'',handlers:{},setAttribute(k,v){this[k]=v;},addEventListener(n,f){this.handlers[n]=f;}});return nodes.get(name);}};
  let fileReferences,mediaFailure,visual,visualFailure,mediaRequests=0,confirmDiscard=true;const confirmations=[];
  let transcriptionProfile,captureQuestions,playback,selection, binding='original-binding',mode,permission,receiptHold,uploadHold,capturePhase='preparing',captureRetired=false,paused=0,unauthorized=0;
  class Recorder{
@@ -65,7 +67,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
  let ui;ui=window.VoiceInput.mount({beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){if(route==='interaction/inputs'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
  ui.configure(true,live);
- return {visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
+ return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
   button:()=>nodes.get('#conversation-talk'),state:()=>nodes.get('#conversation-voice-state').textContent,
   click:()=>nodes.get('#conversation-talk').handlers.click(),cancel:()=>nodes.get('#conversation-voice-discard').handlers.click(),check:()=>nodes.get('#conversation-voice-check').handlers.click(),
@@ -429,6 +431,22 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  const backgroundSend=boot();await backgroundSend.click();const transfer=backgroundSend.holdUpload();backgroundSend.click();await until(()=>backgroundSend.uploads.length===1);
  backgroundSend.visibility(true);assert.equal(backgroundSend.uploads[0].signal.aborted,false,'Switching tabs must not abort an in-flight original');
  transfer.resolve();await until(()=>backgroundSend.received.length===1);assert.equal(backgroundSend.uploads.length,1);
+ const hosted=boot(true,memoryRecovery(),false,false,undefined,{hosted:true});
+ await until(()=>hosted.ui.canStartNative());await hosted.click();
+ const [pause,stop]=hosted.splitControls;
+ assert.equal(pause.hidden,false);assert.equal(stop.hidden,false);
+ hosted.preparation().onPartial('First words');
+ pause.click();await until(()=>hosted.devices.at(-1).state==='paused');
+ hosted.ui.editDraft('Edited words');
+ await hosted.nodes.get('#conversation-voice-continue').handlers.click();
+ await until(()=>hosted.transcripts.at(-1)?.resumed===true);
+ assert.equal(hosted.transcripts.at(-1).text,'Edited words');
+ await hosted.click();assert.equal(hosted.uploads.length,0,'The start control cannot submit');
+ stop.click();await until(()=>hosted.button()['data-capture-phase']==='ready');
+ assert.equal(hosted.uploads.length,0,'Stop and Send are independent');
+ await hosted.nodes.get('#conversation-send').handlers.click();
+ await until(()=>hosted.received.length===1);
+ assert.equal(hosted.received.at(-1).text,'Edited words');
  const opening=boot(),slowPermission=opening.permission(),openingResult=opening.click();
  await until(()=>opening.mediaRequests()===1);
  assert.equal(opening.button()['data-capture-phase'],'permission');
