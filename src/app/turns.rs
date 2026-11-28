@@ -1129,7 +1129,7 @@ pub(super) async fn process_turn(
                                 super::topic_publications::wake(shared.clone(),session_key);
                                 Ok(CodexEventOutcome::None)
                             }
-                            CodexEvent::NativeInputAccepted(native_id) => {
+                            CodexEvent::NativeInputAccepted { id:native_id, foundation_context_supported } => {
                                 if let (Some(id),Some(attempt))=(workflow_return.as_deref(),workflow_return_attempt) {
                                     shared.store.workflow_native_outcome_attempt(id,attempt,"accepted",Some(&native_id))?;
                                     if let Some(thread)=conversation_native.as_deref() {let _=shared.store.start_response_draft(requester_user_id,session_key,turn_id,thread,&native_id);}
@@ -1149,7 +1149,8 @@ pub(super) async fn process_turn(
                                 if let Some(id)=interaction.as_deref() {shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Accepted,Some(&native_id))?;}
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,"resume_accepted",Some(turn_id),Some(&native_id))?;}
 
-                                if let Some(reading)=foundation.lock().expect("foundation reader mutex poisoned").take() {
+                                if foundation_context_supported
+                                    && let Some(reading)=foundation.lock().expect("foundation reader mutex poisoned").take() {
                                     super::foundation_reading::beside_turn(reading, shared.clone(), session_key,
                                         turn_id, native_id.clone(), foundation_sender);
                                 }
@@ -1569,6 +1570,15 @@ pub(super) async fn process_turn(
         if !adopted {
             shared.store.record_turn_finished(turn_id, status, text)?;
         }
+        if status == "completed" {
+            super::foundation_reading::wake_settled(
+                &shared,
+                session.key,
+                session.id,
+                turn_id,
+                &queued.admission_epoch,
+            );
+        }
         shared.store.set_session_busy(session.key, false)?;
         let declaration_exists =
             fs::symlink_metadata(turn_workspace.root.join(interactions::MANIFEST)).is_ok();
@@ -1635,8 +1645,11 @@ pub(super) async fn process_turn(
                     |message| async move { sink_for_failure.lock().await.finish(Some(message)).await },
                 )
                 .await;
-                if result.is_ok() && !shared.store.conversation_turn_return(turn_id)? {
-                    notify_turn_completion(&shared, session.key, turn_id).await;
+                if result.is_ok() {
+                    super::foundation_reading::wake_settled(&shared, session.key, session.id, turn_id, &queued.admission_epoch);
+                    if !shared.store.conversation_turn_return(turn_id)? {
+                        notify_turn_completion(&shared, session.key, turn_id).await;
+                    }
                 }
                 result
             }
@@ -2162,7 +2175,7 @@ impl LiveTurnSink {
             | CodexEvent::NativeInputRejected
             | CodexEvent::NativeInputDeferred
             | CodexEvent::NativeInternalReturnDetached { .. }
-            | CodexEvent::NativeInputAccepted(_)
+            | CodexEvent::NativeInputAccepted { .. }
             | CodexEvent::NativeSteerAccepted { .. }
             | CodexEvent::NativeGoalIdle
             | CodexEvent::NativeTurnStarted(_)

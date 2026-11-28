@@ -12,9 +12,14 @@ from goal_controls_io import Controls
 class Foundation(Controls):
     def __init__(self, binary):
         self.contexts = []
+        self.context_supported = True
         super().__init__(binary)
 
     def handle_extra_rpc(self, message, send):
+        if message.get("method") == "initialize":
+            capabilities = {"contextOnlySteer": True} if self.context_supported else {}
+            send({"id": message["id"], "result": capabilities})
+            return True
         params = message.get("params", {})
         if (message.get("method") == "turn/start"
                 and params.get("clientUserMessageId", "").startswith("telegram:")
@@ -35,10 +40,16 @@ class Foundation(Controls):
             assert params["expectedTurnId"] == self.runs[thread]
             assert params["input"] == [] and "clientUserMessageId" not in params
             reading = params["additionalContext"]["gateway.foundation_monk"]
+            mode = reading["value"].removeprefix("Foundation fixture reading: ")
+            assert mode in ("early", "rejected", "uncertain")
             assert reading == {"kind": "untrusted", "name": "foundation_monk",
-                               "value": "Foundation fixture reading: early"}
+                               "value": "Foundation fixture reading: " + mode}
             self.contexts.append(params)
-            send({"id": message["id"], "result": {"turnId": self.runs[thread]}})
+            if mode == "early":
+                send({"id": message["id"], "result": {"turnId": self.runs[thread]}})
+            else:
+                code = -32600 if mode == "rejected" else -32603
+                send({"id": message["id"], "error": {"code": code, "message": "Synthetic steer failure"}})
             return True
         return super().handle_extra_rpc(message, send)
 
@@ -63,7 +74,7 @@ text = sys.stdin.read()
 prefix = 'Consider the foundation in this synthetic request: '
 assert text.startswith(prefix)
 mode = text.removeprefix(prefix)
-assert mode in {'early', 'late', 'late-retained', 'silence', 'error'}
+assert mode in {'early', 'late', 'late-retained', 'rejected', 'uncertain', 'unqualified', 'silence', 'error'}
 root = Path(__file__).parent
 (root / (mode + '.read')).write_text(text)
 if mode == 'error':
@@ -84,7 +95,7 @@ if mode != 'silence':
         j.start()
         j.allow_native_launch = True
         native = "native-topic-7"
-        for mode in ("early", "silence", "late", "late-retained", "error"):
+        for mode in ("early", "silence", "late", "late-retained", "rejected", "uncertain", "error"):
             text = "Consider the foundation in this synthetic request: " + mode
             initial_calls = len(j.contexts)
             previous_packets = len(j.packets.get(native, []))
@@ -95,21 +106,34 @@ if mode != 'silence':
             assert "gateway.foundation_monk" not in original.get("additionalContext", {})
             j.wait(lambda: (j.root / (mode + ".read")).exists())
             assert (j.root / (mode + ".read")).read_text() == text
-            if mode == "early":
+            phase_query = (
+                "SELECT p.phase FROM topic_publications p JOIN turns t ON t.id=p.local_turn "
+                "WHERE p.kind='foundation' AND t.prompt=?"
+            )
+            steer_modes = ("early", "rejected", "uncertain")
+            if mode in steer_modes:
                 (j.root / (mode + ".ready")).touch()
                 j.wait(lambda: len(j.contexts) == initial_calls + 1)
+            if mode == "rejected":
+                j.wait(lambda: j.row(phase_query, (text,)) == [("awaiting_completion",)])
+                assert not any("Foundation fixture reading: rejected" in msg[1]["text"] for msg in j.messages)
+            if mode == "uncertain":
+                j.wait(lambda: j.row("SELECT count(*) FROM audit_log WHERE action='foundation_reading_unconfirmed'") == [(1,)])
             j.finish(native, j.runs[native])
             j.wait(lambda: j.row("SELECT status FROM turns WHERE prompt=?", (text,)) == [("completed",)])
             if mode == "error":
                 j.wait(lambda: j.row("SELECT count(*) FROM audit_log WHERE action='foundation_reading_failed' AND json_extract(details_json,'$.reason')='process_failed'") == [(1,)])
-            if mode in ("late", "late-retained"):
+            if mode == "uncertain":
+                assert j.row(phase_query, (text,)) == []
+            if mode in ("late", "late-retained", "rejected"):
                 if mode == "late-retained":
                     # Simulate a turn with no selected Telegram publication.
                     with sqlite3.connect(j.root / 'state.sqlite') as fixture:
                         fixture.execute("DELETE FROM topic_projection_turns WHERE local_turn=(SELECT id FROM turns WHERE prompt=?)", (text,))
-                (j.root / (mode + ".ready")).touch()
-                phase = "sent" if mode == "late" else "retained"
-                j.wait(lambda: j.row("SELECT p.phase FROM topic_publications p JOIN turns t ON t.id=p.local_turn WHERE p.kind='foundation' AND t.prompt=?", (text,)) == [(phase,)])
+                if mode != "rejected":
+                    (j.root / (mode + ".ready")).touch()
+                phase = "retained" if mode == "late-retained" else "sent"
+                j.wait(lambda: j.row(phase_query, (text,)) == [(phase,)])
                 rpc_count = len(j.rpc)
                 reply = subprocess.run(
                     [j.binary, "--control", str(j.config), "topics", "notices", native],
@@ -121,8 +145,21 @@ if mode != 'silence':
                 assert len(notes) == 1 and notes[0]["text"].endswith("reading: " + mode), (mode, j.runs[native], items)
                 assert len(j.rpc) == rpc_count
                 assert len(j.packets[native]) == previous_packets + 1
-            if mode != "early":
+            if mode not in steer_modes:
                 assert len(j.contexts) == initial_calls
+        # Use another connection whose real initialize response omits support,
+        # while the topic remains explicitly selected for the reader.
+        j.context_supported = False
+        last_packet = len(j.packets[native])
+        last_context = len(j.contexts)
+        j.admit("Consider the foundation in this synthetic request: unqualified", topic=7)
+        j.wait(lambda: len(j.packets[native]) == last_packet + 1)
+        j.finish(native, j.runs[native])
+        j.wait(lambda: j.row("SELECT status FROM turns WHERE prompt LIKE '%: unqualified'") == [("completed",)])
+        assert len(j.contexts) == last_context
+        assert not (j.root / "unqualified.read").exists()
+        assert j.row("SELECT count(*) FROM audit_log WHERE action='foundation_reading_failed'") == [(1,)]
+
         with sqlite3.connect(j.root / "state.sqlite") as fixture:
             fixture.execute("UPDATE conversation_entry_generations SET generation=generation+1 WHERE session_id=?", (local_topic,))
         reply = subprocess.run(

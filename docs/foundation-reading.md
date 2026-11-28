@@ -2,7 +2,10 @@
 
 The experimental Codex adapter starts the optional reader after the initial
 native input receipt commits. The first native provider request does not wait
-for the reader. The reader sees the retained original, including a direct
+for the reader. Gateway only launches the reader when the same App Server
+connection advertises `contextOnlySteer` at initialization. A legacy server
+gets no reader invocation or context packet, even on a configured topic.
+The reader sees the retained original, including a direct
 Telegram original when Gateway can prove its exact native receipt. It does
 not see the composed native prompt, history, or workspace checkpoint.
 
@@ -17,6 +20,12 @@ an attributed notice linked to that exact native turn. The existing owner
 Telegram projection can publish the same retained notice. Storage is limited to
 one notice per originating turn (4 KiB of reading plus its label), deleted with
 the original Gateway turn. The feed exposes only the current execution generation.
+If native steering is definitely refused near completion, the reading stays
+hidden until that turn completes and still owns its admission scope. A restart
+can expose it through the owner feed when the existing direct-topic collector
+proves completion of the exact turn from native history. Routed and Conversation
+origins without an open collector keep the pending note hidden after a restart.
+This recovery does not enqueue an additional Telegram send.
 An unconfirmed native
 acknowledgment is recorded and never retried. A blank reading is silent. Reader
 failures and deadlines are recorded independently of the primary native turn.

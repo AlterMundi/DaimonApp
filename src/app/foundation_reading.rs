@@ -26,6 +26,33 @@ enum Source {
     PairedUpdate(i64),
 }
 
+fn topic_selected(local_session: i64) -> bool {
+    std::env::var("DAIMON_FOUNDATION_READER_TOPICS").is_ok_and(|topics| {
+        topics.len() <= 160
+            && topics.split(',').count() <= 8
+            && topics
+                .split(',')
+                .any(|id| id.parse::<i64>().ok() == Some(local_session))
+    })
+}
+
+pub(super) fn wake_settled(
+    shared: &Arc<AppShared>,
+    key: SessionKey,
+    session: i64,
+    local: i64,
+    epoch: &str,
+) {
+    if topic_selected(session)
+        && shared
+            .store
+            .foundation_publication_ready(local, epoch)
+            .unwrap_or(false)
+    {
+        super::topic_publications::wake(shared.clone(), key);
+    }
+}
+
 /// Called only on a newly admitted owned Codex turn. Configuration is opt-in
 /// per internal topic row and has no effect on the native start path.
 pub(super) fn selected(
@@ -33,12 +60,7 @@ pub(super) fn selected(
     queued: &QueuedTurn,
     direct_parent: bool,
 ) -> Option<Reading> {
-    let topics = std::env::var("DAIMON_FOUNDATION_READER_TOPICS").ok()?;
-    if topics.len() > 160
-        || topics.split(',').count() > 8
-        || !topics
-            .split(',')
-            .any(|id| id.parse::<i64>().ok() == Some(local_session))
+    if !topic_selected(local_session)
         || !PathBuf::from(std::env::var_os("MONK_STATE")?).is_absolute()
     {
         return None;

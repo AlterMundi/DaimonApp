@@ -252,7 +252,10 @@ pub enum CodexEvent {
     NativeTurnStarted(String),
     /// Completed physical turn; the native goal itself remains untouched.
     NativeGoalIdle,
-    NativeInputAccepted(String),
+    NativeInputAccepted {
+        id: String,
+        foundation_context_supported: bool,
+    },
     /// Native accepted an internal return into a different physical turn; the
     /// current collector must not pretend to own that execution or replay it.
     NativeInternalReturnDetached {
@@ -555,6 +558,7 @@ pub struct CommandSpec {
 }
 struct AppServerProcess {
     bounded_idle_turn: bool,
+    context_only_steer: bool,
     child: Child,
     transport: AppServerTransport,
     stderr_buffer: Arc<Mutex<String>>,
@@ -2484,7 +2488,10 @@ where
                     if let Some(turn_id)=result.as_ref().and_then(|v|v.get("turn")).and_then(|t|t.get("id")).and_then(Value::as_str){
                         active_turn_id=Some(turn_id.to_string());
                         let _=on_event(CodexEvent::NativeTurnStarted(turn_id.to_string())).await?;
-                        let _=on_event(CodexEvent::NativeInputAccepted(turn_id.to_string())).await?;
+                        let _=on_event(CodexEvent::NativeInputAccepted {
+                            id: turn_id.to_string(),
+                            foundation_context_supported: process.context_only_steer,
+                        }).await?;
                         for steer in initial_steers.drain(..) {
                             if let Some(client_id)=steer.client_message_id {let _=on_event(CodexEvent::NativeSteerAccepted {client_id,turn_id:turn_id.to_owned()}).await?;}
                             let _=steer.response.send(Ok(Some(turn_id.to_owned())));
@@ -2819,6 +2826,13 @@ where
         return Ok(());
     }
     if let Some(context) = &steer.attributed_context {
+        if !process.context_only_steer {
+            reject_unsubmitted_steer(
+                steer,
+                anyhow!("Native writer does not support context-only steering"),
+            )?;
+            return Ok(());
+        }
         if steer.response.is_closed() {
             return Ok(());
         }
@@ -3348,7 +3362,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::NativeGoalIdle|CodexEvent::NativeModelConfigured { .. }|CodexEvent::ProjectSuccessor { .. }|CodexEvent::DynamicToolRequest { .. }|CodexEvent::NativeMessageDraft { .. }|CodexEvent::NativeMessageCompleted { .. }|CodexEvent::NativeProviderAttemptReservation(_)|CodexEvent::NativeProviderAttemptUsage(_)|CodexEvent::NativeTurnSubmitting|CodexEvent::NativeTurnReleasing|CodexEvent::NativeExternalInputSubmitting|CodexEvent::NativeTurnStarted(_)|CodexEvent::NativeInputAccepted(_)|CodexEvent::NativeInternalReturnDetached {..}|CodexEvent::NativeSteerAccepted { .. }|CodexEvent::NativeInputRejected|CodexEvent::NativeInputDeferred|CodexEvent::NativeTurnTerminal { .. }|CodexEvent::NativeGoalBlocked { .. }|CodexEvent::NativeTurnFailure { .. }|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::NativeGoalIdle|CodexEvent::NativeModelConfigured { .. }|CodexEvent::ProjectSuccessor { .. }|CodexEvent::DynamicToolRequest { .. }|CodexEvent::NativeMessageDraft { .. }|CodexEvent::NativeMessageCompleted { .. }|CodexEvent::NativeProviderAttemptReservation(_)|CodexEvent::NativeProviderAttemptUsage(_)|CodexEvent::NativeTurnSubmitting|CodexEvent::NativeTurnReleasing|CodexEvent::NativeExternalInputSubmitting|CodexEvent::NativeTurnStarted(_)|CodexEvent::NativeInputAccepted { .. }|CodexEvent::NativeInternalReturnDetached {..}|CodexEvent::NativeSteerAccepted { .. }|CodexEvent::NativeInputRejected|CodexEvent::NativeInputDeferred|CodexEvent::NativeTurnTerminal { .. }|CodexEvent::NativeGoalBlocked { .. }|CodexEvent::NativeTurnFailure { .. }|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;
@@ -4073,6 +4087,7 @@ impl AppServerProcess {
         };
         Ok(Self {
             bounded_idle_turn: false,
+            context_only_steer: false,
             child,
             transport,
             stderr_buffer,
@@ -4088,6 +4103,7 @@ impl AppServerProcess {
                 .await
                 .context("Codex App Server initialize timed out")??;
         self.bounded_idle_turn = response["boundedIdleTurn"] == true;
+        self.context_only_steer = response["contextOnlySteer"] == true;
         self.send_notification("initialized").await?;
         Ok(())
     }

@@ -452,6 +452,76 @@ fn foundation_publication_current(
     foundation_turn_eligible_on(conn, key, human, local, &native, epoch, "completed")
 }
 
+pub(super) fn settle_foundation_on(
+    conn: &Connection,
+    local: i64,
+    observed: Option<&[serde_json::Value]>,
+) -> Result<()> {
+    let pending = conn
+        .query_row(
+            "SELECT p.id,s.chat_id,s.thread_id,p.human_id,p.source,n.first_turn,t.status
+         FROM turns t JOIN topic_publications p ON p.session_id=t.session_id AND p.local_turn=t.id
+         JOIN sessions s ON s.id=p.session_id
+         JOIN native_collections n ON n.local_turn=t.id
+         WHERE t.id=?1 AND p.kind='foundation' AND p.phase='awaiting_completion'",
+            [local],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SessionKey::new(r.get(1)?, Some(r.get(2)?)),
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, key, human, source, native, status)) = pending else {
+        return Ok(());
+    };
+    let recovered = if let Some(turns) = observed {
+        if status != "failed"
+            || !turns
+                .iter()
+                .any(|turn| turn["id"] == native && turn["status"] == "completed")
+        {
+            return Ok(());
+        }
+        true
+    } else {
+        false
+    };
+    let Some(epoch) = source.strip_prefix(&format!("foundation:{local}:")) else {
+        return Ok(());
+    };
+    if !foundation_turn_eligible_on(conn, key, human, local, &native, epoch, &status)? {
+        conn.execute(
+            "UPDATE topic_publications SET phase='withheld' WHERE id=?1",
+            [id],
+        )?;
+        return Ok(());
+    }
+
+    // Allocate the public sequence at visibility time. An owner cursor may
+    // already have advanced past the invisible pending row.
+    let (session, body): (i64, String) = conn.query_row(
+        "DELETE FROM topic_publications WHERE id=?1 RETURNING session_id,body",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    conn.execute(
+        "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+         VALUES(?1,?2,?3,'foundation',?4,?5,
+                CASE WHEN ?6 THEN 'recovered_completed'
+                     WHEN EXISTS(SELECT 1 FROM topic_projection_turns projection
+                          WHERE projection.local_turn=?1 AND projection.human_id=?3)
+                     THEN 'ready' ELSE 'retained' END,'')",
+        params![local, session, human, source, body, recovered],
+    )?;
+    Ok(())
+}
+
 pub(super) fn enqueue_on(
     conn: &Connection,
     local: i64,
@@ -642,7 +712,9 @@ impl Store {
                 AND s.codex_thread_id=?2 AND s.force_fresh_thread=0
                 AND p.kind IN ('control','task_control','foundation')
                 AND ((p.kind IN ('control','task_control') AND {CONTROL_NOTICE_SCOPE})
-                     OR (p.kind='foundation' AND t.status='completed'
+                     OR (p.kind='foundation' AND
+                         ((t.status='completed' AND p.phase NOT IN ('awaiting_completion','withheld'))
+                          OR p.phase='recovered_completed')
                          AND t.native_thread_id=?2 AND t.from_user_id=?1 AND t.execution_harness='codex'
                          AND n.first_turn <> '' AND EXISTS(SELECT 1 FROM conversation_entry_generations g
                              WHERE g.session_id=p.session_id AND g.generation=t.execution_generation)))
@@ -807,7 +879,18 @@ impl Store {
         text: &str,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if !foundation_turn_eligible_on(&conn, key, human, local, native_turn, epoch, "completed")?
+        let completed =
+            foundation_turn_eligible_on(&conn, key, human, local, native_turn, epoch, "completed")?;
+        if !completed
+            && !foundation_turn_eligible_on(
+                &conn,
+                key,
+                human,
+                local,
+                native_turn,
+                epoch,
+                "running",
+            )?
         {
             return Ok(false);
         }
@@ -815,14 +898,25 @@ impl Store {
         conn.execute(
             "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
              SELECT t.id,t.session_id,?2,'foundation',?3,?4,
-                    CASE WHEN EXISTS(SELECT 1 FROM topic_projection_turns p WHERE p.local_turn=t.id AND p.human_id=?2)
+                    CASE WHEN NOT ?5 THEN 'awaiting_completion'
+                         WHEN EXISTS(SELECT 1 FROM topic_projection_turns p WHERE p.local_turn=t.id AND p.human_id=?2)
                          THEN 'ready' ELSE 'retained' END,''
              FROM turns t WHERE t.id=?1",
-            params![local, human, source, text],
+            params![local, human, source, text, completed],
         )?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM topic_publications WHERE local_turn=?1 AND kind='foundation' AND source=?2 AND phase='ready')",
             params![local, source],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn foundation_publication_ready(&self, local: i64, epoch: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let source = format!("foundation:{local}:{epoch}");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topic_publications WHERE kind='foundation' AND source=?1 AND local_turn=?2 AND phase='ready')",
+            params![source, local],
             |row| row.get(0),
         )?)
     }
