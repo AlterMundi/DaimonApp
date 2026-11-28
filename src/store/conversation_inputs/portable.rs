@@ -214,6 +214,7 @@ fn signed_predecessor(
             .map(|(session_id, scope)| ClaudeContinuation {
                 session_id: session_id.into(),
                 scope: scope.into(),
+                quota_boundary: false,
             }),
     ))
 }
@@ -347,7 +348,11 @@ impl Store {
             return Ok((status == "completed"
                 && valid_claude_scope(&scope)
                 && serde_json::from_str::<Value>(&identity)? == *body)
-                .then_some(ClaudeContinuation { session_id, scope }));
+                .then_some(ClaudeContinuation {
+                    session_id,
+                    scope,
+                    quota_boundary: false,
+                }));
         }
         Ok(None)
     }

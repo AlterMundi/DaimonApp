@@ -206,7 +206,12 @@ test('fresh history quotes preserve the distinct current original at submission'
 
 test('subscription refusal is retained without mistaking it for an unobserved result', async () => {
   const resetsAt = 1795719000;
-  for (const [workObserved, terminalObserved] of [[false, true], [true, true], [false, false]]) {
+  for (const [workKind, terminalObserved, nested, mixedStatus = false, foreignTerminal = false] of [
+    [null, true, false], ['assistant', true, false], ['stream_event', true, false],
+    [null, false, false], [null, true, true],
+    [null, true, false, true], [null, true, false, false, true],
+  ]) {
+    const workObserved = workKind !== null;
     let receipts = 0;
     const outcome = await runClaudeTurn(options({
       beforeSubmit: () => true,
@@ -220,22 +225,28 @@ test('subscription refusal is retained without mistaking it for an unobserved re
         async *[Symbol.asyncIterator]() {
           for await (const request of prompt) {
             const session_id = request.session_id;
-            yield { type: 'system', subtype: 'status', session_id, user_message_uuids: [request.uuid] };
-            if (workObserved) yield { type: 'assistant', session_id, user_message_uuids: [request.uuid],
+            yield { type: 'system', subtype: 'status', session_id,
+              user_message_uuids: mixedStatus ? [request.uuid, 'other-input'] : [request.uuid] };
+            if (workKind === 'assistant') yield { type: 'assistant', session_id, user_message_uuids: [request.uuid],
               message: { content: [{ type: 'tool_use' }] } };
+            if (workKind === 'stream_event') yield { type: 'stream_event', session_id,
+              event: { type: 'content_block_delta' } };
             yield { type: 'rate_limit_event', session_id,
               rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt } };
             yield { type: 'assistant', session_id, parent_tool_use_id: null, error: 'rate_limit',
               message: { model: '<synthetic>', content: [{ type: 'text', text: 'Untrusted raw provider content' }] } };
-            if (terminalObserved) yield { type: 'result', session_id, subtype: 'error_during_execution', is_error: true };
+            if (terminalObserved) yield { type: 'result', session_id, subtype: 'error_during_execution',
+              is_error: true, ...(nested ? { parent_tool_use_id: 'nested' } : {}),
+              ...(foreignTerminal ? { user_message_uuid: 'other-input' } : {}) };
           }
         },
         close() {},
       }),
     }));
-    assert.equal(receipts, workObserved ? 1 : 0);
+    assert.equal(receipts, workKind === 'assistant' ? 1 : 0);
     assert.deepEqual(outcome, {
       phase: 'subscription_limited', sessionId: input.sessionId, workObserved, terminalObserved,
+      quotaResumeBound: terminalObserved && !workObserved && !nested && !mixedStatus && !foreignTerminal,
       limit: { window: 'five_hour', resets_at: resetsAt },
     });
   }
@@ -469,6 +480,33 @@ test('a completed root keeps the exact native cancellation of its queued steer',
     assert.deepEqual(outcome.steerSubmitted, [steer.id]);
     assert.deepEqual(outcome.cancelled, receipt?.cancelled.includes(steer.id) ? [steer.id] : undefined);
   }
+});
+
+test('a quota-safe native resume frames history and submits only the new original', async () => {
+  const outcome = await runClaudeTurn(options({
+    input: { ...input, resume: true, quotaBoundary: true },
+    beforeSubmit: () => true,
+    query: ({ prompt, options: nativeOptions }) => ({
+      async initializationResult() {
+        assert.equal(nativeOptions.resume, input.sessionId);
+        return { claude_code_version: 'fixture-version' };
+      },
+      async mcpServerStatus() { return connected; },
+      async *[Symbol.asyncIterator]() {
+        const next = (await prompt.next()).value;
+        assert.equal(next.uuid, input.id);
+        const [context, original] = next.message.content;
+        assert.match(context.text, /^Gateway resume context[.] /);
+        assert.match(context.text, /historical context/);
+        assert.equal(original.text, input.text);
+        assert.equal((await prompt.next()).done, true);
+        yield { type: 'result', subtype: 'success', is_error: false,
+          session_id: input.sessionId, result: 'Reply to the new original.' };
+      },
+      close() {},
+    }),
+  }));
+  assert.equal(outcome.phase, 'completed');
 });
 
 test('quota closes the root input lane before the native result frame', async () => {

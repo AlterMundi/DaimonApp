@@ -335,7 +335,10 @@ last completed exchanges as historical context. The context marks the interrupti
 and carries no authority to replay the original or repeat unresolved work.
 A definitively rejected quota attempt that never reached native admission
 does not hide the preceding interrupted original. An intervening completed or
-uncertain turn still ends that predecessor search.
+uncertain turn still ends that predecessor search. A terminal quota refusal
+can retain the same native binding for a later original when Claude echoed the
+exact input, showed no work and submitted no steers. This receipt preserves the
+prior input outcome and does not schedule or replay it.
 If Gateway cannot recover a required quoted answer or
 cannot replace a missing session with its bounded context, it retains the
 original without submitting it. Conversation shows the reason on that route.
