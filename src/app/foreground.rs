@@ -104,7 +104,12 @@ fn attach_claude_context(start: &mut Value, field: &str, context: Value) -> Resu
 fn checkpoint_yields_to_the_original_at_the_worker_frame_bound() {
     let mut start = json!({"text": "x".repeat(128 * 1024 - 100)});
     let original = start.clone();
-    attach_claude_context(&mut start, "projectCheckpoint", json!("\u{0001}".repeat(20))).unwrap();
+    attach_claude_context(
+        &mut start,
+        "projectCheckpoint",
+        json!("\u{0001}".repeat(20)),
+    )
+    .unwrap();
     assert_eq!(start, original);
     attach_claude_context(&mut start, "projectCheckpoint", json!("Verified revision.")).unwrap();
     assert_eq!(start["projectCheckpoint"], "Verified revision.");

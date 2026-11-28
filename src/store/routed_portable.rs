@@ -131,7 +131,8 @@ impl Store {
         ])?;
         let mut members = Vec::new();
         while let Some(row) = rows.next()? {
-            let update = crate::telegram::Update::from_journal(&row.get::<_, String>(0)?, row.get(4)?)?;
+            let update =
+                crate::telegram::Update::from_journal(&row.get::<_, String>(0)?, row.get(4)?)?;
             if row.get::<_, String>(1)? != "received"
                 || row.get::<_, String>(2)? != self.instance_id
                 || row.get::<_, Option<String>>(3)?.as_deref() != Some(epoch.as_str())
@@ -212,7 +213,8 @@ fn telegram_original_epoch_on(
     {
         return Ok(None);
     }
-    let retained: Option<(String, String, String, Option<i64>, Option<String>)> = conn
+    type RetainedTelegramUpdate = (String, String, String, Option<i64>, Option<String>);
+    let retained: Option<RetainedTelegramUpdate> = conn
         .query_row(
             "SELECT i.payload_json, e.value, i.status, i.turn_id, i.media_group_id FROM incoming_updates i
          JOIN bot_state e ON e.key='stop_input_epoch:'||i.update_id
@@ -232,8 +234,9 @@ fn telegram_original_epoch_on(
             && source.telegram_files.is_empty()
             && original.direct_human_attachment
             && super::voice::portable_generation_matches_on(conn, update, target, source.human_id)?
-            && super::voice::content_on(conn, &original, source.human_id)
-                .is_ok_and(|(text, observed)| text == source.text && observed.as_ref() == Some(proof))
+            && super::voice::content_on(conn, &original, source.human_id).is_ok_and(
+                |(text, observed)| text == source.text && observed.as_ref() == Some(proof),
+            )
     } else {
         false
     };
@@ -532,7 +535,12 @@ pub(super) fn telegram_reply_on(
                 source.human_id,
                 bot.parse::<i64>().ok()
             ],
-            |row| Ok(TelegramReply { message_id: row.get(0)?, textless_bot_reference: row.get(1)? }),
+            |row| {
+                Ok(TelegramReply {
+                    message_id: row.get(0)?,
+                    textless_bot_reference: row.get(1)?,
+                })
+            },
         )
         .optional()?)
 }
@@ -945,8 +953,11 @@ fn acp_scope(harness: Harness, workspace: &str, store_id: Option<&str>) -> Resul
     let workspace = Sha256::digest(workspace.as_bytes());
     match (harness, store_id) {
         (Harness::Antigravity, None) => Ok(format!("agy-cli/{workspace:x}")),
-        (Harness::Goose, Some(id)) if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) =>
-            Ok(format!("goose-acp/{id}/{workspace:x}")),
+        (Harness::Goose, Some(id))
+            if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) =>
+        {
+            Ok(format!("goose-acp/{id}/{workspace:x}"))
+        }
         _ => anyhow::bail!("Invalid ACP topic store"),
     }
 }
@@ -966,7 +977,9 @@ fn agy_return_matches_on(
         .as_str()
         .context("Return request missing")?;
     let progress = author["dependency_status"] == "progress";
-    if progress && !super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)? {
+    if progress
+        && !super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)?
+    {
         return Ok(false);
     }
     let body = body.to_string();
@@ -1007,7 +1020,14 @@ impl Store {
         body: &Value,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        agy_return_matches_on(&conn, input, author, native, &acp_scope(Harness::Antigravity, workspace, None)?, body)
+        agy_return_matches_on(
+            &conn,
+            input,
+            author,
+            native,
+            &acp_scope(Harness::Antigravity, workspace, None)?,
+            body,
+        )
     }
 
     pub(crate) fn routed_portable_status(
@@ -1241,8 +1261,10 @@ impl Store {
             let Some(reply) = telegram_reply_on(&conn, source)? else {
                 return Ok(false);
             };
-            return Ok(claude_telegram_quote_on(&conn, source, target, reply.message_id)?
-                != TelegramQuote::Unrelated);
+            return Ok(
+                claude_telegram_quote_on(&conn, source, target, reply.message_id)?
+                    != TelegramQuote::Unrelated,
+            );
         }
         let original =
             super::conversation_inputs::read_on(&conn, &source.event_id, source.human_id)?;
@@ -1967,7 +1989,10 @@ impl Store {
         } else if current.phase == Phase::Submitting
             && outcome["phase"] == "interrupted"
             && current.target_execution.as_ref().is_some_and(|binding| {
-                matches!(binding.harness, Harness::Claude | Harness::Antigravity | Harness::Goose)
+                matches!(
+                    binding.harness,
+                    Harness::Claude | Harness::Antigravity | Harness::Goose
+                )
             })
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
         {
@@ -2049,7 +2074,10 @@ impl Store {
         let goal_control_unavailable = current.phase == Phase::Queued
             && outcome["phase"] == "not_submitted"
             && outcome["reason"] == "claude_goal_control_unavailable"
-            && current.target_execution.as_ref().is_some_and(|target| target.harness == Harness::Claude);
+            && current
+                .target_execution
+                .as_ref()
+                .is_some_and(|target| target.harness == Harness::Claude);
         if goal_control_unavailable {
             tx.execute(
                 "UPDATE interaction_instructions SET doc=json_set(doc,'$.goal_control_unavailable',json('true')) WHERE id=?1",
@@ -2121,19 +2149,40 @@ mod tests {
         ).unwrap();
         for (id, local, phase, channel, accepted) in [
             ("earlier", interrupted, "uncertain", "telegram:123", true),
-            ("quota-refusal", rejected, "rejected", "local-session-result", false),
+            (
+                "quota-refusal",
+                rejected,
+                "rejected",
+                "local-session-result",
+                false,
+            ),
         ] {
             conn.execute(
                 "INSERT INTO interaction_sources VALUES(?1,100,NULL,?2,?1,100,7,NULL,?3,?4)",
-                params![id, channel, json!({"text":original}).to_string(), now_string()],
-            ).unwrap();
+                params![
+                    id,
+                    channel,
+                    json!({"text":original}).to_string(),
+                    now_string()
+                ],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO interaction_instructions VALUES(?1,?1,?2,?3,?4,?5,?6)",
-                params![id, session.id, local, phase, json!({
-                    "local_turn":local, "native_input_accepted":accepted,
-                    "subscription_limit":{"window":"seven_day"},
-                }).to_string(), store.instance_id],
-            ).unwrap();
+                params![
+                    id,
+                    session.id,
+                    local,
+                    phase,
+                    json!({
+                        "local_turn":local, "native_input_accepted":accepted,
+                        "subscription_limit":{"window":"seven_day"},
+                    })
+                    .to_string(),
+                    store.instance_id
+                ],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![format!("execution_root:{local}"), json!(id).to_string()],
@@ -2146,8 +2195,16 @@ mod tests {
 
         // Neither an uncertain intervening attempt nor a completed turn can be skipped.
         for (phase, status) in [("uncertain", "failed"), ("accepted", "completed")] {
-            conn.execute("UPDATE interaction_instructions SET phase=?1 WHERE id='quota-refusal'", [phase]).unwrap();
-            conn.execute("UPDATE turns SET status=?1 WHERE id=?2", params![status, rejected]).unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase=?1 WHERE id='quota-refusal'",
+                [phase],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE turns SET status=?1 WHERE id=?2",
+                params![status, rejected],
+            )
+            .unwrap();
             assert_eq!(claude_interruption_on(&conn, active, &owner).unwrap(), None);
         }
     }
@@ -2722,10 +2779,20 @@ mod tests {
         let matches = |native, scope, body| {
             agy_return_matches_on(&conn, &input, &author, native, scope, body).unwrap()
         };
-        conn.execute("UPDATE sessions SET force_fresh_thread=1 WHERE id=?1", [topic.id]).unwrap();
-        conn.execute("UPDATE conversation_entry_generations SET generation='current' WHERE session_id=?1",
-                     [topic.id]).unwrap();
-        let selected = super::super::execution::binding_on(&conn, topic.key, 100).unwrap().unwrap().execution;
+        conn.execute(
+            "UPDATE sessions SET force_fresh_thread=1 WHERE id=?1",
+            [topic.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_entry_generations SET generation='current' WHERE session_id=?1",
+            [topic.id],
+        )
+        .unwrap();
+        let selected = super::super::execution::binding_on(&conn, topic.key, 100)
+            .unwrap()
+            .unwrap()
+            .execution;
         let mut parent = input.clone();
         parent.local_turn = Some(requesting_turn);
         parent.native_thread = Some(expected.clone());

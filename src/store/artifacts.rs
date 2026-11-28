@@ -241,13 +241,15 @@ impl Store {
                 tx.execute("INSERT OR IGNORE INTO interaction_artifact_audiences SELECT ?1,s.id,?2 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?3 AND s.thread_id=?4 AND s.creator_user_id=?2 AND u.allowed=1",params![id,human,input.origin.chat_id,input.origin.thread_id])?;
             }
         }
-        let portable_projection: Option<bool> = tx.query_row(
-            "SELECT json_extract(doc,'$.publish_files') FROM interaction_artifact_jobs
+        let portable_projection: Option<bool> = tx
+            .query_row(
+                "SELECT json_extract(doc,'$.publish_files') FROM interaction_artifact_jobs
              WHERE local=?1 AND human=?2 AND json_extract(doc,'$.portable_projection')=1
                AND json_extract(doc,'$.output.turn')=?3",
-            params![local, human, turn],
-            |row| row.get(0),
-        ).optional()?;
+                params![local, human, turn],
+                |row| row.get(0),
+            )
+            .optional()?;
         if portable_projection.is_some() {
             // The paired Conversation that supplied this exact original can
             // download the files returned by its selected topic.

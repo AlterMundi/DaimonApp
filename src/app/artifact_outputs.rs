@@ -44,8 +44,10 @@ pub(super) fn retain(
         return Ok(false);
     };
     let source_key = shared.store.native_interaction_source(local, human)?.0;
-    job["publish_files"] = json!(super::topic_publications::enabled(&shared, source_key, human)
-        && shared.store.topic_projection_active(local)?);
+    job["publish_files"] = json!(
+        super::topic_publications::enabled(&shared, source_key, human)
+            && shared.store.topic_projection_active(local)?
+    );
     output["files"] = job["output"]["files"].take();
     job["output"] = output;
     shared.store.artifact_job_stage(local, human, &job)?;

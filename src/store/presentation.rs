@@ -2271,7 +2271,9 @@ mod tests {
               "reply_to_message":{"message_id":17,"text":"Untrusted nested copy"}
           }}).to_string()]).unwrap();
         assert_eq!(
-            telegram_reply_on(&conn, &source).unwrap().map(|reply| reply.message_id),
+            telegram_reply_on(&conn, &source)
+                .unwrap()
+                .map(|reply| reply.message_id),
             Some(17)
         );
         let TelegramQuote::Selected(seed) =
@@ -2287,11 +2289,7 @@ mod tests {
         );
         let mut other_topic = source.clone();
         other_topic.origin.thread_id = 99;
-        assert!(
-            telegram_reply_on(&conn, &other_topic)
-                .unwrap()
-                .is_none()
-        );
+        assert!(telegram_reply_on(&conn, &other_topic).unwrap().is_none());
         assert_eq!(
             claude_telegram_quote_on(&conn, &other_topic, instruction.target, 17).unwrap(),
             TelegramQuote::Unrelated
