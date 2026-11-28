@@ -73,7 +73,7 @@ pub(super) async fn run_selected(
         return Ok(existing);
     }
     let config = cfg
-        .foreground(engine)
+        .matrix_foreground(engine)
         .context("Selected native foreground route is unavailable")?;
     let MatrixDestination::Body {
         being_ref,
@@ -132,13 +132,18 @@ pub(super) async fn run_selected(
             id: &id,
             session: &attempt.session_id,
             resume: attempt.resume.as_slice(),
+            acp_topic: None,
             human_original: attempt.human_original,
             native_goal_command: false,
             routed_human: false,
             routed_host_access: false,
             session_instructions: None,
             workspace: None,
+            topic_id: None,
+            selected_profile: None,
+            output_directory: None,
             history_seed: None,
+            interruption: None,
             project_checkpoint: None,
             project_checkpoint_required: false,
             require_recovery_context: false,
@@ -146,8 +151,10 @@ pub(super) async fn run_selected(
             attachments: &[],
             body,
             cancel: &cancel,
+            shutdown: &app.shared.shutdown,
             controller: None,
             steering: None,
+            acceptance: None,
         },
         |prepared| {
             // Order the exposure commit and the operator interruption together.

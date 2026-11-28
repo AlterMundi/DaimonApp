@@ -3,6 +3,7 @@
 All native, HTTP, user and model boundaries are synthetic.
 """
 import json
+import os
 import pathlib
 import sys
 import subprocess
@@ -246,7 +247,12 @@ def uncertain_topic(binary):
         j.wait(lambda:len(j.creation_outputs)==4)
         j.idle()
         assert j.topic_calls==1 and j.row('SELECT count(*) FROM interaction_enrollments')==[(0,)]
-        assert j.row('SELECT count(*) FROM interaction_sources WHERE update_id=?',(original,))==[(0,)]
+        assert j.row("""SELECT count(*) FROM interaction_instructions i
+                        JOIN interaction_sources x ON x.id=i.input_id
+                        JOIN sessions destination ON destination.id=i.session_id
+                       WHERE x.update_id=? AND destination.thread_id!=1""", (original,)) == [(0,)]
+        assert j.row("""SELECT count(*) FROM interaction_sources
+                       WHERE update_id=? AND json_array_length(doc,'$.target_sessions')>0""", (original,)) == [(0,)]
         assert j.row("SELECT phase FROM interaction_creations")==[('uncertain',)]
         j.stop();j.start()
         j.command('/interaction status','Interaction status',topic=1)
@@ -276,6 +282,226 @@ def retired_before_send(binary):
     finally:j.close()
 
 
+def first_hop_creation(binary, *, unknown=False, withdrawn=False):
+    from warm_controller_io import Warm
+
+    class RelayCreation(Warm):
+        def __init__(self, binary):
+            self.topic_calls = 0
+            super().__init__(binary)
+
+        def created_topic(self, payload):
+            self.topic_calls += 1
+            assert payload == {'chat_id': 100, 'name': 'Independent Work'}
+            return {} if unknown else {'message_thread_id': 77, 'name': payload['name']}
+
+    j = RelayCreation(binary)
+    try:
+        j.prepare(seed_entry=True)
+        j.allow_native_launch = True
+        original_text = 'Please have General create the Independent Work topic for this request.'
+        original = j.admit(original_text, topic=7)
+        j.wait(lambda: j.row('SELECT count(*) FROM interaction_direct_parents') == [(1,)])
+        alpha = j.access(7)
+        parent = j.cli(alpha, 'coordination_inputs')['inputs'][0]
+        unrelated = j.admit('An unrelated message in the same source topic.', topic=7)
+        j.wait(lambda: j.row('SELECT count(*) FROM interaction_direct_parents') == [(2,)])
+        handoff = j.cli(alpha, 'session_request', {
+            'parent_instruction': parent['instruction'], 'request_id': 'create-first-hop',
+            'selector': 'general', 'text': 'Select the retained human original for creation.'})
+        assert handoff['new_admission']
+        j.wait(lambda: j.instructions(1) and j.instructions(1)[0][1] == 'accepted')
+        entry = j.access(1)
+        j.answer(7, 'Relayed the human request.')
+        j.wait(lambda: j.row("""SELECT t.status FROM turns t JOIN sessions s ON s.id=t.session_id
+                                 WHERE s.thread_id=7 ORDER BY t.id DESC LIMIT 1""") == [('completed',)])
+        refs = {'input_ref': original}
+        args = {**refs, 'name': 'Independent Work', 'reason': 'The original explicitly requests a separate topic.',
+                'context_selectors': []}
+        j.cli(entry, 'creation_status', {'input_ref': unrelated}, ok=False)
+        j.cli(entry, 'create', {**args, 'input_ref': unrelated}, ok=False)
+        assert j.topic_calls == 0
+        assert j.cli(entry, 'creation_status', refs)['phase'] == 'not_found'
+        if withdrawn:
+            import sqlite3
+            from concurrent.futures import ThreadPoolExecutor
+
+            j.cooldown_once = True
+            j.admit('/interaction status', topic=1)
+            j.wait(j.cooldown_seen.is_set)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(j.cli, entry, 'create', args, ok=False)
+                j.wait(lambda: j.row('SELECT phase FROM interaction_creations') == [('prepared',)])
+                with sqlite3.connect(j.root / 'state.sqlite') as db:
+                    db.execute("UPDATE interaction_session_requests SET phase='withdrawn'")
+                pending.result()
+            assert j.cli(entry, 'creation_status', refs)['phase'] == 'retained_unsent'
+            j.cli(entry, 'creation_resume', refs, ok=False)
+            assert j.topic_calls == 0
+            assert j.row('SELECT count(*) FROM interaction_enrollments') == [(0,)]
+        elif unknown:
+            j.cli(entry, 'create', args, ok=False)
+            assert j.cli(entry, 'creation_status', refs)['phase'] == 'uncertain'
+            assert j.cli(entry, 'create', args)['phase'] == 'uncertain'
+            assert j.cli(entry, 'creation_resume', refs)['phase'] == 'uncertain'
+            assert j.row('SELECT count(*) FROM interaction_enrollments') == [(0,)]
+        else:
+            operation = j.cli(entry, 'create', args)['operation']
+            assert operation['phase'] == 'ready'
+            assert operation['intent']['origin']['thread_id'] == 7
+            assert operation['intent']['original_text'] == original_text
+            assert operation['intent']['original_relay']['parent'] == parent['instruction']
+            assert operation['intent']['original_relay']['received'] == j.instructions(1)[0][0]
+            assert j.cli(entry, 'creation_status', refs)['id'] == operation['id']
+            j.wait(lambda: j.instructions(77) and j.instructions(77)[0][1] == 'accepted')
+            assert len(j.instructions(7)) == 2
+            assert j.row('SELECT count(*) FROM interaction_enrollments') == [(1,)]
+        assert j.topic_calls == (0 if withdrawn else 1)
+        assert j.row('SELECT count(*) FROM interaction_creations') == [(1,)]
+        print('PASS exact accepted first hop, sibling refusal and one retained intent',
+              {'unknown': unknown, 'withdrawn_before_send': withdrawn})
+    finally:
+        j.close()
+
+
+def empty_profile_creation(binary):
+    from warm_controller_io import Warm
+
+    class EmptyCreation(Warm):
+        topic_calls = 0
+
+        def start(self):
+            config = self.config.read_text()
+            if self.routed and '[interaction.antigravity_foreground]' not in config:
+                profile = self.root / 'empty-profile.json'
+                profile.write_text(json.dumps({'adapter': 'agy', 'model': 'gemini-4-neon',
+                                               'effort': 'medium', 'cwd': str(self.root)}))
+                worker = self.root / 'paired-agy-worker.py'
+                worker.write_text('''
+import json
+import sys
+import time
+if sys.argv[-1] == '--body-status':
+    source = json.load(sys.stdin)['source']
+    assert source == {'being_ref':'dm:being:v1:'+'a'*43,'embodiment_id':'synthetic-agy'}
+    print(json.dumps({'schema':'dm.runtime.status/v1','integrity':'ok',
+        'being_ref':source['being_ref'],'manifest_hash':'a'*64,
+        'local_origin':{'incarnation_id':'fixture-incarnation','embodiment_id':source['embodiment_id']}}))
+    sys.exit(0)
+first = json.loads(sys.stdin.readline())
+correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
+session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
+if 'Continue this topic from Conversation.' in json.dumps(first):
+    assert first['resumeNativeSessionId'] == session
+def respond(frame):
+    print(json.dumps({**correlation, **frame}), flush=True)
+respond({'type':'prepare_submission','nativeSessionId':session,
+         'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
+         'targetedInterrupt':True,'longTurn':True})
+decision = json.loads(sys.stdin.readline())
+assert decision['committed'] and decision['observeAcceptance'] and decision['longTurn']
+respond({'type':'input_accepted','nativeSessionId':session})
+time.sleep(float(sys.argv[1]))
+respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
+                                    'text':'Antigravity completed the fixture.'}})
+''')
+                delay = 135 if os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1' else 0
+                self.config.write_text(config + f"""
+[interaction.antigravity_foreground]
+interaction_direct=true
+agy_cli=true
+worker_command=["/usr/bin/python3",{json.dumps(str(worker))},"{delay}","--profile",{json.dumps(str(profile))}]
+[interaction.antigravity_foreground.transport]
+command=["/usr/bin/python3",{json.dumps(str(worker))}]
+source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
+timeout_seconds=5
+""")
+            return super().start()
+
+        def created_topic(self, payload):
+            self.topic_calls += 1
+            assert payload == {'chat_id': 100, 'name': 'Empty Neon'}
+            return {'message_thread_id': 77, 'name': payload['name']}
+
+    j = EmptyCreation(binary)
+    try:
+        j.prepare(seed_entry=True)
+        j.allow_native_launch = True
+        original = j.admit('Create Empty Neon with Antigravity Neon medium and no first turn.', topic=7)
+        j.wait(lambda: j.row('SELECT count(*) FROM interaction_direct_parents') == [(1,)])
+        alpha = j.access(7)
+        parent = j.cli(alpha, 'coordination_inputs')['inputs'][0]
+        assert j.cli(alpha, 'session_request', {
+            'parent_instruction': parent['instruction'], 'request_id': 'create-empty-first-hop',
+            'selector': 'general', 'text': 'Use the exact original for an empty profiled topic.',
+        })['new_admission']
+        j.wait(lambda: j.instructions(1) and j.instructions(1)[0][1] == 'accepted')
+        entry = j.access(1)
+        selected = {'harness': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'medium'}
+        args = {'input_ref': original, 'name': 'Empty Neon', 'reason': 'Explicitly requested empty topic.',
+                'context_selectors': [], 'empty_profile': selected}
+        j.cli(entry, 'create', {**args, 'empty_profile': {**selected, 'effort': 'high'}}, ok=False)
+        j.cli(entry, 'create', {**args, 'context_selectors': ['Alpha']}, ok=False)
+        assert j.topic_calls == 0
+        assert j.cli(entry, 'creation_status', {'input_ref': original})['phase'] == 'not_found'
+        before = sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc)
+        created = j.cli(entry, 'create', args)
+        assert created['kind'] == 'created_empty_destination' and created['selector'] == 't77'
+        assert created['operation']['instructions'] == []
+        binding = created['binding']
+        assert {k: binding[k] for k in selected} == selected and binding['native_session'] is None
+        assert j.row('SELECT id,codex_thread_id,force_fresh_thread FROM sessions WHERE thread_id=77') == [
+            (binding['conversation_id'], None, 1)]
+        assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
+        assert j.instructions(77) == []
+        assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+        status = j.cli(entry, 'creation_status', {'input_ref': original})
+        assert status['phase'] == 'ready' and status['id'] == created['operation']['id']
+        assert j.cli(entry, 'creation_resume', {'input_ref': original})['id'] == status['id']
+        j.cli(entry, 'dispatch', {'input_ref': original,
+              'destinations': [{'selector': 't77', 'relation': 'new', 'requests': []}]}, ok=False)
+        assert j.instructions(77) == []
+        assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
+        j.admit("First explicit input after initialization.", topic=77)
+        j.wait(lambda: bool(j.instructions(77)))
+        first = json.loads(j.instructions(77)[0][2])
+        assert first['target_execution']['harness'] == 'antigravity'
+        j.admit('/status', topic=77)
+        j.wait(lambda: j.has('Antigravity is ', 77))
+        assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
+        j.wait(lambda: j.has('Antigravity completed the fixture.', 77), seconds=155)
+        assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness='antigravity'",
+                     (binding['conversation_id'],)) == [('completed',)]
+        workspace = j.read('input', 'workspace')['result']
+        status = workspace['portable_status']['100:77']
+        assert status['session'] == binding['conversation_id']
+        assert status['execution'] == 'idle'
+        assert {k: status['runtime'][k] for k in selected} == selected
+        chosen = next(row for row in workspace['items'] if row['audio_key'] == '100:77')
+        assert {k: chosen['runtime'][k] for k in selected} == selected
+        original = {"id": str(uuid.uuid4()), "binding": workspace["binding"],
+                    "text": "Continue this topic from Conversation.", "reply": chosen["destination"]}
+        # The owner-authenticated dashboard uses submit-human; ordinary
+        # submit is the restricted companion path without local host access.
+        submitted = j.read('input', 'submit-human', json.dumps(original))['result']
+        assert submitted['routing']['target'] == {'chat_id': 100, 'thread_id': 77}
+        j.wait(lambda: j.row(
+            "SELECT count(*) FROM turns WHERE session_id=? AND execution_harness='antigravity' AND status='completed'",
+            (binding['conversation_id'],)) == [(2,)], seconds=155)
+        assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
+                     (binding['conversation_id'],)) == [(1,)]
+        assert j.row("SELECT phase FROM conversation_inputs WHERE id=?", (original['id'],)) == [('routed',)]
+        final = json.loads(j.instructions(77)[-1][2])
+        assert final['native_input_accepted'] and final['target_execution']['harness'] == 'antigravity'
+        assert j.row("SELECT count(*) FROM interaction_results WHERE body='Antigravity completed the fixture.'") == [(2,)]
+
+        assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+        assert j.topic_calls == 1
+        print('PASS profiled empty topic and paired Conversation send reusing the Telegram native session')
+    finally:
+        j.close()
+
+
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     standalone_destination(binary)
@@ -285,3 +511,7 @@ if __name__=='__main__':
     invalid_title_then_corrected(binary)
     uncertain_topic(binary)
     retired_before_send(binary)
+    first_hop_creation(binary)
+    first_hop_creation(binary, unknown=True)
+    first_hop_creation(binary, withdrawn=True)
+    empty_profile_creation(binary)

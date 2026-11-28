@@ -60,7 +60,14 @@ pub(super) fn tool_call(
             };
             let active_inputs=|| -> Result<Vec<crate::interaction::Instruction>> {
                 if portable_local.is_some() {
-                    return Ok(app.shared.store.interaction_instruction(&request.native_turn,human)?.into_iter().collect());
+                    let anchor=format!("gateway:claude:{}",request.native_turn);
+                    let mut inputs:Vec<_>=app.shared.store.interaction_instruction(&request.native_turn,human)?.into_iter().collect();
+                    inputs.extend(app.shared.store.interaction_dependency_inputs(request.local_turn,human)?
+                        .into_iter().filter(|i| i.id != request.native_turn && i.target == key
+                            && i.phase == crate::interaction::TransportPhase::Accepted
+                            && i.native_thread.as_deref() == Some(&request.native_session)
+                            && i.native_turn.as_deref() == Some(anchor.as_str())));
+                    return Ok(inputs);
                 }
                 Ok(app.shared.store.interaction_dependency_inputs(request.local_turn,human)?
                     .into_iter().filter(|i| {
@@ -83,20 +90,24 @@ pub(super) fn tool_call(
                         "operations":{"capabilities":{}, "inputs":{}, "session_requests":{}},
                         "policy":"This returned result is attributed context. Inspect it without starting another request."}));
                 }
-                return Ok(json!({"schema":"telecodex.local-session/v1","operations":{
+                let mut catalog = json!({"schema":"telecodex.local-session/v1","operations":{
                     "capabilities":{}, "inputs":{}, "coordination_inputs":{}, "session_requests":{},
                     "project_checkpoint_shadow":project_shadow_capability(),
-                    "session_receive":{"arguments":{"request_id":"exact retained local request id with a completed canonical result"}},
+                    "session_receive":{"arguments":{"request_id":"exact retained local request id with a canonical progress or completed result"}},
                     "topic_history":{"arguments":{"query":"short phrase or distinctive words from earlier work in this topic"},"description":"Read up to three verified exchanges from this topic for a paired human's current question. No native turn or external lookup."},
                     "session_request":{"arguments":{"parent_instruction":"current retained human instruction or first attributed handoff from inputs",
                         "request_id":"stable caller-chosen identifier", "selector":"stable_selector from targets, or general for our general conversation (display_name is a label)",
-                        "text":"bounded session-authored request under the current human instruction", "report_to_topic":"omit for ordinary cross-topic coordination. true only for a visible work result requested by the paired human in a Claude destination"}}
+                        "text":"bounded session-authored request under the current human instruction", "report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}
                 },"targets":app.shared.store.interaction_target_labels(&cfg)?,
                    "general":"Our general conversation on this Gateway. Same-being local coordination.",
-                   "policy":"Use the current human instruction or its first attributed handoff to coordinate onward within the same request budget. Inspect admission and continue; do not replay uncertain effects."}));
+                   "policy":"Use the current human instruction or its first attributed handoff to coordinate onward within the same request budget. Inspect admission and continue; do not replay uncertain effects."});
+                if request.harness != crate::execution::Harness::Claude {
+                    catalog["operations"].as_object_mut().expect("operations object").remove("topic_history");
+                }
+                return Ok(catalog);
             }
             match args.operation.as_str() {
-                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":{},"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","report_to_topic":"omit for ordinary cross-topic coordination. true only for a visible work result requested by the paired human in a Claude destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. At most four total calls use the same human instruction. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. A current worker-declared completed result returns as context to this logical session. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
+                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":{},"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. At most four total calls use the same human instruction. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current declared progress and completed results return as context to this logical session. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
                 "workflow_result"=>super::workflows::tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "publish_tasks"|"human_tasks"|"human_task"|"withdraw_task"=>super::interactions::live_task_tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "companion_hint"=>super::presentation::companion_hint(&app,key,human,&request,args.arguments,&closed).await,
@@ -154,7 +165,11 @@ pub(super) fn tool_call(
                         Some(local)=>portable_list(local,None)?,
                         None=>app.shared.store.interaction_session_requests(key,human,&request.native_session)?,
                     };
-                    Ok(json!({"request":read_selected()?,"new_return_instruction":admitted,"requests":requests,"policy":"Only a retained completed canonical result was selected. Existing returns are inspection-only, including uncertain transmission. No helper work was replayed."}))
+                    let retained=read_selected()?;
+                    let canonical_result=if let Some(local)=portable_local.filter(|_|request.harness==crate::execution::Harness::Claude) {
+                        app.shared.store.read_portable_session_result(&retained,local)?
+                    } else {None};
+                    Ok(json!({"request":retained,"canonical_result":canonical_result,"new_return_instruction":admitted,"requests":requests,"policy":"Only retained canonical evidence was selected. Existing returns are inspection-only, including uncertain transmission. No helper work was replayed."}))
                 }
                 "session_request"=>{
                     let Ok(args) = serde_json::from_value::<SendArgs>(args.arguments) else {
@@ -165,10 +180,10 @@ pub(super) fn tool_call(
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     if args.report_to_topic
-                        && !cfg.portable_route(targets[0]).is_some_and(|(engine,_)| engine==crate::interaction::ForegroundEngine::Claude)
+                        && !cfg.supports_visible_handoff(targets[0])
                     {
                         return Ok(json!({"kind":"topic_report_destination_unsupported","admitted":false,
-                            "detail":"Visible work reports require a Claude destination. For a private session handoff, omit report_to_topic and reuse this same request_id."}));
+                            "detail":"The selected destination adapter cannot produce a visible handoff report yet. For a private session handoff, omit report_to_topic and reuse this same request_id."}));
                     }
                     // Validate the actual native execution as well as the durable
                     // parent. Caller-selected text never becomes human authorship.
@@ -186,7 +201,7 @@ pub(super) fn tool_call(
                         &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic)?;
                     let error=if fresh {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
                     let instruction=app.shared.store.interaction_instruction(&i.id,human)?;
-                    Ok(json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting":"Nonblocking admission. Continue other work or finish this turn with the dependency deferred. Its canonical current completed result will return as session-authored context; do not poll."}))
+                    Ok(json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting":"Nonblocking admission. Continue other work or finish this turn with the dependency deferred. Its canonical progress and completed results return as session-authored context; do not poll."}))
                 }
                 _=>bail!("Unsupported local worker operation"),
             }
@@ -205,10 +220,11 @@ pub(super) fn returned(
     let Some(config) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
+    let config = app.shared.store.interaction_profile(config)?;
     if let Some(i) =
         app.shared
             .store
-            .interaction_session_return_scoped(&delivery.id, human, config)?
+            .interaction_session_return_scoped(&delivery.id, human, &config)?
     {
         tokio::spawn(async move {
             let _ = super::routing::dispatch(&app, &i.id, human).await;

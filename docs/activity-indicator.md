@@ -62,7 +62,12 @@ private configuration. Retain the existing `db_path` and
 `python3 -B -m scripts.activity_indicator` from its qualified package so it can
 use the existing owner-socket client. This profile uses no Bot API token or
 endpoint. Gateway checks the selected chat, topic and current owned native
-binding again just before authorizing the operation. Configure Gateway's
+binding again just before authorizing the operation.
+For portable topics, a receipt of native input acceptance in the active
+owned turn authorizes status publication, even without a Codex binding.
+Retiring an old card requires the original portable turn and matching message
+receipt, including after that turn ends or a new native session takes over.
+Configure Gateway's
 `activity_projection_state` to point to the existing private Activity state
 directory. Edits, deletions and marker updates require a matching receipt in
 that directory. The observation carries its original native binding through

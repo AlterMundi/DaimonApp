@@ -44,6 +44,12 @@ async function ownerProfile(path) {
   const authFields = subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
   const paths = subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
   const effort = Object.hasOwn(value ?? {}, 'effort') ? ['effort'] : [];
+  const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
+  const validEffort = effort => ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
+  const validTopicModel = item => closed(item, ['topicId', 'model', 'effort'])
+    && typeof item.topicId === 'string' && /^[1-9][0-9]{0,18}$/.test(item.topicId)
+    && typeof item.model === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(item.model)
+    && validEffort(item.effort);
   const displayName = Object.hasOwn(value ?? {}, 'displayName') ? ['displayName'] : [];
   const guidance = Object.hasOwn(value ?? {}, 'bodyGuidanceFile') ? ['bodyGuidanceFile'] : [];
   const memory = Object.hasOwn(value ?? {}, 'sharedDmk') ? ['sharedDmk'] : [];
@@ -56,7 +62,7 @@ async function ownerProfile(path) {
   const hostToolDirectory = Object.hasOwn(value ?? {}, 'hostToolDirectory') ? ['hostToolDirectory'] : [];
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
   if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields,
-      'cliVersion', 'model', ...effort, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...hostTools,
+      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
       || ![value.sdk, value.binary, value.cwd, value.home, ...paths]
@@ -87,7 +93,10 @@ async function ownerProfile(path) {
         || value.subscriptionEmail.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(value.subscriptionEmail)))
       || (guidance.length > 0 && (typeof value.bodyGuidanceFile !== 'string'
         || !isAbsolute(value.bodyGuidanceFile)))
-      || (effort.length > 0 && !['low', 'medium', 'high', 'xhigh', 'max'].includes(value.effort))
+      || (effort.length > 0 && !validEffort(value.effort))
+      || (topicModels.length > 0 && (!Array.isArray(value.topicModels)
+        || value.topicModels.length > 8 || !value.topicModels.every(validTopicModel)
+        || new Set(value.topicModels.map(item => item.topicId)).size !== value.topicModels.length))
       || (displayName.length > 0 && (typeof value.displayName !== 'string'
         || value.displayName !== value.displayName.trim()
         || !/^[\p{L}\p{M}\p{N} .@·_-]{1,80}$/u.test(value.displayName)))
@@ -380,8 +389,13 @@ async function providerEnvironment(profile, signal) {
   return env;
 }
 
-async function observeRuntime(path) {
-  const profile = await ownerProfile(path);
+function topicProfile(profile, topicId) {
+  const selection = profile.topicModels?.find(item => item.topicId === topicId);
+  return selection ? { ...profile, model: selection.model, effort: selection.effort } : profile;
+}
+
+async function observeRuntime(path, topicId) {
+  const profile = topicProfile(await ownerProfile(path), topicId);
   if (!profile.subscriptionEmail) return {};
   const deadline = AbortSignal.timeout(10000);
   const env = await providerEnvironment(profile, deadline);
@@ -446,10 +460,53 @@ async function observeRuntime(path) {
   }
 }
 
+async function observeCommands(path) {
+  const profile = await ownerProfile(path);
+  const deadline = AbortSignal.timeout(4500);
+  const env = await providerEnvironment(profile, deadline);
+  const { query } = await import(pathToFileURL(profile.sdk));
+  const abortController = new AbortController();
+  const cancel = () => abortController.abort();
+  deadline.addEventListener('abort', cancel, { once: true });
+  // The SDK can report its command metadata during initialization, before any prompt.
+  const native = query({ prompt: (async function* () {})(), options: {
+    abortController, env, cwd: profile.cwd, pathToClaudeCodeExecutable: profile.binary,
+    model: profile.model, effort: profile.effort, tools: [], settingSources: [],
+    persistSession: false, strictMcpConfig: true,
+  } });
+  try {
+    const { claude_code_version: version } = await native.initializationResult();
+    if (version !== profile.cliVersion) throw new Error('Selected Claude version changed');
+    const commands = (await native.supportedCommands())
+      .map(({name}) => typeof name === 'string' ? name.replace(/^\//, '') : '')
+      .filter(name => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name));
+    return [...new Set(commands)].sort().slice(0, 128);
+  } finally {
+    native.close();
+    deadline.removeEventListener('abort', cancel);
+  }
+}
+
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
-  if (flag === '--observe-runtime' && extra.length === 0) {
-    process.stdout.write(JSON.stringify(await observeRuntime(path)) + '\n');
+  if (flag === '--check-profile' && extra.length === 0) {
+    const profile = await ownerProfile(path);
+    await access(profile.binary, constants.X_OK);
+    if (!(await stat(profile.cwd)).isDirectory() || !(await stat(profile.home)).isDirectory()) {
+      throw new Error('Invalid Claude profile directories');
+    }
+    const sdk = await import(pathToFileURL(profile.sdk));
+    if (![sdk.query, sdk.createSdkMcpServer, sdk.tool].every(value => typeof value === 'function')) {
+      throw new Error('Required Claude SDK exports are missing');
+    }
+    return;
+  }
+  if (flag === '--observe-commands' && extra.length === 0) {
+    process.stdout.write(JSON.stringify(await observeCommands(path)) + '\n');
+    return;
+  }
+  if (flag === '--observe-runtime' && extra.length <= 1) {
+    process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0])) + '\n');
     return;
   }
   if (flag === '--skill-resume-anchor' && extra.length === 0) {
@@ -459,7 +516,8 @@ async function main() {
     process.stdout.write(JSON.stringify({ revision, layoutRevision }) + '\n');
     return;
   }
-  if (flag !== '--profile' || extra.length) throw new Error('Owner profile required');
+  const topicSelection = extra.length === 1 && extra[0] === '--topic-models-v1';
+  if (flag !== '--profile' || (extra.length && !topicSelection)) throw new Error('Owner profile required');
   const stop = new AbortController();
   const timeout = setTimeout(() => stop.abort(), 125_000);
   stop.signal.addEventListener('abort', () => process.stdin.destroy(), { once: true });
@@ -472,7 +530,10 @@ async function main() {
     const nativeGoalCommand = first?.nativeGoalCommand === true;
     const sessionInstructions = first?.sessionInstructions;
     const workspace = first?.workspace;
+    const topicId = first?.topicId;
+    const outputDirectory = first?.outputDirectory;
     const historySeed = first?.historySeed;
+    const interruption = first?.interruption;
     const projectCheckpoint = first?.projectCheckpoint;
     const validExchange = exchange => closed(exchange, ['turn', 'human', 'assistant', 'harness', 'nativeThread'])
       && ['codex', 'claude'].includes(exchange.harness)
@@ -514,16 +575,31 @@ async function main() {
       ...(attachments === undefined ? [] : ['attachments']),
       ...(sessionInstructions === undefined ? [] : ['sessionInstructions']),
       ...(workspace === undefined ? [] : ['workspace']),
+      ...(topicId === undefined ? [] : ['topicId']),
+      ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
+      ...(interruption === undefined ? [] : ['interruption']),
       ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
+      || (topicId !== undefined && (!topicSelection || !fullAccess || workspace === undefined
+        || typeof topicId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(topicId)))
+      || (outputDirectory !== undefined && (!fullAccess || nativeGoalCommand
+        || typeof workspace !== 'string' || typeof outputDirectory !== 'string'
+        || outputDirectory.includes('\0') || Buffer.byteLength(outputDirectory) > 4096
+        || dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'turns')
+        || basename(outputDirectory) !== 'out'))
       || (historySeed !== undefined && (!fullAccess
         || (!exactQuote && !singleExchange && !multipleExchanges && !referencedExchanges
           && ((!fromCodex && !closed(historySeed, ['turn', 'human', 'assistant']))
           || !Number.isSafeInteger(historySeed.turn) || historySeed.turn < 1
           || ![historySeed.human, historySeed.assistant].every(text => typeof text === 'string' && text.trim())))
         || Buffer.byteLength(JSON.stringify(historySeed)) > 12 * 1024))
+      || (interruption !== undefined && (!fullAccess || nativeGoalCommand
+        || !closed(interruption, ['turn', 'human'])
+        || !Number.isSafeInteger(interruption.turn) || interruption.turn < 1
+        || typeof interruption.human !== 'string' || !interruption.human.trim()
+        || Buffer.byteLength(interruption.human) > 16 * 1024))
       || (projectCheckpoint !== undefined && (!fullAccess || nativeGoalCommand
         || typeof projectCheckpoint !== 'string' || !projectCheckpoint.trim()
         || projectCheckpoint.includes('\0') || Buffer.byteLength(projectCheckpoint) > 8 * 1024))
@@ -540,7 +616,7 @@ async function main() {
       || (first.resume !== null && !validResume(first.resume))
       || !Array.isArray(alternates) || alternates.length > 7 || !alternates.every(validResume)
       || (attachments !== undefined && (!fullAccess || nativeGoalCommand
-        || !Array.isArray(attachments) || attachments.length === 0 || attachments.length > 8
+        || !Array.isArray(attachments) || attachments.length === 0 || attachments.length > 10
         || !attachments.every(file => closed(file, ['path', 'name', 'mime'])
           && typeof file.path === 'string' && isAbsolute(file.path) && file.path.length <= 4096
           && typeof file.name === 'string' && file.name.length <= 240
@@ -572,6 +648,7 @@ async function main() {
       }
       profile = { ...profile, cwd: workspace };
     }
+    profile = topicProfile(profile, topicId);
     let env;
     try {
       env = await providerEnvironment(profile, stop.signal);
@@ -643,7 +720,11 @@ async function main() {
     const pending = new Map();
     let nextCall = 0;
     let committed = false;
+    let observeAcceptance = false;
+    let requireWork = false;
     let steeringSelected = false;
+    let interruptSelected = false;
+    const targetedInterrupt = new AbortController();
     let acceptingSteers = false;
     let steerClosed = false;
     let wakeSteering;
@@ -671,6 +752,9 @@ async function main() {
         steerClosed = true;
         wakeSteering?.();
       },
+      async accepted(ids) {
+        await writeFrame(process.stdout, { ...correlation, type: 'steer_accepted', ids }, stop.signal);
+      },
       async result(ids, text) {
         await writeFrame(process.stdout, { ...correlation, type: 'steer_result', ids, text }, stop.signal);
       },
@@ -678,6 +762,13 @@ async function main() {
     async function receiveGatewayInput() {
       try {
         for await (const reply of input) {
+          if (interruptSelected && !targetedInterrupt.signal.aborted && reply.type === 'interrupt'
+              && closed(reply, ['schema', 'type', 'inputId', 'sessionId'])
+              && reply.schema === VERSION && reply.inputId === first.inputId && reply.sessionId === first.sessionId) {
+            acceptingSteers = false;
+            targetedInterrupt.abort();
+            continue;
+          }
           if (steeringSelected && reply.type === 'steer') {
             if (!closed(reply, ['schema', 'type', 'inputId', 'sessionId', 'id', 'text'])
               || reply.schema !== VERSION || reply.inputId !== first.inputId
@@ -749,16 +840,23 @@ async function main() {
       }
     }
     const outcome = await runClaudeTurn({
-      query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions,
+      query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions, interruptSignal: targetedInterrupt.signal,
+      async onInputAccepted(workObserved) {
+        if (requireWork && !workObserved) return false;
+        if (observeAcceptance) {
+          await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
+        }
+      },
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
         historySeed: recoveredHistory,
+        interruption: resume ? undefined : interruption,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
         binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
-        fullAccess, routedHuman, bodyGuidance: guidance, sessionInstructions,
+        fullAccess, routedHuman, bodyGuidance: guidance, sessionInstructions, outputDirectory,
         persistSession: true,
         ...(profile.maxBudgetUsd === undefined ? {} : {
           maxBudgetUsd: profile.maxBudgetUsd,
@@ -771,12 +869,17 @@ async function main() {
         if (!await scopeStillActive()) return false;
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
+          inputAcceptance: true, workAcceptance: true,
           ...(workspace === undefined ? {} : { workspace }),
-          ...(steering ? { steering: true } : {}) }, stop.signal);
+          ...(steering ? { steering: true, targetedInterrupt: true } : {}) }, stop.signal);
         const decision = (await input.next()).value;
         steeringSelected = !!steering && decision?.steering === true;
+        interruptSelected = !!steering && decision?.targetedInterrupt === true;
+        observeAcceptance = decision?.observeAcceptance === true;
+        requireWork = observeAcceptance && decision.requireWork === true;
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed',
-          ...(steeringSelected ? ['steering'] : [])])
+          ...(steeringSelected ? ['steering'] : []), ...(observeAcceptance ? ['observeAcceptance'] : []),
+          ...(requireWork ? ['requireWork'] : []), ...(interruptSelected ? ['targetedInterrupt'] : [])])
           || decision.schema !== VERSION || decision.type !== 'submission_decision'
           || decision.inputId !== inputId || decision.sessionId !== first.sessionId
           || decision.committed !== true) return false;

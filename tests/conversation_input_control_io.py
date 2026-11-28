@@ -810,6 +810,42 @@ def independent_telegram_polling(binary, *, named_roles=False, embedded_binary=N
           ("sendMessage","background"), ("editMessageText","foreground"),
           ("deleteMessage","foreground"), ("editForumTopic","background")]
         print("PASS tokenless Activity relay binds the topic, bot, method and priority")
+        # An accepted portable turn on a newly profiled topic has no Codex ID.
+        with sqlite3.connect(journey.root / 'state.sqlite') as db:
+            owner_topic = db.execute("""INSERT INTO sessions(
+                chat_id,thread_id,creator_user_id,cwd,sandbox_mode,approval_policy,
+                search_mode,add_dirs_json,created_at,updated_at)
+                SELECT chat_id,87,creator_user_id,cwd,sandbox_mode,approval_policy,
+                       search_mode,add_dirs_json,created_at,updated_at FROM sessions WHERE thread_id=1
+            """).lastrowid
+            portable_native = str(uuid.uuid4())
+            portable_turn = db.execute("""INSERT INTO turns(session_id,from_user_id,prompt,status,
+                started_at,execution_harness,execution_generation,native_thread_id)
+                SELECT ?1,100,'Activity qualification','running',datetime('now'),'antigravity',
+                    generation,?2 FROM conversation_entry_generations WHERE session_id=?1
+            """, (owner_topic, portable_native)).lastrowid
+            db.execute("""INSERT INTO interaction_sources
+                VALUES('activity-source',100,NULL,'conversation','activity-event',100,87,NULL,'{}',datetime('now'))
+            """)
+            db.execute("""INSERT INTO interaction_instructions
+                SELECT 'activity-instruction','activity-source',?1,1,'submitting',?2,instance_id
+                    FROM app_instance_lock WHERE key='main'
+            """, (owner_topic, json.dumps({"local_turn": portable_turn, "native_input_accepted": True,
+                                            "target_execution": {"harness": "antigravity"}})))
+        portable_payload = {"chat_id": 100, "message_thread_id": 87, "text": "Antigravity working"}
+        delivered = activity_client.call('sendMessage', portable_payload, native_thread=portable_native)
+        assert delivered['result']['message_thread_id'] == 87
+        portable_card = delivered['result']['message_id']
+        atomic_json(activity_state / 'messages.json', {
+            '100:87': {'message_id': portable_card, 'chat_id': 100, 'topic': 87, 'native_thread': portable_native},
+        })
+        with sqlite3.connect(journey.root / 'state.sqlite') as db:
+            db.execute("UPDATE turns SET status='completed',completed_at=datetime('now') WHERE id=?", (portable_turn,))
+        assert activity_client.call('sendMessage', portable_payload, native_thread=portable_native) == {
+            'ok': False, 'not_submitted': True}
+        assert activity_client.call('deleteMessage', {"chat_id": 100, "message_id": portable_card},
+                                    topic=87, native_thread=portable_native)['ok']
+        print("PASS tokenless portable Activity publication and completed-turn retirement without a Codex binding")
         journey.idle()
         stop_adapter(adapter)
         adapter = None

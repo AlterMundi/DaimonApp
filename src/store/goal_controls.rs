@@ -362,9 +362,40 @@ fn source_on(
     }
     let order = super::dialogue::original_order_on(conn, &source)?
         .context("Original capture chronology unavailable")?;
-    let routed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_sources x WHERE human_id=?1 AND ((update_id=?2 AND ?2 IS NOT NULL) OR (channel='conversation' AND event_id=?3 AND ?2 IS NULL))
-      AND NOT (?5 IS NOT NULL AND EXISTS(SELECT 1 FROM interaction_direct_parents d JOIN interaction_instructions i ON i.id=d.instruction WHERE i.id=?5 AND i.input_id=x.id)
-        AND NOT EXISTS(SELECT 1 FROM interaction_instructions competing WHERE competing.input_id=x.id AND competing.id<>?5))) OR EXISTS(SELECT 1 FROM interaction_creations WHERE human_id=?1 AND input_update=?4) OR EXISTS(SELECT 1 FROM conversation_decisions WHERE human_id=?1 AND json_extract(doc,'$.source_input')=?3)",params![actor.human,reference.update(),reference.event(),reference,scope.as_ref().and_then(|v|v["parent"].as_str())],|r|r.get(0))?;
+    // Journaling a direct native original also records an instruction. It
+    // does not select an alternate route for the same human's goal control.
+    let routed: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM interaction_sources x
+            WHERE x.human_id=?1 AND ((x.update_id=?2 AND ?2 IS NOT NULL)
+                OR (x.channel='conversation' AND x.event_id=?3 AND ?2 IS NULL))
+              AND (json_array_length(x.doc,'$.target_sessions')>0 OR EXISTS(
+                    SELECT 1 FROM interaction_instructions i WHERE i.input_id=x.id))
+              AND NOT EXISTS(
+                    SELECT 1 FROM interaction_direct_parents d
+                    JOIN interaction_instructions i ON i.id=d.instruction
+                    JOIN sessions owner ON owner.id=i.session_id
+                    WHERE i.input_id=x.id AND (i.id=?5 OR (
+                        ?5 IS NULL AND i.phase='accepted' AND owner.creator_user_id=?1
+                        AND owner.chat_id=?6 AND owner.thread_id=?7
+                        AND json_extract(i.doc,'$.native_thread')=?8))
+                      AND NOT EXISTS(SELECT 1 FROM interaction_instructions competing
+                                     WHERE competing.input_id=x.id AND competing.id<>i.id))
+         ) OR EXISTS(SELECT 1 FROM interaction_creations WHERE human_id=?1 AND input_update=?4)
+           OR EXISTS(SELECT 1 FROM conversation_decisions
+                     WHERE human_id=?1 AND json_extract(doc,'$.source_input')=?3)",
+        params![
+            actor.human,
+            reference.update(),
+            reference.event(),
+            reference,
+            scope.as_ref().and_then(|v| v["parent"].as_str()),
+            actor.key.chat_id,
+            actor.key.thread_id,
+            actor.native
+        ],
+        |r| r.get(0),
+    )?;
     if routed {
         bail!("Original input already has a selected route, creation or answer");
     }
@@ -424,6 +455,55 @@ pub(super) fn record_attempt_on(
     Ok(())
 }
 
+// The native CAS checks the new control's current precondition. A prior
+// partial edit can be passed only with a retained receipt for its exact
+// attempt proving the metadata committed and the activation never started.
+fn partial_edit_allows_fresh_human_control(
+    next: &Value,
+    old: &Value,
+    result: &Value,
+    retained: &Value,
+) -> bool {
+    let expected = &next["plan"]["expected"]["goal"];
+    let edit = &old["plan"];
+    let receipt = &result["native_receipt"];
+    let Some(thread) = next["target_binding"][2].as_str() else {
+        return false;
+    };
+    let Ok(snapshot) = serde_json::from_value::<NativeGoalSnapshot>(receipt.clone()) else {
+        return false;
+    };
+    let (Some(next_order), Some(old_order)) = (
+        next["authorization_order"].as_i64(),
+        old["authorization_order"].as_i64(),
+    ) else {
+        return false;
+    };
+    matches!(next["plan"]["action"].as_str(), Some("clear" | "replace"))
+        && next["proposal"] == false
+        && next["delegation"].is_null()
+        && next["original"].is_object()
+        && next_order > old_order
+        && next["target_binding"] == old["target_binding"]
+        && expected["threadId"] == thread
+        && expected["createdAt"] == receipt["goal"]["createdAt"]
+        && expected["objective"] == receipt["goal"]["objective"]
+        && edit["action"] == "edit"
+        && edit["followup"].is_null()
+        && edit["expected"]["goal"]["threadId"] == thread
+        && result == retained
+        && result["automatic_retry"] == false
+        && result["replacement_clear"].is_null()
+        && receipt["activation"]
+            == json!({
+                "kind": "notStarted",
+                "reason": "Native activation not submitted: NotIdle"
+            })
+        && !snapshot.revision.is_empty()
+        && receipt["revision"] != edit["expected"]["revision"]
+        && snapshot.goal.is_some_and(|goal| goal.thread_id == thread)
+}
+
 pub(super) fn claim_on(
     conn: &Connection,
     instance: &str,
@@ -450,11 +530,40 @@ pub(super) fn claim_on(
         let value = read_on(conn, human, entry, id)?;
         return Ok((value, false));
     }
-    let conflict:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_goal_controls WHERE human_id=?1 AND target_chat=?2 AND target_topic=?3 AND phase IN ('submitted','uncertain','partial'))",params![human,d["target"]["chat_id"].as_i64(),d["target"]["thread_id"].as_i64()],|r|r.get(0))?;
-    if conflict {
+    let mut conflicts = conn.prepare(
+        "SELECT c.phase, c.doc, c.result, r.result, c.id
+         FROM interaction_goal_controls c LEFT JOIN goal_control_attempt_receipts r
+           ON r.control_id=c.id AND r.attempt=json_extract(c.doc,'$.attempt') AND r.phase=c.phase
+         WHERE c.human_id=?1 AND c.target_chat=?2 AND c.target_topic=?3
+           AND c.phase IN ('submitted','uncertain','partial')
+           AND json_extract(c.doc,'$.reconciled_by') IS NULL",
+    )?;
+    let mut rows = conflicts.query(params![
+        human,
+        d["target"]["chat_id"].as_i64(),
+        d["target"]["thread_id"].as_i64()
+    ])?;
+    let mut reconciles = Vec::<String>::new();
+    while let Some(row) = rows.next()? {
+        let phase: String = row.get(0)?;
+        let result: Option<String> = row.get(2)?;
+        let retained: Option<String> = row.get(3)?;
+        if let ("partial", Some(result), Some(retained)) = (phase.as_str(), result, retained) {
+            let old: String = row.get(1)?;
+            if partial_edit_allows_fresh_human_control(
+                d,
+                &serde_json::from_str(&old)?,
+                &serde_json::from_str(&result)?,
+                &serde_json::from_str(&retained)?,
+            ) {
+                reconciles.push(row.get(4)?);
+                continue;
+            }
+        }
         bail!("Target has an unconfirmed goal-control outcome; inspect it before another mutation");
     }
     let mut claimed = d.clone();
+    claimed["reconciles_partial_controls"] = json!(reconciles);
     if value["result"].is_object() {
         let previous = json!({"attempt":d["attempt"],"phase":value["phase"],"result":value["result"],"worker_execution":d["worker_execution"]});
         if !claimed["previous_outcomes"].is_array() {
@@ -710,6 +819,95 @@ impl Store {
                 || d["target_binding"] != actual_binding
             {
                 bail!("Goal intent is immutable");
+            }
+            if let Some(reference) = reference
+                && actor.integrator
+                && matches!(
+                    value["phase"].as_str(),
+                    Some("prepared" | "retained_unsent")
+                )
+                && value["result"].is_null()
+                && d["original"].is_object()
+                && d["proposal"] == false
+                && d["attempt"].is_null()
+                && d["ever_claimed"].is_null()
+                && d["submission_window_renewal"].is_null()
+                && d["expires_at"]
+                    .as_i64()
+                    .is_some_and(|deadline| deadline <= Utc::now().timestamp())
+            {
+                // The controller already verified the same expected native snapshot.
+                // Only re-arm the expired, never-submitted exact interpretation.
+                let mut renewed = value.clone();
+                let window = &mut renewed["intent"];
+                window["submission_window_renewal"] = json!({
+                    "previous_expires_at": d["expires_at"], "at": now_string(),
+                    "actor": {"native":actor.native,"physical":actor.physical,"local":actor.local}
+                });
+                window["expires_at"] = json!(Utc::now().timestamp() + 900);
+                eligible_on(&tx, actor.human, actor.key, &renewed)?;
+                let newer: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM interaction_goal_controls
+                     WHERE human_id=?1 AND target_chat=?2 AND target_topic=?3 AND id!=?4
+                       AND json_extract(doc,'$.authorization_order')>?5)",
+                    params![
+                        actor.human,
+                        target.chat_id,
+                        target.thread_id,
+                        id,
+                        d["authorization_order"].as_i64()
+                    ],
+                    |r| r.get(0),
+                )?;
+                let held: String = tx.query_row(
+                    "SELECT control_id FROM interaction_goal_inputs
+                     WHERE human_id=?1 AND source_kind=?2 AND source_event=?3",
+                    params![
+                        actor.human,
+                        if reference.update().is_some() {
+                            "telegram"
+                        } else {
+                            "conversation"
+                        },
+                        reference.event()
+                    ],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(
+                    !newer
+                        && held == id
+                        && d["original"]["input_ref"] == serde_json::to_value(reference)?,
+                    "Original goal authority changed"
+                );
+                if !d["original"]["relay"].is_object() {
+                    let (source, _) = super::dialogue::original_owned_on(
+                        &tx,
+                        actor.key,
+                        actor.human,
+                        actor.native,
+                        reference,
+                        "",
+                        false,
+                    )?;
+                    anyhow::ensure!(
+                        d["original"]["source"] == serde_json::to_value(&source)?
+                            && d["original"]["capture_order"]
+                                == serde_json::to_value(super::dialogue::original_order_on(
+                                    &tx, &source
+                                )?)?,
+                        "Original goal authority changed"
+                    );
+                }
+                anyhow::ensure!(
+                    !closed.is_cancelled(),
+                    "Goal controller expired before renewal"
+                );
+                tx.execute(
+                    "UPDATE interaction_goal_controls SET doc=?2,instance_id=?3 WHERE id=?1 AND phase IN ('prepared','retained_unsent')",
+                    params![id,renewed["intent"].to_string(),self.instance_id],
+                )?;
+                tx.commit()?;
+                return Ok((renewed, false));
             }
             return Ok((value, false));
         }
@@ -1001,6 +1199,17 @@ impl Store {
                 bail!("Goal receipt is immutable or belongs to another instance");
             }
         }
+        if changed == 1 && phase == "acknowledged" {
+            tx.execute(
+                "UPDATE interaction_goal_controls
+                 SET doc=json_set(doc,'$.reconciled_by',?1)
+                 WHERE phase='partial' AND id IN (
+                     SELECT value FROM interaction_goal_controls newer
+                     JOIN json_each(newer.doc,'$.reconciles_partial_controls')
+                     WHERE newer.id=?1)",
+                [id],
+            )?;
+        }
         super::topic_publications::goal_control_on(&tx, id, phase)?;
         tx.commit()?;
         Ok(changed == 1)
@@ -1010,6 +1219,67 @@ impl Store {
 #[cfg(test)]
 mod objective_repair_tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_unstarted_edit_allows_explicit_clear_or_replace() {
+        let goal = json!({"threadId":"native-thread","objective":"Existing goal","status":"active",
+            "tokenBudget":100,"tokensUsed":0,"timeUsedSeconds":0,"createdAt":1,"updatedAt":1});
+        let binding = json!(["entry", 28, "native-thread", "epoch"]);
+        let edit = json!({"authorization_order":1,"target_binding":binding,"plan":{"action":"edit","followup":null,
+            "expected":{"goal":goal,"revision":"before"}}});
+        let clear = json!({"authorization_order":2,"original":{"input_ref":123},"target_binding":binding,"proposal":false,"delegation":null,
+            "plan":{"action":"clear","expected":{"goal":goal,"revision":"current"}}});
+        let result = json!({"automatic_retry":false,"replacement_clear":null,"native_receipt":{
+            "goal":goal,"revision":"committed","activation":{"kind":"notStarted",
+                "reason":"Native activation not submitted: NotIdle"}}});
+        assert!(partial_edit_allows_fresh_human_control(
+            &clear, &edit, &result, &result
+        ));
+        let mut replacement = clear.clone();
+        replacement["plan"]["action"] = json!("replace");
+        assert!(partial_edit_allows_fresh_human_control(
+            &replacement,
+            &edit,
+            &result,
+            &result
+        ));
+        replacement["plan"]["expected"]["goal"]["createdAt"] = json!(2);
+        assert!(!partial_edit_allows_fresh_human_control(
+            &replacement,
+            &edit,
+            &result,
+            &result
+        ));
+        let mut other = clear.clone();
+        other["plan"]["action"] = json!("edit");
+        assert!(!partial_edit_allows_fresh_human_control(
+            &other, &edit, &result, &result
+        ));
+        other = clear.clone();
+        other["target_binding"][3] = json!("wrong epoch");
+        assert!(!partial_edit_allows_fresh_human_control(
+            &other, &edit, &result, &result
+        ));
+        let mut unknown = result.clone();
+        unknown["native_receipt"]["activation"]["kind"] = json!("unknown");
+        assert!(!partial_edit_allows_fresh_human_control(
+            &clear, &edit, &unknown, &unknown
+        ));
+        assert!(!partial_edit_allows_fresh_human_control(
+            &clear, &edit, &result, &unknown
+        ));
+        unknown = result.clone();
+        unknown["native_receipt"]["revision"] = json!("before");
+        assert!(!partial_edit_allows_fresh_human_control(
+            &clear, &edit, &unknown, &unknown
+        ));
+        assert!(!partial_edit_allows_fresh_human_control(
+            &clear,
+            &edit,
+            &result,
+            &Value::Null
+        ));
+    }
 
     #[test]
     fn unicode_limit_and_exact_effect_free_legacy_rejection() {

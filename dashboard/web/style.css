@@ -480,6 +480,9 @@ main > #conversation { display:flex;flex:1;flex-direction:column;min-height:0; }
   background: var(--panel); color: var(--ink); font: inherit;
 }
 #conversation-message:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#conversation-commands { margin-block: 8px; }
+#conversation-commands-list { max-height: min(40vh, 260px); overflow-y: auto; overflow-wrap: anywhere; }
+#conversation-commands-list ul { padding-inline-start: 1.25rem; }
 #conversation-compose .conversation-tools { margin-top: 8px; }
 #conversation-compose .note { flex: 1; }
 #conversation-sent { border-block: 1px solid var(--line); padding-block: 10px; margin-block: 10px; }

@@ -91,6 +91,12 @@ pub struct ConversationRouting {
     pub phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_limit: Option<crate::interaction::SubscriptionLimit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_control_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_tool_declined: bool,
 }
 pub enum ConversationRouteAction {
     Worker(Box<crate::interaction::Instruction>, bool),
@@ -167,8 +173,9 @@ fn destination_on(
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (session, _) = super::presentation::entry_on(conn, human, entry)?;
     let entry_binding = super::presentation::entry_binding(conn, human, entry, session)?;
-    let (chat, topic, native, label): (i64, i64, String, Option<String>) = conn.query_row(
-        "SELECT s.chat_id,s.thread_id,s.codex_thread_id,s.session_title FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND s.creator_user_id=?2 AND u.allowed=1 AND s.force_fresh_thread=0 AND s.codex_thread_id IS NOT NULL AND s.codex_thread_id!=''",
+    let (chat, topic, native, label): (i64, i64, Option<String>, Option<String>) = conn.query_row(
+        "SELECT s.chat_id,s.thread_id,CASE WHEN s.force_fresh_thread=0 THEN NULLIF(s.codex_thread_id,'') END,s.session_title
+         FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND s.creator_user_id=?2 AND u.allowed=1",
         params![id,human], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let target = SessionKey::new(chat, Some(topic));
     if target == entry
@@ -178,9 +185,21 @@ fn destination_on(
         bail!("Selected session is unavailable for direct input");
     }
     let epoch = super::stopping::admission_epoch_on(conn, target)?;
-    let revision = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&json!([
+    let profile = super::creation::empty_topic_profile_on(conn, target, human)?;
+    let (revision, native) = if let Some(profile) = profile {
+        let generation = super::presentation::entry_binding(conn, human, target, id)?;
+        (digest(json!([
+            "portable-session-destination/v1",
+            human,
+            entry_binding,
+            id,
+            target,
+            generation,
+            profile,
+            epoch
+        ])), None)
+    } else if let Some(native) = native {
+        (digest(json!([
             "session-destination/v1",
             human,
             entry_binding,
@@ -188,8 +207,10 @@ fn destination_on(
             target,
             native,
             epoch
-        ]))?)
-    );
+        ])), Some(native))
+    } else {
+        bail!("Selected session is unavailable for direct input");
+    };
     Ok((
         ConversationReply {
             source: format!("session:{id}"),
@@ -199,7 +220,7 @@ fn destination_on(
         ConversationFocus {
             target,
             session: id,
-            native: Some(native),
+            native,
             retired: false,
             requests: vec![],
         },
@@ -415,6 +436,20 @@ impl Store {
     }
 
     /// Current owned targets for an explicit UI pin, not router enrollment.
+    pub(crate) fn conversation_command_topic(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        reply: Option<&ConversationReply>,
+    ) -> Result<SessionKey> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(reply) = reply else { return Ok(entry) };
+        if reply.context_only || !reply.source.starts_with("session:") {
+            bail!("Select an owned topic");
+        }
+        Ok(reply_on(&conn, human, entry, reply)?.target)
+    }
+
     pub fn conversation_workspace_destinations(
         &self,
         human: i64,
@@ -768,18 +803,25 @@ impl Store {
         };
         let route = profile
             .portable_route(target)
-            .map(|(engine, config)| (engine, &config.transport.source));
-        let has_claude_files = !input.files.is_empty()
-            && route
-                .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude);
-        if body.trim().is_empty() && !has_claude_files {
+            .map(|(engine, config)| (engine, &config.transport.source, config.agy_cli));
+        if pinned.is_some()
+            && input.focus.as_ref().is_some_and(|focus| focus.native.is_none())
+            && route.is_none()
+        {
+            bail!("Selected portable route is no longer available");
+        }
+        let permits_file_only = !input.files.is_empty()
+            && route.is_some_and(|(engine, _, agy)| {
+                agy || engine == crate::interaction::ForegroundEngine::Claude
+            });
+        if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
         if body.starts_with('/')
             && body != "/interrupt"
-            && !(route
-                .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
-                && input.selected_claude_goal())
+            && !(route.is_some_and(|(engine, _, _)| {
+                engine == crate::interaction::ForegroundEngine::Claude
+            }) && input.selected_claude_goal())
         {
             bail!("Only scoped /interrupt or a directly selected Claude /goal is supported");
         }
@@ -809,6 +851,9 @@ impl Store {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,
+                context_unavailable: false,
+                goal_control_unavailable: false,
+                native_tool_declined: false,
                 target,
                 label,
                 session: target_session,
@@ -835,6 +880,7 @@ impl Store {
         }
         let source = SourceInput {
             telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: input.tribu_source.clone(),
             transcription: input.voice.as_ref().and_then(|v| v.transcription.clone()),
             channel: "conversation".into(),
@@ -864,6 +910,9 @@ impl Store {
         input.phase = "routed".into();
         input.routing = Some(ConversationRouting {
             subscription_limit: None,
+            context_unavailable: false,
+            goal_control_unavailable: false,
+            native_tool_declined: false,
             target,
             label,
             session: target_session,
