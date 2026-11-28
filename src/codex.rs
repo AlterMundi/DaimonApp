@@ -6485,9 +6485,12 @@ model = "ignored-tui-field"
         request.prompt = "Original request".into();
         request.runtime_instructions = Some("Gateway foundation reading".into());
         let params = build_turn_start_params("thread-1", &session, &request);
-        assert_eq!(params["input"], json!([{
-            "type": "text", "text": "Original request", "text_elements": [],
-        }]));
+        assert_eq!(
+            params["input"],
+            json!([{
+                "type": "text", "text": "Original request", "text_elements": [],
+            }])
+        );
         assert_eq!(
             params["additionalContext"]["telecodex.runtime"],
             json!({"kind": "application", "value": "Gateway foundation reading"})
