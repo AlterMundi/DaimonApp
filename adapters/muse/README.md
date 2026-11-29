@@ -36,8 +36,11 @@ The normal routed Gateway owner authenticates the configured Matrix body
 before the worker opens a session. MSP resumes only the native session retained
 for the selected owner, workspace and generation. Gateway records the UUIDv7
 command before allowing submission. Direct Telegram text and workspace status
-are supported. This initial route leaves session-to-session handoffs,
-mid-turn steering and Matrix messaging to their respective adapters.
+are supported. The topic can receive private session work under a paired
+human original (8 KiB maximum for attributed task text). Gateway binds the
+result to the original request and returns it to the caller. Visible handoff
+reports, outbound controller calls from Muse, mid-turn steering and Matrix
+messaging require separate adapter support.
 
 Run the local journey with the real Muse executable and a disposable echo
 account home. The native launcher script can use HOME to resolve its binary, so

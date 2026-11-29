@@ -9,27 +9,27 @@ import sys
 
 from antigravity_foreground_io import host_cli, BEING, BODY, MANIFEST
 from routing_io import Routing
+from session_requests_io import Sessions
 
 
-def verify(binary, muse):
-    journey = Routing(binary)
-    try:
-        journey.prepare()
-        journey.stop()
-        owner = journey.root / "muse-home"
-        owner.mkdir()
-        profile = journey.root / "muse-profile.json"
-        profile.touch(mode=0o600)
-        profile.write_text(json.dumps({
-            "binary": muse, "home": str(owner), "model": None, "provider": "echo",
-        }))
-        status = journey.root / "matrix-status.py"
-        fixture = journey.root / "matrix-status.json"
-        host_cli(status)
-        fixture.write_text(json.dumps({"being": BEING, "body": BODY, "manifest": MANIFEST}))
-        worker = Path(__file__).resolve().parents[1] / "adapters/muse/gateway-worker.mjs"
-        config = journey.config.read_text().replace('topic_id=7\n', 'topic_id=7\nharness="muse"\n')
-        journey.config.write_text(config + f"""
+def select_muse(journey, muse, topic):
+    owner = journey.root / "muse-home"
+    owner.mkdir()
+    profile = journey.root / "muse-profile.json"
+    profile.touch(mode=0o600)
+    profile.write_text(json.dumps({
+        "binary": muse, "home": str(owner), "model": None, "provider": "echo",
+    }))
+    status = journey.root / "matrix-status.py"
+    fixture = journey.root / "matrix-status.json"
+    host_cli(status)
+    fixture.write_text(json.dumps({"being": BEING, "body": BODY, "manifest": MANIFEST}))
+    worker = Path(__file__).resolve().parents[1] / "adapters/muse/gateway-worker.mjs"
+    name = f'topic_id={topic}\n'
+    config = journey.config.read_text()
+    assert config.count(name) == 1
+    config = config.replace(name, name + 'harness="muse"\n')
+    journey.config.write_text(config + f"""
 [interaction.muse_foreground]
 interaction_direct=true
 worker_command={json.dumps(["/usr/bin/node", str(worker), "--profile", str(profile)])}
@@ -38,6 +38,14 @@ command={json.dumps(["/usr/bin/python3", str(status), str(fixture)])}
 source={{kind="body",being_ref="{BEING}",embodiment_id="{BODY}"}}
 timeout_seconds=5
 """)
+
+
+def verify(binary, muse):
+    journey = Routing(binary)
+    try:
+        journey.prepare()
+        journey.stop()
+        select_muse(journey, muse, topic=7)
         journey.start()
         for original in ("First MSP topic exchange.", "Second MSP topic exchange."):
             journey.admit(original, topic=7)
@@ -70,5 +78,63 @@ timeout_seconds=5
         journey.close()
 
 
+def verify_attributed_request(binary, muse):
+    journey = Sessions(binary, control=True)
+    try:
+        journey.prepare()
+        journey.stop()
+        select_muse(journey, muse, topic=8)
+        journey.start()
+        journey.wait_control_socket(journey.socket)
+        journey.admit('/self#Alpha Please consult the selected Muse topic.', topic=1)
+        journey.wait(lambda: journey.instructions(7) and journey.instructions(7)[0][1] == 'accepted')
+        parent = journey.instructions(7)[0][0]
+        ok, public = journey.tool(7, 'session_request', {
+            'parent_instruction': parent, 'request_id': 'visible-muse-fixture',
+            'selector': 'Beta', 'text': 'This fixture may not be public.',
+            'report_to_topic': True,
+        })
+        assert ok and public['kind'] == 'topic_report_destination_unsupported', public
+        assert journey.row("SELECT count(*) FROM turns WHERE execution_harness='muse'") == [(0,)]
+        args, admitted = journey.request()
+        request_id = admitted['request']['id']
+        helper = admitted['instruction']['id']
+        journey.wait(lambda: journey.row(
+            'SELECT phase FROM interaction_session_requests WHERE id=?', (request_id,)
+        ) == [('returned',)], seconds=20)
+        rows = journey.row("""
+            SELECT t.status,t.execution_harness,t.native_thread_id,
+                   json_extract(i.doc,'$.native_muse_command_id'),i.phase
+            FROM interaction_instructions i
+            JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+            WHERE i.id=?
+        """, (helper,))
+        assert len(rows) == 1 and rows[0][0:2] == ('completed', 'muse') and rows[0][2] and rows[0][3], rows
+        assert rows[0][4] == 'accepted', rows
+        returned = journey.row("""
+            SELECT d.doc,r.body
+            FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
+            WHERE d.request_id=?
+        """, (helper,))
+        assert len(returned) == 1 and json.loads(returned[0][0])['internal'], returned
+        assert args['text'] in returned[0][1]
+        journey.wait(lambda: journey.row("""
+            SELECT i.phase,json_extract(a.doc,'$.kind')
+            FROM interaction_session_requests q
+            JOIN interaction_instructions i ON i.id=json_extract(q.doc,'$.return_instruction')
+            JOIN interaction_session_authors a ON a.input_id=i.input_id
+            WHERE q.id=? AND json_extract(a.doc,'$.local_request')=?
+        """, (request_id, request_id)) == [('accepted', 'session_result')], seconds=20)
+        journey.internal_delivery(returned[0][1])
+        ok, repeated = journey.tool(7, 'session_request', args)
+        assert ok and not repeated['new_admission'] and repeated['request']['id'] == request_id
+        assert journey.row("SELECT count(*) FROM turns WHERE execution_harness='muse'") == [(1,)]
+        print('PASS Gateway admits attributed work to native Muse and returns it privately exactly once')
+    finally:
+        journey.close()
+
+
 if __name__ == "__main__":
-    verify(str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).absolute()))
+    binary, muse = str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).absolute())
+    verify(binary, muse)
+    verify_attributed_request(binary, muse)
