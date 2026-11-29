@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dashboard.session_view import foundation_reply_notes,read,read_portable,MAX_LINE,TEXT_PART,WINDOW
+from dashboard.session_view import read,read_portable,MAX_LINE,TEXT_PART,WINDOW
 
 
 def encoded(value):return (json.dumps(value,ensure_ascii=False)+'\n').encode()
@@ -188,40 +188,6 @@ class SelectedHistory(unittest.TestCase):
         self.append(message('x'*(MAX_LINE*4),channel='analysis'),message('Visible'))
         page=read(self.path,'owned');self.assertEqual([v['text']for v in page['items']],['Visible'])
         self.assertNotIn('xxx',json.dumps(page))
-
-
-class FoundationNotes(unittest.TestCase):
-    def test_note_waits_for_completed_turn_and_anchors_to_its_exact_final_item(self):
-        with closing(sqlite3.connect(':memory:')) as db:
-            db.executescript('''
-                CREATE TABLE topic_publications(id,local_turn,session_id,human_id,kind,body,phase);
-                CREATE TABLE turns(id,session_id,from_user_id,execution_harness,execution_generation,status,native_thread_id);
-                CREATE TABLE sessions(id,creator_user_id,codex_thread_id,force_fresh_thread);
-                CREATE TABLE users(tg_user_id,allowed);
-                CREATE TABLE native_collections(local_turn,first_turn);
-                CREATE TABLE conversation_entry_generations(session_id,generation);
-                CREATE TABLE interaction_native_messages(local_turn,native_thread,native_turn,item_id,phase);
-                INSERT INTO users VALUES(10,1);
-                INSERT INTO sessions VALUES(20,10,'thread',0);
-                INSERT INTO conversation_entry_generations VALUES(20,'current');
-                INSERT INTO turns VALUES(100,20,10,'codex','current','completed','thread');
-                INSERT INTO native_collections VALUES(100,'exact-turn');
-                INSERT INTO interaction_native_messages VALUES
-                    (100,'thread','exact-turn','exact-item','final_answer'),
-                    (100,'thread','different-turn','wrong-item','final_answer'),
-                    (100,'thread','exact-turn','commentary','commentary');
-            ''')
-            db.execute("INSERT INTO topic_publications VALUES(1,100,20,10,'foundation',?,'awaiting_completion')",
-                       ('**Foundation Monk**\n\nA reading.',))
-            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[])
-            db.execute("UPDATE topic_publications SET phase='ready'")
-            ident=hashlib.sha256(b'exact-item').hexdigest()
-            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[
-                {'id':'publication:1','author':'foundation_monk','text':'A reading.','result_revision':ident}])
-            self.assertEqual(foundation_reply_notes(db,20,11,'thread'),[])
-            self.assertEqual(foundation_reply_notes(db,20,10,'different-thread'),[])
-            db.execute("UPDATE conversation_entry_generations SET generation='replacement'")
-            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[])
 
 
 class PortableHistory(unittest.TestCase):
