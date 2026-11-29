@@ -414,6 +414,7 @@ try {
   const [flag, path, ...rest] = process.argv.slice(2);
   if (flag === '--profile' && path && !rest.length) await main(path);
   else if (flag === '--matrix-mcp' && !path) await serveMcp(JSON.parse(process.env.DAIMON_OBSERVATION));
+  else if (flag === '--matrix-mcp-file' && path && !rest.length) await serveMcp(JSON.parse(await privateBytes(path, 16 * 1024)));
   else throw new Error('Explicit worker mode required');
 } catch {
   process.exitCode = 1;

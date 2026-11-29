@@ -62,9 +62,24 @@ isolated tests.
 The normal routed Gateway owner authenticates the configured Matrix body
 before the worker opens a session. MSP resumes only the native session retained
 for the selected owner, workspace and generation. Gateway records the UUIDv7
-command before allowing submission. Direct Telegram text and workspace status
-are supported. This initial route leaves session-to-session handoffs,
-mid-turn steering and Matrix messaging to their respective adapters.
+command before allowing submission. The owner can opt in to coordination by
+setting `matrixTools` with the signed `body` and its existing
+`matrixStatusCommand` alongside `trustWorkspace: true`. Gateway grants the
+controller only to paired work. The Muse adapter waits for exact input
+acceptance and approves only its own controller tool with a single-turn
+native requirement. It forwards the matching started call and delegates each
+operation to the same Gateway controller as the other harnesses. The per-turn
+MCP credential remains in a private file removed when the worker exits.
+On a canonical return, Gateway checks the recorded requesting native session
+before admission. This path does not provide in-turn steering or Matrix
+messaging.
+
+The optional Gateway argument runs the loopback journey through the built
+Gateway and verifies that the actual owned controller replies to Muse.
+
+```sh
+timeout 45 python3 -B tests/muse_mcp_io.py /path/to/installed/muse-bin /path/to/telecodex
+```
 
 Run the local journey with the real Muse executable and a disposable echo
 account home. The fixture checks a Telegram original and its native response

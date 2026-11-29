@@ -316,6 +316,9 @@ pub(in crate::app) async fn execute_worker(
                 start["storeId"] = json!(store_id);
             }
         }
+        if engine == ForegroundEngine::Muse && controller.is_some() {
+            start["controller"] = json!(true);
+        }
         if let Some(profile) = selected_profile {
             anyhow::ensure!(
                 engine.harness() == profile.harness,
@@ -675,7 +678,8 @@ pub(in crate::app) async fn execute_worker(
                     && frame["arguments"].to_string().len() <= 15600,
                 "Invalid native controller call"
             );
-            if (agy.is_some() || bounded_acp) && interrupt_sent {
+            if (agy.is_some() || bounded_acp || engine == ForegroundEngine::Muse) && interrupt_sent
+            {
                 next_call += 1;
                 frame = Value::Null;
                 continue;
@@ -709,7 +713,7 @@ pub(in crate::app) async fn execute_worker(
             };
             let reply = tokio::select! {
                 biased;
-                _ = cancel.cancelled(), if (agy.is_some() || bounded_acp) && negotiated_interrupt.load(Ordering::Relaxed) => {
+                _ = cancel.cancelled(), if (agy.is_some() || bounded_acp || engine == ForegroundEngine::Muse) && negotiated_interrupt.load(Ordering::Relaxed) => {
                     anyhow::ensure!(!shutdown.is_cancelled(),
                         "Native worker stopped for Gateway shutdown");
                     send(&mut input, interrupt_command.clone()).await?;
@@ -1336,13 +1340,13 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
-        if config.agy_cli
+        if (config.agy_cli || engine == ForegroundEngine::Muse)
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
         {
             anyhow::ensure!(
                 store.routed_acp_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
-                "Antigravity return cannot resume its requesting native session"
+                "Portable return cannot resume its requesting native session"
             );
         }
         let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
@@ -1395,7 +1399,7 @@ pub(super) async fn run_routed_portable(
         loop {
             let mut exposed = false;
             let mut quote_unavailable = false;
-            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
+            let controller = ((matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Muse) || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
                     key: input.target,
@@ -1444,7 +1448,7 @@ pub(super) async fn run_routed_portable(
                     controller,
                     steering: steering.as_mut(),
                     acceptance: ((matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Muse) || config.agy_cli || bounded_acp)
-                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp || engine == ForegroundEngine::Muse) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
                         shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),

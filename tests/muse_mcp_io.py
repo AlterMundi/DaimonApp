@@ -4,6 +4,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from shlex import quote
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from time import monotonic, sleep, time
 from uuid import UUID, uuid4
 
 
-MODEL = "fixture-model"
+MODEL = "muse-wonder-1.0-contributor"
 OUTPUT = "Exact local tool result."
 ARGUMENTS = {"word": "receipt"}
 
@@ -40,16 +41,17 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if OUTPUT in json.dumps(body):
+        if getattr(self.server, "expected_output", OUTPUT) in json.dumps(body):
             self.server.received_output = True
+        tool_name = self.server.tool_name
         namespace = next((item["name"] for item in body.get("tools", [])
                           if item.get("type") == "namespace"
-                          and any(tool["name"] == "read_marker" for tool in item["tools"])), None)
+                          and any(tool["name"] == tool_name for tool in item["tools"])), None)
         if namespace and not self.server.called:
             self.server.called = True
             tool = {"type": "function_call", "id": "fc_fixture", "call_id": "fixture_call",
-                    "name": f"{namespace}.read_marker", "status": "completed",
-                    "arguments": json.dumps(ARGUMENTS)}
+                    "name": f"{namespace}.{tool_name}", "status": "completed",
+                    "arguments": json.dumps(self.server.arguments)}
             deltas = [
                 {"type": "response.output_item.added", "item": {**tool, "status": "in_progress",
                     "arguments": ""}, "output_index": 0},
@@ -96,20 +98,27 @@ def tool_peer():
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 
 
+def fixture(server, home):
+    server.called = False
+    server.received_output = False
+    config = home / ".config/muse"
+    config.mkdir(parents=True)
+    (config / "settings.json").write_text(json.dumps({"schema_version": 1, "endpoint_transport": {
+        "base_url": f"http://127.0.0.1:{server.server_port}", "auth": "bearer",
+    }}))
+    (config / "auth.json").write_text(json.dumps({
+        "schema_version": 1, "providers": {"meta": {"api_key": "dummy-loopback-credential"}},
+    }))
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return thread
+
+
 def qualify(binary):
     with TemporaryDirectory(prefix="muse-mcp-fixture-") as home, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
-        server.called = False
-        server.received_output = False
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        config = Path(home) / ".config/muse"
-        config.mkdir(parents=True)
-        (config / "settings.json").write_text(json.dumps({"schema_version": 1, "endpoint_transport": {
-            "base_url": f"http://127.0.0.1:{server.server_port}", "auth": "bearer",
-        }}))
-        (config / "auth.json").write_text(json.dumps({
-            "schema_version": 1, "providers": {"meta": {"api_key": "dummy-loopback-credential"}},
-        }))
+        server.tool_name = "read_marker"
+        server.arguments = ARGUMENTS
+        thread = fixture(server, Path(home))
         child = subprocess.Popen([binary, "serve", "--provider", "meta", "--model", MODEL,
             "--trust-workspace", "--disable-shell", "--disable-write"], cwd=home,
             env={"HOME": home, "PATH": "/usr/bin:/bin"}, stdin=subprocess.PIPE,
@@ -199,8 +208,128 @@ def qualify(binary):
             thread.join(timeout=5)
 
 
+def worker_fixture(binary, home):
+    wrapper = home / "muse"
+    wrapper.write_text("#!/bin/sh\n"
+        "if [ \"$*\" = 'usage --json' ]; then\n"
+        "  printf '%s\\n' '{\"schemaVersion\":1,\"allowance\":{\"tier\":\"loopback\"}}'\n"
+        "  exit 0\nfi\n"
+        f'exec {quote(binary)} "$@"\n')
+    wrapper.chmod(0o700)
+    body = {"beingRef": "dm:being:v1:" + "a" * 43, "manifestHash": "a" * 64,
+            "incarnationId": "fixture-incarnation", "embodimentId": "fixture-muse"}
+    status = {"schema": "dm.runtime.status/v1", "integrity": "ok", "being_ref": body["beingRef"],
+              "manifest_hash": body["manifestHash"], "local_origin": {
+                  "embodiment_id": body["embodimentId"], "incarnation_id": body["incarnationId"],
+              }}
+    command = [sys.executable, "-c", f'import json,sys; json.load(sys.stdin); print({json.dumps(json.dumps(status))})']
+    profile = home / "profile.json"
+    profile.touch(mode=0o600)
+    profile.write_text(json.dumps({"binary": str(wrapper), "home": str(home), "model": MODEL,
+        "provider": "meta", "trustWorkspace": True, "matrixTools": {
+            "body": body, "matrixStatusCommand": command,
+        }}))
+    worker = Path(__file__).resolve().parents[1] / "adapters/muse/gateway-worker.mjs"
+    return body, command, ["node", str(worker), "--profile", str(profile)]
+
+
+def qualify_worker(binary):
+    with TemporaryDirectory(prefix="muse-controller-fixture-") as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        home = Path(temporary)
+        server.tool_name = "interaction_controller"
+        server.arguments = {"operation": "capabilities", "arguments": {}}
+        thread = fixture(server, home)
+        body, _, worker = worker_fixture(binary, home)
+        child = subprocess.Popen(worker,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        identity = {"schema": "daimon-gateway.muse-turn/v1",
+                    "inputId": str(uuid4()), "sessionId": str(uuid4())}
+
+        def send(kind, **data):
+            child.stdin.write(json.dumps({**identity, "type": kind, **data}) + "\n")
+            child.stdin.flush()
+
+        def expect(kind):
+            raw = child.stdout.readline()
+            assert raw, f"Worker closed before {kind}"
+            frame = json.loads(raw)
+            assert frame["type"] == kind and all(frame[key] == value for key, value in identity.items()), frame
+            return frame
+
+        try:
+            send("start", body=body, text="Call the coordination fixture.", workspace=str(home),
+                 resumeNativeSessionId=None, controller=True)
+            prepared = expect("prepare_submission")
+            session = prepared["nativeSessionId"]
+            send("submission_decision", committed=True, observeAcceptance=True)
+            assert expect("input_accepted")["nativeSessionId"] == session
+            call = expect("controller_call")
+            assert call["nativeSessionId"] == session and call["callId"] == 1
+            assert call["operation"] == "capabilities" and call["arguments"] == {}
+            send("controller_reply", callId=1, success=True, text=OUTPUT)
+            outcome = expect("outcome")["outcome"]
+            assert outcome["phase"] == "completed" and outcome["sessionId"] == session, outcome
+            assert outcome["commandId"] == prepared["commandId"] and server.received_output
+            assert child.wait(timeout=5) == 0
+            print("PASS Muse worker relays the exact native tool receipt and controller result")
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def qualify_gateway(gateway, muse):
+    from session_requests_io import Sessions
+
+    journey = Sessions(gateway, control=True)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        try:
+            journey.prepare(seed_entry=True)
+            journey.stop()
+            home = journey.root / "muse-home"
+            home.mkdir()
+            server.tool_name = "interaction_controller"
+            server.arguments = {"operation": "capabilities", "arguments": {}}
+            server.expected_output = "session_request"
+            thread = fixture(server, home)
+            body, command, worker = worker_fixture(muse, home)
+            worker[0] = "/usr/bin/node"
+            config = journey.config.read_text().replace('topic_id=7\n', 'topic_id=7\nharness="muse"\n')
+            journey.config.write_text(config + f"""
+[interaction.muse_foreground]
+interaction_direct=true
+worker_command={json.dumps(worker)}
+[interaction.muse_foreground.transport]
+command={json.dumps(command)}
+source={{kind="body",being_ref="{body["beingRef"]}",embodiment_id="{body["embodimentId"]}"}}
+timeout_seconds=5
+""")
+            journey.start()
+            journey.admit("Read my permitted coordination operations.", topic=7)
+            journey.wait(lambda: journey.has("Fixture answer.", 7), seconds=20)
+            assert server.called and server.received_output
+            assert journey.row("""
+                SELECT count(*) FROM interaction_instructions i JOIN turns t
+                  ON t.id=json_extract(i.doc,'$.local_turn')
+                WHERE t.execution_harness='muse' AND t.status='completed'
+                  AND json_extract(i.doc,'$.native_input_accepted')=1
+            """) == [(1,)]
+            print("PASS the live Gateway controller replies on the current Muse topic")
+        finally:
+            journey.close()
+            if "thread" in locals():
+                server.shutdown()
+                thread.join(timeout=5)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--tool-peer":
         tool_peer()
     else:
-        qualify(str(Path(sys.argv[1]).resolve()))
+        binary = str(Path(sys.argv[1]).resolve())
+        qualify(binary)
+        qualify_worker(binary)
+        if len(sys.argv) > 2:
+            qualify_gateway(str(Path(sys.argv[2]).resolve()), binary)
