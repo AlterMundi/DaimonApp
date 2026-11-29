@@ -1209,7 +1209,8 @@ pub(super) async fn run_routed_portable(
             None
         }
     });
-    let attributed_steer_root = engine == ForegroundEngine::Qwen
+    let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
+    let attributed_steer_root = acp_steering
         && author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
@@ -1218,7 +1219,7 @@ pub(super) async fn run_routed_portable(
         });
     let mut steering = (routed_host_access
         && ((engine == ForegroundEngine::Claude && human_authored)
-            || (engine == ForegroundEngine::Qwen && (human_authored || attributed_steer_root))))
+            || (acp_steering && (human_authored || attributed_steer_root))))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
@@ -1226,10 +1227,10 @@ pub(super) async fn run_routed_portable(
                 root: input,
                 workspace: session.cwd.as_path(),
                 active: super::ActiveTurnSteerHandle {
-                    harness: if engine == ForegroundEngine::Qwen {
-                        Harness::Qwen
-                    } else {
-                        Harness::Claude
+                    harness: match engine {
+                        ForegroundEngine::Qwen => Harness::Qwen,
+                        ForegroundEngine::MiniMax => Harness::MiniMax,
+                        _ => Harness::Claude,
                     },
                     turn_id: local,
                     attributed_root: attributed_steer_root,

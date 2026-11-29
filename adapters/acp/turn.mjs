@@ -33,6 +33,7 @@ export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
   onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn, onPromptRequest, afterPrompt,
+  startPromptRequests, preserveMessageBoundaries = false,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -49,6 +50,8 @@ export async function runAcpTurn({
   let cancellation;
   let cancellationDeadline;
   let interruptListener;
+  let unsubscribePromptRequests;
+  let promptOpen = false;
   let interruptSent = false;
   let nativeSessionId;
   let exposed = false;
@@ -93,6 +96,7 @@ export async function runAcpTurn({
     }
     const replies = acpFrames(child.stdout, { allowLargeCommandList });
     let nextId = 0;
+    const promptRequests = new Map();
     async function send(message, onWritten) {
       stop.throwIfAborted();
       const writable = child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -100,6 +104,14 @@ export async function runAcpTurn({
       if (!writable) {
         await once(child.stdin, 'drain', { signal: stop });
       }
+    }
+    function submitDuringPrompt(method, params, onWritten, onReply) {
+      if (!promptOpen || interruptSent || stop.aborted) return;
+      const id = ++nextId;
+      promptRequests.set(id, onReply);
+      // The main reader dispatches sideband replies. A write failure cannot
+      // prove whether the adapter received the operation.
+      void send({ id, method, params }, onWritten).catch(() => child.stdin.destroy());
     }
     async function request(method, params, onUpdate, onWritten) {
       const id = ++nextId;
@@ -131,6 +143,12 @@ export async function runAcpTurn({
           } else if (value.method === 'session/update') {
             await onUpdate?.(value.params);
           }
+          continue;
+        }
+        if (promptRequests.has(value.id)) {
+          const onReply = promptRequests.get(value.id);
+          promptRequests.delete(value.id);
+          onReply?.(value);
           continue;
         }
         if (value.id !== id || !('result' in value) || 'error' in value) {
@@ -170,6 +188,7 @@ export async function runAcpTurn({
 
     let answer = '';
     let answerBytes = 0;
+    let messageId;
     const terminal = await request('session/prompt', {
       sessionId: nativeSessionId,
       prompt: [
@@ -185,13 +204,22 @@ export async function runAcpTurn({
       if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
       const chunk = update.content.text;
       if (typeof chunk !== 'string') throw new Error('Invalid response text');
-      answerBytes += Buffer.byteLength(chunk);
+      const nextId = typeof update.messageId === 'string' ? update.messageId : undefined;
+      const separator = preserveMessageBoundaries && answer && messageId
+        && nextId && nextId !== messageId ? '\n\n' : '';
+      answerBytes += Buffer.byteLength(chunk) + separator.length;
       if (answerBytes > MAX_REPLY_BYTES) throw new Error('ACP response exceeds bound');
       if (chunk.trim()) await acceptInput();
-      answer += chunk;
+      answer += separator + chunk;
+      messageId = nextId;
     }, () => {
       if (interruptSignal) interruptListener = addAbortListener(interruptSignal, requestInterrupt);
+      promptOpen = true;
+      unsubscribePromptRequests = startPromptRequests?.(nativeSessionId, submitDuringPrompt);
     });
+    promptOpen = false;
+    unsubscribePromptRequests?.();
+    unsubscribePromptRequests = undefined;
     if (interruptSent && terminal?.stopReason === 'cancelled') {
       return { phase: 'interrupted', sessionId: nativeSessionId };
     }
@@ -226,6 +254,8 @@ export async function runAcpTurn({
         sessionId: nativeSessionId }
       : { phase: 'not_submitted', reason };
   } finally {
+    promptOpen = false;
+    unsubscribePromptRequests?.();
     clearTimeout(deadline);
     interruptListener?.[Symbol.dispose]();
     cancellation?.[Symbol.dispose]();

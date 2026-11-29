@@ -1772,7 +1772,9 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     let claude = active.harness == crate::execution::Harness::Claude;
     let portable_steer = matches!(
         active.harness,
-        crate::execution::Harness::Claude | crate::execution::Harness::Qwen
+        crate::execution::Harness::Claude
+            | crate::execution::Harness::Qwen
+            | crate::execution::Harness::MiniMax
     );
     let source = app.shared.store.interaction_source(&i.id, i.human_id)?;
     let attributed = app

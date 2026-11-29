@@ -36,7 +36,7 @@ export async function readBodyGuidance(path) {
   return guidance;
 }
 
-export async function runBoundedWorker(schema, profile, controllerTitle, runTurn, { toolBoundarySteering = false } = {}) {
+export async function runBoundedWorker(schema, profile, controllerTitle, runTurn, { nativeSteering = false } = {}) {
   const pipe = frames(process.stdin);
   const stop = new AbortController();
   const interrupt = new AbortController();
@@ -61,6 +61,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     let steering = false;
     const corrections = [];
     const correctionIds = new Set();
+    let onCorrection;
     async function onInputAccepted(nativeSessionId) {
       if (reportAcceptance) {
         await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
@@ -96,7 +97,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
         targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
-        ...(toolBoundarySteering ? { steering: true } : {}),
+        ...(nativeSteering ? { steering: true } : {}),
       }, stop.signal);
       const decision = (await pipe.next()).value;
       const targeted = decision?.targetedInterrupt === true;
@@ -104,7 +105,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       if (targeted) fields.push('targetedInterrupt');
       longTurn = decision?.longTurn === true;
       if (longTurn) fields.push('longTurn');
-      steering = decision?.steering === true && toolBoundarySteering;
+      steering = decision?.steering === true && nativeSteering;
       if (steering) fields.push('steering');
       reportAcceptance = decision?.observeAcceptance === true;
       if (reportAcceptance) fields.push('observeAcceptance');
@@ -132,6 +133,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
             }
             correctionIds.add(command.id);
             corrections.push({ id: command.id, text: command.text });
+            onCorrection?.();
             continue;
           }
           yield command;
@@ -150,9 +152,16 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       signal: stop.signal, beforeSubmit, interruptSignal: interrupt.signal,
       allowLongTurn: () => longTurn,
       mcpServers: boundedMcpServers(profile, bridge?.access), onInputAccepted, onToolUpdate,
-      ...(toolBoundarySteering ? { takeCorrections: limit => corrections.splice(0, limit) } : {}),
+      ...(nativeSteering ? {
+        takeCorrections: limit => corrections.splice(0, limit),
+        listenForCorrections(listener) {
+          onCorrection = listener;
+          listener();
+          return () => { onCorrection = undefined; };
+        },
+      } : {}),
     });
-    if (toolBoundarySteering) {
+    if (nativeSteering) {
       const { steerIncorporated } = outcome;
       delete outcome.steerIncorporated;
       if (!steering) delete outcome.steerSubmitted;

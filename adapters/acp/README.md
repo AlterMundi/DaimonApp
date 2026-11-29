@@ -307,29 +307,17 @@ provides `daimon_status`. The optional private profile fields
 `sharedSkillsDirectory` and `sharedMemory` add `shared_skill` and
 `dmk_recall`, respectively. The pinned CLI fixture verifies that this catalog
 reaches the provider. Live signed topic delivery remains separate from the
-provider qualification. The CLI advertises steering, queue and goals through
-`minimax-code/extensions`. A method in this inventory does not establish
-insertion, replay or goal lifecycle semantics.
+provider qualification.
 
-The installed MiniMax Code 0.8.0 returned `mode: steered` and a turn ID
-from `mcode/session/steer` while its active ACP request was held at a
-loopback provider. After the provider resumed, one subsequent model request
-contained the original and the correction, and the same ACP prompt returned
-`end_turn`. An idle steer was rejected. The admission receipt arrived
-before the provider saw the correction, and the ACP updates in this run did
-not expose an input marker. Gateway should distinguish admission from model
-incorporation and reconcile a lost acknowledgment before retrying. This
-probe made no subscription calls and exercised the native extension
-directly.
-
-In a second probe, sending the same `clientRequestId` twice on the active
-connection returned `mode: duplicate` on the second request. The following
-provider request contained one copy of the correction. Loading the session
-in a new CLI process used no provider request and replayed one
-`user_message_chunk` with the correction. That history event carried
-neither the request ID nor the native turn ID from the steer receipt.
-The adapter still needs an exact correlation method before it can reconcile
-a lost acknowledgment from reloaded history.
+The pinned MiniMax worker uses `mcode/session/steer` while the original ACP
+prompt is active. It supplies the retained Gateway input ID as MiniMax's
+idempotency key and marks the exact input in the text. Gateway records
+incorporation after the same session's history confirms that user message.
+An exact native refusal that guarantees nothing was queued allows ordinary
+next-turn admission. A lost response without history evidence leaves the
+correction uncertain. The isolated pinned CLI test verifies the real
+correction path and separate native assistant messages in the final
+projection. Native queue and goal commands remain separate.
 
 The native `mcode/session/goal/{get,create,patch,clear}` methods verified an
 exact lifecycle on 0.8.0. The paused state, goal ID and selected token budget

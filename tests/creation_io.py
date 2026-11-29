@@ -405,7 +405,7 @@ if 'Continue this topic from Conversation.' in json.dumps(first):
     assert resume and resume == session
 def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
-steer_root = harness == 'qwen' and 'Open a Qwen tool boundary for corrections.' in first['text']
+steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for corrections.' in first['text']
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
          'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root else {})})
@@ -443,12 +443,14 @@ if steer_root:
     respond({'type':'steer_ready'})
     first_edit = json.loads(sys.stdin.readline())
     second_edit = json.loads(sys.stdin.readline())
-    assert first_edit['type'] == second_edit['type'] == 'steer'
+    third_edit = json.loads(sys.stdin.readline())
+    assert all(item['type'] == 'steer' for item in (first_edit, second_edit, third_edit))
     assert 'Apply the confirmed correction.' in first_edit['text'], first_edit
     assert 'Preserve the uncertain correction.' in second_edit['text'], second_edit
+    assert 'Queue an undrained correction.' in third_edit['text'], third_edit
     respond({'type':'steer_result','ids':[first_edit['id']],'text':None})
     respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
-        'text':'Confirmed Qwen correction final.',
+        'text':'Confirmed portable correction final.',
         'steerSubmitted':[first_edit['id'],second_edit['id']]}})
     sys.exit(0)
 if 'First explicit input after initialization.' in first['text']:
@@ -608,24 +610,31 @@ timeout_seconds=5
             assert len(j.instructions(8)) == 1
             print(f'PASS {label} one attributed request and exact native return')
 
-        if harness == 'qwen':
+        if harness in ('qwen', 'minimax'):
             previously = len(j.instructions(77))
-            j.admit('Open a Qwen tool boundary for corrections.', topic=77)
+            j.admit('Open a tool boundary for corrections.', topic=77)
             j.wait(lambda: len(j.instructions(77)) == previously + 1 and j.instructions(77)[-1][1] == 'submitting')
             j.admit('Apply the confirmed correction.', topic=77)
             j.wait(lambda: len(j.instructions(77)) == previously + 2 and j.instructions(77)[-1][1] == 'steering')
             j.admit('Preserve the uncertain correction.', topic=77)
-            j.wait(lambda: len(j.instructions(77)) == previously + 3
-                   and j.instructions(77)[-1][1] == 'uncertain')
-            root, confirmed, uncertain = j.instructions(77)[-3:]
-            assert [item[1] for item in (root, confirmed, uncertain)] == ['accepted','accepted','uncertain']
+            j.wait(lambda: len(j.instructions(77)) == previously + 3 and j.instructions(77)[-1][1] == 'steering')
+            j.admit('Queue an undrained correction.', topic=77)
+            j.wait(lambda: len(j.instructions(77)) == previously + 4
+                   and j.instructions(77)[-1][1] == 'accepted')
+            root, confirmed, uncertain, fresh = j.instructions(77)[-4:]
+            assert [item[1] for item in (root, confirmed, uncertain, fresh)] == [
+                'accepted', 'accepted', 'uncertain', 'accepted',
+            ]
             docs = [json.loads(item[2]) for item in (root, confirmed, uncertain)]
             assert len({item['native_thread'] for item in docs}) == 1
             assert len({item['local_turn'] for item in docs}) == 1
-            assert docs[0]['native_turn'] == docs[1]['native_turn'] == f'gateway:qwen:{root[0]}'
-            assert j.row("SELECT count(*) FROM interaction_results WHERE body='Confirmed Qwen correction final.'") == [(1,)]
+            assert docs[0]['native_turn'] == docs[1]['native_turn'] == f'gateway:{harness}:{root[0]}'
+            assert j.row("SELECT count(*) FROM interaction_results WHERE body='Confirmed portable correction final.'") == [(1,)]
             assert not docs[0].get('native_claude_resume_fenced')
-            print('PASS Qwen same-turn correction receipt and no replay of an uncertain correction')
+            fresh_doc = json.loads(fresh[2])
+            assert fresh_doc['native_thread'] == docs[0]['native_thread']
+            assert fresh_doc['local_turn'] != docs[0]['local_turn']
+            print(f'PASS {label} same-turn correction receipt and no replay of an uncertain correction')
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before + (harness in ('qwen','minimax'))
         assert j.topic_calls == 1

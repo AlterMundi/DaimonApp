@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { frames } from '../worker-pipes.mjs';
 import { boundedMcpServers } from './bounded-worker.mjs';
@@ -31,6 +32,9 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
   const guidance = 'The receiving body identity is MINIMAX-QUALIFICATION.';
   const requests = [];
   const heldText = 'Interrupt a MiniMax original while the provider is active.';
+  const steerText = 'Accept a correction on this running MiniMax original.';
+  const correction = { id: randomUUID(), text: 'Apply the MiniMax correction once.' };
+  let queueCorrection;
   let markProviderEntered;
   const providerEntered = new Promise(resolve => { markProviderEntered = resolve; });
   const server = createServer(async (request, response) => {
@@ -46,6 +50,12 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
     if (JSON.stringify(payload.messages?.at(-1)?.content ?? null).includes(heldText)) {
       markProviderEntered();
       return;
+    }
+    if (JSON.stringify(payload.messages?.at(-1)?.content ?? null).includes(steerText)) {
+      queueCorrection();
+      // Keep the first model request active until MiniMax can consume the
+      // correction. The provider sees the original and subsequent request.
+      await delay(500);
     }
     const completion = { id: 'fixture', created: 1, model: 'fixture', object: 'chat.completion.chunk' };
     const chunk = { ...completion, choices: [{
@@ -103,6 +113,27 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
       return body.includes(guidance)
         && body.includes('First MiniMax original.') && body.includes('Second MiniMax original.');
     }));
+
+    let notifyCorrection;
+    const pending = [];
+    queueCorrection = () => {
+      pending.push(correction);
+      notifyCorrection();
+    };
+    const steered = await run({
+      text: steerText, nativeSessionId: first.sessionId, signal: AbortSignal.timeout(12_000),
+      takeCorrections: size => pending.splice(0, size),
+      listenForCorrections(listener) {
+        notifyCorrection = listener;
+        return () => { notifyCorrection = undefined; };
+      },
+    });
+    assert.deepEqual(steered, {
+      phase: 'completed', sessionId: first.sessionId, text: 'MiniMax qualification.\n\nMiniMax qualification.',
+      steerSubmitted: [correction.id], steerIncorporated: [correction.id],
+    });
+    assert.equal(requests.filter(({ messages }) => messages?.some(message =>
+      JSON.stringify(message.content).includes(correction.id))).length, 1);
 
     const cancel = new AbortController();
     const active = run({ text: heldText, nativeSessionId: first.sessionId, interruptSignal: cancel.signal });
@@ -194,6 +225,18 @@ if (process.argv[2] === 'provider') {
         }, 90);
       }
       return;
+    } else if (method === 'mcode/session/steer') {
+      if (params.sessionId !== 'minimax-selected' || !params.text.includes(params.clientRequestId)) {
+        throw new Error('Unexpected correction target');
+      }
+      console.log(JSON.stringify({jsonrpc:'2.0', id, error:{code:-32602,
+        message:'Invalid params: Steering requires an admitted, active ACP prompt Turn for this Session.'}}));
+      console.log(JSON.stringify({jsonrpc:'2.0', method:'session/update', params:{
+        sessionId:params.sessionId, update:{sessionUpdate:'agent_message_chunk',
+          content:{type:'text',text:'Root finished.'}},
+      }}));
+      console.log(JSON.stringify({jsonrpc:'2.0', id:active, result:{stopReason:'end_turn'}}));
+      return;
     } else if (method === 'session/cancel') {
       if (params.sessionId !== 'minimax-selected' || active === undefined) {
         throw new Error('Unexpected cancellation target');
@@ -214,6 +257,7 @@ if (process.argv[2] === 'provider') {
     const worker = fileURLToPath(new URL('./minimax-gateway-worker.mjs', import.meta.url));
     async function prepare(config, kind, mode) {
       const interrupt = mode === 'interrupt';
+      const refused = mode === 'late-correction';
       const control = mode === 'control' || mode === 'mismatch';
       await writeFile(profile, JSON.stringify(config), { mode: 0o600 });
       await writeFile(selectionFile, JSON.stringify({
@@ -237,10 +281,12 @@ if (process.argv[2] === 'provider') {
       assert.equal(preparation.value.workspace, cwd);
       assert.equal(preparation.value.targetedInterrupt, true);
       assert.equal(preparation.value.longTurn, true);
+      assert.equal(preparation.value.steering, true);
       const { schema, inputId, sessionId } = start;
       const correlation = { schema, inputId, sessionId };
       child.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
-        committed: interrupt || control, ...(interrupt ? { targetedInterrupt: true } : {}),
+        committed: interrupt || control || refused, ...(interrupt ? { targetedInterrupt: true } : {}),
+        ...(refused ? { steering: true } : {}),
         ...(control ? { observeAcceptance:true,requireWork:true,longTurn:true } : {}) }) + '\n');
       if (interrupt) {
         // The peer supplies a native cancellation receipt only after the
@@ -256,6 +302,11 @@ if (process.argv[2] === 'provider') {
         }
         child.stdin.write(JSON.stringify({ ...correlation, type: 'interrupt' }) + '\n');
       }
+      if (refused) {
+        assert.deepEqual((await pipe.next()).value, { ...correlation, type: 'steer_ready' });
+        child.stdin.write(JSON.stringify({ ...correlation, type: 'steer',
+          id: randomUUID(), text: 'Use only if the native root is open.' }) + '\n');
+      }
       if (control) {
         const accepted = (await pipe.next()).value;
         assert.deepEqual(accepted, { ...correlation, type:'input_accepted', nativeSessionId:'minimax-selected' });
@@ -270,6 +321,10 @@ if (process.argv[2] === 'provider') {
       const terminal = await pipe.next();
       if (interrupt) {
         assert.deepEqual(terminal.value.outcome, { phase: 'interrupted', sessionId: 'minimax-selected' });
+      } else if (refused) {
+        assert.deepEqual(terminal.value.outcome, {
+          phase: 'completed', sessionId: 'minimax-selected', text: 'Root finished.', steerSubmitted: [],
+        });
       } else if (control) {
         assert.deepEqual(terminal.value.outcome, { phase:'completed', sessionId:'minimax-selected',
           text:'Coordinated fixture.' });
@@ -286,6 +341,7 @@ if (process.argv[2] === 'provider') {
     assert.equal(await prepare(signed, 'minimax-oauth', 'interrupt'), 0);
     assert.equal(await prepare(signed, 'minimax-oauth', 'control'), 0);
     assert.equal(await prepare(signed, 'minimax-oauth', 'mismatch'), 0);
+    assert.equal(await prepare(signed, 'minimax-oauth', 'late-correction'), 0);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
