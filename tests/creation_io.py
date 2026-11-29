@@ -419,6 +419,8 @@ if harness != 'qwen':
     session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
 if 'Continue this topic from Conversation.' in json.dumps(first):
     assert resume and resume == session
+if first['text'] == 'Apply this correction after the active turn.':
+    assert resume and resume == session
 def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
 steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for corrections.' in first['text']
@@ -434,6 +436,12 @@ if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
 if 'Hold the final for Telegram ingress projection.' in first['text']:
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
+    until = time.monotonic() + 14
+    while not marker.is_file():
+        assert time.monotonic() < until, 'The native final was never released'
+        time.sleep(0.03)
+if harness == 'antigravity' and first['text'] == 'Hold the active turn for one correction.':
+    marker = Path(first['workspace']) / 'release-antigravity-correction-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
@@ -704,6 +712,30 @@ timeout_seconds=5
                          (completion, continuation)) == [(2,)]
         else:
             assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
+
+        if harness == 'antigravity' and not live_provider:
+            topic = (binding['conversation_id'],)
+            prior = len(j.instructions(77))
+            j.admit('Hold the active turn for one correction.', topic=77)
+            j.wait(lambda: len(j.instructions(77)) == prior + 1
+                   and json.loads(j.instructions(77)[-1][2]).get('native_input_accepted'))
+            active = j.read('input', 'workspace')['result']
+            destination = next(item['destination'] for item in active['items'] if item['audio_key'] == '100:77')
+            correction = {'id': str(uuid.uuid4()), 'binding': active['binding'], 'reply': destination,
+                          'text': 'Apply this correction after the active turn.'}
+            j.read('input', 'submit-human', json.dumps(correction))
+            j.wait(lambda: len(j.instructions(77)) == prior + 2 and j.instructions(77)[-1][1] == 'queued')
+            assert j.row('SELECT count(*) FROM turns WHERE session_id=?', topic) == [(3,)]
+            (j.root / 'release-antigravity-correction-fixture').touch()
+            j.wait(lambda: j.row(
+                "SELECT count(*), count(DISTINCT native_thread_id) FROM turns WHERE session_id=? AND status='completed'",
+                topic,
+            ) == [(4, 1)])
+            assert len(j.instructions(77)) == prior + 2
+            assert all(row[1] == 'accepted' and json.loads(row[2])['native_input_accepted']
+                       for row in j.instructions(77)[-2:])
+            j.wait(lambda: j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(4,)])
+            print('PASS Antigravity queued correction resumes the exact native session once')
 
         if harness in ('qwen', 'minimax') and not live_provider:
             j.admit("Hold this input for targeted interrupt.", topic=77)
