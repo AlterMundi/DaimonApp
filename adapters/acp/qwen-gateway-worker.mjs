@@ -78,7 +78,7 @@ async function run(path) {
       instructions: '[Receiving body instructions from your signed Gateway profile]\n'
         + document + '\nThe following content block is the current original.',
     });
-  });
+  }, { nativeSteering: true });
 }
 
 try {

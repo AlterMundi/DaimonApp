@@ -23,6 +23,9 @@ test('Qwen preserves native context across processes and honors the journal', {
   const home = await mkdtemp(join(tmpdir(), 'qwen-acp-'));
   const cwd = join(home, 'workspace');
   const requests = [];
+  const steerRoot = 'Use a tool before completing this ACP turn.';
+  const correction = { id: randomUUID(), text: 'Change the planned answer after the tool.' };
+  let correctionTaken = false;
   const interrupt = new AbortController();
   const server = createServer(async (request, response) => {
     const buffers = [];
@@ -33,19 +36,32 @@ test('Qwen preserves native context across processes and honors the journal', {
       return;
     }
     const payload = JSON.parse(Buffer.concat(buffers).toString());
+    if (!payload.stream) {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({
+        id: 'fixture', created: 1, model: 'fixture', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
+      }));
+      return;
+    }
     requests.push(payload);
     assert.equal(payload.model, 'fixture');
-    if (JSON.stringify(payload.messages).includes('Interrupt this ACP turn')) {
+    if (JSON.stringify(payload.messages.at(-1)).includes('Interrupt this ACP turn')) {
       interrupt.abort();
       return;
     }
     const completion = {
       id: 'fixture', created: 1, model: 'fixture', object: 'chat.completion.chunk',
     };
-    const chunk = { ...completion, choices: [{
-      index: 0, delta: { role: 'assistant', content: answer }, finish_reason: null,
-    }] };
-    const end = { ...completion, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] };
+    const needsTool = payload.messages.at(-1).role !== 'tool'
+      && JSON.stringify(payload.messages).includes(steerRoot) && !correctionTaken;
+    const delta = needsTool ? { role: 'assistant', tool_calls: [{
+      id: 'call_status_fixture', index: 0, type: 'function',
+      function: { name: payload.tools.find(tool => tool.function?.name.endsWith('shared_skill')).function.name,
+        arguments: '{"name":"fixture"}' },
+    }] } : { role: 'assistant', content: answer };
+    const chunk = { ...completion, choices: [{ index: 0, delta, finish_reason: null }] };
+    const end = { ...completion, choices: [{ index: 0, delta: {}, finish_reason: needsTool ? 'tool_calls' : 'stop' }] };
     response.setHeader('content-type', 'text/event-stream');
     response.end(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`);
   });
@@ -53,6 +69,8 @@ test('Qwen preserves native context across processes and honors the journal', {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
     await mkdir(cwd);
+    await mkdir(join(home, 'fixture'));
+    await writeFile(join(home, 'fixture', 'SKILL.md'), 'Synthetic skill tool receipt.\n');
     const env = {
       HOME: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
       LANG: 'C.UTF-8', OPENAI_API_KEY: 'fixture-only', OPENAI_BASE_URL: baseUrl,
@@ -61,7 +79,10 @@ test('Qwen preserves native context across processes and honors the journal', {
     };
     const mcpServers = boundedMcpServers({
       body: { beingRef: 'fixture', embodimentId: 'body', incarnationId: 'inc', manifestHash: 'hash' },
-      matrixStatusCommand: [process.execPath, '-e', 'process.exit(1)'],
+      matrixStatusCommand: [process.execPath, '-e', `console.log(${JSON.stringify(JSON.stringify({
+        schema: 'dm.runtime.status/v1', integrity: 'ok', being_ref: 'fixture', manifest_hash: 'hash',
+        local_origin: { embodiment_id: 'body', incarnation_id: 'inc' },
+      }))})`, '--'],
       sharedSkillsDirectory: home,
     });
     async function step(text, expected, authorize = true) {
@@ -101,6 +122,24 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.ok(JSON.stringify(requests[1].messages.at(-1).content).includes(guidance));
     assert.match(JSON.stringify(requests[1].messages), /First ACP portability turn/);
     assert.match(JSON.stringify(requests[1].messages), /Second ACP portability turn/);
+    const steered = await runQwenTurn({
+      binary, cwd, env, mcpServers, nativeSessionId: first.result.sessionId, model: 'fixture',
+      text: steerRoot, beforeSubmit: () => true, signal: AbortSignal.timeout(12_000),
+      takeCorrections(remaining) {
+        if (!remaining || correctionTaken || requests.length < 3) return [];
+        correctionTaken = true;
+        return [correction];
+      },
+    });
+    assert.deepEqual(steered, {
+      phase: 'completed', sessionId: first.result.sessionId, text: answer,
+      steerSubmitted: [correction.id], steerIncorporated: [correction.id],
+    });
+    assert.equal(requests.length, 4);
+    assert.equal(requests[2].messages.some(message => JSON.stringify(message).includes(correction.id)), false);
+    assert.equal(requests[3].messages.filter(message => JSON.stringify(message).includes(correction.id)).length, 1);
+    assert.ok(requests[3].messages.some(message =>
+      message.role === 'tool' && JSON.stringify(message.content).includes('Synthetic skill tool receipt.')));
     const cancelled = await runQwenTurn({
       binary, cwd, env, mcpServers: [], nativeSessionId: first.result.sessionId, model: 'fixture',
       text: 'Interrupt this ACP turn.', interruptSignal: interrupt.signal, beforeSubmit: () => true,
@@ -108,7 +147,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.deepEqual(cancelled, {
       phase: 'interrupted', sessionId: first.result.sessionId,
     });
-    assert.equal(requests.length, 3);
+    assert.equal(requests.length, 5);
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

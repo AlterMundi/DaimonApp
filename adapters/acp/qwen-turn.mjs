@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { nativeCorrections } from './native-corrections.mjs';
 import { loadAcpSession, runAcpTurn, validateSessionId } from './turn.mjs';
 
 /** Run a turn using an owner-selected Qwen profile and an exact topic binding. */
 export async function runQwenTurn({
-  binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate,
+  binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions,
+  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections,
 }) {
   const args = ['--acp', '--no-telemetry'];
   if (model) args.push('--bare', '--auth-type', 'openai', '--model', model);
@@ -33,6 +35,23 @@ export async function runQwenTurn({
     }
     throw new Error('Qwen did not register its selected tools');
   }
+  const corrections = takeCorrections ? nativeCorrections() : undefined;
+  const steering = corrections ? {
+    async onPromptRequest(method, _params, interrupted) {
+      if (method !== 'craft/drainMidTurnQueue') return undefined;
+      const messages = [];
+      if (!interrupted) {
+        for (const correction of await takeCorrections(corrections.remaining)) {
+          messages.push(corrections.register(correction));
+          corrections.markSubmitted(correction.id);
+        }
+      }
+      return { messages, hasQueuedPrompt: false };
+    },
+    afterPrompt(request, initialized, sessionId) {
+      return corrections.readback(request, initialized, { cwd, mcpServers, sessionId });
+    },
+  } : {};
   let mcpDirectory;
   try {
     if (selectedCatalog) {
@@ -51,10 +70,15 @@ export async function runQwenTurn({
         mode: 0o600, flag: 'wx',
       });
       args.push('--mcp-config', configuration, '--allowed-mcp-server-names', ...Object.keys(namedServers));
+      if (Object.hasOwn(namedServers, 'matrix')) {
+        args.push('--allowed-tools', ...['daimon_status', 'shared_skill', 'dmk_recall', 'interaction_controller']
+          .map(tool => `mcp__matrix__${tool}`));
+      }
       mcpServers = [];
     }
-    return await runAcpTurn({
-      binary, args, cwd, env, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate,
+    const result = await runAcpTurn({
+      binary, args, cwd, env, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn,
+      ...steering,
       unavailable: 'qwen_unavailable',
       openFailure: 'qwen_session_unconfirmed',
       allowLargeCommandList: true,
@@ -83,6 +107,7 @@ export async function runQwenTurn({
         return started?.sessionId;
       },
     });
+    return corrections ? corrections.outcome(result) : result;
   } finally {
     if (mcpDirectory) await rm(mcpDirectory, { recursive: true, force: true });
   }

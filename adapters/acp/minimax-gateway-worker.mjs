@@ -54,7 +54,7 @@ async function run(path) {
       nativeSessionId: input.resume ?? undefined, text: input.text,
       guidanceFile: profile.bodyGuidanceFile,
     });
-  });
+  }, { nativeSteering: true });
 }
 
 try {

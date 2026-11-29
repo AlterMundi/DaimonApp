@@ -36,7 +36,7 @@ export async function readBodyGuidance(path) {
   return guidance;
 }
 
-export async function runBoundedWorker(schema, profile, controllerTitle, runTurn) {
+export async function runBoundedWorker(schema, profile, controllerTitle, runTurn, { nativeSteering = false } = {}) {
   const pipe = frames(process.stdin);
   const stop = new AbortController();
   const interrupt = new AbortController();
@@ -57,6 +57,11 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     if (input.controller === true) bridge = await controllerBridge(correlation, process.stdout, stop);
     const nativeTools = new Map();
     let reportAcceptance = false;
+    let longTurn = false;
+    let steering = false;
+    const corrections = [];
+    const correctionIds = new Set();
+    let onCorrection;
     async function onInputAccepted(nativeSessionId) {
       if (reportAcceptance) {
         await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
@@ -91,12 +96,17 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     async function beforeSubmit(nativeSessionId) {
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
-        targetedInterrupt: true, inputAcceptance: true, workAcceptance: true,
+        targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
+        ...(nativeSteering ? { steering: true } : {}),
       }, stop.signal);
       const decision = (await pipe.next()).value;
       const targeted = decision?.targetedInterrupt === true;
       const fields = ['schema', 'type', 'inputId', 'sessionId', 'committed'];
       if (targeted) fields.push('targetedInterrupt');
+      longTurn = decision?.longTurn === true;
+      if (longTurn) fields.push('longTurn');
+      steering = decision?.steering === true && nativeSteering;
+      if (steering) fields.push('steering');
       reportAcceptance = decision?.observeAcceptance === true;
       if (reportAcceptance) fields.push('observeAcceptance');
       if (reportAcceptance && decision?.requireWork === true) fields.push('requireWork');
@@ -113,6 +123,19 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
             bridge?.interrupt();
             continue;
           }
+          if (steering && command?.type === 'steer') {
+            if (!closed(command, ['schema', 'type', 'inputId', 'sessionId', 'id', 'text'])
+                || !Object.entries(correlation).every(([name, value]) => command[name] === value)
+                || !UUID.test(command.id) || correctionIds.has(command.id) || correctionIds.size >= 8
+                || typeof command.text !== 'string' || !command.text.trim()
+                || Buffer.byteLength(command.text) > 16 * 1024) {
+              throw new Error('Invalid ACP correction command');
+            }
+            correctionIds.add(command.id);
+            corrections.push({ id: command.id, text: command.text });
+            onCorrection?.();
+            continue;
+          }
           yield command;
         }
       }
@@ -122,12 +145,32 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       } else {
         void pending.next().then(() => stop.abort(), () => stop.abort());
       }
+      if (steering) await writeFrame(process.stdout, { ...correlation, type: 'steer_ready' }, stop.signal);
       return true;
     }
     const outcome = await runTurn(input, {
       signal: stop.signal, beforeSubmit, interruptSignal: interrupt.signal,
+      allowLongTurn: () => longTurn,
       mcpServers: boundedMcpServers(profile, bridge?.access), onInputAccepted, onToolUpdate,
+      ...(nativeSteering ? {
+        takeCorrections: limit => corrections.splice(0, limit),
+        listenForCorrections(listener) {
+          onCorrection = listener;
+          listener();
+          return () => { onCorrection = undefined; };
+        },
+      } : {}),
     });
+    if (nativeSteering) {
+      const { steerIncorporated } = outcome;
+      delete outcome.steerIncorporated;
+      if (!steering) delete outcome.steerSubmitted;
+      if (steering && Array.isArray(steerIncorporated) && steerIncorporated.length) {
+        await writeFrame(process.stdout, {
+          ...correlation, type: 'steer_result', ids: steerIncorporated, text: null,
+        }, stop.signal);
+      }
+    }
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);
   } finally {
     process.stdin.destroy();

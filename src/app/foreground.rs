@@ -64,7 +64,7 @@ pub(in crate::app) struct WorkerSteering<'a> {
     )>,
 }
 
-const MAX_CLAUDE_STEERS: usize = 8;
+const MAX_WORKER_STEERS: usize = 8;
 
 pub(in crate::app) struct WorkerController<'a> {
     app: &'a super::App,
@@ -465,20 +465,20 @@ pub(in crate::app) async fn execute_worker(
                 prepared["workspace"] = json!(requested);
             }
             let committed = commit(prepared)?;
-            let allow_long_agy_turn = committed
-                && (agy.is_some() || engine == ForegroundEngine::Muse)
+            let allow_long_portable_turn = committed
+                && (agy.is_some() || bounded_acp || engine == ForegroundEngine::Muse)
                 && (human_original || routed_host_access)
                 && frame["longTurn"] == true;
             if committed {
                 native_session = Some(selected.to_owned());
                 committed_long_turn.store(
-                    allow_long_claude_turn || allow_long_agy_turn,
+                    allow_long_claude_turn || allow_long_portable_turn,
                     Ordering::Relaxed,
                 );
             }
             let mut decision = json!({"schema":schema,"type":"submission_decision",
                 "inputId":id,"sessionId":session,"committed":committed});
-            if allow_long_agy_turn {
+            if allow_long_portable_turn {
                 decision["longTurn"] = json!(true);
             }
             observe_acceptance = committed
@@ -495,11 +495,7 @@ pub(in crate::app) async fn execute_worker(
                     decision["requireWork"] = json!(true);
                 }
             }
-            if committed
-                && engine == ForegroundEngine::Claude
-                && steering.is_some()
-                && frame["steering"] == true
-            {
+            if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
             }
@@ -590,11 +586,11 @@ pub(in crate::app) async fn execute_worker(
                         && !steer_ready
                         && native_session.is_some()
                         && frame.as_object().is_some_and(|object| object.len() == 4),
-                    "Invalid Claude steering readiness"
+                    "Invalid native steering readiness"
                 );
                 let adapter = steering
                     .as_deref()
-                    .context("Unexpected Claude steering readiness")?;
+                    .context("Unexpected native steering readiness")?;
                 steer_ready = true;
                 super::routing::started(
                     adapter.app,
@@ -609,21 +605,21 @@ pub(in crate::app) async fn execute_worker(
                 let adapter = steering
                     .as_deref()
                     .filter(|_| steer_ready)
-                    .context("Unexpected Claude steering receipt")?;
+                    .context("Unexpected native steering receipt")?;
                 let ids = frame["ids"]
                     .as_array()
-                    .filter(|ids| !ids.is_empty() && ids.len() <= MAX_CLAUDE_STEERS)
-                    .context("Invalid Claude steering receipt")?;
+                    .filter(|ids| !ids.is_empty() && ids.len() <= MAX_WORKER_STEERS)
+                    .context("Invalid native steering receipt")?;
                 anyhow::ensure!(
                     frame.as_object().is_some_and(|object| object.len() == 5),
-                    "Invalid Claude steering receipt"
+                    "Invalid native steering receipt"
                 );
                 let mut selected = Vec::with_capacity(ids.len());
                 for id in ids {
-                    let id = id.as_str().context("Invalid Claude steer ID")?;
+                    let id = id.as_str().context("Invalid native correction ID")?;
                     anyhow::ensure!(
                         adapter.sent.iter().any(|(sent, _)| sent == id) && !selected.contains(&id),
-                        "Claude acknowledged an unknown or duplicate steer"
+                        "The native worker acknowledged an unknown or duplicate steer"
                     );
                     selected.push(id);
                 }
@@ -636,11 +632,11 @@ pub(in crate::app) async fn execute_worker(
                 continue;
             }
             if frame["type"] == "steer_result" {
-                anyhow::ensure!(steer_ready && steer_results.len() < MAX_CLAUDE_STEERS
+                anyhow::ensure!(steer_ready && steer_results.len() < MAX_WORKER_STEERS
                     && frame.as_object().is_some_and(|object| object.len() == 6)
-                    && frame["ids"].as_array().is_some_and(|ids| !ids.is_empty() && ids.len() <= MAX_CLAUDE_STEERS)
+                    && frame["ids"].as_array().is_some_and(|ids| !ids.is_empty() && ids.len() <= MAX_WORKER_STEERS)
                     && (frame["text"].is_null() || frame["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)),
-                    "Invalid Claude steering result");
+                    "Invalid native steering result");
                 steer_results.push(json!({"ids":frame["ids"].take(),"text":frame["text"].take()}));
                 frame = Value::Null;
                 continue;
@@ -780,7 +776,10 @@ pub(in crate::app) async fn execute_worker(
             object.remove("contextUnavailable");
             object.remove("steerResults");
         }
-        if let Some(adapter) = steering.as_deref_mut() {
+        if negotiated_steering {
+            let adapter = steering
+                .as_deref_mut()
+                .context("Missing native steering adapter")?;
             adapter.validate_outcome(&outcome, &steer_results)?;
             outcome["steerResults"] = json!(steer_results);
         }
@@ -837,7 +836,7 @@ impl WorkerSteering<'_> {
                 .as_deref()
                 .context("Steer ID missing")?;
             anyhow::ensure!(
-                self.sent.len() < MAX_CLAUDE_STEERS
+                self.sent.len() < MAX_WORKER_STEERS
                     && !self.sent.iter().any(|(sent, _)| sent == id)
                     && request.images.is_empty()
                     && request.goal.is_none()
@@ -845,19 +844,19 @@ impl WorkerSteering<'_> {
                     && request.tool_output.is_none()
                     && !request.text.trim().is_empty()
                     && request.text.len() <= 16 * 1024,
-                "Claude steer requires a bounded ordinary input"
+                "Native steering requires a bounded ordinary input"
             );
             if let Some(check) = &request.admission_check {
                 check.check().await?;
             }
             anyhow::ensure!(
-                self.app.shared.store.routed_claude_steer_allowed(
+                self.app.shared.store.routed_worker_steer_allowed(
                     self.root,
                     self.active.turn_id,
                     id,
                     self.workspace
                 )?,
-                "Claude steering admission changed"
+                "Native steering admission changed"
             );
             Ok::<_, anyhow::Error>(id.to_owned())
         }
@@ -887,16 +886,18 @@ impl WorkerSteering<'_> {
         }
         let submitted = outcome["steerSubmitted"]
             .as_array()
-            .context("Claude steer accounting missing")?;
+            .context("Native correction accounting missing")?;
         let mut submitted_ids = std::collections::HashSet::new();
         for id in submitted {
-            let id = id.as_str().context("Invalid Claude steer ID")?;
+            let id = id.as_str().context("Invalid native correction ID")?;
             anyhow::ensure!(
                 self.sent.iter().any(|(sent, _)| sent == id) && submitted_ids.insert(id),
-                "Unknown or duplicate Claude submission"
+                "Unknown or duplicate native correction"
             );
         }
-        if outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted" {
+        if self.active.harness == Harness::Claude
+            && (outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted")
+        {
             let cancelled = outcome["cancelled"]
                 .as_array()
                 .context("Claude interrupt receipt missing")?;
@@ -915,16 +916,16 @@ impl WorkerSteering<'_> {
         for (index, result) in results.iter().enumerate() {
             anyhow::ensure!(
                 outcome["phase"] == "completed" && (!result["text"].is_null() || index == 0),
-                "Claude steer result has no matching root outcome"
+                "Native correction result has no matching root outcome"
             );
             for id in result["ids"]
                 .as_array()
-                .context("Claude steer result is missing IDs")?
+                .context("Native correction result is missing IDs")?
             {
-                let id = id.as_str().context("Invalid Claude steer result ID")?;
+                let id = id.as_str().context("Invalid native correction result ID")?;
                 anyhow::ensure!(
                     submitted_ids.contains(id) && covered.insert(id),
-                    "Claude steer result included an unsubmitted or duplicate ID"
+                    "Native correction result included an unsubmitted or duplicate ID"
                 );
             }
         }
@@ -936,7 +937,7 @@ impl WorkerSteering<'_> {
         self.receiver.close();
         while let Ok(request) = self.receiver.try_recv() {
             let _ = request.response.send(Err(CodexSteerError::Rejected(
-                "Claude turn ended before submission".into(),
+                "The native turn ended before submission".into(),
             )));
         }
         for (id, response) in self.sent {
@@ -955,11 +956,11 @@ impl WorkerSteering<'_> {
                     .is_some_and(|submitted| !submitted.iter().any(|value| value == &id)) =>
                 {
                     Err(CodexSteerError::Rejected(
-                        "Claude stream closed before submission".into(),
+                        "Native worker closed before submission".into(),
                     ))
                 }
                 _ => Err(CodexSteerError::Undetermined(
-                    "Claude incorporation unconfirmed".into(),
+                    "Native incorporation unconfirmed".into(),
                 )),
             };
             let _ = response.send(result);
@@ -1208,7 +1209,17 @@ pub(super) async fn run_routed_portable(
             None
         }
     });
-    let mut steering = (engine == ForegroundEngine::Claude && routed_host_access && human_authored)
+    let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
+    let attributed_steer_root = acp_steering
+        && author.as_ref().is_some_and(|a| {
+            matches!(
+                a["kind"].as_str(),
+                Some("session_request" | "session_result")
+            )
+        });
+    let mut steering = (routed_host_access
+        && ((engine == ForegroundEngine::Claude && human_authored)
+            || (acp_steering && (human_authored || attributed_steer_root))))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
@@ -1216,9 +1227,13 @@ pub(super) async fn run_routed_portable(
                 root: input,
                 workspace: session.cwd.as_path(),
                 active: super::ActiveTurnSteerHandle {
-                    harness: Harness::Claude,
+                    harness: match engine {
+                        ForegroundEngine::Qwen => Harness::Qwen,
+                        ForegroundEngine::MiniMax => Harness::MiniMax,
+                        _ => Harness::Claude,
+                    },
                     turn_id: local,
-                    attributed_root: false,
+                    attributed_root: attributed_steer_root,
                     physical_turn: Default::default(),
                     sender,
                     attachments: Default::default(),

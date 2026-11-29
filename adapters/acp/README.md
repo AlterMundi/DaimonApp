@@ -138,6 +138,14 @@ finite profiles and older workers keep their existing deadlines. A closed
 worker connection still cancels the child and an uncertain input is never
 sent again automatically.
 
+The opt-in `AGY_TEST_AUTHENTICATED_BINARY` journey in
+`tests/creation_io.py` exercises the deployed shape with the real agy CLI
+and selected account, an isolated Gateway and disposable Telegram traffic.
+It verifies that a Telegram answer appears in the Conversation presentation,
+then that a Conversation reply returns to the same Telegram topic and uses
+the exact native session. It uses the ordinary projection settings and keeps
+the real topic and its history outside the fixture.
+
 ## Declined tools in an Antigravity topic
 
 Antigravity defaults to sandboxed tools. An owner-selected topic profile can set
@@ -241,8 +249,22 @@ text turns. Its signed read-only MCP catalog includes `daimon_status`.
 Optional private profile fields `sharedSkillsDirectory` and `sharedMemory`
 add `shared_skill` and `dmk_recall` using the same catalog as MiniMax.
 Qwen uses its explicit CLI MCP configuration and checks the native MCP
-inventory before the Gateway journal releases an original.
-Attachments, steering and native goals require their own receiving work.
+inventory before the Gateway journal releases an original. The CLI allowlist
+covers only the selected Matrix catalog. Every call still goes through its
+body verification and, for coordination, the controller's native receipt
+and exact turn authorization.
+The paired Qwen worker can use the native
+[tool-boundary drain](https://github.com/QwenLM/qwen-code/blob/v0.28.7/docs/design/2026-10-08-send-mid-turn-messages-now.md)
+for ordinary text corrections. It gives the original an exact Gateway ID
+before returning it at Qwen's next drain point. The worker records the
+correction as incorporated only if the selected session's native history
+emits its exact user message after the turn. Gateway associates that
+correction with the same native turn and publishes the verified input.
+A correction the worker never handed to Qwen can run next. An exposed
+correction with no matching history receipt stays uncertain and is not
+submitted again automatically. The pinned real CLI test exercises the
+tool boundary with a loopback provider and checks the readback without
+additional inference. Attachments and native goals remain separate.
 
 The Qwen and MiniMax topic workers negotiate targeted interruption with
 Gateway. The interrupt applies to the already selected native ACP session.
@@ -250,6 +272,12 @@ Gateway records cancellation only after that prompt returns `cancelled`.
 If the connection closes before the matching receipt, the ordinary
 unconfirmed outcome holds and the original is never submitted again
 automatically. A later original can resume the same native history.
+
+Paired Qwen and MiniMax topic turns keep bounded startup and submission
+handshakes. Once the Gateway journal commits the selected native session,
+the worker and Gateway release the startup timers. The foreground turn
+continues until native completion, targeted interruption or a lost
+connection. Finite private adapter uses keep their existing deadline.
 
 Paired originals and their authorized handoffs can use the same
 `interaction_controller` tool as the other portable topics. The bounded
@@ -287,29 +315,17 @@ provides `daimon_status`. The optional private profile fields
 `sharedSkillsDirectory` and `sharedMemory` add `shared_skill` and
 `dmk_recall`, respectively. The pinned CLI fixture verifies that this catalog
 reaches the provider. Live signed topic delivery remains separate from the
-provider qualification. The CLI advertises steering, queue and goals through
-`minimax-code/extensions`. A method in this inventory does not establish
-insertion, replay or goal lifecycle semantics.
+provider qualification.
 
-The installed MiniMax Code 0.8.0 returned `mode: steered` and a turn ID
-from `mcode/session/steer` while its active ACP request was held at a
-loopback provider. After the provider resumed, one subsequent model request
-contained the original and the correction, and the same ACP prompt returned
-`end_turn`. An idle steer was rejected. The admission receipt arrived
-before the provider saw the correction, and the ACP updates in this run did
-not expose an input marker. Gateway should distinguish admission from model
-incorporation and reconcile a lost acknowledgment before retrying. This
-probe made no subscription calls and exercised the native extension
-directly.
-
-In a second probe, sending the same `clientRequestId` twice on the active
-connection returned `mode: duplicate` on the second request. The following
-provider request contained one copy of the correction. Loading the session
-in a new CLI process used no provider request and replayed one
-`user_message_chunk` with the correction. That history event carried
-neither the request ID nor the native turn ID from the steer receipt.
-The adapter still needs an exact correlation method before it can reconcile
-a lost acknowledgment from reloaded history.
+The pinned MiniMax worker uses `mcode/session/steer` while the original ACP
+prompt is active. It supplies the retained Gateway input ID as MiniMax's
+idempotency key and marks the exact input in the text. Gateway records
+incorporation after the same session's history confirms that user message.
+An exact native refusal that guarantees nothing was queued allows ordinary
+next-turn admission. A lost response without history evidence leaves the
+correction uncertain. The isolated pinned CLI test verifies the real
+correction path and separate native assistant messages in the final
+projection. Native queue and goal commands remain separate.
 
 The native `mcode/session/goal/{get,create,patch,clear}` methods verified an
 exact lifecycle on 0.8.0. The paused state, goal ID and selected token budget
