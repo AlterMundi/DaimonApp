@@ -564,7 +564,8 @@ async function main() {
     const routedHostAccess = first?.routedHostAccess === true;
     const fullAccess = first?.humanOriginal === true || routedHostAccess;
     const alternates = Object.hasOwn(first ?? {}, 'resumeAlternates') ? first.resumeAlternates : [];
-    const validResume = prior => closed(prior, ['sessionId', 'scope'])
+    const validResume = prior => closed(prior, ['sessionId', 'scope',
+      ...(prior?.quotaBoundary === true ? ['quotaBoundary'] : [])])
       && typeof prior.sessionId === 'string' && UUID.test(prior.sessionId)
       && prior.sessionId !== first.freshNativeSessionId
       && typeof prior.scope === 'string' && /^[a-f0-9]{64}$/.test(prior.scope);
@@ -850,6 +851,7 @@ async function main() {
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
         historySeed: recoveredHistory,
         interruption: resume ? undefined : interruption,
+        quotaBoundary: previous?.quotaBoundary === true,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
         binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,

@@ -116,9 +116,15 @@ pub(super) fn tool_call(
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
-                    return Ok(json!({"schema":"telecodex.local-session/v1",
-                        "operations":{"capabilities":{}, "inputs":{}, "session_requests":request_read_capability()},
-                        "policy":"This returned result is attributed context. Inspect it without starting another request."}));
+                    let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability()});
+                    if request.harness==crate::execution::Harness::Claude {
+                        operations["session_receive"]=json!({"read_only":true,"arguments":{
+                            "request_id":"exact retained completed request id",
+                            "include_requests":"optional true to include the recent inventory",
+                        }});
+                    }
+                    return Ok(json!({"schema":"telecodex.local-session/v1","operations":operations,
+                        "policy":"Use retained results as attributed context. This turn cannot admit another request or return."}));
                 }
                 let mut catalog = json!({"schema":"telecodex.local-session/v1","operations":{
                     "capabilities":{}, "inputs":{}, "coordination_inputs":{}, "session_requests":request_read_capability(),
@@ -186,8 +192,11 @@ pub(super) fn tool_call(
                         include_requests: bool,
                     }
                     let Receive {request_id:id,include_requests}=serde_json::from_value(args.arguments)?;
-                    anyhow::ensure!(!attributed_return, "A returned result cannot start another return");
-                    let selected = if portable_local.is_some() {
+                    anyhow::ensure!(!attributed_return || request.harness==crate::execution::Harness::Claude,
+                        "This returned result cannot read canonical results");
+                    let selected = if attributed_return {
+                        None
+                    } else if portable_local.is_some() {
                         app.shared.store.recover_selected_session_result(&read_selected(&id)?,&closed,Some(&cfg))?
                     } else {
                         app.shared.store.interaction_session_recover(key,human,&request.native_session,&id,&closed)?
