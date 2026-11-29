@@ -202,7 +202,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Qualify foreground harness worker contracts
         run: |
-          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs
+          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
       - run: cargo test --locked --no-default-features
       - run: cargo build --locked --release --no-default-features

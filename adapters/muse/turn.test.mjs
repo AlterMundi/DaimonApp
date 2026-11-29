@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -44,5 +44,26 @@ test('Muse MSP returns a durable exact session and submits only journaled origin
     assert.equal(intended.length, 2);
   } finally {
     await rmdir(cwd);
+  }
+});
+
+test('Muse retains a Meta original when the effective credential has no subscription', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'muse-subscription-'));
+  try {
+    const binary = join(cwd, 'muse');
+    await writeFile(binary, `#!/bin/sh
+[ "$*" = "usage --json" ] || exit 42
+printf '%s\n' '{"allowance":null,"reason":"api_key","schemaVersion":1}'
+`, { mode: 0o700 });
+    const outcome = await runMuseTurn({
+      binary, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+      commandId: museCommandId(), text: 'Keep this original retained',
+      beforeSubmit() { assert.fail('Unqualified account reached the Gateway journal'); },
+    });
+    assert.deepEqual(outcome, {
+      phase: 'not_submitted', reason: 'muse_subscription_credential_required',
+    });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
   }
 });
