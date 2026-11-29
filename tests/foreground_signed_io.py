@@ -963,7 +963,7 @@ timeout_seconds=5
                 self.assertIn(provider.handoff_text, pending["text"])
                 self.assertFalse(journey.has(ANSWER, 7))
                 selection = {"request_id": first["request"]["id"]}
-                worker_graph = caller_call("graph-visible-work", "coordination_graph", selection)
+                worker_graph = caller_call("route-visible-graph", "coordination_graph", selection)
                 owner_graph = journey.read("coordination", "graph", json.dumps(selection))["result"]
                 self.assertEqual(worker_graph["edges"], owner_graph["edges"])
                 edge, = worker_graph["edges"]
