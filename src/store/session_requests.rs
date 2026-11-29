@@ -599,6 +599,13 @@ pub(super) fn controller_parent_eligible_on(
     if author["kind"] == "session_result" {
         return paired_result_parent_on(conn, parent);
     }
+    if author["kind"] == "quota_recovery" {
+        // Permit retained-result reads without making a recovery a coordination root.
+        return Ok(human == parent.human_id
+            && parent.native_thread.is_some()
+            && author["pinned_native_session"].as_str() == parent.native_thread.as_deref()
+            && super::routed_portable::quota_continuation_allowed_on(conn, parent, &author)?);
+    }
     Ok(coordination_root_on(conn, human, parent)?.is_some()
         && paired_request_parent_on(conn, parent)?)
 }
