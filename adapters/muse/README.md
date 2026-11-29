@@ -65,3 +65,11 @@ cancelled terminal event is the settlement evidence. A completed answer can
 still win the race. Without a terminal receipt, the original remains
 uncertain. Echo and wire fixtures qualify these controls without a Meta
 provider request.
+
+MSP documents [exact-turn steering](https://meta-models.github.io/muse-code-sdk/1.4/generated/msp/methods/turn-steer/).
+The installed 1.4.26 echo host returned an accepted steer acknowledgment
+whose turn ID differed from the requested active turn. The original
+completed. Neither the live user items nor a fresh session resume showed
+the exact correction or its command ID. Gateway therefore has no verified
+incorporation for this path. The paired topic keeps its existing queued
+input behavior until native steering is qualified.
