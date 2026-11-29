@@ -327,7 +327,9 @@ to the signed roster alone preserves that incarnation's native history. A
 known quota rejection before work leaves the last completed candidate usable.
 Conversation shows the retained usage limit beside the original even when the
 message was sent through Telegram. The reset is shown only when available
-from the provider.
+from the provider. If Claude emits a typed weekly rejection without structured
+reset data, its synthetic UTC notice can supply a future time on the same UTC
+date. A past clock time without a date leaves the reset time unknown.
 An uncertain turn or a missing resume target protects the affected history
 from implicit replay. If the current session cannot be resumed, an exact retained
 paired original from the preceding interrupted Claude turn can accompany the

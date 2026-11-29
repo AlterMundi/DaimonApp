@@ -323,6 +323,7 @@ def qualify(binary):
 
 def mixed_origin_returns(binary):
     journey=Inputs(binary)
+    journey.acknowledged_updates=True
     forbidden={'sendMessage','sendMessageDraft','editMessageText','sendPhoto','sendDocument','sendVideo','sendAudio','sendVoice','sendChatAction'}
     try:
         journey.start();journey.admit('Seed existing conversation',topic=1)
@@ -353,9 +354,27 @@ def mixed_origin_returns(binary):
         assert artifact.read_text()=='Canonical-only generated artifact'
         assert not forbidden.intersection(journey.telegram_methods),(journey.telegram_methods,journey.messages)
         assert not any(answer.get('result',{}).get('decision') in ('accept','acceptForSession') for answer in journey.native_answers)
-        journey.stop();journey.start();journey.telegram_methods.clear()
-        journey.admit('Continue the same native context after restart.',topic=1)
+        continuation=journey.sequence+1
+        poll_waiting=threading.Event()
+        release_poll=threading.Event()
+
+        def hold_old_poll(batch):
+            if any(update['update_id']==continuation for update in batch):
+                poll_waiting.set()
+                release_poll.wait(8)
+
+        journey.before_poll_reply=hold_old_poll
+        try:
+            assert journey.admit('Continue the same native context after restart.',topic=1)==continuation
+            assert poll_waiting.wait(5),'The old Gateway did not request the continuation'
+            journey.stop()
+        finally:
+            release_poll.set()
+            del journey.before_poll_reply
+        assert journey.row('SELECT count(*) FROM incoming_updates WHERE update_id=?',(continuation,))==[(0,)]
+        journey.start();journey.telegram_methods.clear()
         journey.wait(lambda:len(journey.packets)==3)
+        assert journey.row('SELECT count(*) FROM incoming_updates WHERE update_id=?',(continuation,))==[(1,)]
         journey.finish(journey.web_thread,journey.web_turn);journey.idle()
         journey.wait(lambda:journey.has('Initial goal turn delivered.',1))
         assert sum(m['text']=='Initial goal turn delivered.' for m,_ in journey.messages)==1

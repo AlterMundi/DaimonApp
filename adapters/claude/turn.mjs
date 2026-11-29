@@ -80,14 +80,21 @@ function nativeThrottle(event, observedLimit) {
   const message = event.message;
   if (message?.model !== '<synthetic>') return observedLimit ?? {};
   const text = message.content?.find(block => block.type === 'text')?.text;
-  const match = /^You've hit your 5-hour limit · resets (1[0-2]|[1-9]):([0-5][0-9])(am|pm) \(UTC\)$/.exec(text ?? '');
+  const match = /^You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)$/.exec(text ?? '');
   if (!match) return observedLimit ?? {};
+  const [, period, hour, minute, meridiem] = match;
+  const window = period === 'weekly' ? 'seven_day' : 'five_hour';
+  if (observedLimit?.window && observedLimit.window !== window) return observedLimit;
   const now = new Date();
-  const hours = Number(match[1]) % 12 + (match[3] === 'pm' ? 12 : 0);
+  const hours = Number(hour) % 12 + (meridiem === 'pm' ? 12 : 0);
   const reset = new Date(now);
-  reset.setUTCHours(hours, Number(match[2]), 0, 0);
-  if (reset <= now) reset.setUTCDate(reset.getUTCDate() + 1);
-  return { window: 'five_hour', resets_at: Math.floor(reset.getTime() / 1000) };
+  reset.setUTCHours(hours, Number(minute ?? 0), 0, 0);
+  if (reset <= now) {
+    // A past clock time alone cannot establish the date of a weekly reset.
+    if (window === 'seven_day') return { window };
+    reset.setUTCDate(reset.getUTCDate() + 1);
+  }
+  return { window, resets_at: Math.floor(reset.getTime() / 1000) };
 }
 
 function catalogMatches(status, expected) {
