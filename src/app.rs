@@ -826,7 +826,10 @@ impl App {
                 if let Some((command, args)) =
                     normalize_command(text, self.shared.bot_username().as_deref())
                 {
-                    if matches!(command.as_str(), "/status" | "/interrupt" | "/stop") {
+                    if matches!(
+                        command.as_str(),
+                        "/status" | "/interrupt" | "/stop" | "/new" | "/rename"
+                    ) {
                         self.dispatch_command_text(&user, &message, text, None)
                             .await?;
                         return Ok(());
@@ -2285,7 +2288,23 @@ impl App {
         };
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
         let session = self.ensure_session(session_key, user.tg_user_id)?;
-        self.shared.store.clear_session_conversation(session_key)?;
+        if routing::portable_topic(&self.shared, session_key).is_some() {
+            if !self
+                .shared
+                .store
+                .clear_idle_portable_conversation(session_key, user.tg_user_id)?
+            {
+                self.send_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    "This topic is busy or held. Use /new when it is ready for a new session.",
+                )
+                .await?;
+                return Ok(());
+            }
+        } else {
+            self.shared.store.clear_session_conversation(session_key)?;
+        }
         if let Some(title) = title {
             // Reuse /rename for both surfaces after clearing only this binding.
             // An unbound native session receives its saved title at first start.

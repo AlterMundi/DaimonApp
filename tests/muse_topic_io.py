@@ -50,7 +50,17 @@ timeout_seconds=5
         """)
         assert len(rows) == 2 and all(status == "completed" and session and command for status, session, command in rows), rows
         assert rows[0][1] == rows[1][1] and rows[0][2] != rows[1][2], rows
-        print("PASS real Gateway topic, exact Muse native session resumed, distinct journaled MSP commands and replies")
+        journey.command("/new", "The next message will start a fresh session", topic=7)
+        assert journey.row("SELECT count(*) FROM turns WHERE execution_harness='muse'") == [(2,)]
+        next_original = "Fresh MSP topic exchange."
+        journey.admit(next_original, topic=7)
+        journey.wait(lambda: journey.has(next_original, 7), seconds=15)
+        fresh = journey.row("""
+            SELECT t.native_thread_id FROM turns t JOIN sessions s ON s.id=t.session_id
+            WHERE s.thread_id=7 AND t.execution_harness='muse' ORDER BY t.id
+        """)
+        assert len(fresh) == 3 and fresh[0] == fresh[1] and fresh[2] != fresh[1], fresh
+        print("PASS Gateway receives /new without inference and opens a fresh portable native session")
     finally:
         journey.close()
 

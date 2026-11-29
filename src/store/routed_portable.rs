@@ -3021,7 +3021,17 @@ mod tests {
         };
         let prior_generation = generation();
         let (_, prior) = record(topic.id, &prior_generation, Some(&scope), &body);
-        store.clear_session_conversation(topic.key).unwrap();
+        assert!(
+            !store
+                .clear_idle_portable_conversation(topic.key, 200)
+                .unwrap()
+        );
+        assert_eq!(generation(), prior_generation);
+        assert!(
+            store
+                .clear_idle_portable_conversation(topic.key, 100)
+                .unwrap()
+        );
         let next_generation = generation();
         assert_ne!(next_generation, prior_generation);
         let (next_turn, next_native) = record(topic.id, &next_generation, None, &body);

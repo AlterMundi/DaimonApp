@@ -1254,18 +1254,39 @@ impl Store {
     }
 
     pub fn clear_session_conversation(&self, key: SessionKey) -> Result<()> {
+        anyhow::ensure!(
+            self.clear_session_conversation_for(key, None)?,
+            "Session not found for conversation reset"
+        );
+        Ok(())
+    }
+
+    pub fn clear_idle_portable_conversation(&self, key: SessionKey, human: i64) -> Result<bool> {
+        self.clear_session_conversation_for(key, Some(human))
+    }
+
+    fn clear_session_conversation_for(&self, key: SessionKey, owner: Option<i64>) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if owner.is_some()
+            && (stopping::fenced_on(&tx, key)? || maintenance_writer_held_on(&tx, key)?)
+        {
+            return Ok(false);
+        }
         let changed = tx.execute(
             "UPDATE sessions
              SET codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
-             WHERE chat_id = ?1 AND thread_id = ?2",
-            params![key.chat_id, key.thread_id, now_string()],
+             WHERE chat_id = ?1 AND thread_id = ?2
+               AND (?4 IS NULL OR (creator_user_id = ?4 AND busy = 0
+                 AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?4 AND allowed=1)
+                 AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id AND t.status='running')))",
+            params![key.chat_id, key.thread_id, now_string(), owner],
         )?;
-        anyhow::ensure!(changed == 1, "Session not found for conversation reset");
-        session_requests::withdraw_local_requests_on(&tx, key)?;
+        if changed == 1 {
+            session_requests::withdraw_local_requests_on(&tx, key)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
