@@ -151,7 +151,7 @@ window.VoiceInput = (() => {
     const discard=document.querySelector('#conversation-voice-discard'), check=document.querySelector('#conversation-voice-check');
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
     const remaining=document.querySelector('#conversation-voice-remaining');
-    const RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
+    const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
     const recovery=recoveryStore();let restoreBinding,restoring=false,continuousOwned=false,recoveryFree=false,lastConfirmed;
     let captureOriginal;
     function originalAttempt(value){if(captureOriginal?.id===value.id)captureOriginal.attempted=true;try{onOriginalAttempt({id:value.id,binding:value.binding});}catch{}}
@@ -166,7 +166,7 @@ window.VoiceInput = (() => {
     function notice(text,attention=false){noticeDismissible=false;state.removeAttribute?.('data-live-caption');state.setAttribute('aria-live','polite');state.textContent=text;state.setAttribute('data-attention',String(attention));}
     function caption(text){notice(text);state.setAttribute('data-live-caption','true');state.setAttribute('aria-live','off');state.scrollLeft=state.scrollWidth;}
     let available=false, liveAvailable=false, openaiLiveAvailable=false, liveMode='prepared', generation=0, recorder, stream, parts=[], bytes=0, timer, pending, latestSaved, uploading=false, controller;
-    let phase='idle', commit=false, readySelection,recordingStarted,countdownTimer,conversationCapture=false;
+    let phase='idle', commit=false, readySelection,recordingStarted,countdownTimer,openingTimer,openingError,conversationCapture=false;
     let screenLock,screenLockRequest;
     function releaseScreenLock(){
       screenLockRequest=undefined;
@@ -226,13 +226,28 @@ window.VoiceInput = (() => {
       }
       if(phase==='recording')countdownTimer=setTimeout(countdown,1000);
     }
+    const separateControls=document.body?.classList.contains('conversation-surface')===true;
+    const addControl=(label,action)=>{
+      if(!separateControls)return undefined;
+      const control=document.createElement('button');
+      control.type='button';control.textContent=label;control.hidden=true;
+      control.addEventListener('click',action);
+      button.parentElement.append(control);
+      return control;
+    };
+    const pauseButton=addControl('Pausar',()=>pauseCapture());
+    const stopButton=addControl('Detener',()=>hold());
     const microphoneIcon=button.querySelector?.('svg')?.cloneNode(true);
     const supported=()=>!!(window.isSecureContext && window.MediaRecorder && typeof window.MediaRecorder.isTypeSupported==='function' && window.navigator?.mediaDevices?.getUserMedia && window.crypto?.subtle);
     const ownsSend=()=>['permission','recording','editing','ready','finalizing'].includes(phase) || uploading || !!pending;
     let ownedSend=false;
     function syncSend(){
       const owned=ownsSend();button.hidden=owned;
-      if(send){send.type=owned?'button':'submit';send.textContent=pending?'Retry send':'Send';send.setAttribute('aria-label',pending?'Retry sending the same recording':owned?'Send voice message':'Send text message');
+      if(send){send.type=owned?'button':'submit';
+        const retry=!!pending&&phase!=='ready';
+        send.textContent=separateControls?(retry?'Reintentar envío':'Enviar'):(pending?'Retry send':'Send');
+        send.setAttribute('aria-label',separateControls?(retry?'Reintentar la misma grabación':owned?'Enviar audio':'Enviar mensaje'):
+          pending?'Retry sending the same recording':owned?'Send voice message':'Send text message');
         if(owned)send.disabled=button.disabled || !(['recording','editing','ready'].includes(phase)||pending);else if(ownedSend)send.disabled=!getBinding();}
       ownedSend=owned;
     }
@@ -246,21 +261,29 @@ window.VoiceInput = (() => {
     }
     function editDraft(text){if(phase!=='editing'||typeof text!=='string')return;edited ||= text!==previewText;previewText=text;editBase=text;editAnchor=rawTranscript.trim()?rawTranscript.trim().split(/\s+/).length:0;}
     function pauseEditing(){
-      if(phase!=='recording'||conversationCapture||!transcriptCapture||transcriptCapture.editable===false||!recorder?.pause||!recorder?.resume)return false;
+      if(!transcriptCapture||transcriptCapture.editable===false)return false;
+      return pauseCapture();
+    }
+    function canPause(){return phase==='recording'&&!conversationCapture&&!!recorder?.pause&&!!recorder?.resume;}
+    function pauseCapture(){
+      if(!canPause())return false;
       const owned=generation,current=recorder;phase='editing';clearTimeout(countdownTimer);notice('Listening paused. Edit your message, then continue.');controls();
       // The original physical deadline remains in force; editing never renews it.
-      pausePromise=Promise.resolve().then(()=>{if(owned===generation&&recorder===current)return current.pause();}).catch(()=>{if(owned===generation&&recorder===current)hold();});return true;
+      pausePromise=Promise.resolve().then(()=>{if(owned===generation&&recorder===current&&phase==='editing')return current.pause();}).catch(()=>{if(owned===generation&&recorder===current)hold();});return true;
     }
     async function continueEditing(){
       if(phase!=='editing'||document.hidden||!recorder||continuing)return false;
       continuing=true;if(continueButton)continueButton.disabled=true;
       const owned=generation,current=recorder;editBase=previewText;editAnchor=rawTranscript.trim()?rawTranscript.trim().split(/\s+/).length:0;
-      try{await pausePromise;if(owned!==generation||recorder!==current||phase!=='editing'||document.hidden)return false;await current.resume();if(owned!==generation||recorder!==current||phase!=='editing')return false;phase='recording';caption(current.transcriptionUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();onTranscript({...transcriptCapture,active:true,text:previewText,editable:true,resumed:true});return true;}
+      try{await pausePromise;if(owned!==generation||recorder!==current||phase!=='editing'||document.hidden)return false;await current.resume();if(owned!==generation||recorder!==current||phase!=='editing')return false;phase='recording';caption(current.transcriptionUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();if(transcriptCapture)onTranscript({...transcriptCapture,active:true,text:previewText,resumed:true});return true;}
       catch{hold();return false;}finally{continuing=false;if(continueButton)continueButton.disabled=document.hidden||continuing;}
     }
+    if(separateControls&&continueButton)continueButton.textContent='Continuar';
     continueButton?.addEventListener('click',()=>{void continueEditing();});
     function controls() {
       if(transcriptCapture&&!['recording','editing'].includes(phase)){const ended=transcriptCapture;transcriptCapture=undefined;onTranscript({...ended,active:false,edited,text:previewText});}
+      if(pauseButton){pauseButton.hidden=phase!=='recording'||conversationCapture;pauseButton.disabled=!canPause();}
+      if(stopButton)stopButton.hidden=conversationCapture||!['recording','editing'].includes(phase);
       if(continueButton){continueButton.hidden=phase!=='editing';continueButton.disabled=document.hidden||continuing;}
       box.hidden=!available;
       if(phase!=='recording'){clearTimeout(countdownTimer);if(remaining)remaining.hidden=phase!=='editing';}
@@ -271,6 +294,8 @@ window.VoiceInput = (() => {
       button.title=pending?'Retry sending the same recording':'Record a voice message';
       button.disabled=!available || !getBinding() || !supported() || restoring || uploading || pending?.interruptionNeedsReview || phase==='permission' || phase==='finalizing';
       button.setAttribute('aria-pressed',String(phase==='recording'));
+      button.setAttribute('data-capture-phase',uploading?'sending':phase);
+      button.setAttribute('data-capture-opening-error',openingError??'');
       syncSend();
       discard.hidden=!noticeDismissible&&!pending&&!['permission','recording','editing','ready','finalizing'].includes(phase);discard.disabled=uploading;
       if(save){save.hidden=!pending;save.disabled=uploading;}if(review)review.hidden=!pending;
@@ -279,8 +304,9 @@ window.VoiceInput = (() => {
       if(phase!=='recording')try{onLevel(0);}catch{}
       onActivity(uploading || ['permission','recording','editing','ready','finalizing'].includes(phase) || latestSaved?.phase==='preparing', {phase,uploading,pending:!!pending,message:state.textContent,transcribing:latestSaved?.phase==='preparing'});
     }
-    function stopTracks() {releaseScreenLock();closeCues();if(stream)for(const track of stream.getTracks())track.stop();stream=undefined;clearTimeout(timer);clearTimeout(countdownTimer);}
-    function cancelRecording(message='Recording discarded. Nothing was sent.',reason='capture-cancelled') {
+    function stopTracks() {clearTimeout(openingTimer);releaseScreenLock();closeCues();if(stream)for(const track of stream.getTracks())track.stop();stream=undefined;clearTimeout(timer);clearTimeout(countdownTimer);}
+    function cancelRecording(message='Recording discarded. Nothing was sent.',reason='capture-cancelled',errorCode) {
+      openingError=errorCode;
       if(captureOriginal&&!captureOriginal.attempted){try{onOriginalDiscard({id:captureOriginal.id,binding:captureOriginal.binding,reason});}catch{}}
       captureOriginal=undefined;
       clearStatusTimer();checking=false;generation++;commit=false;latestSaved=undefined;const old=recorder;recorder=undefined;
@@ -343,13 +369,14 @@ window.VoiceInput = (() => {
       if(!frozen.avatarInterrupt||interruptionDelivered(value)){
         try{await recovery?.remove(frozen);if(recovery)recoveryFree=(await recovery.list()).length===0;}catch{recoveryFree=false;}
       }
-      notice(frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
+      const receipt=frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
         value.phase==='retained_unsent'?'Recording saved; no work was submitted. You can keep writing.':
         value.phase==='preparation_unconfirmed'?'Recording saved; transcription unconfirmed. Nothing was resubmitted.':
         value.phase==='preparing'?'Confirming transcript…':
         value.phase==='accepted'?'Recording confirmed and message sent.':
-        'Recording and automatic transcript saved. Work may continue.',value.retired || ['retained_unsent','preparation_unconfirmed'].includes(value.phase));
-      if(value.phase==='preparing'&&frozen.preparedText)caption(frozen.preparedText);
+        'Recording and automatic transcript saved. Work may continue.';
+      notice(receipt+(frozen.contextMissing?' World context was unavailable.':''),value.retired || ['retained_unsent','preparation_unconfirmed'].includes(value.phase));
+      if(value.phase==='preparing'&&frozen.preparedText&&!frozen.contextMissing)caption(frozen.preparedText);
       controls();
       if(!continuousOwned&&recovery)void restore();
     }
@@ -457,6 +484,26 @@ window.VoiceInput = (() => {
       onTiming(selection?.captureId,'ready');
       phase='finalizing';controls();
       try {
+        let contextMissing=selection?.contextMissing===true;
+        if(selection?.contextPreparation){
+          let contextTimer;
+          try{
+            const context=await Promise.race([selection.contextPreparation,
+              new Promise((_,reject)=>{contextTimer=setTimeout(()=>reject(Error('World context unavailable')),CONTEXT_WAIT_MILLIS);})]);
+            if(owned!==generation||binding!==getBinding())return;
+            const files=[...(selection.files||[]),...context];
+            if(files.length>8||files.reduce((n,file)=>n+file.size,0)>40*1024*1024)throw Error('Attachment capacity');
+            selection={...selection,files};
+          }catch{
+            if(owned!==generation||binding!==getBinding())return;
+            contextMissing=true;
+            if(captureOriginal?.id===selection.captureId&&!captureOriginal.attempted){
+              captureOriginal=undefined;
+              try{onOriginalDiscard({id:selection.captureId,binding,reason:'preparation-failed'});}catch{}
+            }
+          }finally{clearTimeout(contextTimer);}
+          selection={...selection,contextPreparation:undefined,contextMissing};
+        }
         if(!blob.size || blob.size>20*1024*1024)throw Error('Recording outside limits');
         const digest=await window.crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
         if(owned!==generation || binding!==getBinding())return;
@@ -471,7 +518,7 @@ window.VoiceInput = (() => {
           dictation={text:previewText,automatic,automaticFinal:!!preparedText,audio:reference('Original recording.'+(mime.includes('wav')?'wav':mime.includes('ogg')?'ogg':mime.includes('mp4')?'m4a':'webm'),mime,blob.size),transcript:reference('Automatic transcript.txt','text/plain',automaticBlob.size)};
 
         }
-        pending={dictation,transcriptionProfile,captureStop,id:selection?.captureId||window.crypto.randomUUID(),binding,audio_sha256,mime,blob,preparedText,reply:selection?.reference,focusVersion:selection?.version,visual:selection?.visual,files:selection?.files,playback:selection?.playback,captureQuestions:selection?.captureQuestions};
+        pending={dictation,transcriptionProfile,captureStop,id:selection?.captureId||window.crypto.randomUUID(),binding,audio_sha256,mime,blob,preparedText,reply:selection?.reference,focusVersion:selection?.version,visual:selection?.visual,files:selection?.files,playback:selection?.playback,captureQuestions:selection?.captureQuestions,...(contextMissing?{contextMissing:true}:{})};
         const attachmentsFull=dictation&&((selection?.files?.length||0)+2>8||blob.size+dictation.transcript.size+(selection?.files||[]).reduce((n,f)=>n+f.size,0)>40*1024*1024);
         if(attachmentsFull)pending.retentionBlocked=true;
         if(needsReview||attachmentsFull){
@@ -496,6 +543,11 @@ window.VoiceInput = (() => {
       conversationCapture=conversational;
       const owned=++generation,binding=getBinding(),captureQuestions=getCaptureQuestions(),selection={captureId:window.crypto.randomUUID(),transcriptionProfile:getTranscriptionProfile(),...(conversational?{}:getReply()),playback:conversational?undefined:getPlayback(),...(captureQuestions!==undefined?{captureQuestions:JSON.parse(JSON.stringify(captureQuestions))}:{})};latestSaved=undefined;phase='permission';commit=false;parts=[];bytes=0;rawTranscript='';previewText='';edited=false;editBase=undefined;editAnchor=0;
       captureOriginal={id:selection.captureId,binding,attempted:false};
+      openingError=undefined;
+      openingTimer=setTimeout(()=>{
+        if(owned===generation&&phase==='permission')
+          cancelRecording('Microphone setup timed out. Check the site permission and try again.','preparation-failed','timeout');
+      },OPENING_MILLIS);
       notice('Allow microphone access to begin.');pauseAudio();controls();
       try {
         let levelSink;
@@ -504,19 +556,22 @@ window.VoiceInput = (() => {
           try{onLevel(value);}catch{/* Presentation cannot interrupt capture. */}
           try{levelSink?.(value);}catch{/* Frame delivery cannot interrupt capture. */}
         },clock);
-        // Start the host snapshot synchronously, before visual/file preparation.
+        // Freeze the host snapshot on this gesture. Recorder startup only
+        // waits for human attachments and the media device.
         let contextPreparation;
-        if(beforeOriginal){contextPreparation=Promise.resolve(beforeOriginal({id:selection.captureId,binding,modality:'audio',files:[]}));contextPreparation.catch(()=>{});}
+        if(beforeOriginal){
+          try{contextPreparation=Promise.resolve(beforeOriginal({id:selection.captureId,binding,modality:'audio',files:[]}));}
+          catch(error){contextPreparation=Promise.reject(error);}
+          contextPreparation.catch(()=>{});
+        }
         let selectedVisual;
         try {const candidate=conversational?undefined:getVisual();selectedVisual=candidate?.then?await candidate:candidate;}
-        catch(_){if(owned===generation)cancelRecording('Selected image unavailable. Choose another image or remove it before recording.','preparation-failed');return;}
+        catch(_){if(owned===generation)cancelRecording('Selected image unavailable. Choose another image or remove it before recording.','preparation-failed','image');return;}
         if(owned!==generation||binding!==getBinding()||document.hidden)return;
         const fileCandidate=conversational?undefined:getFiles();let selectedFiles=fileCandidate?.then?await fileCandidate:fileCandidate;
-        if(contextPreparation){try{selectedFiles=[...(selectedFiles||[]),...await contextPreparation];}
-          catch{if(owned===generation)cancelRecording('World context was not confirmed. Your draft is kept; nothing was recorded or sent.','preparation-failed');return;}}
         if((selectedFiles?.length||0)>8||(selectedFiles||[]).reduce((n,f)=>n+f.size,0)>40*1024*1024)throw Error('Attachment capacity');
         if(owned!==generation||binding!==getBinding()||document.hidden)return;
-        const frozenSelection={...selection,visual:selectedVisual,files:selectedFiles,captureId:selection.captureId,ordinaryCapture:!conversational};
+        const frozenSelection={...selection,visual:selectedVisual,files:selectedFiles,contextPreparation,captureId:selection.captureId,ordinaryCapture:!conversational};
         onTiming(frozenSelection.captureId,'requested');
         const media=await window.navigator.mediaDevices.getUserMedia({audio:true,video:false});
         if(owned!==generation || binding!==getBinding() || document.hidden){for(const track of media.getTracks())track.stop();return;}
@@ -546,7 +601,7 @@ window.VoiceInput = (() => {
         });
         current.addEventListener('error',()=>{if(owned===generation)cancelRecording('Recording failed. Nothing was sent.');});
         current.addEventListener('stop',()=>finish(owned,binding,mime,frozenSelection));
-        current.start(250);onTiming(frozenSelection.captureId,'started');phase='recording';if(!conversational&&hasTranscriptPreview){transcriptCapture={id:frozenSelection.captureId,binding,editable:canEditDraft()&&!!current.pause&&!!current.resume&&(frozenSelection.files?.length||0)<=6&&(frozenSelection.files||[]).reduce((n,f)=>n+f.size,0)<=20*1024*1024-65536};onTranscript({...transcriptCapture,active:true,text:'',editable:transcriptCapture.editable});}recordingStarted=clock();caption(previewUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();
+        current.start(250);clearTimeout(openingTimer);onTiming(frozenSelection.captureId,'started');phase='recording';if(!conversational&&hasTranscriptPreview){transcriptCapture={id:frozenSelection.captureId,binding,editable:canEditDraft()&&!!current.pause&&!!current.resume&&(frozenSelection.files?.length||0)+(contextPreparation?1:0)<=6&&(frozenSelection.files||[]).reduce((n,f)=>n+f.size,0)<=20*1024*1024-65536};onTranscript({...transcriptCapture,active:true,text:'',editable:transcriptCapture.editable});}recordingStarted=clock();caption(previewUnavailable?'Recording… Live text unavailable.':'Listening…');controls();countdown();
         keepScreenAwake();
         timer=setTimeout(()=>{if(owned===generation && ['recording','paused'].includes(current.state)){phase='finalizing';onTiming(frozenSelection.captureId,'ended');current.captureStop='duration_limit';current.stop();stopTracks();controls();}},RECORDING_MILLIS);
       } catch(error) {
@@ -555,7 +610,7 @@ window.VoiceInput = (() => {
           NotReadableError:'The microphone could not be opened. It may be busy or unavailable to this browser.',
           NotSupportedError:'Audio recording is not supported by this browser.',
           SecurityError:'Microphone access is blocked by this browser.'}[error?.name];
-        if(owned===generation)cancelRecording(reason || 'Microphone unavailable. You can keep writing.','preparation-failed');
+        if(owned===generation)cancelRecording(reason || 'Microphone unavailable. You can keep writing.','preparation-failed',error?.name==='NotAllowedError'||error?.name==='SecurityError'?'access':'device');
       }
     }
     function submit(){
@@ -613,7 +668,7 @@ window.VoiceInput = (() => {
       continuousOwned=value===true;
       if(!continuousOwned&&!ownsSend()&&recovery)void restore();
     }
-    button.addEventListener('click',()=>ownsSend()?submit():start());
+    button.addEventListener('click',()=>{if(!ownsSend())return start();if(!separateControls)return submit();});
     send?.addEventListener('click',()=>{if(ownsSend())return submit();});
     discard.addEventListener('click',()=>{
       if(noticeDismissible){notice('');controls();return;}
