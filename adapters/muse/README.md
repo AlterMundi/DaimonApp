@@ -15,6 +15,19 @@ new session-scoped entry. This qualifies catalog replacement. A live
 controller call still needs an exact native tool receipt and the Gateway's
 journaled authorization for the current turn.
 
+The loopback MCP qualification waits for the selected server to become
+connected before admitting the prompt. On Muse Code 1.4.26, the selected
+tool is offered under its namespace and `denyUnmatched` rejects it without
+an applicable rule. The isolated `onRequest` test approves only the
+exact session, turn, tool, arguments and current approval requirement.
+The ensuing `item/started` and `item/completed` carry the same call
+identity, and the next model request contains the tool output. The fixture
+has no live credentials or production approvals.
+
+```sh
+timeout 30 python3 -B tests/muse_mcp_io.py /path/to/installed/muse-bin
+```
+
 The local qualification uses Muse Code's echo provider with tools disabled.
 It verifies a fresh process resumes the same native session, and that a
 denied original and a missing session cause no provider submission.
