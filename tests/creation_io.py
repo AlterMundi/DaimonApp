@@ -631,8 +631,13 @@ timeout_seconds=5
         if harness == 'antigravity':
             assert final['native_input_accepted']
         if real_antigravity:
-            j.wait(lambda: j.has(continuation, 77))
+            j.wait(lambda: j.has(continuation, 77) and j.has(resume_prompt, 77))
             assert_projected(continuation)
+            assert j.row(
+                "SELECT p.kind,p.phase FROM topic_publications p JOIN turns t ON t.id=p.local_turn "
+                "WHERE t.session_id=? AND p.kind IN ('portable_topic_original','portable_topic_exchange') "
+                "ORDER BY p.kind", (binding['conversation_id'],),
+            ) == [('portable_topic_exchange', 'sent'), ('portable_topic_original', 'sent')]
             assert j.row("SELECT count(*) FROM interaction_results WHERE body IN (?,?)",
                          (completion, continuation)) == [(2,)]
         else:
