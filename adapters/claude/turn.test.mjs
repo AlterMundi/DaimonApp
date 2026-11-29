@@ -252,6 +252,36 @@ test('subscription refusal is retained without mistaking it for an unobserved re
   }
 });
 
+test('a typed weekly limit without SDK reset data uses the observed future UTC hour', async (t) => {
+  const message = "You've hit your weekly limit · resets 10pm (UTC)";
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-28T21:04:19.769Z') });
+  for (const [model, timestamp, expected] of [
+    ['<synthetic>', '2026-11-28T21:04:19.769Z', { window: 'seven_day', resets_at: 1795903200 }],
+    ['<synthetic>', '2026-11-28T22:01:00Z', { window: 'seven_day' }],
+    ['claude-fable-fixture', '2026-11-28T21:04:19.769Z', {}],
+  ]) {
+    t.mock.timers.setTime(new Date(timestamp).getTime());
+    const result = await runClaudeTurn(options({
+      beforeSubmit: () => true,
+      query: ({ prompt }) => ({
+        async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+        async mcpServerStatus() { return connected; },
+        async *[Symbol.asyncIterator]() {
+          const request = (await prompt.next()).value;
+          const session_id = request.session_id;
+          yield { type: 'assistant', session_id, parent_tool_use_id: null, error: 'rate_limit',
+            message: { model, content: [{ type: 'text', text: message }] } };
+          yield { type: 'result', session_id, subtype: 'error_during_execution', is_error: true };
+        },
+        close() {},
+      }),
+    }));
+    assert.equal(result.phase, 'subscription_limited');
+    assert.equal(result.text, undefined);
+    assert.deepEqual(result.limit, expected);
+  }
+});
+
 test('wrong receiving incarnation refuses before spawning Claude', async () => {
   const result = await runClaudeTurn(options({
     expectedBody: { ...expectedBody, incarnationId: 'replacement' },
