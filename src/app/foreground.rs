@@ -218,6 +218,7 @@ pub(in crate::app) async fn execute_worker(
     child_command.as_std_mut().process_group(0);
     let mut child = child_command.spawn().context("native worker unavailable")?;
     let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+    let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
     let allow_long_claude_turn =
@@ -346,6 +347,9 @@ pub(in crate::app) async fn execute_worker(
                 .context("Selected ACP workspace is invalid")?;
             start["workspace"] = json!(path);
             start["resume"] = json!(bounded_acp_resume);
+            if controller.is_some() {
+                start["controller"] = json!(true);
+            }
         }
         send(&mut input, start).await?;
         let mut frame = receive(&mut output, schema, id, session).await?;
@@ -661,7 +665,7 @@ pub(in crate::app) async fn execute_worker(
                     && frame["arguments"].to_string().len() <= 15600,
                 "Invalid native controller call"
             );
-            if agy.is_some() && interrupt_sent {
+            if (agy.is_some() || bounded_acp) && interrupt_sent {
                 next_call += 1;
                 frame = Value::Null;
                 continue;
@@ -695,7 +699,7 @@ pub(in crate::app) async fn execute_worker(
             };
             let reply = tokio::select! {
                 biased;
-                _ = cancel.cancelled(), if agy.is_some() && negotiated_interrupt.load(Ordering::Relaxed) => {
+                _ = cancel.cancelled(), if (agy.is_some() || bounded_acp) && negotiated_interrupt.load(Ordering::Relaxed) => {
                     anyhow::ensure!(!shutdown.is_cancelled(),
                         "Native worker stopped for Gateway shutdown");
                     send(&mut input, interrupt_command.clone()).await?;
@@ -1302,12 +1306,21 @@ pub(super) async fn run_routed_portable(
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
         {
             anyhow::ensure!(
-                store.routed_agy_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
+                store.routed_acp_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
                 "Antigravity return cannot resume its requesting native session"
             );
         }
-        let bounded_acp_resume = if matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax) {
-            store.routed_bounded_acp_continuation(local, engine.harness(), &body)?
+        let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
+        let bounded_acp_resume = if bounded_acp {
+            let workspace = session.cwd.to_str().context("Invalid ACP workspace")?;
+            let native = store.routed_bounded_acp_continuation(local, engine.harness(), &body, workspace)?;
+            if let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result") {
+                anyhow::ensure!(
+                    store.routed_acp_return_matches(input, author, native.as_deref(), workspace, &body)?,
+                    "ACP return cannot resume its requesting native session"
+                );
+            }
+            native
         } else {
             None
         };
@@ -1347,7 +1360,7 @@ pub(super) async fn run_routed_portable(
         loop {
             let mut exposed = false;
             let mut quote_unavailable = false;
-            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli) && routed_host_access && paired_work)
+            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
                     key: input.target,
@@ -1395,8 +1408,8 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli)
-                        && ((routed_host_access && (human_authored || quota_context.is_some() || (config.agy_cli && paired_work)))
+                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
                         shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),

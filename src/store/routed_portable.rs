@@ -818,8 +818,11 @@ pub(super) fn controller_parent_on(
         || parent.phase != Phase::Submitting
         || parent.local_turn != Some(local)
         || parent.native_thread.as_deref() != Some(native)
-        || !matches!(harness, Harness::Claude | Harness::Antigravity)
-        || (harness == Harness::Antigravity
+        || !matches!(
+            harness,
+            Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+        )
+        || (harness != Harness::Claude
             && (!parent.native_input_accepted || !paired_host_access_on(conn, parent)?))
         || !super::session_requests::controller_parent_eligible_on(conn, human, parent)?
         || !current_on(conn, parent, instance)?
@@ -833,7 +836,8 @@ pub(super) fn controller_parent_on(
          JOIN interaction_instructions i ON i.session_id=s.id
          WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3
            AND u.allowed=1 AND t.native_thread_id=?4 AND t.execution_harness=?7
-           AND (?7='claude' OR t.execution_native_scope LIKE 'agy-cli/%')
+           AND (?7='claude' OR (?7='antigravity' AND t.execution_native_scope LIKE 'agy-cli/%')
+                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%')))
            AND t.execution_generation=g.generation AND t.status='running'
            AND i.id=?5 AND i.instance_id=?6 AND i.phase='submitting')",
         params![
@@ -1473,6 +1477,9 @@ fn acp_scope(harness: Harness, workspace: &str, store_id: Option<&str>) -> Resul
     match (harness, store_id) {
         (Harness::Antigravity, None) => Ok(format!("agy-cli/{workspace:x}")),
         (Harness::Muse, None) => Ok(format!("muse-msp/{workspace:x}")),
+        (Harness::Qwen | Harness::MiniMax, None) => {
+            Ok(format!("{}-acp/{workspace:x}", harness.name()))
+        }
         (Harness::Goose, Some(id))
             if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) =>
         {
@@ -1482,7 +1489,7 @@ fn acp_scope(harness: Harness, workspace: &str, store_id: Option<&str>) -> Resul
     }
 }
 
-fn agy_return_matches_on(
+fn acp_return_matches_on(
     conn: &Connection,
     input: &Instruction,
     author: &Value,
@@ -1493,6 +1500,18 @@ fn agy_return_matches_on(
     let Some(native) = native else {
         return Ok(false);
     };
+    let harness = input
+        .target_execution
+        .as_ref()
+        .context("Return harness missing")?
+        .harness;
+    anyhow::ensure!(
+        matches!(
+            harness,
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+        ),
+        "The selected harness has no ACP return contract"
+    );
     let call = author["local_request"]
         .as_str()
         .context("Return request missing")?;
@@ -1513,12 +1532,12 @@ fn agy_return_matches_on(
                 (NOT ?8 AND c.phase='returned' AND json_extract(c.doc,'$.return_instruction')=?3))
            AND json_extract(c.doc,'$.caller_native')=?4
            AND t.native_thread_id=?4 AND t.execution_native_scope=?5
-           AND t.session_id=?6 AND t.execution_harness='antigravity'
+           AND t.session_id=?6 AND t.execution_harness=?9
            AND t.execution_generation=g.generation
            AND json_extract(t.execution_body,'$.beingRef')=json_extract(?7,'$.beingRef')
            AND json_extract(t.execution_body,'$.embodimentId')=json_extract(?7,'$.embodimentId')
            AND json_extract(t.execution_body,'$.incarnationId')=json_extract(?7,'$.incarnationId'))",
-        params![call, input.human_id, input.id, native, scope, input.target_session, body, progress],
+        params![call, input.human_id, input.id, native, scope, input.target_session, body, progress, harness.name()],
         |row| row.get(0),
     )?)
 }
@@ -1531,7 +1550,7 @@ pub(crate) struct RoutedStartupEvidence<'a> {
 }
 
 impl Store {
-    pub(crate) fn routed_agy_return_matches(
+    pub(crate) fn routed_acp_return_matches(
         &self,
         input: &Instruction,
         author: &Value,
@@ -1540,12 +1559,17 @@ impl Store {
         body: &Value,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        agy_return_matches_on(
+        let harness = input
+            .target_execution
+            .as_ref()
+            .context("Return harness missing")?
+            .harness;
+        acp_return_matches_on(
             &conn,
             input,
             author,
             native,
-            &acp_scope(Harness::Antigravity, workspace, None)?,
+            &acp_scope(harness, workspace, None)?,
             body,
         )
     }
@@ -1679,17 +1703,20 @@ impl Store {
         local: i64,
         harness: Harness,
         body: &Value,
+        workspace: &str,
     ) -> Result<Option<String>> {
+        let scope = acp_scope(harness, workspace, None)?;
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
             "SELECT p.native_thread_id FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
              WHERE p.id<t.id AND p.execution_harness=?3
+               AND (p.execution_native_scope IS NULL OR p.execution_native_scope=?4)
                AND p.execution_generation=t.execution_generation AND p.native_thread_id IS NOT NULL
                AND json_extract(p.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
                AND json_extract(p.execution_body,'$.embodimentId')=json_extract(?2,'$.embodimentId')
                AND json_extract(p.execution_body,'$.incarnationId')=json_extract(?2,'$.incarnationId')
              ORDER BY p.id DESC LIMIT 1",
-            params![local, serde_json::to_string(body)?, harness.name()],
+            params![local, serde_json::to_string(body)?, harness.name(), scope],
             |row| row.get(0),
         ).optional()?)
     }
@@ -2096,6 +2123,7 @@ impl Store {
                     .to_owned(),
             )
         } else if (harness == Harness::Antigravity && prepared["adapter"] == "agy")
+            || matches!(harness, Harness::Qwen | Harness::MiniMax)
             || (harness == Harness::Goose && prepared["adapter"] == "goose")
             || (harness == Harness::Muse && prepared["adapter"] == "msp")
         {
@@ -2127,10 +2155,12 @@ impl Store {
         {
             return Ok(false);
         }
-        if harness == Harness::Antigravity
-            && let Some(author) = super::session_requests::author_on(&tx, &current.input_id)?
+        if matches!(
+            harness,
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+        ) && let Some(author) = super::session_requests::author_on(&tx, &current.input_id)?
             && author["kind"] == "session_result"
-            && !agy_return_matches_on(
+            && !acp_return_matches_on(
                 &tx,
                 &current,
                 &author,
@@ -3376,14 +3406,14 @@ mod tests {
         let local = add(current, "qwen", "active", &body, None);
         assert_eq!(
             store
-                .routed_bounded_acp_continuation(local, Harness::Qwen, &body)
+                .routed_bounded_acp_continuation(local, Harness::Qwen, &body, "/workspace")
                 .unwrap()
                 .as_deref(),
             Some("retained")
         );
         assert_eq!(
             store
-                .routed_bounded_acp_continuation(local, Harness::MiniMax, &body)
+                .routed_bounded_acp_continuation(local, Harness::MiniMax, &body, "/workspace")
                 .unwrap()
                 .as_deref(),
             Some("minimax-native")
@@ -3959,16 +3989,13 @@ mod tests {
             [json!({"caller_native":expected,"return_instruction":"return"}).to_string()],
         )
         .unwrap();
-        let input: Instruction = serde_json::from_value(json!({
+        let mut input: Instruction = serde_json::from_value(json!({
             "id":"return","input_id":"result","human_id":100,"target_session":topic.id,
             "target":topic.key,"sequence":2,"relation":{"kind":"new"},"requests":[],
             "text":"result","origin":{"chat_id":100,"thread_id":7},"phase":"queued"
         }))
         .unwrap();
         let author = json!({"kind":"session_result","local_request":"call"});
-        let matches = |native, scope, body| {
-            agy_return_matches_on(&conn, &input, &author, native, scope, body).unwrap()
-        };
         conn.execute(
             "UPDATE sessions SET force_fresh_thread=1 WHERE id=?1",
             [topic.id],
@@ -3995,6 +4022,10 @@ mod tests {
             }),
             ..selected
         });
+        input.target_execution = parent.target_execution.clone();
+        let matches = |native, scope, body| {
+            acp_return_matches_on(&conn, &input, &author, native, scope, body).unwrap()
+        };
         assert!(!super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());
         parent.native_input_accepted = true;
         assert!(super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());

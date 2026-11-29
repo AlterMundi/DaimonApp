@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 
 import { observeMatrixBody, validObservationCommand } from '../owner-observation.mjs';
 import { closed, privateBytes } from '../worker-pipes.mjs';
-import { BODY, boundedMcpServers, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
+import { BODY, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
 import { runMiniMaxTurn } from './minimax-turn.mjs';
 
 const SCHEMA = 'daimon-gateway.minimax-turn/v1';
@@ -38,7 +38,8 @@ async function run(path) {
       || await realpath(profile.cwd) !== profile.cwd) {
     throw new Error('Invalid MiniMax state directory or workspace');
   }
-  await runBoundedWorker(SCHEMA, profile, async (input, signal, beforeSubmit, interruptSignal) => {
+  await runBoundedWorker(SCHEMA, profile, 'mcp__matrix__interaction_controller', async (input, native) => {
+    const { signal } = native;
     const env = {
       HOME: profile.stateRoot,
       MINIMAX_DATA_DIR: join(profile.stateRoot, '.minimax'),
@@ -49,9 +50,9 @@ async function run(path) {
     await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
     await requireSelectedAccount(profile, env, signal);
     return runMiniMaxTurn({
-      binary: profile.binary, cwd: profile.cwd, env, signal, beforeSubmit, interruptSignal,
+      binary: profile.binary, cwd: profile.cwd, env, ...native,
       nativeSessionId: input.resume ?? undefined, text: input.text,
-      guidanceFile: profile.bodyGuidanceFile, mcpServers: boundedMcpServers(profile),
+      guidanceFile: profile.bodyGuidanceFile,
     });
   });
 }

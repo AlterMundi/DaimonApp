@@ -372,6 +372,7 @@ def empty_profile_creation(binary, harness='antigravity'):
     from warm_controller_io import Warm
 
     class EmptyCreation(Warm):
+        routed_source_topics = (1, 7, 8, 77)
         topic_calls = 0
 
         def start(self):
@@ -411,7 +412,24 @@ decision = json.loads(sys.stdin.readline())
 assert decision['committed']
 if harness == 'antigravity':
     assert decision['observeAcceptance'] and decision['longTurn']
+if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
+if first['text'] == 'Coordinate one fixture task and retain the result.':
+    assert first['controller']
+    def controller(call_id, operation, arguments):
+        respond({'type':'controller_call','nativeSessionId':session,'callId':call_id,
+                 'operation':operation,'arguments':arguments})
+        answer = json.loads(sys.stdin.readline())
+        assert answer['type'] == 'controller_reply' and answer['callId'] == call_id and answer['success'], answer
+        return json.loads(answer['text'])
+    root = controller(1, 'coordination_inputs', {})['inputs'][0]['instruction']
+    admitted = controller(2, 'session_request', {
+        'parent_instruction':root,'request_id':'one-qualified-handoff','selector':'Beta',
+        'text':'Relay back the selected canonical fixture result.'})
+    assert admitted['new_admission']
+if 'Qualified canonical fixture result.' in first['text']:
+    assert first['controller'] and resume == session
+    completion = 'Canonical fixture return resumed the same portable session.'
 if 'Hold this input for targeted interrupt.' in first['text']:
     assert decision['targetedInterrupt']
     command = json.loads(sys.stdin.readline())
@@ -562,8 +580,18 @@ timeout_seconds=5
             assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
                          (binding['conversation_id'],)) == [(1,)]
             print(f'PASS {label} targeted interrupt and exact native resume')
+            j.admit('Coordinate one fixture task and retain the result.', topic=77)
+            j.wait(lambda: j.instructions(8) and j.instructions(8)[-1][1] == 'accepted')
+            j.answer(8, 'Qualified canonical fixture result.')
+            j.wait(lambda: j.row("SELECT count(*) FROM interaction_session_requests WHERE caller_topic=77 AND phase='returned'") == [(1,)])
+            returned_text = 'Canonical fixture return resumed the same portable session.'
+            j.wait(lambda: j.row("SELECT count(*) FROM interaction_results WHERE body=?", (returned_text,)) == [(1,)])
+            assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
+                         (binding['conversation_id'],)) == [(1,)]
+            assert len(j.instructions(8)) == 1
+            print(f'PASS {label} one attributed request and exact native return')
 
-        assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+        assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before + (harness in ('qwen','minimax'))
         assert j.topic_calls == 1
         print(f'PASS {label} empty topic and Conversation send reusing the Telegram native session')
     finally:

@@ -248,6 +248,16 @@ If the connection closes before the matching receipt, the ordinary
 unconfirmed outcome holds and the original is never submitted again
 automatically. A later original can resume the same native history.
 
+Paired originals and their authorized handoffs can use the same
+`interaction_controller` tool as the other portable topics. The bounded
+workers bridge a tool call only after the native ACP stream identifies the
+controller, its exact arguments and the active session. A local MCP call
+without a matching native update grants no action. The native request and
+the model-tool update can arrive on separate pipes. The bridge consumes each
+matching receipt once. Gateway retains the canonical return and checks the
+requesting native session, workspace, body incarnation and topic generation
+before delivering it. A selected return never starts a replacement session.
+
 ## MiniMax Code
 
 `runMiniMaxTurn` uses the shared ACP transport with the pinned MiniMax Code

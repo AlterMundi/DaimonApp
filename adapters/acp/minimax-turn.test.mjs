@@ -146,6 +146,7 @@ if (process.argv[2] === 'provider') {
 } else {
   const lines = require('node:readline').createInterface({input: process.stdin});
   let active;
+  let tool;
   lines.on('line', line => {
     const {id, method, params} = JSON.parse(line);
     let result;
@@ -153,11 +154,45 @@ if (process.argv[2] === 'provider') {
       result = {protocolVersion:1,agentCapabilities:{loadSession:true},
         agentInfo:{name:'minimax-code',version:'0.8.0'}};
     } else if (method === 'session/new') {
+      tool = params.mcpServers[0];
       result = {sessionId:'minimax-selected'};
     } else if (method === 'session/prompt') {
       if (params.sessionId !== 'minimax-selected') throw new Error('Unexpected prompt session');
       active = id;
       fs.writeFileSync(${JSON.stringify(activePrompt)}, 'active');
+      const mismatched = params.prompt[0].text === 'Mismatched fixture.';
+      if (mismatched || params.prompt[0].text === 'Coordinate fixture.') {
+        const { spawn } = require('node:child_process');
+        const { createInterface } = require('node:readline');
+        const peer = spawn(tool.command, tool.args, {
+          env: Object.fromEntries(tool.env.map(({name,value}) => [name,value])),
+          stdio:['pipe','pipe','ignore'],
+        });
+        const updates = createInterface({input: peer.stdout});
+        const arguments_ = {operation:'capabilities', arguments:{}};
+        const sessionId = 'minimax-selected';
+        const toolCallId = 'native-tool-1';
+        function update(fields) {
+          console.log(JSON.stringify({jsonrpc:'2.0', method:'session/update',
+            params:{sessionId, update:fields}}));
+        }
+        updates.once('line', line => {
+          const outcome = JSON.parse(line).result;
+          if (mismatched ? !outcome.isError
+              : outcome.isError || outcome.content[0].text !== 'Scoped fixture result.') process.exitCode = 1;
+          peer.stdin.end();
+          update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Coordinated fixture.'}});
+          console.log(JSON.stringify({jsonrpc:'2.0', id:active, result:{stopReason:'end_turn'}}));
+        });
+        peer.stdin.write(JSON.stringify({jsonrpc:'2.0', id:1, method:'tools/call',
+          params:{name:'interaction_controller',arguments:arguments_}})+'\\n');
+        // ACP progress can race the MCP request on a separate pipe.
+        setTimeout(() => {
+          update({sessionUpdate:'tool_call',toolCallId,title:'mcp__matrix__interaction_controller'});
+          const rawInput = mismatched ? {...arguments_, operation:'coordination_inputs'} : arguments_;
+          update({sessionUpdate:'tool_call_update',toolCallId,status:'in_progress',rawInput});
+        }, 90);
+      }
       return;
     } else if (method === 'session/cancel') {
       if (params.sessionId !== 'minimax-selected' || active === undefined) {
@@ -177,7 +212,9 @@ if (process.argv[2] === 'provider') {
     const signed = { binary, cwd, stateRoot: home, bodyGuidanceFile, body,
       matrixStatusCommand: [process.execPath, status] };
     const worker = fileURLToPath(new URL('./minimax-gateway-worker.mjs', import.meta.url));
-    async function prepare(config, kind, interrupt = false) {
+    async function prepare(config, kind, mode) {
+      const interrupt = mode === 'interrupt';
+      const control = mode === 'control' || mode === 'mismatch';
       await writeFile(profile, JSON.stringify(config), { mode: 0o600 });
       await writeFile(selectionFile, JSON.stringify({
         minimaxModelSource: 'token_plan', providers: [{ active: true, kind }],
@@ -190,6 +227,9 @@ if (process.argv[2] === 'provider') {
       const start = { schema: 'daimon-gateway.minimax-turn/v1', type: 'start',
         inputId: randomUUID(), sessionId: randomUUID(), text: 'Kept original.',
         body: config.body, workspace: cwd, resume: null };
+      if (control) Object.assign(start, {
+        text:mode === 'mismatch' ? 'Mismatched fixture.' : 'Coordinate fixture.', controller:true,
+      });
       child.stdin.write(JSON.stringify(start) + '\n');
       const preparation = await pipe.next();
       if (preparation.done) return (await done)[0];
@@ -199,7 +239,8 @@ if (process.argv[2] === 'provider') {
       const { schema, inputId, sessionId } = start;
       const correlation = { schema, inputId, sessionId };
       child.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
-        committed: interrupt, ...(interrupt ? { targetedInterrupt: true } : {}) }) + '\n');
+        committed: interrupt || control, ...(interrupt ? { targetedInterrupt: true } : {}),
+        ...(control ? { observeAcceptance:true,requireWork:true } : {}) }) + '\n');
       if (interrupt) {
         // The peer supplies a native cancellation receipt only after the
         // prompt RPC reached the matching session.
@@ -214,9 +255,23 @@ if (process.argv[2] === 'provider') {
         }
         child.stdin.write(JSON.stringify({ ...correlation, type: 'interrupt' }) + '\n');
       }
+      if (control) {
+        const accepted = (await pipe.next()).value;
+        assert.deepEqual(accepted, { ...correlation, type:'input_accepted', nativeSessionId:'minimax-selected' });
+        if (mode === 'control') {
+          const call = (await pipe.next()).value;
+          assert.deepEqual(call, { ...correlation, type:'controller_call', nativeSessionId:'minimax-selected',
+            callId:1, operation:'capabilities', arguments:{} });
+          child.stdin.write(JSON.stringify({ ...correlation, type:'controller_reply', callId:1,
+            success:true, text:'Scoped fixture result.' })+'\n');
+        }
+      }
       const terminal = await pipe.next();
       if (interrupt) {
         assert.deepEqual(terminal.value.outcome, { phase: 'interrupted', sessionId: 'minimax-selected' });
+      } else if (control) {
+        assert.deepEqual(terminal.value.outcome, { phase:'completed', sessionId:'minimax-selected',
+          text:'Coordinated fixture.' });
       } else {
         assert.equal(terminal.value.outcome.phase, 'not_submitted');
       }
@@ -227,7 +282,9 @@ if (process.argv[2] === 'provider') {
     assert.equal(await prepare({ ...signed, body: { ...body, manifestHash: 'wrong' } }, 'minimax-oauth'), 1);
     assert.equal(await prepare(signed, 'minimax-api-key'), 1);
     assert.equal(await prepare(signed, 'minimax-oauth'), 0);
-    assert.equal(await prepare(signed, 'minimax-oauth', true), 0);
+    assert.equal(await prepare(signed, 'minimax-oauth', 'interrupt'), 0);
+    assert.equal(await prepare(signed, 'minimax-oauth', 'control'), 0);
+    assert.equal(await prepare(signed, 'minimax-oauth', 'mismatch'), 0);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
