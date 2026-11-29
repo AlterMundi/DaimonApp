@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -166,4 +166,30 @@ createInterface({input:process.stdin}).on('line', line => {
   assert.deepEqual((await pipe.next()).value, { ...correlation, type: 'outcome',
     outcome: { phase: 'interrupted', commandId: prepared.commandId, sessionId, nativeTurn: turnId } });
   assert.equal((await exited)[0], 0);
+});
+
+test('Muse applies workspace trust only when the owner profile enables it', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'muse-workspace-trust-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const stub = join(cwd, 'muse');
+  await writeFile(stub, '#!/bin/sh\nprintf "%s\\n" "$@" > host-arguments\n', { mode: 0o700 });
+  const profilePath = join(cwd, 'profile.json');
+  const adapter = fileURLToPath(new URL('./gateway-worker.mjs', import.meta.url));
+  const options = { binary: stub, home: cwd, provider: 'echo', model: null };
+  const signal = AbortSignal.timeout(5_000);
+  for (const trustWorkspace of [undefined, true]) {
+    await writeFile(profilePath, JSON.stringify({ ...options, trustWorkspace }), { mode: 0o600 });
+    const worker = spawn(process.execPath, [adapter, '--profile', profilePath], {
+      stdio: ['pipe', 'pipe', 'ignore'], signal,
+    });
+    const exited = once(worker, 'close');
+    await writeFrame(worker.stdin, {
+      schema: 'daimon-gateway.muse-turn/v1', type: 'start', inputId: randomUUID(),
+      sessionId: randomUUID(), workspace: cwd, text: 'Fixture.', body: {}, resumeNativeSessionId: null,
+    }, signal);
+    assert.equal((await exited)[0], 0);
+    const args = (await readFile(join(cwd, 'host-arguments'), 'utf8')).trim().split('\n');
+    assert.equal(args.includes('--trust-workspace'), trustWorkspace === true);
+    assert.ok(args.includes('--disable-write') && args.includes('--disable-shell'));
+  }
 });

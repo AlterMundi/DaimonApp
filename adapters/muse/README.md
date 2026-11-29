@@ -24,6 +24,13 @@ receiving binary and private worker profile with `gateway-worker.mjs --profile`
 and use `--check-profile` for package preflight. The profile identifies the
 absolute executable, its selected home, the provider and model. A Meta
 profile selects `muse-wonder-1.0-contributor` using the current subscription.
+An owner can set `"trustWorkspace": true` in the private worker profile
+to load skills and rules from the selected topic workspace. This uses Muse's
+per-process trust flag and leaves the tool approval mode and sandbox options
+as configured. Keep the option unset for workspaces that have not been selected
+for trust. On Muse Code 1.4.26, `skill/list` on an isolated native session
+listed a project skill only with this flag.
+
 Check the effective subscription with `muse usage --json` using the same
 binary, home and environment as the worker. A visible Contributor model
 or an MSP credential-lane label alone does not verify the subscription.

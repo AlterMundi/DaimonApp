@@ -21,7 +21,7 @@ const exec = promisify(execFile);
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, onInputAccepted, signal, interruptSignal,
-  timeoutMs = 90_000,
+  trustWorkspace = false, timeoutMs = 90_000,
 }) {
   if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
     || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
@@ -56,6 +56,7 @@ export async function runMuseTurn({
       reason = 'muse_host_unavailable';
     }
     const args = ['serve', '--provider', provider, '--disable-request-user-input'];
+    if (trustWorkspace) args.push('--trust-workspace');
     if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
     else args.push('--disable-write', '--disable-shell');
     child = spawn(binary, args, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });

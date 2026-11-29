@@ -7,8 +7,13 @@ import { museCommandId, runMuseTurn } from './turn.mjs';
 const schema = 'daimon-gateway.muse-turn/v1';
 
 async function readProfile(path) {
-  const profile = JSON.parse(await privateBytes(path, 16 * 1024));
+  const raw = JSON.parse(await privateBytes(path, 16 * 1024));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid owner Muse worker profile');
+  }
+  const { trustWorkspace = false, ...profile } = raw;
   if (!closed(profile, ['binary', 'home', 'model', 'provider'])
+    || typeof trustWorkspace !== 'boolean'
     || ![profile.binary, profile.home].every(path => typeof path === 'string' && isAbsolute(path))
     || !(await stat(profile.home)).isDirectory()
     || !(profile.provider === 'meta' && profile.model === 'muse-wonder-1.0-contributor'
@@ -16,7 +21,7 @@ async function readProfile(path) {
     throw new Error('Invalid owner Muse worker profile');
   }
   await access(profile.binary, constants.X_OK);
-  return profile;
+  return { ...profile, trustWorkspace };
 }
 
 async function main() {
