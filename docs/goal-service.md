@@ -495,3 +495,8 @@ continuation. It does not reexecute the interrupted original.
 The paired human can steer that continuation after Gateway journals the exact
 native writer. Corrections follow the ordinary native receipt rules. The
 continuation's private output keeps its original audience.
+
+A live quota continuation can read its topic's retained requests and canonical
+results once the pinned Claude session is bound. Those reads use the current
+owner, generation and active continuation claim. Reading a result in this turn
+does not start a helper, dispatch a return or establish new delegation authority.

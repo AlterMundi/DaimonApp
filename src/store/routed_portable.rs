@@ -3268,9 +3268,33 @@ mod tests {
                 )
                 .unwrap()
         );
+        let requests = |human, session: &str, parent: &str| {
+            store.routed_portable_session_requests(key, human, session, parent, local, None)
+        };
+        assert!(requests(100, native, &next.id).unwrap().is_empty());
+        assert!(requests(101, native, &next.id).is_err());
+        assert!(requests(100, "another-claude-session", &next.id).is_err());
+        assert!(requests(100, native, &input.id).is_err());
+        let bind_claim = |claim: &str| {
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.claim',?2)
+                 WHERE id=?1",
+                params![input.id, claim],
+            ).unwrap();
+        };
+        bind_claim("superseded-claim");
+        assert!(requests(100, native, &next.id).is_err());
+        bind_claim(&next.id);
+        assert!(
+            !store
+                .interaction_session_parent_eligible(&next.id, 100)
+                .unwrap()
+        );
+
         let replies=store.finish_routed_portable(&next,local,&json!({
             "phase":"completed","sessionId":native,"text":"The requested work continued in the original topic."
         }),None,None).unwrap();
+        assert!(requests(100, native, &next.id).is_err());
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].origin, source.origin);
         assert_eq!(replies[0].internal, Some(false));
