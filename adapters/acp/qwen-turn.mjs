@@ -7,7 +7,7 @@ import { loadAcpSession, runAcpTurn, validateSessionId } from './turn.mjs';
 
 /** Run a turn using an owner-selected Qwen profile and an exact topic binding. */
 export async function runQwenTurn({
-  binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions, beforeSubmit, signal, interruptSignal,
+  binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate,
 }) {
   const args = ['--acp', '--no-telemetry'];
   if (model) args.push('--bare', '--auth-type', 'openai', '--model', model);
@@ -54,7 +54,7 @@ export async function runQwenTurn({
       mcpServers = [];
     }
     return await runAcpTurn({
-      binary, args, cwd, env, text, instructions, beforeSubmit, signal, interruptSignal,
+      binary, args, cwd, env, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate,
       unavailable: 'qwen_unavailable',
       openFailure: 'qwen_session_unconfirmed',
       allowLargeCommandList: true,

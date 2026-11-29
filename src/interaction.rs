@@ -264,7 +264,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Goose | Self::Muse | Self::Antigravity | Self::Qwen | Self::MiniMax => None,
+            Self::Qwen | Self::MiniMax => Some(8192),
+            Self::Goose | Self::Muse | Self::Antigravity => None,
         }
     }
 }

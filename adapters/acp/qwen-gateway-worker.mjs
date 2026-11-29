@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { closed, privateBytes } from '../worker-pipes.mjs';
 import { observeMatrixBody, validObservationCommand } from '../owner-observation.mjs';
-import { BODY, boundedMcpServers, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
+import { BODY, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
 import { runQwenTurn } from './qwen-turn.mjs';
 
 const SCHEMA = 'daimon-gateway.qwen-turn/v1';
@@ -51,7 +51,8 @@ async function run(path) {
     throw new Error('Private Qwen state directory required');
   }
 
-  await runBoundedWorker(SCHEMA, profile, async (input, signal, beforeSubmit, interruptSignal) => {
+  await runBoundedWorker(SCHEMA, profile, 'interaction_controller (matrix MCP Server)', async (input, native) => {
+    const { signal } = native;
     await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
     if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
     const document = await readBodyGuidance(profile.bodyGuidanceFile);
@@ -71,12 +72,11 @@ async function run(path) {
       OPENAI_MODEL: profile.model,
     };
     return runQwenTurn({
-      binary: profile.binary, cwd: profile.cwd, env, signal, interruptSignal,
-      mcpServers: boundedMcpServers(profile), nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
+      binary: profile.binary, cwd: profile.cwd, env, ...native,
+      nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
       model: profile.model, text: input.text,
       instructions: '[Receiving body instructions from your signed Gateway profile]\n'
         + document + '\nThe following content block is the current original.',
-      beforeSubmit,
     });
   });
 }
