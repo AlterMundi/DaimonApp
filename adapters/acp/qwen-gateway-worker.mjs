@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { closed, privateBytes } from '../worker-pipes.mjs';
 import { observeMatrixBody, validObservationCommand } from '../owner-observation.mjs';
-import { BODY, readBodyGuidance, runBoundedWorker } from './bounded-worker.mjs';
+import { BODY, boundedMcpServers, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
 import { runQwenTurn } from './qwen-turn.mjs';
 
 const SCHEMA = 'daimon-gateway.qwen-turn/v1';
@@ -36,7 +36,7 @@ async function requireCleanProviderSettings(cwd, home) {
 
 async function run(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
-  if (!closed(profile, ['body', 'binary', 'cwd', 'stateRoot', 'model', 'providerKeyFile',
+  if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'model', 'providerKeyFile',
     'bodyGuidanceFile', 'matrixStatusCommand'])
       || ![profile.binary, profile.cwd, profile.stateRoot, profile.providerKeyFile,
         profile.bodyGuidanceFile].every(value => typeof value === 'string' && isAbsolute(value))
@@ -72,7 +72,7 @@ async function run(path) {
     };
     return runQwenTurn({
       binary: profile.binary, cwd: profile.cwd, env, signal,
-      mcpServers: [], nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
+      mcpServers: boundedMcpServers(profile), nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
       model: profile.model, text: input.text,
       instructions: '[Receiving body instructions from your signed Gateway profile]\n'
         + document + '\nThe following content block is the current original.',
