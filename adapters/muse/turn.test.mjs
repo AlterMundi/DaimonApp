@@ -52,7 +52,7 @@ test('Muse uses the effective browser login independently of usage telemetry', a
   try {
     const fixture = join(cwd, 'muse');
     const sessionId = randomUUID();
-    await writeFile(fixture, `#!/usr/bin/node
+    await writeFile(fixture, `#!${process.execPath}
 const assert = require('node:assert/strict');
 const readline = require('node:readline');
 assert.equal(process.argv[2], 'serve');
@@ -79,6 +79,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       const outcome = await runMuseTurn({
         binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
         env: {MUSE_TEST_ACCOUNT: state}, commandId: museCommandId(), text: 'Keep this original retained',
+        timeoutMs: 5000,
         beforeSubmit(selected) { allowed.push(selected); return false; },
       });
       assert.deepEqual(outcome, {phase: 'not_submitted', reason: state === 'accountLogin'
