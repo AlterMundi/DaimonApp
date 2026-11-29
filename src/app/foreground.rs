@@ -161,6 +161,7 @@ pub(in crate::app) async fn execute_worker(
     let schema = match engine {
         ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
         ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
+        ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
         ForegroundEngine::Antigravity if turn.acp_topic.is_some() => {
             "daimon-gateway.antigravity-turn/v2"
         }
@@ -337,6 +338,7 @@ pub(in crate::app) async fn execute_worker(
         let mut native_session = None;
         let mut negotiated_steering = false;
         let mut observe_acceptance = false;
+        let mut muse_command = None;
         if frame["type"] == "prepare_submission" {
             let observed = frame.get("nativeSessionId");
             let selected = match engine {
@@ -355,6 +357,12 @@ pub(in crate::app) async fn execute_worker(
                     );
                     expected
                 }
+                ForegroundEngine::Muse => observed
+                    .and_then(Value::as_str)
+                    .filter(|id| {
+                        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id)
+                    })
+                    .context("Muse preparation omitted the native session")?,
                 ForegroundEngine::Goose => observed
                     .and_then(Value::as_str)
                     .context("Goose preparation omitted its native session")?,
@@ -376,6 +384,18 @@ pub(in crate::app) async fn execute_worker(
                 }
             };
             let mut prepared = json!({"native_session_id":selected});
+            if engine == ForegroundEngine::Muse {
+                let id = frame["commandId"]
+                    .as_str()
+                    .filter(|id| {
+                        uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
+                            uuid.get_version_num() == 7 && uuid.to_string() == *id
+                        })
+                    })
+                    .context("Muse preparation omitted the MSP command ID")?;
+                prepared["native_command_id"] = json!(id);
+                muse_command = Some(id.to_owned());
+            }
             if engine == ForegroundEngine::Claude {
                 prepared["native_session_scope"] = frame["sessionScope"].clone();
                 let requested = workspace.and_then(std::path::Path::to_str);
@@ -396,7 +416,11 @@ pub(in crate::app) async fn execute_worker(
                         && frame["storeId"].as_str() == topic.store_id,
                     "ACP preparation changed the selected session, workspace or store"
                 );
-                prepared["adapter"] = json!(if agy.is_some() { "agy" } else { "goose" });
+                prepared["adapter"] = json!(match engine {
+                    ForegroundEngine::Muse => "msp",
+                    ForegroundEngine::Antigravity => "agy",
+                    _ => "goose",
+                });
                 prepared["workspace"] = json!(topic.workspace);
                 if let Some(store_id) = topic.store_id {
                     prepared["store_id"] = json!(store_id);
@@ -404,7 +428,7 @@ pub(in crate::app) async fn execute_worker(
             }
             let committed = commit(prepared)?;
             let allow_long_agy_turn = committed
-                && agy.is_some()
+                && (agy.is_some() || engine == ForegroundEngine::Muse)
                 && (human_original || routed_host_access)
                 && frame["longTurn"] == true;
             if committed {
@@ -665,6 +689,10 @@ pub(in crate::app) async fn execute_worker(
         let outcome = frame["outcome"].take();
         anyhow::ensure!(
             frame["type"] == "outcome"
+                && (engine != ForegroundEngine::Muse
+                    || outcome["phase"] == "not_submitted"
+                    || (muse_command.is_some()
+                        && outcome["commandId"].as_str() == muse_command.as_deref()))
                 && match outcome["phase"].as_str() {
                     Some("completed") =>
                         outcome["sessionId"].as_str() == native_session.as_deref()
@@ -692,6 +720,7 @@ pub(in crate::app) async fn execute_worker(
                             && outcome["sessionId"].as_str() == native_session.as_deref()
                             && match engine {
                                 ForegroundEngine::Claude => outcome["cancelled"].is_array(),
+                                ForegroundEngine::Muse => false,
                                 ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
                                     acp_topic.is_some() && outcome.get("cancelled").is_none(),
                             },
@@ -1177,7 +1206,7 @@ pub(super) async fn run_routed_portable(
             Vec::new()
         };
         let goose_store = config.goose_topic_store_id.as_deref();
-        let acp_workspace = if config.agy_cli || goose_store.is_some() {
+        let acp_workspace = if engine == ForegroundEngine::Muse || config.agy_cli || goose_store.is_some() {
             anyhow::ensure!(routed_host_access && paired_work,
                 "ACP requires a paired original or attributed handoff in the selected workspace");
             let path = session.cwd.to_str().context("Invalid ACP workspace")?;

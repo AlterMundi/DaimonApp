@@ -52,6 +52,7 @@ pub struct InteractionConfig {
     pub matrix_transport: Option<MatrixTransportConfig>,
     pub claude_foreground: Option<ForegroundConfig>,
     pub goose_foreground: Option<ForegroundConfig>,
+    pub muse_foreground: Option<ForegroundConfig>,
     pub antigravity_foreground: Option<ForegroundConfig>,
     /// Existing SDK worker for signed Matrix originals when a topic uses agy.
     pub antigravity_matrix_foreground: Option<ForegroundConfig>,
@@ -212,6 +213,7 @@ pub struct ForegroundConfig {
 pub(crate) enum ForegroundEngine {
     Claude,
     Goose,
+    Muse,
     Antigravity,
 }
 
@@ -226,6 +228,7 @@ impl ForegroundEngine {
             Harness::Codex => None,
             Harness::Claude => Some(Self::Claude),
             Harness::Goose => Some(Self::Goose),
+            Harness::Muse => Some(Self::Muse),
             Harness::Antigravity => Some(Self::Antigravity),
         }
     }
@@ -235,6 +238,7 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Harness::Claude,
             Self::Goose => Harness::Goose,
+            Self::Muse => Harness::Muse,
             Self::Antigravity => Harness::Antigravity,
         }
     }
@@ -247,7 +251,7 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Goose | Self::Antigravity => None,
+            Self::Goose | Self::Muse | Self::Antigravity => None,
         }
     }
 }
@@ -505,6 +509,7 @@ impl InteractionConfig {
         for foreground in [
             &self.claude_foreground,
             &self.goose_foreground,
+            &self.muse_foreground,
             &self.antigravity_foreground,
             &self.antigravity_matrix_foreground,
         ]
@@ -528,10 +533,14 @@ impl InteractionConfig {
                 bail!("Invalid explicit native foreground configuration");
             }
         }
-        if [&self.claude_foreground, &self.goose_foreground]
-            .into_iter()
-            .flatten()
-            .any(|foreground| foreground.agy_cli)
+        if [
+            &self.claude_foreground,
+            &self.goose_foreground,
+            &self.muse_foreground,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|foreground| foreground.agy_cli)
             || self
                 .antigravity_foreground
                 .as_ref()
@@ -541,6 +550,7 @@ impl InteractionConfig {
         }
         if [
             &self.claude_foreground,
+            &self.muse_foreground,
             &self.antigravity_foreground,
             &self.antigravity_matrix_foreground,
         ]
@@ -593,10 +603,14 @@ impl InteractionConfig {
                 bail!("Interaction requires a fixed same-being Claude route");
             }
         }
-        if [&self.goose_foreground, &self.antigravity_foreground]
-            .into_iter()
-            .flatten()
-            .any(|foreground| foreground.interaction_origin.is_some())
+        if [
+            &self.goose_foreground,
+            &self.muse_foreground,
+            &self.antigravity_foreground,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|foreground| foreground.interaction_origin.is_some())
         {
             bail!("A signed Interaction origin is only supported for Claude");
         }
@@ -674,6 +688,7 @@ impl InteractionConfig {
         match engine {
             ForegroundEngine::Claude => self.claude_foreground.as_ref(),
             ForegroundEngine::Goose => self.goose_foreground.as_ref(),
+            ForegroundEngine::Muse => self.muse_foreground.as_ref(),
             ForegroundEngine::Antigravity => self.antigravity_foreground.as_ref(),
         }
     }
@@ -684,7 +699,8 @@ impl InteractionConfig {
         {
             return Some(matrix);
         }
-        self.foreground(engine).filter(|worker| !worker.agy_cli)
+        self.foreground(engine)
+            .filter(|worker| engine != ForegroundEngine::Muse && !worker.agy_cli)
     }
 
     pub(crate) fn portable_route(
@@ -1038,6 +1054,8 @@ pub struct Instruction {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_input_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_muse_command_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
@@ -1241,6 +1259,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             goose_foreground: None,
+            muse_foreground: None,
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,

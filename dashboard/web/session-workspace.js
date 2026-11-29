@@ -318,7 +318,7 @@
       const row=await hostedRoom(room,nextBinding,current);
       if(!row||row.is_entry||row.result_available!==true)return null;
       const revision=row.result_revision;
-      const portable=['claude','antigravity','goose'].includes(row.runtime?.harness);
+      const portable=['claude','antigravity','goose','muse'].includes(row.runtime?.harness);
       if(!sessionId(row.id)||!portable&&!resultId(revision))return null;
       const path=`interaction/sessions/${row.id}`,owned=epoch;
       const authorized=()=>current()&&owned===epoch&&allowed&&nextBinding===binding&&

@@ -1058,6 +1058,7 @@ fn acp_scope(harness: Harness, workspace: &str, store_id: Option<&str>) -> Resul
     let workspace = Sha256::digest(workspace.as_bytes());
     match (harness, store_id) {
         (Harness::Antigravity, None) => Ok(format!("agy-cli/{workspace:x}")),
+        (Harness::Muse, None) => Ok(format!("muse-msp/{workspace:x}")),
         (Harness::Goose, Some(id))
             if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) =>
         {
@@ -1641,7 +1642,7 @@ impl Store {
         let native = prepared["native_session_id"]
             .as_str()
             .filter(|id| match harness {
-                Harness::Claude | Harness::Antigravity => {
+                Harness::Claude | Harness::Antigravity | Harness::Muse => {
                     Uuid::parse_str(id).is_ok_and(|v| v.to_string() == *id)
                 }
                 Harness::Goose => {
@@ -1662,6 +1663,7 @@ impl Store {
             )
         } else if (harness == Harness::Antigravity && prepared["adapter"] == "agy")
             || (harness == Harness::Goose && prepared["adapter"] == "goose")
+            || (harness == Harness::Muse && prepared["adapter"] == "msp")
         {
             Some(acp_scope(
                 harness,
@@ -1770,6 +1772,19 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+        if harness == Harness::Muse {
+            let command_id = prepared["native_command_id"]
+                .as_str()
+                .filter(|id| {
+                    Uuid::parse_str(id)
+                        .is_ok_and(|uuid| uuid.get_version_num() == 7 && uuid.to_string() == *id)
+                })
+                .context("Missing Muse native command ID")?;
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_muse_command_id',?2) WHERE id=?1",
+                params![input.id, command_id],
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     }
