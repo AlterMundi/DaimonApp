@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
+import { promisify } from 'node:util';
 import { frames, UUID, writeFrame } from '../worker-pipes.mjs';
 
 export function museCommandId() {
@@ -15,6 +16,7 @@ export function museCommandId() {
 
 const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_TEXT = 16 * 1024;
+const exec = promisify(execFile);
 
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
@@ -36,6 +38,21 @@ export async function runMuseTurn({
   let reason = 'muse_host_unavailable';
   try {
     stop.throwIfAborted();
+    if (provider === 'meta') {
+      reason = 'muse_subscription_unconfirmed';
+      const { stdout } = await exec(binary, ['usage', '--json'], {
+        cwd, env, signal: stop, timeout: 10_000, maxBuffer: 16 * 1024,
+      });
+      const usage = JSON.parse(stdout);
+      if (usage?.schemaVersion !== 1 || typeof usage.allowance?.tier !== 'string'
+        || !usage.allowance.tier.trim()) {
+        if (usage?.schemaVersion === 1 && usage.reason === 'api_key') {
+          reason = 'muse_subscription_credential_required';
+        }
+        return { phase: 'not_submitted', reason };
+      }
+      reason = 'muse_host_unavailable';
+    }
     const args = ['serve', '--provider', provider, '--disable-request-user-input'];
     if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
     else args.push('--disable-write', '--disable-shell');
