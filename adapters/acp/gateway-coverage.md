@@ -231,8 +231,13 @@ DaimonCraft design has separate evidence requirements.
   profiles selected before inference. Both signed worker profiles expose
   the receiving status, shared skill and DMK readers. The Qwen worker still
   needs its Singapore Token Plan credential. MiniMax's isolated Global
-  Token Plan OAuth profile is selected. Neither new topic has an observed
-  live reply yet.
+  Token Plan OAuth profile is selected. Its real model completed a paired
+  Telegram and Conversation fixture through the selected Gateway artifact.
+  The test recovered a marker from the same native session and observed
+  the Conversation original and reply on the same synthetic Telegram
+  topic. MiniMax also delegated one request through the native controller
+  and incorporated its canonical return on the original session.
+  Neither new topic has an observed live reply yet.
 - Antigravity CLI 1.5.19 and the selected Google account completed the
   joined two-surface fixture with Gateway's ordinary projection settings.
   The Telegram original produced a full Conversation presentation item.

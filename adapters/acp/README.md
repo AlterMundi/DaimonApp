@@ -314,6 +314,14 @@ runtime. The test configures a disposable loopback provider and verifies
 both refusal paths and native context after reopening ACP. The provider
 request contains the guidance and both originals after the reopen.
 
+The opt-in `MINIMAX_TEST_GLOBAL_GATEWAY_CONFIG` journey in
+`tests/creation_io.py` takes the selected Global Token Plan worker from a
+Gateway configuration. It uses the same OAuth account with a disposable
+workspace and synthetic Telegram, Matrix status and peer. It checks native
+resume and replies published across Telegram and Conversation, then one
+scoped handoff and its canonical result on the same MiniMax session. This
+is separate from using the newly enrolled live topic.
+
 The owner-selected Global Token Plan account completed a real ACP turn on
 ITACA. For a topic, set `harness = "minimax"` and configure
 `[interaction.minimax_foreground]` with `interaction_direct = true`, the

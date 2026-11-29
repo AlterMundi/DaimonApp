@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Creation uses original human input, durable intent and existing worker paths.
 The default uses synthetic boundaries. The opt-in CLI test uses real Antigravity
-with the selected account, synthetic Telegram and an isolated Gateway.
+or MiniMax with a selected account, synthetic Telegram and an isolated Gateway.
 """
 import json
 import os
-import shutil
 import pathlib
+import shutil
 import sys
 import subprocess
+import tomllib
 import uuid
 from semantic_routing_io import Semantic
 from routing_io import Routing
@@ -366,7 +367,7 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False):
         j.close()
 
 
-def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=None):
+def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=None, real_minimax=None):
     label = {'antigravity': 'Antigravity', 'qwen': 'Qwen Code', 'minimax': 'MiniMax Code'}[harness]
     title = {'antigravity': 'Empty Neon', 'qwen': 'Qwen', 'minimax': 'MiniMax'}[harness]
     section = f'interaction.{harness}_foreground'
@@ -374,10 +375,12 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
     continuation = completion
     first_prompt = 'First explicit input after initialization.'
     resume_prompt = 'Continue this topic from Conversation.'
-    if real_antigravity:
-        assert harness == 'antigravity'
-        completion = f'AGY-FIRST-{uuid.uuid4().hex[:12]}'
-        continuation = f'AGY-NEXT-{uuid.uuid4().hex[:12]}'
+    live_provider = bool(real_antigravity or real_minimax)
+    if live_provider:
+        assert (harness == 'antigravity' and real_antigravity and not real_minimax
+                or harness == 'minimax' and real_minimax and not real_antigravity)
+        completion = f'{harness.upper()}-FIRST-{uuid.uuid4().hex[:12]}'
+        continuation = f'{harness.upper()}-NEXT-{uuid.uuid4().hex[:12]}'
         first_prompt = (f'This is a synthetic Gateway test. Remember {continuation} for the next turn. '
                         f'For now reply with exactly {completion}, without tools.')
         resume_prompt += ' Reply with the marker you were asked to remember. Use no tools.'
@@ -484,6 +487,12 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                 if harness == 'antigravity':
                     projection += 'telegram_entry_projection=true\n'
                 config = config.replace('[interaction]\n', projection, 1)
+                matrix = {
+                    'body': {'beingRef': 'dm:being:v1:' + 'a' * 43,
+                             'embodimentId': 'synthetic-agy', 'incarnationId': 'fixture-incarnation',
+                             'manifestHash': 'a' * 64},
+                    'matrixStatusCommand': ['/usr/bin/python3', str(worker)],
+                }
                 if real_antigravity:
                     node = shutil.which('node')
                     assert node is not None
@@ -493,10 +502,22 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                         'adapter': 'agy', 'binary': str(pathlib.Path(real_antigravity).resolve()),
                         'cwd': str(self.root), 'home': str(pathlib.Path.home()),
                         'model': 'gemini-4-neon', 'effort': 'medium',
-                        'body': {'beingRef': 'dm:being:v1:' + 'a' * 43,
-                                 'embodimentId': 'synthetic-agy', 'incarnationId': 'fixture-incarnation',
-                                 'manifestHash': 'a' * 64},
-                        'matrixStatusCommand': ['/usr/bin/python3', str(worker)],
+                        **matrix,
+                    }))
+                    profile.chmod(0o600)
+                elif real_minimax:
+                    source_config = tomllib.loads(pathlib.Path(real_minimax).read_text())
+                    worker_command = source_config['interaction']['minimax_foreground']['worker_command']
+                    profile_argument = worker_command.index('--profile')
+                    assert profile_argument == len(worker_command) - 2
+                    command = worker_command[:profile_argument]
+                    selected_worker = json.loads(pathlib.Path(worker_command[-1]).read_text())
+                    guidance = self.root / 'fixture-body.md'
+                    guidance.write_text('This is an isolated Gateway qualification. Follow the requested marker format.')
+                    guidance.chmod(0o600)
+                    profile.write_text(json.dumps({
+                        'binary': selected_worker['binary'], 'stateRoot': selected_worker['stateRoot'],
+                        'cwd': str(self.root), 'bodyGuidanceFile': str(guidance), **matrix,
                     }))
                     profile.chmod(0o600)
                 command += ['--profile', str(profile)]
@@ -621,7 +642,7 @@ timeout_seconds=5
         assert {k: status['runtime'][k] for k in selected} == selected
         chosen = next(row for row in workspace['items'] if row['audio_key'] == '100:77')
         assert {k: chosen['runtime'][k] for k in selected} == selected
-        if real_antigravity:
+        if live_provider:
             assert_projected(completion)
         original = {"id": str(uuid.uuid4()), "binding": workspace["binding"],
                     "text": resume_prompt, "reply": chosen["destination"]}
@@ -645,14 +666,14 @@ timeout_seconds=5
         assert j.row("SELECT phase FROM conversation_inputs WHERE id=?", (original['id'],)) == [('routed',)]
         final = json.loads(j.instructions(77)[-1][2])
         assert final['target_execution']['harness'] == harness
-        if harness == 'antigravity':
+        if harness == 'antigravity' or live_provider:
             assert final['native_input_accepted']
             j.wait(lambda: j.row(
                 "SELECT p.kind,p.phase FROM topic_publications p JOIN turns t ON t.id=p.local_turn "
                 "WHERE t.session_id=? AND p.kind IN ('portable_topic_original','portable_topic_exchange') "
                 "ORDER BY p.kind", (binding['conversation_id'],),
             ) == [('portable_topic_exchange', 'sent'), ('portable_topic_original', 'sent')])
-        if real_antigravity:
+        if live_provider:
             j.wait(lambda: j.has(continuation, 77) and j.has(resume_prompt, 77))
             assert_projected(continuation)
             assert j.row("SELECT count(*) FROM interaction_results WHERE body IN (?,?)",
@@ -660,7 +681,7 @@ timeout_seconds=5
         else:
             assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
 
-        if harness in ('qwen', 'minimax'):
+        if harness in ('qwen', 'minimax') and not live_provider:
             j.admit("Hold this input for targeted interrupt.", topic=77)
             j.wait(lambda: len(j.instructions(77)) == 3 and j.instructions(77)[-1][1] == 'submitting')
             j.admit('/interrupt', topic=77)
@@ -684,7 +705,7 @@ timeout_seconds=5
             assert len(j.instructions(8)) == 1
             print(f'PASS {label} one attributed request and exact native return')
 
-        if harness in ('qwen', 'minimax'):
+        if harness in ('qwen', 'minimax') and not live_provider:
             previously = len(j.instructions(77))
             j.admit('Open a tool boundary for corrections.', topic=77)
             j.wait(lambda: len(j.instructions(77)) == previously + 1 and j.instructions(77)[-1][1] == 'submitting')
@@ -720,6 +741,31 @@ timeout_seconds=5
             assert fresh_doc['local_turn'] != docs[0]['local_turn']
             print(f'PASS {label} same-turn correction receipt and no replay of an uncertain correction')
 
+        if real_minimax:
+            acknowledgement = f'MINIMAX-HANDOFF-{uuid.uuid4().hex[:12]}'
+            peer_result = f'MINIMAX-PEER-{uuid.uuid4().hex[:12]}'
+            j.admit(
+                'This is an isolated Gateway test. Use the interaction_controller MCP tool to call '
+                'coordination_inputs with empty arguments. Then call session_request with that current '
+                'original as parent_instruction, request_id minimax-global-fixture, selector Beta, '
+                'and text: Reply with a fresh fixture marker. Make exactly one request. '
+                f'Reply exactly {acknowledgement} after admission. When Gateway returns the peer result '
+                'in a later turn, reply with only its marker. Do not poll for it.', topic=77,
+            )
+            j.wait(lambda: j.instructions(8) and j.instructions(8)[-1][1] == 'accepted', seconds=120)
+            j.wait(lambda: j.has(acknowledgement, 77), seconds=120)
+            j.answer(8, peer_result)
+            j.wait(lambda: j.row(
+                "SELECT count(*) FROM interaction_results r JOIN turns t ON t.id=r.local_turn "
+                "WHERE t.session_id=? AND r.body=?",
+                (binding['conversation_id'], peer_result),
+            ) == [(1,)], seconds=120)
+            assert j.row("SELECT count(*) FROM interaction_session_requests WHERE caller_topic=77 AND phase='returned'") == [(1,)]
+            assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
+                         (binding['conversation_id'],)) == [(1,)]
+            assert len(j.instructions(8)) == 1
+            print('PASS MiniMax Global attributed request and exact native return')
+
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before + (harness in ('qwen','minimax'))
         assert j.topic_calls == 1
         print(f'PASS {label} empty topic and Conversation send reusing the Telegram native session')
@@ -743,3 +789,5 @@ if __name__=='__main__':
         empty_profile_creation(binary, harness)
     if agy := os.environ.get("AGY_TEST_AUTHENTICATED_BINARY"):
         empty_profile_creation(binary, real_antigravity=agy)
+    if minimax := os.environ.get("MINIMAX_TEST_GLOBAL_GATEWAY_CONFIG"):
+        empty_profile_creation(binary, "minimax", real_minimax=minimax)
