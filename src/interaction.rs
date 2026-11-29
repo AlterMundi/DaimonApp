@@ -264,8 +264,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Qwen | Self::MiniMax => Some(8192),
-            Self::Goose | Self::Muse | Self::Antigravity => None,
+            Self::Muse | Self::Qwen | Self::MiniMax => Some(8192),
+            Self::Goose | Self::Antigravity => None,
         }
     }
 }
@@ -755,9 +755,10 @@ impl InteractionConfig {
 
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.portable_route(key).is_some_and(|(engine, config)| {
-            engine
-                .attributed_handoff_text_limit(config.agy_cli)
-                .is_some()
+            engine != ForegroundEngine::Muse
+                && engine
+                    .attributed_handoff_text_limit(config.agy_cli)
+                    .is_some()
         })
     }
 

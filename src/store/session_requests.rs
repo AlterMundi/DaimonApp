@@ -1106,19 +1106,20 @@ impl Store {
             agy_cli
                 || matches!(
                     engine,
-                    crate::interaction::ForegroundEngine::Qwen
+                    crate::interaction::ForegroundEngine::Muse
+                        | crate::interaction::ForegroundEngine::Qwen
                         | crate::interaction::ForegroundEngine::MiniMax
                 )
         }) {
             let root_source = super::routing::source_on(&tx, &root.id, human)?;
             anyhow::ensure!(
                 paired_original_on(&tx, &root, &root_source)?,
-                "The selected ACP handoff requires a paired human original"
+                "The selected portable handoff requires a paired human original"
             );
         }
         if report_to_topic {
             anyhow::ensure!(
-                route.is_some()
+                config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
                     && caller.chat_id == target.chat_id
                     && paired_original_on(&tx, &p, &original)?,
                 "A selected topic report requires a paired local request and a supported receiving adapter"
