@@ -42,8 +42,12 @@ An expired lease or unknown native submission never creates another attempt.
 
 Resume the pinned Claude native session only when the same resolved owner scope,
 provider profile and prepared native target still qualify. If that session is
-unavailable, record the failed exact attempt. Start only a continuation of
-the retained task. Keep user inputs already accepted, unresolved effects
+unavailable, record the failed exact attempt. A compatible signed manifest
+update can change the worker's body manifest pin without changing the quota
+profile. The quota pin still binds the worker command, subscription, body,
+incarnation and all other selected profile settings. Live execution separately
+verifies the current signed authority. Older quota receipts keep their original
+exact profile requirement. Start only a continuation of the retained task. Keep user inputs already accepted, unresolved effects
 and canonical returns attached to their original receipts. Keep other queued
 originals and attributed returns in their existing ordered admission lane.
 

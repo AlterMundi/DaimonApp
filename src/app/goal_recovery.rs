@@ -213,21 +213,28 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
         let Some((ForegroundEngine::Claude, worker)) = cfg.portable_route(key) else {
             continue;
         };
-        let Some(profile) = super::execution_status::claude_quota_profile(&worker.worker_command)
+        let Some(profiles) = super::execution_status::claude_quota_profiles(&worker.worker_command)
         else {
             continue;
         };
-        let Some((id, window, reset, session)) =
-            app.shared
-                .store
-                .due_claude_quota_original(key, cfg.human_id, &profile)?
-        else {
+        let mut due = None;
+        for profile in &profiles {
+            if let Some(candidate) =
+                app.shared
+                    .store
+                    .due_claude_quota_original(key, cfg.human_id, profile)?
+            {
+                due = Some((profile, candidate));
+                break;
+            }
+        }
+        let Some((profile, (id, window, reset, session))) = due else {
             continue;
         };
         let available = tokio::select! {
             biased;
             _=app.shared.shutdown.cancelled()=>return Ok(()),
-            available=super::execution_status::claude_reset_available(&worker.worker_command,session,&profile,&window,reset)=>available,
+            available=super::execution_status::claude_reset_available(&worker.worker_command,session,profile,&window,reset)=>available,
         };
         if available
             && !app
@@ -239,7 +246,7 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
             && let Some(next) = app
                 .shared
                 .store
-                .claim_claude_quota_original(&cfg, key, &id, &profile, reset)?
+                .claim_claude_quota_original(&cfg, key, &id, profile, reset)?
         {
             super::routing::dispatch(app, &next.id, cfg.human_id).await?;
         }
