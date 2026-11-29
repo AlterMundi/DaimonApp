@@ -38,6 +38,8 @@ class Pending(Goals):
         if history or offset:
             self.admit(callback=({'message_id':1000,'message_thread_id':topic,'chat':{'id':100,'type':'private'}},f'{"qhistory" if history else "qpage"}:{offset}'),topic=topic,user=user)
         else:self.admit('/pending',topic=topic,user=user)
+        return self.listing_after(before)
+    def listing_after(self,before):
         self.wait(lambda:any('reply_markup' in m[1] and ('Human requests ·' in m[1]['text'] or 'History ·' in m[1]['text'] or 'Pendientes ·' in m[1]['text'] or 'Historial ·' in m[1]['text']) for m in self.messages[before:]))
         return next(m for m in reversed(self.messages[before:]) if 'reply_markup' in m[1])
     def open(self,listing,ident):
@@ -72,6 +74,7 @@ def mobile_and_totals(binary,language):
 
 def withdrawal_and_stale_controls(binary):
     j=Pending(binary)
+    j.acknowledged_updates=True
     try:
         j.start();j.declare([task(0)]);listing=j.list();ident=j.row("SELECT id FROM human_interactions WHERE kind='task'")[0][0];detail=j.open(listing,ident)
         j.mode='hold';j.declaration={'schema':'telecodex.human-requests/v1','withdrawals':[{'id':ident,'reason':'The requested handoff is already observed; this is not phone acceptance.','links':[{'label':'Evidence','url':'https://example.org/receipt'}]}]}
@@ -83,8 +86,28 @@ def withdrawal_and_stale_controls(binary):
         reopened=j.open(history,ident);assert 'Withdrawal reason:' in reopened[1]['text'];assert not any(b.get('callback_data','').endswith((':reply',':done',':cancel')) for row in reopened[1].get('reply_markup',{}).get('inline_keyboard',[]) for b in row)
         starts=j.native_turns;j.admit(callback=j.button(detail,':done'));j.wait(lambda:any('cannot accept that action' in m[1]['text'] for m in j.messages));assert j.native_turns==starts
         j.mode='complete';ordinary=j.admit('Ordinary conversation after withdrawal');j.wait(lambda:j.native_turns==starts+1);j.settled(ordinary);j.completed();assert j.row('SELECT status FROM incoming_updates WHERE update_id=?',(ordinary,))==[('settled',)]
-        j.stop();j.start();assert not entries(j.list());assert entries(j.list(history=True))[0]['text'].startswith('↩️ Withdrawn')
-        print('PASS scoped audited withdrawal, reason inspection, retired text capture, stale controls, ordinary next text and restart; no human completion inferred')
+        # Telegram still has the command if Gateway closed before its next offset acknowledged it.
+        before=len(j.messages)
+        update=j.sequence+1
+        waiting, release=threading.Event(),threading.Event()
+        def hold_poll(batch):
+            if any(item['update_id']==update for item in batch):
+                waiting.set()
+                release.wait(10)
+        j.before_poll_reply=hold_poll
+        assert j.admit('/pending')==update
+        try:
+            assert waiting.wait(5), 'Previous Gateway did not request the pending update'
+            j.stop()
+        finally:
+            release.set()
+            del j.before_poll_reply
+        assert j.row('SELECT count(*) FROM incoming_updates WHERE update_id=?',(update,))==[(0,)]
+        j.start()
+        assert not entries(j.listing_after(before))
+        assert entries(j.list(history=True))[0]['text'].startswith('↩️ Withdrawn')
+        assert j.row('SELECT count(*) FROM incoming_updates WHERE update_id=?',(update,))==[(1,)]
+        print('PASS scoped withdrawal, stale controls, ordinary next text and one retained pending update across restart')
     finally:j.close()
 
 def withdrawal_during_force_reply(binary):
