@@ -1277,7 +1277,7 @@ pub(super) async fn run_routed_portable(
             anyhow::ensure!(
                 cfg.claude_quota_resume_topics.contains(&input.target.thread_id)
                     && selected_profile.is_none()
-                    && super::execution_status::claude_quota_profile(&config.worker_command).as_deref()==quota["profile"].as_str()
+                    && super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
                     && resume.first().is_some_and(|row| Some(row.session_id.as_str())==pinned),
                 "Claude quota continuation no longer matches the selected native session or provider profile");
         }
@@ -1405,7 +1405,7 @@ pub(super) async fn run_routed_portable(
                         || quota_context.is_some_and(|quota| {
                             prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
-                            || super::execution_status::claude_quota_profile(&config.worker_command).as_deref()!=quota["profile"].as_str()
+                            || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
                         })
                         || missing_resume.as_ref().is_some_and(|(scope, _)| {
                             prepared["native_session_scope"].as_str() != Some(scope.as_str())
@@ -1482,8 +1482,10 @@ pub(super) async fn run_routed_portable(
     if let Some(obj) = outcome.as_object_mut() {
         obj.remove("gatewayQuotaRecoveryProfile");
         if let Some(profile) = quota_profile
-            && super::execution_status::claude_quota_profile(&config.worker_command).as_deref()
-                == Some(profile.as_str())
+            && super::execution_status::claude_quota_profile_matches(
+                &config.worker_command,
+                Some(profile.as_str()),
+            )
         {
             obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
         }

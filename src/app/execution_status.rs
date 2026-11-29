@@ -123,7 +123,7 @@ async fn sample_claude_runtime(
     .unwrap_or(Value::Null)
 }
 
-fn claude_profile(command: &[String]) -> Option<(usize, [u8; 32])> {
+fn read_claude_profile(command: &[String]) -> Option<(usize, Vec<u8>, Value)> {
     let index = command
         .windows(2)
         .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())?;
@@ -132,12 +132,40 @@ fn claude_profile(command: &[String]) -> Option<(usize, [u8; 32])> {
     profile["subscriptionEmail"]
         .as_str()
         .filter(|s| !s.is_empty())?;
+    Some((index, bytes, profile))
+}
+
+fn claude_profile(command: &[String]) -> Option<(usize, [u8; 32])> {
+    let (index, bytes, _) = read_claude_profile(command)?;
     Some((index, fingerprint(command, &bytes)))
 }
 
+pub(super) fn claude_quota_profiles(command: &[String]) -> Option<[String; 2]> {
+    let (_, bytes, mut profile) = read_claude_profile(command)?;
+    let raw_key = fingerprint(command, &bytes);
+    // Live body validation still checks the signed manifest. This pin is for
+    // the same provider profile and native body across authority revisions.
+    if let Some(body) = profile["body"].as_object_mut() {
+        body.remove("manifestHash");
+    }
+    let canonical = serde_json::to_vec(&profile).ok()?;
+    let key = fingerprint(command, &canonical);
+    Some([
+        format!("v2:{:x}", sha2::digest::Output::<Sha256>::from(key)),
+        format!("{:x}", sha2::digest::Output::<Sha256>::from(raw_key)),
+    ])
+}
+
 pub(super) fn claude_quota_profile(command: &[String]) -> Option<String> {
-    let (_, key) = claude_profile(command)?;
-    Some(format!("{:x}", sha2::digest::Output::<Sha256>::from(key)))
+    let [current, _] = claude_quota_profiles(command)?;
+    Some(current)
+}
+
+pub(super) fn claude_quota_profile_matches(command: &[String], expected: Option<&str>) -> bool {
+    expected.is_some_and(|expected| {
+        claude_quota_profiles(command)
+            .is_some_and(|profiles| profiles.iter().any(|p| p == expected))
+    })
 }
 
 pub(super) async fn claude_quota_still_limited(
@@ -150,7 +178,7 @@ pub(super) async fn claude_quota_still_limited(
     let Some((index, key)) = claude_profile(command) else {
         return false;
     };
-    if claude_quota_profile(command).as_deref() != Some(profile) {
+    if !claude_quota_profile_matches(command, Some(profile)) {
         return false;
     }
     let field = match window {
@@ -174,7 +202,7 @@ pub(super) async fn claude_reset_available(
     let Some((index, key)) = claude_profile(command) else {
         return false;
     };
-    if claude_quota_profile(command).as_deref() != Some(profile) {
+    if !claude_quota_profile_matches(command, Some(profile)) {
         return false;
     }
     let field = match window {
@@ -498,6 +526,45 @@ mod tests {
         )
         .unwrap();
         assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
+    }
+
+    #[test]
+    fn quota_profile_survives_a_signed_manifest_update_without_crossing_body_or_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join("profile.json");
+        let args = vec![
+            "/fixture/claude".into(),
+            "--profile".into(),
+            owner.to_string_lossy().into_owned(),
+        ];
+        let mut body = json!({
+            "beingRef": "being",
+            "embodimentId": "body",
+            "incarnationId": "incarnation",
+            "manifestHash": "predecessor"
+        });
+        let write_profile = |body, email| {
+            std::fs::write(
+                &owner,
+                serde_json::to_vec(&json!({"subscriptionEmail":email,"body":body})).unwrap(),
+            )
+            .unwrap();
+        };
+        write_profile(body.clone(), "owner@example.invalid");
+        let [current, legacy] = claude_quota_profiles(&args).unwrap();
+        assert!(claude_quota_profile_matches(&args, Some(&legacy)));
+
+        body["manifestHash"] = json!("successor");
+        write_profile(body.clone(), "owner@example.invalid");
+        assert!(claude_quota_profile_matches(&args, Some(&current)));
+        assert!(!claude_quota_profile_matches(&args, Some(&legacy)));
+
+        write_profile(body.clone(), "other@example.invalid");
+        assert!(!claude_quota_profile_matches(&args, Some(&current)));
+        body["incarnationId"] = json!("different");
+        write_profile(body, "owner@example.invalid");
+        assert!(!claude_quota_profile_matches(&args, Some(&current)));
+        assert!(!claude_quota_profile_matches(&args, None));
     }
 
     #[test]
