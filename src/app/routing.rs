@@ -1443,7 +1443,6 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
             binding.harness,
             crate::execution::Harness::Goose
                 | crate::execution::Harness::Antigravity
-                | crate::execution::Harness::Muse
                 | crate::execution::Harness::Qwen
                 | crate::execution::Harness::MiniMax
         )

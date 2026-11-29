@@ -86,9 +86,13 @@ def verify_attributed_request(binary, muse):
         select_muse(journey, muse, topic=8)
         journey.start()
         journey.wait_control_socket(journey.socket)
-        journey.admit('/self#Alpha Please consult the selected Muse topic.', topic=1)
-        journey.wait(lambda: journey.instructions(7) and journey.instructions(7)[0][1] == 'accepted')
-        parent = journey.instructions(7)[0][0]
+        journey.allow_native_launch = True
+        update = journey.admit('Please consult the selected Muse topic.', topic=7)
+        journey.wait(lambda: journey.row('SELECT count(*) FROM interaction_direct_parents') == [(1,)])
+        ok, inputs = journey.tool(7, 'coordination_inputs', {})
+        assert ok, inputs
+        parent = next(item['instruction'] for item in inputs['inputs']
+                      if item['original_ingress_update'] == update)
         ok, public = journey.tool(7, 'session_request', {
             'parent_instruction': parent, 'request_id': 'visible-muse-fixture',
             'selector': 'Beta', 'text': 'This fixture may not be public.',
@@ -96,12 +100,18 @@ def verify_attributed_request(binary, muse):
         })
         assert ok and public['kind'] == 'topic_report_destination_unsupported', public
         assert journey.row("SELECT count(*) FROM turns WHERE execution_harness='muse'") == [(0,)]
-        args, admitted = journey.request()
+        args = {'parent_instruction': parent, 'request_id': 'private-muse-fixture',
+                'selector': 'Beta', 'text': 'Return an attributed Muse fixture result.'}
+        ok, admitted = journey.tool(7, 'session_request', args)
+        assert ok, admitted
         request_id = admitted['request']['id']
         helper = admitted['instruction']['id']
-        journey.wait(lambda: journey.row(
-            'SELECT phase FROM interaction_session_requests WHERE id=?', (request_id,)
-        ) == [('returned',)], seconds=20)
+        journey.wait(lambda: journey.row("""
+            SELECT i.phase FROM interaction_instructions i
+            JOIN interaction_session_authors a ON a.input_id=i.input_id
+            WHERE json_extract(a.doc,'$.kind')='session_result'
+              AND json_extract(a.doc,'$.local_request')=?
+        """, (request_id,)) == [('accepted',)], seconds=20)
         rows = journey.row("""
             SELECT t.status,t.execution_harness,t.native_thread_id,
                    json_extract(i.doc,'$.native_muse_command_id'),i.phase
@@ -112,20 +122,25 @@ def verify_attributed_request(binary, muse):
         assert len(rows) == 1 and rows[0][0:2] == ('completed', 'muse') and rows[0][2] and rows[0][3], rows
         assert rows[0][4] == 'accepted', rows
         returned = journey.row("""
-            SELECT d.doc,r.body
+            SELECT d.doc,r.body,d.id
             FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
             WHERE d.request_id=?
         """, (helper,))
         assert len(returned) == 1 and json.loads(returned[0][0])['internal'], returned
         assert args['text'] in returned[0][1]
-        journey.wait(lambda: journey.row("""
-            SELECT i.phase,json_extract(a.doc,'$.kind')
-            FROM interaction_session_requests q
-            JOIN interaction_instructions i ON i.id=json_extract(q.doc,'$.return_instruction')
-            JOIN interaction_session_authors a ON a.input_id=i.input_id
-            WHERE q.id=? AND json_extract(a.doc,'$.local_request')=?
-        """, (request_id, request_id)) == [('accepted', 'session_result')], seconds=20)
-        journey.internal_delivery(returned[0][1])
+        # Echo proves native delivery, not actual task completion. It returns
+        # a final observation without closing the dependency.
+        assert journey.row("""
+            SELECT q.phase,json_extract(a.doc,'$.dependency_status'),json_extract(a.doc,'$.canonical_result')
+            FROM interaction_session_requests q JOIN interaction_session_authors a
+              ON json_extract(a.doc,'$.local_request')=q.id
+            JOIN interaction_results r ON r.id=json_extract(a.doc,'$.canonical_result')
+            WHERE q.id=? AND json_extract(a.doc,'$.kind')='session_result'
+        """, (request_id,))[0][:2] == ('requested', 'progress')
+        delivery = returned[0][2]
+        assert journey.row('SELECT count(*) FROM interaction_public_deliveries WHERE id=?',
+                           (delivery,)) == [(0,)]
+        assert not journey.has('Return an attributed Muse fixture result.', 8)
         ok, repeated = journey.tool(7, 'session_request', args)
         assert ok and not repeated['new_admission'] and repeated['request']['id'] == request_id
         assert journey.row("SELECT count(*) FROM turns WHERE execution_harness='muse'") == [(1,)]
