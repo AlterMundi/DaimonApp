@@ -8,6 +8,13 @@ the matching acknowledgement and terminal event before returning a reply.
 A lost or unconfirmed result retains the command ID and native session
 for reconciliation. The client sends each command once.
 
+Muse Code 1.4.26 grants `sessionMcp` and accepts a replacement
+`config.mcpServers` catalog on `session/resume` in a fresh host process.
+The isolated test verifies that the resumed native session lists only the
+new session-scoped entry. This qualifies catalog replacement. A live
+controller call still needs an exact native tool receipt and the Gateway's
+journaled authorization for the current turn.
+
 The local qualification uses Muse Code's echo provider with tools disabled.
 It verifies a fresh process resumes the same native session, and that a
 denied original and a missing session cause no provider submission.

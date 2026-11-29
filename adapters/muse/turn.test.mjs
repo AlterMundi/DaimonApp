@@ -55,6 +55,64 @@ test('Muse MSP returns a durable exact session and submits only journaled origin
   }
 });
 
+test('Muse accepts a replacement session-scoped MCP catalog on exact resume', {
+  skip: !binary, timeout: 20_000,
+}, async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'muse-msp-catalog-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const signal = AbortSignal.timeout(15_000);
+  let sessionId;
+  for (const name of ['first_fixture', 'resumed_fixture']) {
+    const child = spawn(binary, ['serve', '--provider', 'echo', '--disable-shell', '--disable-write'], {
+      cwd, env: { HOME: cwd, PATH: '/usr/bin:/bin' }, signal, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const exited = once(child, 'close');
+    const pipe = frames(child.stdout);
+    const send = value => writeFrame(child.stdin, { jsonrpc: '2.0', ...value }, signal);
+    async function read(match) {
+      for (;;) {
+        const { done, value } = await pipe.next();
+        assert.equal(done, false, 'Muse host closed before the selected receipt');
+        if (match(value)) return value;
+      }
+    }
+    async function request(id, method, params) {
+      await send({ id, method, params });
+      const reply = await read(frame => frame.id === id);
+      assert.ok(reply.result, JSON.stringify(reply.error));
+      return reply.result;
+    }
+    try {
+      const host = await request(1, 'initialize', {
+        clientInfo: { name: 'daimon_fixture', version: '1' },
+        capabilities: { requestedCapabilities: ['sessionMcp'], experimentalApi: true },
+      });
+      assert.ok(host.grantedCapabilities.includes('sessionMcp'));
+      await send({ method: 'initialized' });
+      const opened = await request(2, sessionId ? 'session/resume' : 'session/start', {
+        commandId: museCommandId(), recoveryMode: 'off',
+        ...(sessionId ? { sessionId, excludeItems: true } : { workspaceRoot: cwd, approvalMode: 'denyUnmatched' }),
+        config: { mcpServers: { [name]: { transport: 'stdio', command: '/usr/bin/true', mode: 'optional' } } },
+      });
+      if (sessionId) assert.equal(opened.session.sessionId, sessionId);
+      sessionId = opened.session.sessionId;
+      const catalog = JSON.stringify(await request(3, 'mcpServer/list', { sessionId }));
+      assert.ok(catalog.includes(name));
+      if (name === 'resumed_fixture') assert.ok(!catalog.includes('first_fixture'));
+      const turn = await request(4, 'turn/start', {
+        sessionId, commandId: museCommandId(), input: [{ type: 'text', text: 'Durable catalog fixture.' }],
+      });
+      const final = await read(frame => frame.method === 'turn/completed'
+        && frame.params.sessionId === sessionId && frame.params.turnId === turn.turnId);
+      assert.equal(final.params.terminal, 'completed');
+    } finally {
+      child.stdin.end();
+      await pipe.return();
+      await exited;
+    }
+  }
+});
+
 test('Muse retains a Meta original when the effective credential has no subscription', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'muse-subscription-'));
   try {
