@@ -440,6 +440,13 @@ timeout_seconds=5
         j.allow_native_launch = True
         original = j.admit(f'Create {title} using {label} with no first turn.', topic=7)
         j.wait(lambda: j.row('SELECT count(*) FROM interaction_direct_parents') == [(1,)])
+        selected = {'harness': harness}
+        if harness == 'antigravity':
+            selected.update(model='gemini-4-neon', effort='medium')
+        args = {'input_ref': original, 'name': title, 'reason': 'Explicitly requested empty topic.',
+                'context_selectors': [], 'empty_profile': selected}
+        j.read('creation', 'empty', json.dumps(args), ok=False)
+        assert j.topic_calls == 0
         alpha = j.access(7)
         parent = j.cli(alpha, 'coordination_inputs')['inputs'][0]
         assert j.cli(alpha, 'session_request', {
@@ -448,17 +455,18 @@ timeout_seconds=5
         })['new_admission']
         j.wait(lambda: j.instructions(1) and j.instructions(1)[0][1] == 'accepted')
         entry = j.access(1)
-        selected = {'harness': harness}
-        if harness == 'antigravity':
-            selected.update(model='gemini-4-neon', effort='medium')
-        args = {'input_ref': original, 'name': title, 'reason': 'Explicitly requested empty topic.',
-                'context_selectors': [], 'empty_profile': selected}
         j.cli(entry, 'create', {**args, 'empty_profile': {**selected, 'effort': 'high'}}, ok=False)
         j.cli(entry, 'create', {**args, 'context_selectors': ['Alpha']}, ok=False)
         assert j.topic_calls == 0
         assert j.cli(entry, 'creation_status', {'input_ref': original})['phase'] == 'not_found'
         before = sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc)
-        created = j.cli(entry, 'create', args)
+        if harness in ('qwen', 'minimax'):
+            j.read('creation', 'empty', json.dumps({**args, 'empty_profile': None}), ok=False)
+            j.read('creation', 'empty', json.dumps({**args, 'context_selectors': ['Alpha']}), ok=False)
+            assert j.topic_calls == 0
+            created = j.read('creation', 'empty', json.dumps(args))['result']
+        else:
+            created = j.cli(entry, 'create', args)
         assert created['kind'] == 'created_empty_destination' and created['selector'] == 't77'
         assert created['operation']['instructions'] == []
         binding = created['binding']

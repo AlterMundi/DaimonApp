@@ -710,12 +710,25 @@ async fn bind_direct_topic(app: &App, human: i64, operation: &Value, id: &str) -
     Ok(())
 }
 
-/// Authenticated operator recovery for one retained uncertain creation. This
-/// does not create a Telegram topic, change the original or resume any goal.
+/// Authenticated owner creation and recovery through the same retained writer.
 pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
     let parts: Vec<_> = args.split_whitespace().collect();
     let cfg = super::routing::profile(&app.shared)?;
     anyhow::ensure!(cfg.human_id == human, "Creation owner mismatch");
+    if let Some(payload) = args.strip_prefix("empty ") {
+        let request: Value = serde_json::from_str(payload)?;
+        let selected: Create = serde_json::from_value(request.clone())?;
+        anyhow::ensure!(
+            selected.empty_profile.is_some() && selected.context_selectors.is_empty(),
+            "Owner creation requires a selected worker and no imported context"
+        );
+        let key = cfg.entry();
+        let native =
+            app.shared
+                .store
+                .owner_empty_topic_relay_native(key, human, &selected.input_ref)?;
+        return create(app, key, human, &native, request, &app.shared.shutdown).await;
+    }
     if let ["status-update", update] = parts.as_slice() {
         return app
             .shared

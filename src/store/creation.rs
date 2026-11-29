@@ -438,6 +438,23 @@ impl Store {
         id.map(|id| creation_on(&conn, &id, human)).transpose()
     }
 
+    pub(crate) fn owner_empty_topic_relay_native(
+        &self,
+        entry: SessionKey,
+        human: i64,
+        reference: &InputReference,
+    ) -> Result<String> {
+        reference.validate()?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        super::session_requests::relayed_telegram_original_on(
+            &conn, human, entry, None, reference,
+        )?
+        .context("Empty topic requires an accepted first-hop human original")?;
+        let (_, native) = super::presentation::entry_on(&conn, human, entry)?;
+        anyhow::ensure!(!native.is_empty(), "Creation entry has no native binding");
+        Ok(native)
+    }
+
     pub(crate) fn interaction_creation_original(
         &self,
         entry: SessionKey,

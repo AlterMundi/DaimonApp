@@ -32,6 +32,9 @@ pub(super) async fn telegram_command(
     if args.starts_with("quota ") {
         bail!("Claude quota controls require the local owner socket");
     }
+    if args.starts_with("creation empty ") {
+        bail!("Empty topic controls require the local owner socket");
+    }
     if args.starts_with("topics workspace ") {
         bail!("Topic workspace controls require the local owner socket");
     }

@@ -49,6 +49,13 @@ binding's workspace or the required worker selection no longer matches,
 recover it through the existing owner controls before submitting work.
 Creation and uncertain receipts retain the same recovery controls.
 
+The authenticated local owner can use `--control CONFIG creation empty JSON`
+with the same empty-profile request fields. This command accepts only an exact
+Telegram original already delivered through an accepted first-hop handoff to
+the current integrating conversation. It uses the same creation journal and
+current entry binding. It cannot import observer context or send the original
+to the new topic. Inspect retained status before recovering an uncertain call.
+
 ## DaimonGateway and TeleDaimon boundary
 
 DaimonGateway owns the authenticated owner socket, canonical originals,
