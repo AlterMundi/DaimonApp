@@ -393,135 +393,6 @@ pub(super) fn task_withdrawal_on(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn foundation_turn_eligible_on(
-    conn: &Connection,
-    key: SessionKey,
-    human: i64,
-    local: i64,
-    native_turn: &str,
-    epoch: &str,
-    status: &str,
-) -> Result<bool> {
-    if super::stopping::admission_epoch_on(conn, key)? != epoch
-        || super::stopping::fenced_on(conn, key)?
-        || super::maintenance_writer_held_on(conn, key)?
-    {
-        return Ok(false);
-    }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON t.session_id=s.id
-         JOIN users u ON u.tg_user_id=s.creator_user_id
-         JOIN native_collections n ON n.local_turn=t.id
-         JOIN conversation_entry_generations g ON g.session_id=s.id
-         WHERE t.execution_harness='codex' AND t.execution_generation=g.generation
-         AND s.chat_id=?1 AND s.thread_id=?2 AND u.allowed=1 AND s.creator_user_id=?3
-         AND t.from_user_id=?3 AND t.id=?4 AND n.first_turn=?5 AND t.status=?6
-         AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0)",
-        params![
-            key.chat_id,
-            key.thread_id,
-            human,
-            local,
-            native_turn,
-            status
-        ],
-        |row| row.get(0),
-    )?)
-}
-
-fn foundation_publication_current(
-    conn: &Connection,
-    key: SessionKey,
-    human: i64,
-    local: i64,
-    source: &str,
-) -> Result<bool> {
-    let Some(epoch) = source.strip_prefix(&format!("foundation:{local}:")) else {
-        return Ok(false);
-    };
-    let native: Option<String> = conn
-        .query_row(
-            "SELECT first_turn FROM native_collections WHERE local_turn=?1 AND first_turn<>''",
-            [local],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(native) = native else {
-        return Ok(false);
-    };
-    foundation_turn_eligible_on(conn, key, human, local, &native, epoch, "completed")
-}
-
-pub(super) fn settle_foundation_on(
-    conn: &Connection,
-    local: i64,
-    observed: Option<&[serde_json::Value]>,
-) -> Result<()> {
-    let pending = conn
-        .query_row(
-            "SELECT p.id,s.chat_id,s.thread_id,p.human_id,p.source,n.first_turn,t.status
-         FROM turns t JOIN topic_publications p ON p.session_id=t.session_id AND p.local_turn=t.id
-         JOIN sessions s ON s.id=p.session_id
-         JOIN native_collections n ON n.local_turn=t.id
-         WHERE t.id=?1 AND p.kind='foundation' AND p.phase='awaiting_completion'",
-            [local],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    SessionKey::new(r.get(1)?, Some(r.get(2)?)),
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((id, key, human, source, native, status)) = pending else {
-        return Ok(());
-    };
-    let recovered = if let Some(turns) = observed {
-        if status != "failed"
-            || !turns
-                .iter()
-                .any(|turn| turn["id"] == native && turn["status"] == "completed")
-        {
-            return Ok(());
-        }
-        true
-    } else {
-        false
-    };
-    let Some(epoch) = source.strip_prefix(&format!("foundation:{local}:")) else {
-        return Ok(());
-    };
-    if !foundation_turn_eligible_on(conn, key, human, local, &native, epoch, &status)? {
-        conn.execute(
-            "UPDATE topic_publications SET phase='withheld' WHERE id=?1",
-            [id],
-        )?;
-        return Ok(());
-    }
-
-    // Allocate the public sequence at visibility time. An owner cursor may
-    // already have advanced past the invisible pending row.
-    let (session, body): (i64, String) = conn.query_row(
-        "DELETE FROM topic_publications WHERE id=?1 RETURNING session_id,body",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    conn.execute(
-        "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
-         VALUES(?1,?2,?3,'foundation',?4,?5,
-                CASE WHEN ?6 THEN 'recovered_completed'
-                     WHEN EXISTS(SELECT 1 FROM topic_projection_turns projection
-                          WHERE projection.local_turn=?1 AND projection.human_id=?3)
-                     THEN 'ready' ELSE 'retained' END,'')",
-        params![local, session, human, source, body, recovered],
-    )?;
-    Ok(())
-}
-
 pub(super) fn enqueue_on(
     conn: &Connection,
     local: i64,
@@ -704,32 +575,14 @@ impl Store {
             // typed control source, including when SQLite reorders predicates.
             let order = if after.is_some() { "ASC" } else { "DESC" };
             let mut query = conn.prepare(&format!(
-                "SELECT p.id,p.body,p.kind,n.first_turn FROM topic_publications p
-                JOIN sessions s ON s.id=p.session_id
-                LEFT JOIN turns t ON t.id=p.local_turn AND t.session_id=p.session_id
-                LEFT JOIN native_collections n ON n.local_turn=t.id AND p.kind='foundation'
-                WHERE p.human_id=?1 AND s.creator_user_id=?1
-                AND s.codex_thread_id=?2 AND s.force_fresh_thread=0
-                AND p.kind IN ('control','task_control','foundation')
-                AND ((p.kind IN ('control','task_control') AND {CONTROL_NOTICE_SCOPE})
-                     OR (p.kind='foundation' AND
-                         ((t.status='completed' AND p.phase NOT IN ('awaiting_completion','withheld'))
-                          OR p.phase='recovered_completed')
-                         AND t.native_thread_id=?2 AND t.from_user_id=?1 AND t.execution_harness='codex'
-                         AND n.first_turn <> '' AND EXISTS(SELECT 1 FROM conversation_entry_generations g
-                             WHERE g.session_id=p.session_id AND g.generation=t.execution_generation)))
+                "SELECT p.id,p.body FROM topic_publications p
+                JOIN sessions s ON s.id=p.session_id WHERE p.kind IN ('control','task_control') AND p.human_id=?1 AND s.creator_user_id=?1
+                AND s.codex_thread_id=?2 AND s.force_fresh_thread=0 AND {CONTROL_NOTICE_SCOPE}
                 AND p.id>?3 ORDER BY p.id {order} LIMIT 33"
             ))?;
             items = query.query_map(params![human,native,after.unwrap_or(0)],|r| {
                 let sequence: i64 = r.get(0)?;
-                let text: String = r.get(1)?;
-                let kind: String = r.get(2)?;
-                let mut notice = json!({"id":format!("publication:{sequence}"),"sequence":sequence,"source":"interaction","text":text});
-                if kind == "foundation" {
-                    notice["author"] = json!("foundation_monk");
-                    notice["native_turn"] = json!(r.get::<_, String>(3)?);
-                }
-                Ok(notice)
+                Ok(json!({"id":format!("publication:{sequence}"),"sequence":sequence,"source":"interaction","text":r.get::<_,String>(1)?}))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
         }
         let more = items.len() > 32;
@@ -754,8 +607,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS topic_publications(id INTEGER PRIMARY KEY AUTOINCREMENT,local_turn INTEGER NOT NULL REFERENCES turns(id),session_id INTEGER NOT NULL REFERENCES sessions(id),human_id INTEGER NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,instance_id TEXT NOT NULL,UNIQUE(kind,source,session_id));
             CREATE INDEX IF NOT EXISTS topic_publications_pending ON topic_publications(session_id,phase,id);
             CREATE TABLE IF NOT EXISTS topic_publication_parts(publication INTEGER NOT NULL REFERENCES topic_publications(id),part INTEGER NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,message_id INTEGER,PRIMARY KEY(publication,part));")?;
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS topic_publication_notice_feed ON topic_publications(session_id,id) WHERE kind IN ('control','task_control','foundation');
-            DROP INDEX IF EXISTS topic_publication_control_feed;")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS topic_publication_control_feed ON topic_publications(session_id,id) WHERE kind IN ('control','task_control');")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS direct_topic_turns(local_turn INTEGER PRIMARY KEY REFERENCES topic_projection_turns(local_turn));")?;
         conn.execute("UPDATE topic_publications SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts p WHERE p.publication=topic_publications.id AND p.phase IN ('sending','uncertain')) THEN 'uncertain' ELSE 'ready' END WHERE phase='publishing' AND instance_id!=?",[&self.instance_id])?;
         conn.execute("UPDATE topic_publication_parts SET phase='uncertain' WHERE phase='sending' AND publication IN (SELECT id FROM topic_publications WHERE phase='uncertain')",[])?;
@@ -856,71 +708,6 @@ impl Store {
         enqueue_on(&conn, local, "notice", &format!("collector:{local}"), text)
     }
 
-    pub(crate) fn foundation_turn_eligible(
-        &self,
-        key: SessionKey,
-        human: i64,
-        local: i64,
-        native_turn: &str,
-        epoch: &str,
-        status: &str,
-    ) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        foundation_turn_eligible_on(&conn, key, human, local, native_turn, epoch, status)
-    }
-
-    pub(crate) fn foundation_publication_notice(
-        &self,
-        local: i64,
-        key: SessionKey,
-        human: i64,
-        native_turn: &str,
-        epoch: &str,
-        text: &str,
-    ) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let completed =
-            foundation_turn_eligible_on(&conn, key, human, local, native_turn, epoch, "completed")?;
-        if !completed
-            && !foundation_turn_eligible_on(
-                &conn,
-                key,
-                human,
-                local,
-                native_turn,
-                epoch,
-                "running",
-            )?
-        {
-            return Ok(false);
-        }
-        let source = format!("foundation:{local}:{epoch}");
-        conn.execute(
-            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
-             SELECT t.id,t.session_id,?2,'foundation',?3,?4,
-                    CASE WHEN NOT ?5 THEN 'awaiting_completion'
-                         WHEN EXISTS(SELECT 1 FROM topic_projection_turns p WHERE p.local_turn=t.id AND p.human_id=?2)
-                         THEN 'ready' ELSE 'retained' END,''
-             FROM turns t WHERE t.id=?1",
-            params![local, human, source, text, completed],
-        )?;
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM topic_publications WHERE local_turn=?1 AND kind='foundation' AND source=?2 AND phase='ready')",
-            params![local, source],
-            |row| row.get(0),
-        )?)
-    }
-
-    pub(crate) fn foundation_publication_ready(&self, local: i64, epoch: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let source = format!("foundation:{local}:{epoch}");
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM topic_publications WHERE kind='foundation' AND source=?1 AND local_turn=?2 AND phase='ready')",
-            params![source, local],
-            |row| row.get(0),
-        )?)
-    }
-
     pub fn topic_projection_active(&self, local: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
@@ -932,7 +719,7 @@ impl Store {
 
     pub fn topic_publication_targets(&self) -> Result<Vec<SessionKey>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' LIMIT 512")?;
+        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) LIMIT 512")?;
         Ok(query
             .query_map([], |r| Ok(SessionKey::new(r.get(0)?, Some(r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()?)
@@ -968,17 +755,10 @@ impl Store {
             return Ok(None);
         }
         loop {
-            let row:Option<(i64,String,bool,String,String,i64,bool)>=tx.query_row(&format!("SELECT p.id,p.body,COALESCE((u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))))),0),p.kind,p.source,p.local_turn,(p.kind NOT IN ('control','task_control','entry_progress','entry_input') AND EXISTS(SELECT 1 FROM direct_topic_turns pt WHERE pt.local_turn=p.local_turn)) FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN turns t ON t.id=p.local_turn JOIN users u ON u.tg_user_id=p.human_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3 AND p.phase='ready' AND (p.kind='artifact')=?4 ORDER BY p.id LIMIT 1"),params![key.chat_id,key.thread_id,human,files],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+            let row:Option<(i64,String,bool,String,String,i64,bool)>=tx.query_row(&format!("SELECT p.id,p.body,COALESCE((u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))))),0),p.kind,p.source,p.local_turn,(p.kind NOT IN ('control','task_control','entry_progress','entry_input') AND EXISTS(SELECT 1 FROM direct_topic_turns pt WHERE pt.local_turn=p.local_turn)) FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN turns t ON t.id=p.local_turn JOIN users u ON u.tg_user_id=p.human_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3 AND p.phase='ready' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND (p.kind='artifact')=?4 ORDER BY p.id LIMIT 1"),params![key.chat_id,key.thread_id,human,files],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
             let Some((id, body, valid, kind, source, local_turn, direct)) = row else {
                 tx.commit()?;
                 return Ok(None);
-            };
-            let valid = if kind == "foundation"
-                || (kind == "notice" && source.starts_with("foundation:"))
-            {
-                valid && foundation_publication_current(&tx, key, human, local_turn, &source)?
-            } else {
-                valid
             };
             tx.execute(
                 "UPDATE topic_publications SET phase=?2,instance_id=?3 WHERE id=?1",
@@ -1069,19 +849,6 @@ impl Store {
     pub fn topic_publication_reserve(&self, id: i64, part: i64) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let foundation = tx.query_row(
-            "SELECT s.chat_id,s.thread_id,p.human_id,p.local_turn,p.source
-             FROM topic_publications p JOIN sessions s ON s.id=p.session_id
-             WHERE p.id=?1 AND (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%'))",
-            [id],
-            |r| Ok((SessionKey::new(r.get(0)?, Some(r.get(1)?)), r.get::<_,i64>(2)?,
-                r.get::<_,i64>(3)?, r.get::<_,String>(4)?)),
-        ).optional()?;
-        if let Some((key, human, local, source)) = foundation
-            && !foundation_publication_current(&tx, key, human, local, &source)?
-        {
-            return Ok(false);
-        }
         let report: Option<(String, Option<String>, Option<String>, i64)> = tx
             .query_row(
                 "SELECT p.kind,d.doc,call.parent_instruction,p.human_id
@@ -1133,7 +900,7 @@ impl Store {
         }
         let report_scope =
             PORTABLE_REPORT_SCOPE.replace("{REPORT_PARENT_SCOPE}", REPORT_PARENT_SCOPE);
-        let changed = tx.execute(&format!("UPDATE topic_publication_parts SET phase='sending' WHERE publication=?1 AND part=?2 AND phase='ready' AND EXISTS(SELECT 1 FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.id=?1 AND p.phase='publishing' AND p.instance_id=?3 AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now')))))"),params![id,part,&self.instance_id])?==1;
+        let changed = tx.execute(&format!("UPDATE topic_publication_parts SET phase='sending' WHERE publication=?1 AND part=?2 AND phase='ready' AND EXISTS(SELECT 1 FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.id=?1 AND p.phase='publishing' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND p.instance_id=?3 AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now')))))"),params![id,part,&self.instance_id])?==1;
         tx.commit()?;
         Ok(changed)
     }
@@ -1242,7 +1009,7 @@ impl Store {
 
     pub fn topic_publication_inventory(&self, human: i64) -> Result<serde_json::Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query=conn.prepare("SELECT p.id,s.chat_id,s.thread_id,p.kind,p.phase,CASE WHEN p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%') THEN '' ELSE p.body END,(SELECT COUNT(*) FROM topic_publication_parts x WHERE x.publication=p.id AND x.phase='sent') FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.human_id=? AND s.creator_user_id=p.human_id AND u.allowed=1 ORDER BY p.id DESC LIMIT 256")?;
+        let mut query=conn.prepare("SELECT p.id,s.chat_id,s.thread_id,p.kind,p.phase,p.body,(SELECT COUNT(*) FROM topic_publication_parts x WHERE x.publication=p.id AND x.phase='sent') FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.human_id=? AND s.creator_user_id=p.human_id AND u.allowed=1 ORDER BY p.id DESC LIMIT 256")?;
         let items=query.query_map([human],|r|{let body:String=r.get(5)?;Ok(json!({"id":r.get::<_,i64>(0)?,"chat":r.get::<_,i64>(1)?,"topic":r.get::<_,i64>(2)?,"kind":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"preview":body.chars().take(300).collect::<String>(),"acknowledged_parts":r.get::<_,i64>(6)?}))})?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"schema":"telecodex.topic-publications/v1","items":items,"bounded":256}))
     }
@@ -1310,6 +1077,37 @@ mod tests {
             params![target.chat_id,target.thread_id,doc.to_string(),store.instance_id]).unwrap();
         local
     }
+    #[test]
+    fn retired_foundation_notes_stay_inert_in_the_existing_journal() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = store(file.path());
+        let (local, key) = execution(&s);
+        s.topic_direct_register(local, 100, key).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            for (kind, source) in [
+                ("foundation", "foundation:new"),
+                ("notice", "foundation:legacy"),
+            ] {
+                enqueue_on(&conn, local, kind, source, "An archived reading.").unwrap();
+            }
+        }
+        assert!(s.topic_publication_targets().unwrap().is_empty());
+        assert!(s.topic_publication_claim(key, 100).unwrap().is_none());
+        assert!(
+            s.thread_control_notices(100, "native", None).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        s.topic_publication_notice(local, "An ordinary operational note.")
+            .unwrap();
+        assert_eq!(
+            s.topic_publication_claim(key, 100).unwrap().unwrap().body,
+            "An ordinary operational note."
+        );
+    }
+
     #[test]
     fn control_receipt_projects_once_without_target_turn_or_input() {
         let file = tempfile::NamedTempFile::new().unwrap();

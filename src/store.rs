@@ -1615,9 +1615,6 @@ impl Store {
              WHERE id = ?1",
             params![turn_id, status, assistant_text, now],
         )?;
-        if status == "completed" {
-            topic_publications::settle_foundation_on(conn, turn_id, None)?;
-        }
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
         conn.execute(

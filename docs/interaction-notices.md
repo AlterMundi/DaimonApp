@@ -31,17 +31,14 @@ telecodex --control CONFIG topics notices NATIVE_THREAD [AFTER]
 
 No new listener, credentials or native RPC is involved. The socket's existing
 owner check selects the configured human. Reads require an allowed human, owned
-current destination binding and the actual retained source. Unknown,
+current destination binding and the actual retained goal/task source. Unknown,
 changed or unauthorized bindings return `available: false` with no notice text.
 
 The result schema is `telecodex.thread-notices/v1`. It includes the exact
 `native_thread`, `available`, `history`, `history_truncated`, `cursor`, `has_more`
 and `items`. Each item has an opaque `id`, increasing integer `sequence`, source
-`interaction` and short plain `text`. Foundation readings that arrived after the
-original turn completed also have `author: foundation_monk` and the exact
-`native_turn`, including when Telegram projection is disabled. Omit AFTER for
-the latest 32 retained notices, in ascending order, with `history: true`. This
-snapshot cursor is the
+`interaction` and short plain `text`. Omit AFTER for the latest 32 retained
+notices, in ascending order, with `history: true`. This snapshot cursor is the
 latest returned sequence; omitted older history is explicit. Supply AFTER for
 up to 32 subsequent notices, in ascending order; continue from `cursor` while
 `has_more` is true. IDs are presentation identities, never action permissions.

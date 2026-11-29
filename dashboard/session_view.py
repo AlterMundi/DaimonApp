@@ -87,38 +87,6 @@ def result_revision(item_id):
         return hashlib.sha256(item_id.encode()).hexdigest()
 
 
-def foundation_reply_notes(db, session, human, native):
-    """Recent retained readings with an exact, visible Codex reply anchor."""
-    # Older receiver journals can still serve the native reply during a rollout.
-    tables = db.execute('''SELECT count(*) FROM sqlite_schema WHERE type='table'
-        AND name IN ('topic_publications','native_collections',
-                     'conversation_entry_generations','interaction_native_messages')''').fetchone()[0]
-    if tables != 4:
-        return []
-    prefix = '**Foundation Monk**\n\n'
-    rows = db.execute('''SELECT p.id, p.body, (
-            SELECT m.item_id FROM interaction_native_messages m
-            WHERE m.local_turn=t.id AND m.native_thread=t.native_thread_id
-              AND m.native_turn=n.first_turn AND m.phase IN ('final_answer','final')
-            ORDER BY m.rowid DESC LIMIT 1
-        ) AS item_id
-        FROM topic_publications p JOIN turns t ON t.id=p.local_turn AND t.session_id=p.session_id
-        JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id
-        JOIN native_collections n ON n.local_turn=t.id
-        JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
-        WHERE p.session_id=? AND p.human_id=? AND p.kind='foundation'
-          AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND u.allowed=1
-          AND s.codex_thread_id=? AND t.native_thread_id=s.codex_thread_id
-          AND s.force_fresh_thread=0 AND t.execution_harness='codex' AND n.first_turn<>''
-          AND ((t.status='completed' AND p.phase NOT IN ('awaiting_completion','withheld'))
-               OR p.phase='recovered_completed')
-          AND length(CAST(p.body AS BLOB)) BETWEEN 1 AND ?
-        ORDER BY p.id DESC LIMIT 32''', (session, human, native, len(prefix.encode()) + 4096))
-    return [{'id':f'publication:{ident}', 'author':'foundation_monk', 'text':body[len(prefix):],
-             'result_revision':result_revision(item_id)}
-            for ident, body, item_id in rows if item_id and body.startswith(prefix)]
-
-
 def _event(record,technical,routed_original):
     if not isinstance(record,dict):return None
     p=record.get('payload',{})

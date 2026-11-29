@@ -252,10 +252,7 @@ pub enum CodexEvent {
     NativeTurnStarted(String),
     /// Completed physical turn; the native goal itself remains untouched.
     NativeGoalIdle,
-    NativeInputAccepted {
-        id: String,
-        foundation_context_supported: bool,
-    },
+    NativeInputAccepted(String),
     /// Native accepted an internal return into a different physical turn; the
     /// current collector must not pretend to own that execution or replay it.
     NativeInternalReturnDetached {
@@ -522,13 +519,7 @@ pub struct NativeToolOutput {
     pub retain: bool,
 }
 
-pub struct NativeAttributedContext {
-    pub expected_turn_id: String,
-    pub text: String,
-}
-
 pub struct CodexSteerRequest {
-    pub attributed_context: Option<NativeAttributedContext>,
     pub tool_output: Option<NativeToolOutput>,
     pub observation: Option<NativeTerminalObservation>,
     pub images: Vec<std::path::PathBuf>,
@@ -558,7 +549,6 @@ pub struct CommandSpec {
 }
 struct AppServerProcess {
     bounded_idle_turn: bool,
-    context_only_steer: bool,
     child: Child,
     transport: AppServerTransport,
     stderr_buffer: Arc<Mutex<String>>,
@@ -2159,7 +2149,7 @@ where
     let mut queued_steers = VecDeque::new();
     if adopted_turn.is_none() && !cold_project {
         while let Ok(steer) = steer_rx.try_recv() {
-            if steer.observation.is_some() || steer.attributed_context.is_some() {
+            if steer.observation.is_some() {
                 let _=steer.response.send(Err(CodexSteerError::Rejected("No native writer is attached yet".into())));
                 continue;
             }
@@ -2384,11 +2374,6 @@ where
                         let _=steer.response.send(Ok(None));
                         continue;
                     }
-                    if let Some(context)=&steer.attributed_context
-                        && active_turn_id.as_deref()!=Some(context.expected_turn_id.as_str()) {
-                        reject_unsubmitted_steer(steer,anyhow!("Selected context turn is no longer active"))?;
-                        continue;
-                    }
                     if turn_completed && active_turn_id.is_none() {
                         reject_unsubmitted_steer(steer,anyhow!("Native writer completed before this input was submitted"))?;
                         continue;
@@ -2488,10 +2473,7 @@ where
                     if let Some(turn_id)=result.as_ref().and_then(|v|v.get("turn")).and_then(|t|t.get("id")).and_then(Value::as_str){
                         active_turn_id=Some(turn_id.to_string());
                         let _=on_event(CodexEvent::NativeTurnStarted(turn_id.to_string())).await?;
-                        let _=on_event(CodexEvent::NativeInputAccepted {
-                            id: turn_id.to_string(),
-                            foundation_context_supported: process.context_only_steer,
-                        }).await?;
+                        let _=on_event(CodexEvent::NativeInputAccepted(turn_id.to_string())).await?;
                         for steer in initial_steers.drain(..) {
                             if let Some(client_id)=steer.client_message_id {let _=on_event(CodexEvent::NativeSteerAccepted {client_id,turn_id:turn_id.to_owned()}).await?;}
                             let _=steer.response.send(Ok(Some(turn_id.to_owned())));
@@ -2825,55 +2807,6 @@ where
             .send(Err(CodexSteerError::Rejected(error.to_string())));
         return Ok(());
     }
-    if let Some(context) = &steer.attributed_context {
-        if !process.context_only_steer {
-            reject_unsubmitted_steer(
-                steer,
-                anyhow!("Native writer does not support context-only steering"),
-            )?;
-            return Ok(());
-        }
-        if steer.response.is_closed() {
-            return Ok(());
-        }
-        if context.expected_turn_id != turn_id
-            || context.text.is_empty()
-            || context.text.len() > 4096
-            || steer.tool_output.is_some()
-            || !steer.text.is_empty()
-            || !steer.images.is_empty()
-            || steer.goal.is_some()
-            || steer.client_message_id.is_some()
-        {
-            reject_unsubmitted_steer(steer, anyhow!("Invalid attributed context steering"))?;
-            return Ok(());
-        }
-        let request_id = match process
-            .send_request(
-                "turn/steer",
-                build_foundation_steer_params(thread_id, context),
-            )
-            .await
-        {
-            Ok(id) => id,
-            Err(_) => {
-                let _ = steer.response.send(Err(CodexSteerError::Undetermined(
-                    "Foundation context transport was not confirmed".into(),
-                )));
-                return Ok(());
-            }
-        };
-        pending_steers.insert(
-            request_id,
-            PendingSteer {
-                tool_output: false,
-                client_id: None,
-                expected_turn_id: turn_id.to_owned(),
-                response: steer.response,
-            },
-        );
-        return Ok(());
-    }
     if steer.tool_output.is_some()
         && (!steer.text.is_empty() || !steer.images.is_empty() || steer.goal.is_some())
     {
@@ -2918,18 +2851,6 @@ where
         },
     );
     Ok(())
-}
-
-fn build_foundation_steer_params(thread_id: &str, context: &NativeAttributedContext) -> Value {
-    json!({
-        "threadId": thread_id,
-        "expectedTurnId": context.expected_turn_id,
-        "input": [],
-        "contextOnly": true,
-        "additionalContext": {
-            "gateway.foundation_monk": {"kind":"untrusted","name":"foundation_monk","value":context.text}
-        }
-    })
 }
 
 /// Builds the documented `turn/steer` request payload for one active turn.
@@ -3362,7 +3283,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::NativeGoalIdle|CodexEvent::NativeModelConfigured { .. }|CodexEvent::ProjectSuccessor { .. }|CodexEvent::DynamicToolRequest { .. }|CodexEvent::NativeMessageDraft { .. }|CodexEvent::NativeMessageCompleted { .. }|CodexEvent::NativeProviderAttemptReservation(_)|CodexEvent::NativeProviderAttemptUsage(_)|CodexEvent::NativeTurnSubmitting|CodexEvent::NativeTurnReleasing|CodexEvent::NativeExternalInputSubmitting|CodexEvent::NativeTurnStarted(_)|CodexEvent::NativeInputAccepted { .. }|CodexEvent::NativeInternalReturnDetached {..}|CodexEvent::NativeSteerAccepted { .. }|CodexEvent::NativeInputRejected|CodexEvent::NativeInputDeferred|CodexEvent::NativeTurnTerminal { .. }|CodexEvent::NativeGoalBlocked { .. }|CodexEvent::NativeTurnFailure { .. }|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::NativeGoalIdle|CodexEvent::NativeModelConfigured { .. }|CodexEvent::ProjectSuccessor { .. }|CodexEvent::DynamicToolRequest { .. }|CodexEvent::NativeMessageDraft { .. }|CodexEvent::NativeMessageCompleted { .. }|CodexEvent::NativeProviderAttemptReservation(_)|CodexEvent::NativeProviderAttemptUsage(_)|CodexEvent::NativeTurnSubmitting|CodexEvent::NativeTurnReleasing|CodexEvent::NativeExternalInputSubmitting|CodexEvent::NativeTurnStarted(_)|CodexEvent::NativeInputAccepted(_)|CodexEvent::NativeInternalReturnDetached {..}|CodexEvent::NativeSteerAccepted { .. }|CodexEvent::NativeInputRejected|CodexEvent::NativeInputDeferred|CodexEvent::NativeTurnTerminal { .. }|CodexEvent::NativeGoalBlocked { .. }|CodexEvent::NativeTurnFailure { .. }|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;
@@ -4087,7 +4008,6 @@ impl AppServerProcess {
         };
         Ok(Self {
             bounded_idle_turn: false,
-            context_only_steer: false,
             child,
             transport,
             stderr_buffer,
@@ -4103,7 +4023,6 @@ impl AppServerProcess {
                 .await
                 .context("Codex App Server initialize timed out")??;
         self.bounded_idle_turn = response["boundedIdleTurn"] == true;
-        self.context_only_steer = response["contextOnlySteer"] == true;
         self.send_notification("initialized").await?;
         Ok(())
     }
@@ -4682,7 +4601,6 @@ mod tests {
         let (response, received) = oneshot::channel();
         steer
             .send(CodexSteerRequest {
-                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],
@@ -5163,7 +5081,6 @@ mod tests {
             let (sender, receiver) = mpsc::unbounded_channel();
             let (reply, received) = oneshot::channel();
             let mut packet = Some(CodexSteerRequest {
-                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],
@@ -5277,7 +5194,6 @@ mod tests {
         let (response, received) = oneshot::channel();
         steer
             .send(CodexSteerRequest {
-                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],
@@ -5435,7 +5351,6 @@ mod tests {
             let (response, ack) = oneshot::channel();
             reject_unsubmitted_steer(
                 CodexSteerRequest {
-                    attributed_context: None,
                     tool_output: None,
                     observation: None,
                     images: vec![],
@@ -5533,7 +5448,6 @@ mod tests {
         for (goal, response) in [(None, human), (Some(restore), response)] {
             sender
                 .send(CodexSteerRequest {
-                    attributed_context: None,
                     tool_output: None,
                     observation: None,
                     images: vec![],
@@ -6620,24 +6534,6 @@ model = "ignored-tui-field"
                 "input": [{"type": "text", "text": "change direction"}],
                 "expectedTurnId": "turn-7",
             })
-        );
-    }
-
-    #[test]
-    fn foundation_steering_has_no_user_input_and_keeps_the_bound_turn() {
-        let packet = build_foundation_steer_params(
-            "thread",
-            &NativeAttributedContext {
-                expected_turn_id: "observed-turn".into(),
-                text: "An advisory reading.".into(),
-            },
-        );
-        assert_eq!(packet["input"], json!([]));
-        assert_eq!(packet["contextOnly"], true);
-        assert_eq!(packet["expectedTurnId"], "observed-turn");
-        assert_eq!(
-            packet["additionalContext"]["gateway.foundation_monk"],
-            json!({"kind":"untrusted","name":"foundation_monk","value":"An advisory reading."})
         );
     }
 
