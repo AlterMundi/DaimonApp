@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Creation uses original human input, durable intent and existing worker paths.
-All native, HTTP, user and model boundaries are synthetic.
+The default uses synthetic boundaries. The opt-in CLI test uses real Antigravity
+with the selected account, synthetic Telegram and an isolated Gateway.
 """
 import json
 import os
+import shutil
 import pathlib
 import sys
 import subprocess
@@ -364,11 +366,21 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False):
         j.close()
 
 
-def empty_profile_creation(binary, harness='antigravity'):
+def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=None):
     label = {'antigravity': 'Antigravity', 'qwen': 'Qwen Code', 'minimax': 'MiniMax Code'}[harness]
     title = {'antigravity': 'Empty Neon', 'qwen': 'Qwen', 'minimax': 'MiniMax'}[harness]
     section = f'interaction.{harness}_foreground'
     completion = f'{label} completed the fixture.'
+    continuation = completion
+    first_prompt = 'First explicit input after initialization.'
+    resume_prompt = 'Continue this topic from Conversation.'
+    if real_antigravity:
+        assert harness == 'antigravity'
+        completion = f'AGY-FIRST-{uuid.uuid4().hex[:12]}'
+        continuation = f'AGY-NEXT-{uuid.uuid4().hex[:12]}'
+        first_prompt = (f'This is a synthetic Gateway test. Remember {continuation} for the next turn. '
+                        f'For now reply with exactly {completion}, without tools.')
+        resume_prompt += ' Reply with the marker you were asked to remember. Use no tools.'
     from warm_controller_io import Warm
 
     class EmptyCreation(Warm):
@@ -460,11 +472,30 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
 ''')
                 delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
                                 os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
+                command = ['/usr/bin/python3', str(worker), str(delay), harness, completion]
+                if real_antigravity:
+                    config = config.replace('[interaction]\n',
+                        '[interaction]\ntelegram_projection=true\ntelegram_entry_projection=true\n', 1)
+                    node = shutil.which('node')
+                    assert node is not None
+                    adapter = pathlib.Path(__file__).resolve().parents[1] / 'adapters/acp/gateway-worker.mjs'
+                    command = [node, str(adapter)]
+                    profile.write_text(json.dumps({
+                        'adapter': 'agy', 'binary': str(pathlib.Path(real_antigravity).resolve()),
+                        'cwd': str(self.root), 'home': str(pathlib.Path.home()),
+                        'model': 'gemini-4-neon', 'effort': 'medium',
+                        'body': {'beingRef': 'dm:being:v1:' + 'a' * 43,
+                                 'embodimentId': 'synthetic-agy', 'incarnationId': 'fixture-incarnation',
+                                 'manifestHash': 'a' * 64},
+                        'matrixStatusCommand': ['/usr/bin/python3', str(worker)],
+                    }))
+                    profile.chmod(0o600)
+                command += ['--profile', str(profile)]
                 self.config.write_text(config + f"""
 [{section}]
 interaction_direct=true
 agy_cli={json.dumps(harness == "antigravity")}
-worker_command=["/usr/bin/python3",{json.dumps(str(worker))},"{delay}",{json.dumps(harness)},{json.dumps(completion)},"--profile",{json.dumps(str(profile))}]
+worker_command={json.dumps(command)}
 [{section}.transport]
 command=["/usr/bin/python3",{json.dumps(str(worker))}]
 source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
@@ -478,6 +509,19 @@ timeout_seconds=5
             return {'message_thread_id': 77, 'name': payload['name']}
 
     j = EmptyCreation(binary)
+
+    def assert_projected(expected):
+        present = []
+        def visible():
+            present[:] = j.read('presentation', 'list', '0', '0')['result']['items']
+            return any(item.get('preview') == expected and item.get('kind') == 'worker_result'
+                       for item in present)
+        j.wait(visible)
+        selected_reply = next(item for item in present if item.get('preview') == expected
+                              and item.get('kind') == 'worker_result')
+        proof = j.read('presentation', 'part', selected_reply['id'], selected_reply['revision'], '0')['result']
+        assert proof['text'] == expected and proof['target'] == {'chat_id': 100, 'thread_id': 77}, proof
+
     try:
         j.prepare(seed_entry=True)
         j.allow_native_launch = True
@@ -551,7 +595,7 @@ timeout_seconds=5
               'destinations': [{'selector': 't77', 'relation': 'new', 'requests': []}]}, ok=False)
         assert j.instructions(77) == []
         assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
-        j.admit("First explicit input after initialization.", topic=77)
+        j.admit(first_prompt, topic=77)
         j.wait(lambda: bool(j.instructions(77)))
         first = json.loads(j.instructions(77)[0][2])
         assert first['target_execution']['harness'] == harness
@@ -568,8 +612,10 @@ timeout_seconds=5
         assert {k: status['runtime'][k] for k in selected} == selected
         chosen = next(row for row in workspace['items'] if row['audio_key'] == '100:77')
         assert {k: chosen['runtime'][k] for k in selected} == selected
+        if real_antigravity:
+            assert_projected(completion)
         original = {"id": str(uuid.uuid4()), "binding": workspace["binding"],
-                    "text": "Continue this topic from Conversation.", "reply": chosen["destination"]}
+                    "text": resume_prompt, "reply": chosen["destination"]}
         # The owner-authenticated dashboard uses submit-human; ordinary
         # submit is the restricted companion path without local host access.
         submitted = j.read('input', 'submit-human', json.dumps(original))['result']
@@ -584,7 +630,13 @@ timeout_seconds=5
         assert final['target_execution']['harness'] == harness
         if harness == 'antigravity':
             assert final['native_input_accepted']
-        assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
+        if real_antigravity:
+            j.wait(lambda: j.has(continuation, 77))
+            assert_projected(continuation)
+            assert j.row("SELECT count(*) FROM interaction_results WHERE body IN (?,?)",
+                         (completion, continuation)) == [(2,)]
+        else:
+            assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
 
         if harness in ('qwen', 'minimax'):
             j.admit("Hold this input for targeted interrupt.", topic=77)
@@ -657,3 +709,5 @@ if __name__=='__main__':
     first_hop_creation(binary, withdrawn=True)
     for harness in ("antigravity", "qwen", "minimax"):
         empty_profile_creation(binary, harness)
+    if agy := os.environ.get("AGY_TEST_AUTHENTICATED_BINARY"):
+        empty_profile_creation(binary, real_antigravity=agy)

@@ -138,6 +138,14 @@ finite profiles and older workers keep their existing deadlines. A closed
 worker connection still cancels the child and an uncertain input is never
 sent again automatically.
 
+The opt-in `AGY_TEST_AUTHENTICATED_BINARY` journey in
+`tests/creation_io.py` exercises the deployed shape with the real agy CLI
+and selected account, an isolated Gateway and disposable Telegram traffic.
+It verifies that a Telegram answer appears in the Conversation presentation,
+then that a Conversation reply returns to the same Telegram topic and uses
+the exact native session. It uses the ordinary projection settings and keeps
+the real topic and its history outside the fixture.
+
 ## Declined tools in an Antigravity topic
 
 Antigravity defaults to sandboxed tools. An owner-selected topic profile can set
