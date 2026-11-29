@@ -21,7 +21,14 @@ pub(crate) struct IdentityPromptConfig {
     #[serde(default)]
     claude_topics: Vec<i64>,
     #[serde(default)]
+    claude_identity_first_topics: Vec<i64>,
+    #[serde(default)]
     claude_matrix: bool,
+}
+
+pub(crate) struct StandingIdentity {
+    pub text: String,
+    pub identity_first: bool,
 }
 
 #[derive(Serialize)]
@@ -37,7 +44,11 @@ impl IdentityPromptConfig {
         ensure!(
             self.being_ref.starts_with("dm:being:v1:")
                 && self.file.is_absolute()
-                && self.claude_topics.iter().all(|id| *id > 0),
+                && self.claude_topics.iter().all(|id| *id > 0)
+                && self
+                    .claude_identity_first_topics
+                    .iter()
+                    .all(|id| self.claude_topics.contains(id)),
             "Invalid standing identity selection"
         );
         Ok(())
@@ -73,7 +84,11 @@ impl IdentityPromptConfig {
         Ok(text)
     }
 
-    pub(crate) fn for_claude(&self, topic: Option<i64>, body: &Value) -> Result<Option<String>> {
+    pub(crate) fn for_claude(
+        &self,
+        topic: Option<i64>,
+        body: &Value,
+    ) -> Result<Option<StandingIdentity>> {
         if !self.selects_claude(topic) {
             return Ok(None);
         }
@@ -81,7 +96,14 @@ impl IdentityPromptConfig {
             body["beingRef"].as_str() == Some(self.being_ref.as_str()),
             "Standing identity source belongs to a different being"
         );
-        Ok(Some(self.read()?))
+        Ok(Some(StandingIdentity {
+            text: self.read()?,
+            identity_first: self.identity_first(topic),
+        }))
+    }
+
+    fn identity_first(&self, topic: Option<i64>) -> bool {
+        topic.is_some_and(|id| self.claude_identity_first_topics.contains(&id))
     }
 
     pub(crate) fn preview_claude(&self, topic: Option<i64>) -> Result<Option<IdentityPreview<'_>>> {
@@ -92,7 +114,11 @@ impl IdentityPromptConfig {
         Ok(Some(IdentityPreview {
             file: &self.file,
             revision_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
-            position: "claude_code.system_prompt.append.first",
+            position: if self.identity_first(topic) {
+                "claude_code.system_prompt.custom.first"
+            } else {
+                "claude_code.system_prompt.append.first"
+            },
             text,
         }))
     }
@@ -111,6 +137,7 @@ mod tests {
             being_ref: "dm:being:v1:fixture".into(),
             file,
             claude_topics: vec![7],
+            claude_identity_first_topics: vec![7],
             claude_matrix: true,
         };
         let body = json!({"beingRef": "dm:being:v1:fixture"});
@@ -119,9 +146,18 @@ mod tests {
         for topic in [Some(7), None] {
             let readback = config.preview_claude(topic).unwrap().unwrap();
             assert_eq!(
-                config.for_claude(topic, &body).unwrap().as_deref(),
-                Some(readback.text.as_str())
+                config.for_claude(topic, &body).unwrap().unwrap().text,
+                readback.text
             );
+            assert_eq!(
+                config
+                    .for_claude(topic, &body)
+                    .unwrap()
+                    .unwrap()
+                    .identity_first,
+                topic.is_some()
+            );
+            assert_eq!(readback.position.ends_with("custom.first"), topic.is_some());
             assert!(config.for_claude(topic, &foreign).is_err());
         }
         assert!(config.for_claude(Some(8), &foreign).unwrap().is_none());
@@ -132,8 +168,8 @@ mod tests {
         let current = config.preview_claude(Some(7)).unwrap().unwrap();
         assert_ne!(prior.revision_sha256, current.revision_sha256);
         assert_eq!(
-            config.for_claude(Some(7), &body).unwrap(),
-            Some(current.text)
+            config.for_claude(Some(7), &body).unwrap().unwrap().text,
+            current.text
         );
     }
 }

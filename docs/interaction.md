@@ -1836,6 +1836,7 @@ in the local Gateway profile:
 being_ref = "dm:being:v1:example"
 file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
 claude_topics = [123] # Gateway session record IDs
+claude_identity_first_topics = [123] # optional subset, custom SDK prompt
 claude_matrix = false
 ```
 
@@ -1848,6 +1849,29 @@ selected route, Claude removes the legacy `## Essence floor` section from its
 existing body guidance before assembly. Tools, turn authority and Claude native
 session selection use their existing inputs. Each new SDK invocation, including
 native resume, carries the same selected source independently of chat history.
+
+The optional identity-first subset replaces the Claude Code preset with a
+custom SDK system prompt. The standing identity opens the Gateway-supplied
+text, followed by Gateway's Claude operating guidance. The installed SDK still
+prepends its own short platform banner on the provider request. Remove the
+session ID from this subset to restore preset plus append, or remove it from
+both lists to withdraw the standing file entirely. The Matrix route remains
+preset plus append. Changing this selection does not change the native session
+scope or tool inventory.
+
+Before advancing a selected Claude Code version, run the loopback probes with
+the selected SDK and executable. They use a synthetic provider and no account:
+
+```sh
+node tests/claude_identity_preset_probe.mjs SDK_MODULE CLAUDE_EXECUTABLE PRESET_SHA256
+node tests/claude_identity_tools_probe.mjs SDK_MODULE CLAUDE_EXECUTABLE
+```
+
+Compare the preset digest to the previously qualified version. For Claude Code
+2.1.325 the fixture digest is
+`e9a2314bff7b54ba8d4c6e0c23b6cbb7991c7045d79bf2497bbb41b810012e49`.
+Review the operating guidance when that comparison changes, then qualify tools
+and steering together again.
 
 Use `daimon-gateway --identity-prompt CONFIG SESSION_ID` on the operator host to
 read the configured content, source file, SHA-256 revision and position. Use
