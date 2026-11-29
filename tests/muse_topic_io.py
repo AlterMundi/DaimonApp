@@ -50,6 +50,11 @@ timeout_seconds=5
         """)
         assert len(rows) == 2 and all(status == "completed" and session and command for status, session, command in rows), rows
         assert rows[0][1] == rows[1][1] and rows[0][2] != rows[1][2], rows
+        assert journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=7") == [("native-topic-7",)]
+        requests_before_rename = len(journey.rpc)
+        journey.command("/rename Named Muse topic", "Telegram topic renamed.", topic=7)
+        assert journey.row("SELECT session_title FROM sessions WHERE thread_id=7") == [("Named Muse topic",)]
+        assert all(packet.get("method") != "thread/name/set" for packet in journey.rpc[requests_before_rename:])
         journey.command("/new", "The next message will start a fresh session", topic=7)
         assert journey.row("SELECT count(*) FROM turns WHERE execution_harness='muse'") == [(2,)]
         next_original = "Fresh MSP topic exchange."
