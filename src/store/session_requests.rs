@@ -36,7 +36,7 @@ pub struct SessionRequest {
     pub phase: String,
 }
 
-fn progress_event(request: &str, result: &str) -> String {
+pub(super) fn progress_event(request: &str, result: &str) -> String {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
         format!("local-progress:{request}:{result}").as_bytes(),
@@ -2601,6 +2601,158 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let graph = |store: &Store| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(
+                        100,
+                        100,
+                        Some(target.key),
+                        serde_json::from_value(json!({"request_id":call.id})).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let before = graph(&store);
+        assert_eq!(before["edges"][0]["request_id"], call.id);
+        assert!(before["edges"][0]["receipts"]["canonical_result"].is_string());
+        assert_eq!(before["edges"][0]["receipts"]["native_harness"], "claude");
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let after = graph(&reopened);
+        assert_eq!(
+            after["edges"][0]["receipts"]["canonical_result"],
+            before["edges"][0]["receipts"]["canonical_result"]
+        );
+    }
+
+    #[test]
+    fn coordination_graph_reads_retained_stages_and_scope_across_restart() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let target = setup(&store, 8);
+        let other = setup(&store, 9);
+        let p = parent(&store, &caller);
+        let send = |key| {
+            store
+                .interaction_session_request(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &p.id,
+                    key,
+                    target.key,
+                    "Content is outside the projection",
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        let (call, helper, _) = send("first");
+        let query = |store: &Store, human, topic, args| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(human, 100, topic, serde_json::from_value(args).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let args = json!({"request_id":call.id});
+        let edge = |expected| {
+            let page = query(&store, 100, Some(target.key), args.clone());
+            assert_eq!(page["edges"][0]["task"], expected);
+            assert_eq!(page["task_counts"][expected], 1);
+            assert!(!page.to_string().contains("Content is outside"));
+        };
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        edge("rejected");
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        let local = accept(&store, &target, &helper, "work");
+        edge("working");
+        store.record_turn_finished(local, "failed", None).unwrap();
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+            db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit',json(?2),'$.native_input_accepted',json('true')) WHERE id=?1",
+                params![helper.id, json!({"window":"five_hour","resets_at":1000}).to_string()]).unwrap();
+        }
+        edge("failed");
+        store
+            .record_turn_finished(local, "completed", None)
+            .unwrap();
+        edge("completed");
+        let completed = query(&store, 100, None, args.clone());
+        assert_eq!(completed["edges"][0]["return_leg"], "none");
+
+        let (with_result, work, _) = send("returns");
+        let delivery = result(&store, &target, &work);
+        let retained = query(
+            &store,
+            100,
+            Some(caller.key),
+            json!({"request_id":with_result.id}),
+        );
+        assert_eq!(retained["edges"][0]["return_leg"], "retained");
+        assert_eq!(
+            retained["edges"][0]["available_actions"][0]["control"],
+            "session_receive"
+        );
+        let returned = store
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        accept(&store, &caller, &returned, "return");
+        let args = json!({"request_id":with_result.id});
+        let latest = query(&store, 100, None, args.clone());
+        assert_eq!(latest["edges"][0]["return_leg"], "delivered");
+        assert_eq!(latest["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(query(&store, 101, None, args.clone())["edges"], json!([]));
+        assert_eq!(
+            query(&store, 100, Some(other.key), args.clone())["edges"],
+            json!([])
+        );
+        let page = query(&store, 100, None, json!({"limit":1}));
+        let previous = query(&store, 100, None, json!({"before":page["next_before"]}));
+        assert_eq!(previous["edges"][0]["request_id"], call.id);
+        drop(store);
+        let reopened = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let after = query(&reopened, 100, None, args);
+        // Restart marks unfinished native work failed but keeps the confirmed return
+        // and result identity. The read follows both receipts independently.
+        assert_eq!(
+            after["edges"][0]["return_leg"],
+            latest["edges"][0]["return_leg"]
+        );
+        assert_eq!(
+            after["edges"][0]["receipts"]["canonical_result"],
+            latest["edges"][0]["receipts"]["canonical_result"]
+        );
+        assert_eq!(
+            after["edges"][0]["receipts"]["return_instruction"],
+            latest["edges"][0]["receipts"]["return_instruction"]
+        );
+        assert_eq!(after["edges"][0]["task"], "failed");
     }
 
     #[test]
@@ -2812,6 +2964,23 @@ mod tests {
             .unwrap();
         assert_eq!(author["local_request"], request.id);
         assert_eq!(author["result_status"], "final_unconfirmed");
+        accept(&store, &caller, &returned, "progress-return");
+        let graph = serde_json::to_value(
+            store
+                .coordination_graph(
+                    100,
+                    100,
+                    Some(caller.key),
+                    serde_json::from_value(json!({"request_id":request.id})).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(graph["edges"][0]["return_leg"], "delivered");
+        assert_eq!(
+            graph["edges"][0]["receipts"]["return_instruction"],
+            returned.id
+        );
         assert!(
             store
                 .interaction_session_input_allowed(&returned.id, 100)

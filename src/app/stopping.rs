@@ -29,8 +29,8 @@ pub(super) async fn telegram_command(
     {
         bail!("Paired Conversation input controls require the local owner socket");
     }
-    if args.starts_with("quota ") {
-        bail!("Claude quota controls require the local owner socket");
+    if args.starts_with("quota ") || args.starts_with("coordination graph") {
+        bail!("This owner control requires the local owner socket");
     }
     if args.starts_with("creation empty ") {
         bail!("Empty topic controls require the local owner socket");
@@ -52,6 +52,22 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if args == "coordination graph" || args.starts_with("coordination graph ") {
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");
+        let raw = args.strip_prefix("coordination graph ").unwrap_or("{}");
+        anyhow::ensure!(
+            raw.len() <= 1024,
+            "Coordination graph selection is too large"
+        );
+        let query = serde_json::from_str(raw)?;
+        return Ok(serde_json::to_value(app.shared.store.coordination_graph(
+            human,
+            cfg.chat_id,
+            None,
+            query,
+        )?)?);
+    }
     if let Some(selected) = args.strip_prefix("quota arm ") {
         return goal_recovery::owner_arm_claude_quota(app, human, selected).await;
     }

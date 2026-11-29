@@ -915,6 +915,10 @@ explicit answer controls preserve that distinction.
 
 ## Read-only session observation
 
+Use the [coordination graph](coordination-graph.md) for bounded, attributed
+local dependency state across conversations. The existing session cards below
+continue to provide per-topic and native activity detail.
+
 `/interaction` cards now read a bounded, owner-scoped SQLite snapshot containing
 its admitted-input sequence, latest return reservation, recorded local execution,
 last retained canonical native item, pending questions/tasks and known presentation

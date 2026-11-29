@@ -29,6 +29,14 @@ struct RequestSelection {
     list: bool,
 }
 
+pub(super) fn coordination_graph_capability() -> Value {
+    json!({
+        "arguments":{"before":"optional cursor from next_before","limit":"optional page size 1–24",
+                     "request_id":"optional exact retained request UUID instead of a cursor"},
+        "description":"Read retained coordination receipts and candidate scoped recovery controls. Page counters and explicit unknowns. Read only; no model call, dispatch or recovery."
+    })
+}
+
 fn request_read_capability() -> Value {
     json!({"arguments":{"request_id":"select one exact retained local request",
         "list":"true to list the latest sixteen, without request_id"},
@@ -112,12 +120,12 @@ pub(super) fn tool_call(
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
                     .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
-            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_receive" | "topic_history" | "project_checkpoint_shadow") {
+            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
                 bail!("Operation is unavailable for this work session");
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
-                    let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability()});
+                    let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
                     if request.harness==crate::execution::Harness::Claude {
                         operations["session_receive"]=json!({"read_only":true,"arguments":{
                             "request_id":"exact retained local request id with recorded result evidence",
@@ -129,7 +137,7 @@ pub(super) fn tool_call(
                 }
                 let mut catalog = json!({"schema":"telecodex.local-session/v1","operations":{
                     "capabilities":{}, "inputs":{}, "coordination_inputs":{}, "session_requests":request_read_capability(),
-                    "project_checkpoint_shadow":project_shadow_capability(),
+                    "project_checkpoint_shadow":project_shadow_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability(),
                     "session_receive":{"arguments":{"request_id":"exact retained local request id with recorded result evidence","include_requests":"optional true to include the recent inventory"}},
                     "topic_history":{"arguments":{"query":"short phrase or distinctive words from earlier work in this topic"},"description":"Read up to three verified exchanges from this topic for a paired human's current question. No native turn or external lookup."},
                     "session_request":{"arguments":{"parent_instruction":"current retained human instruction or first attributed handoff from inputs",
@@ -144,7 +152,14 @@ pub(super) fn tool_call(
                 return Ok(catalog);
             }
             match args.operation.as_str() {
-                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
+                crate::store::COORDINATION_GRAPH=>{
+                    let graph=app.shared.store.coordination_graph(human,key.chat_id,Some(key),serde_json::from_value(args.arguments)?)?;
+                    anyhow::ensure!(!closed.is_cancelled(), "Coordination graph invocation closed");
+                    if let Some(local)=portable_local {portable_list(local,Some(""))?;}
+                    Ok(serde_json::to_value(graph)?)
+                }
+
+                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
                 "workflow_result"=>super::workflows::tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "publish_tasks"|"human_tasks"|"human_task"|"withdraw_task"=>super::interactions::live_task_tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "companion_hint"=>super::presentation::companion_hint(&app,key,human,&request,args.arguments,&closed).await,
