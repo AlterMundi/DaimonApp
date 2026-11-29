@@ -140,6 +140,30 @@ pub(super) fn claude_quota_profile(command: &[String]) -> Option<String> {
     Some(format!("{:x}", sha2::digest::Output::<Sha256>::from(key)))
 }
 
+pub(super) async fn claude_quota_still_limited(
+    command: &[String],
+    topic: i64,
+    profile: &str,
+    window: &str,
+    reset: i64,
+) -> bool {
+    let Some((index, key)) = claude_profile(command) else {
+        return false;
+    };
+    if claude_quota_profile(command).as_deref() != Some(profile) {
+        return false;
+    }
+    let field = match window {
+        "five_hour" => "session",
+        "seven_day" => "weekly",
+        _ => return false,
+    };
+    let observed = sample_claude_runtime(command, index, key, Some(topic)).await;
+    observed[field]["available"].as_f64() == Some(0.0)
+        && observed[field]["resets_at"].as_i64() == Some(reset)
+        && reset > Utc::now().timestamp()
+}
+
 pub(super) async fn claude_reset_available(
     command: &[String],
     topic: i64,

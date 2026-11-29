@@ -17,11 +17,12 @@ per-input status. The one-time continuation remains separate from this notice.
 The Gateway due-work driver can continue explicitly selected direct Claude
 work topics after an independently observed reset. Selection defaults to empty.
 Set `claude_quota_resume_topics` under `[interaction]` for the chosen existing
-topics. The existing `goal_recovery.enabled` driver must be running.
+topics. This uses the existing recovery driver and interval. Codex goal
+recovery keeps its independent `goal_recovery.enabled` setting.
 The first route requires the adapter's exact no-work terminal receipt, a pinned
 session, and a supported five-hour or account-wide weekly window. Uncertain
 external work, attachments, commands, provider-specific windows and historical
-cuts without a captured profile stay retained for ordinary scoped handling.
+cuts without a captured profile do not enter automatic task recovery.
 The drive makes at most four model-free observations per cut, with five minutes
 between samples and a one-day expiry after reset. It observes at most one account
 per existing tick.
@@ -41,7 +42,7 @@ An expired lease or unknown native submission never creates another attempt.
 
 Resume the pinned Claude native session only when the same resolved owner scope,
 provider profile and prepared native target still qualify. If that session is
-unavailable, defer to the ordinary separately qualified resume/history path. Start only a continuation of
+unavailable, record the failed exact attempt. Start only a continuation of
 the retained task. Keep user inputs already accepted, unresolved effects
 and canonical returns attached to their original receipts. Keep other queued
 originals and attributed returns in their existing ordered admission lane.
@@ -52,6 +53,27 @@ restart. There is no additional scheduler, provider account, goal engine or
 background poller. One authorized continuation per quota event defines the
 inference bound. Keep the operation until its ordinary interaction journal
 retention, with the source and attempt available to the existing status path.
+
+## Owner selection for a historical cut
+
+For an explicitly authorized continuation limited to reading retained helper
+returns, the owner can use
+`--control CONFIG quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS`.
+Use the definitive quota refusal as `INSTRUCTION`, the exact paired human
+Telegram update authorizing this selection, the completed local turn that
+establishes the native pin, and one to four comma-separated local request IDs
+owned by the topic. The journal requires an accepted but uncertain interruption
+on the completed turn's native session with matching quota evidence. The quota
+refusal can refer to a different native session in the same receiving scope.
+It establishes the quota window only.
+
+Arming verifies that the current selected account still reports that exact
+window exhausted. Its receipt is distinct from native admission. After reset
+the existing driver verifies availability and claims one attributed turn with
+the explicitly pinned Claude session and scope. That turn reads the selected
+returns and can report incorporation. It never submits either original or
+falls back to a new session. A newer direct human original or a changed
+generation prevents the admission.
 
 ## Acceptance
 

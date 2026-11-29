@@ -3,7 +3,14 @@ use super::*;
 
 pub(super) async fn run(app: App) {
     let settings = app.shared.config.goal_recovery.clone();
-    if !settings.enabled || !app.shared.config.codex.shared_app_server {
+    let codex_enabled = settings.enabled && app.shared.config.codex.shared_app_server;
+    let claude_enabled = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| !cfg.claude_quota_resume_topics.is_empty());
+    if !codex_enabled && !claude_enabled {
         return;
     }
     let mut interval = tokio::time::interval(Duration::from_secs(settings.interval_seconds));
@@ -14,12 +21,15 @@ pub(super) async fn run(app: App) {
             _=app.shared.goal_recovery_wakeup.notified()=>{},
             _=interval.tick()=>{},
         }
-        if tick(&app, settings.batch_size).await.is_err() {
+        if claude_enabled && recover_claude_quota(&app).await.is_err() {
+            tracing::warn!("Claude quota continuation remains pending");
+        }
+        if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
         }
-        if let Some(settings) = &settings.alerts {
+        if codex_enabled && let Some(settings) = &settings.alerts {
             if publish_alerts(&app, settings).await.is_err() {
                 tracing::warn!(
                     "Goal recovery Alerts acceptance unavailable; immutable projection retained"
@@ -93,10 +103,86 @@ async fn tick(app: &App, batch: usize) -> Result<()> {
             )?;
         }
     }
-    if let Err(_error) = recover_claude_quota(app).await {
-        tracing::warn!("Claude quota continuation remains pending");
-    }
     Ok(())
+}
+
+pub(super) async fn owner_arm_claude_quota(
+    app: &App,
+    human: i64,
+    args: &str,
+) -> Result<serde_json::Value> {
+    let mut fields = args.split_whitespace();
+    let id = fields
+        .next()
+        .context("Retained quota instruction required")?;
+    anyhow::ensure!(
+        Uuid::parse_str(id)?.to_string() == id,
+        "Expected exact quota instruction ID"
+    );
+    let authorization: i64 = fields
+        .next()
+        .context("Retained human authorization required")?
+        .parse()?;
+    let pinned_turn: i64 = fields
+        .next()
+        .context("Completed local turn required")?
+        .parse()?;
+    let returns: Vec<String> = fields
+        .next()
+        .context("Exact return IDs required")?
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    anyhow::ensure!(
+        fields.next().is_none()
+            && (1..=4).contains(&returns.len())
+            && returns.iter().enumerate().all(|(index, id)| {
+                Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == *id)
+                    && !returns[..index].contains(id)
+            }),
+        "Expected quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS"
+    );
+    let arm = crate::store::ClaudeQuotaArm {
+        instruction: id,
+        authorization,
+        pinned_turn,
+        returns: &returns,
+    };
+    let base = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction disabled")?;
+    let cfg = app.shared.store.interaction_profile(base)?;
+    anyhow::ensure!(human == cfg.human_id, "Quota owner changed");
+    let (key, topic, window, reset) = app.shared.store.claude_quota_arm_candidate(&cfg, &arm)?;
+    let (_, worker) = cfg
+        .portable_route(key)
+        .context("Claude worker unavailable")?;
+    let profile = super::execution_status::claude_quota_profile(&worker.worker_command)
+        .context("Selected subscription profile unavailable")?;
+    anyhow::ensure!(
+        super::execution_status::claude_quota_still_limited(
+            &worker.worker_command,
+            topic,
+            &profile,
+            &window,
+            reset
+        )
+        .await,
+        "Selected provider did not independently confirm this exhausted quota window"
+    );
+    anyhow::ensure!(
+        !app.shared.shutdown.is_cancelled(),
+        "Gateway maintenance started"
+    );
+    let receipt = app
+        .shared
+        .store
+        .claude_quota_arm(&cfg, &arm, &profile, reset)?;
+    app.shared.goal_recovery_wakeup.notify_one();
+    Ok(receipt)
 }
 
 async fn recover_claude_quota(app: &App) -> Result<()> {

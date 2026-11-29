@@ -1184,7 +1184,17 @@ pub(super) async fn run_routed_portable(
         // A new status or clear command can address a goal that is still
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
-        let resume = if engine == ForegroundEngine::Claude {
+        let explicit_quota_scope = quota_context.and_then(|quota| quota["pinned_native_scope"].as_str());
+        let resume = if let Some(scope) = explicit_quota_scope {
+            let quota = quota_context.context("Missing quota continuation")?;
+            anyhow::ensure!(engine == ForegroundEngine::Claude && crate::store::valid_claude_scope(scope),
+                "Invalid pinned Claude scope");
+            vec![crate::store::ClaudeContinuation {
+                session_id: quota["pinned_native_session"].as_str().context("Missing pinned Claude session")?.to_owned(),
+                scope: scope.to_owned(),
+                quota_boundary: false,
+            }]
+        } else if engine == ForegroundEngine::Claude {
             store.routed_claude_continuations(local, &body, goal_control)?
         } else {
             Vec::new()
@@ -1304,16 +1314,17 @@ pub(super) async fn run_routed_portable(
                     controller,
                     steering: steering.as_mut(),
                     acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli)
-                        && ((routed_host_access && (human_authored || (config.agy_cli && paired_work)))
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || (config.agy_cli && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
-                        shared: &app.shared, input, local_turn: local, require_work: human_authored,
+                        shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),
                     }),
                 },
                 |prepared| {
                     if cancel.is_cancelled()
                         || quota_context.is_some_and(|quota| {
                             prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
+                            || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
                             || super::execution_status::claude_quota_profile(&config.worker_command).as_deref()!=quota["profile"].as_str()
                         })
                         || missing_resume.as_ref().is_some_and(|(scope, _)| {
@@ -1376,6 +1387,9 @@ pub(super) async fn run_routed_portable(
             let Some(scope) = missing_resume_scope(&outcome) else {
                 break Ok(outcome);
             };
+            if quota_context.is_some() {
+                break Ok(outcome);
+            }
             if history_seed.is_none() && interruption.is_none() && !usable_project {
                 if !cancel.is_cancelled() {
                     outcome["contextUnavailable"] = json!(true);

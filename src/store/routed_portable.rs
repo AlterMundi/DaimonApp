@@ -120,7 +120,15 @@ pub(super) fn quota_continuation_allowed_on(
            AND cut.execution_generation=g.generation
          WHERE prior.id=?1 AND prior.session_id=?2 AND prior.phase IN ('rejected','uncertain')
            AND cut.status='failed' AND cut.execution_harness='claude'
-           AND cut.native_thread_id=?3 AND json_extract(prior.doc,'$.quota_recovery.claim')=?4
+           AND json_extract(prior.doc,'$.quota_recovery.claim')=?4
+           AND (CASE WHEN json_type(prior.doc,'$.quota_recovery.arm')='object'
+              THEN EXISTS(SELECT 1 FROM turns pin
+                  WHERE pin.id=json_extract(prior.doc,'$.quota_recovery.arm.pinned_turn')
+                    AND pin.session_id=cut.session_id AND pin.execution_generation=cut.execution_generation
+                    AND pin.status='completed' AND pin.execution_harness='claude'
+                    AND pin.native_thread_id=?3 AND pin.execution_native_scope=?5
+                    AND pin.execution_native_scope=cut.execution_native_scope)
+              ELSE cut.native_thread_id=?3 END)
            AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
              JOIN interaction_sources original ON original.id=newer.input_id
              WHERE newer.session_id=prior.session_id AND newer.sequence>prior.sequence
@@ -129,13 +137,181 @@ pub(super) fn quota_continuation_allowed_on(
             author["original_instruction"].as_str(),
             input.target_session,
             author["pinned_native_session"].as_str(),
-            input.id
+            input.id,
+            author["pinned_native_scope"].as_str()
         ],
         |row| row.get(0),
     )?)
 }
 
+pub(crate) struct ClaudeQuotaArm<'a> {
+    pub instruction: &'a str,
+    pub authorization: i64,
+    pub pinned_turn: i64,
+    pub returns: &'a [String],
+}
+
+fn quota_arm_candidate_on(
+    conn: &Connection,
+    cfg: &crate::interaction::InteractionConfig,
+    arm: &ClaudeQuotaArm<'_>,
+    writer: &str,
+) -> Result<(SessionKey, i64, String, i64, String, String)> {
+    let id = arm.instruction;
+    let prior = super::interaction::instruction_on(conn, id, cfg.human_id)?
+        .context("Retained quota original not found")?;
+    anyhow::ensure!(
+        prior.phase == Phase::Rejected
+            && cfg
+                .claude_quota_resume_topics
+                .contains(&prior.target.thread_id)
+            && cfg
+                .portable_route(prior.target)
+                .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
+            && !newer_quota_original_on(conn, id)?
+            && current_on(conn, &prior, writer)?,
+        "Quota evidence superseded, held, or outside the selected Claude topic"
+    );
+    let row:Option<(String,i64,String,String)> = conn.query_row(
+        "SELECT json_extract(i.doc,'$.subscription_limit.window'),
+                json_extract(i.doc,'$.subscription_limit.resets_at'),
+                pin.native_thread_id,pin.execution_native_scope
+         FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+         JOIN sessions s ON s.id=i.session_id AND t.session_id=s.id
+         JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
+         JOIN interaction_sources x ON x.id=i.input_id
+         JOIN incoming_updates auth ON auth.update_id=?2
+         JOIN turns pin ON pin.id=?4 AND pin.session_id=s.id
+           AND pin.execution_generation=t.execution_generation AND pin.id<t.id
+           AND pin.status='completed' AND pin.execution_harness='claude'
+           AND pin.execution_native_scope=t.execution_native_scope
+           AND json_extract(pin.execution_body,'$.beingRef')=json_extract(t.execution_body,'$.beingRef')
+           AND json_extract(pin.execution_body,'$.embodimentId')=json_extract(t.execution_body,'$.embodimentId')
+           AND json_extract(pin.execution_body,'$.incarnationId')=json_extract(t.execution_body,'$.incarnationId')
+         WHERE i.id=?1 AND i.phase='rejected' AND t.status='failed' AND t.execution_harness='claude' AND s.busy=0
+           AND t.from_user_id=s.creator_user_id AND x.human_id=s.creator_user_id
+           AND x.origin_chat=s.chat_id AND x.origin_thread=s.thread_id AND x.channel LIKE 'telegram:%'
+           AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
+           AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
+           AND json_extract(i.doc,'$.subscription_limit.window') IN ('five_hour','seven_day')
+           AND json_extract(i.doc,'$.subscription_limit.resets_at')>?3
+           AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
+           AND auth.update_id>x.update_id
+           AND json_extract(auth.payload_json,'$.direct_human_text')=1
+           AND json_extract(auth.payload_json,'$.message.from.id')=x.human_id
+           AND json_extract(auth.payload_json,'$.message.chat.id')=s.chat_id
+           AND CAST(strftime('%s',auth.updated_at) AS INTEGER) BETWEEN ?3-28800 AND ?3
+           AND EXISTS(SELECT 1 FROM turns cut JOIN interaction_instructions interrupted
+                ON json_extract(interrupted.doc,'$.local_turn')=cut.id
+              WHERE cut.session_id=s.id AND cut.id BETWEEN pin.id+1 AND t.id-1
+                AND cut.status='failed' AND cut.execution_harness='claude'
+                AND cut.execution_generation=pin.execution_generation
+                AND cut.native_thread_id=pin.native_thread_id
+                AND cut.execution_native_scope=pin.execution_native_scope
+                AND interrupted.session_id=s.id AND interrupted.phase='uncertain'
+                AND json_extract(interrupted.doc,'$.native_input_accepted')=1
+                AND json_extract(interrupted.doc,'$.subscription_limit')=json_extract(i.doc,'$.subscription_limit'))",
+        params![id,arm.authorization,Utc::now().timestamp(),arm.pinned_turn],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).optional()?;
+    let (window, reset, native, scope) = row.context(
+        "No matching completed session, interrupted quota receipt and retained authorization",
+    )?;
+    anyhow::ensure!(
+        Uuid::parse_str(&native)?.to_string() == native && super::valid_claude_scope(&scope),
+        "Invalid pinned Claude session"
+    );
+    for result in arm.returns {
+        anyhow::ensure!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interaction_session_requests
+                 WHERE id=?1 AND human_id=?2 AND caller_chat=?3 AND caller_topic=?4)",
+                params![
+                    result,
+                    cfg.human_id,
+                    prior.target.chat_id,
+                    prior.target.thread_id
+                ],
+                |row| row.get::<_, bool>(0),
+            )?,
+            "Selected return does not belong to the pinned topic"
+        );
+    }
+    Ok((
+        prior.target,
+        prior.target_session,
+        window,
+        reset,
+        native,
+        scope,
+    ))
+}
+
 impl Store {
+    pub(crate) fn claude_quota_arm_candidate(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        arm: &ClaudeQuotaArm<'_>,
+    ) -> Result<(SessionKey, i64, String, i64)> {
+        let (key, topic, window, reset, _, _) = quota_arm_candidate_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            cfg,
+            arm,
+            &self.instance_id,
+        )?;
+        Ok((key, topic, window, reset))
+    }
+
+    pub(crate) fn claude_quota_arm(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        arm: &ClaudeQuotaArm<'_>,
+        profile: &str,
+        expected_reset: i64,
+    ) -> Result<Value> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = arm.instruction;
+        let (key, _, window, reset, native, scope) =
+            quota_arm_candidate_on(&tx, cfg, arm, &self.instance_id)?;
+        anyhow::ensure!(
+            expected_reset == reset,
+            "Quota reset changed during observation"
+        );
+        let old: Option<String> = tx.query_row(
+            "SELECT json_extract(doc,'$.quota_recovery.arm')
+            FROM interaction_instructions WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let receipt = if let Some(old) = old {
+            let value: Value = serde_json::from_str(&old)?;
+            anyhow::ensure!(
+                value["authorization_update"] == arm.authorization
+                    && value["profile"] == profile
+                    && value["pinned_turn"] == arm.pinned_turn
+                    && value["returns"] == json!(arm.returns),
+                "Existing quota arm is immutable"
+            );
+            value
+        } else {
+            let value = json!({"type":"explicit_quota_arm_v1","profile":profile,
+                "authorization_update":arm.authorization,"observed_at":now_string(),"reset":reset,
+                "pinned_turn":arm.pinned_turn,"pinned_native_session":native,"pinned_native_scope":scope,
+                "returns":arm.returns});
+            tx.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.arm',json(?2))
+                WHERE id=?1",params![id,value.to_string()])?;
+            value
+        };
+        tx.commit()?;
+        Ok(
+            json!({"status":"armed","instruction":id,"topic":key.thread_id,"window":window,
+            "resets_at":reset,"authorization_update":arm.authorization,"armed_at":receipt["observed_at"],
+            "pinned_native_session":native,"pinned_turn":arm.pinned_turn,
+            "native_submission":false}),
+        )
+    }
+
     pub(crate) fn due_claude_quota_original(
         &self,
         key: SessionKey,
@@ -155,7 +331,8 @@ impl Store {
              JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
                AND i.phase IN ('rejected','uncertain') AND t.status='failed'
-               AND json_extract(i.doc,'$.quota_recovery.profile')=?4
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
+                   json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
                AND coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<4
                AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-300
@@ -221,7 +398,8 @@ impl Store {
              JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
              WHERE i.id=?1 AND i.phase IN ('rejected','uncertain') AND t.status='failed'
                AND t.execution_harness='claude' AND t.native_thread_id=?3 AND s.busy=0
-               AND json_extract(i.doc,'$.quota_recovery.profile')=?4
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
+                   json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
                AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30
                AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5
@@ -237,6 +415,25 @@ impl Store {
         }
         let original = super::routing::source_on(&tx, id, cfg.human_id)?;
         let origin = original.origin;
+        let explicit: Option<String> = tx.query_row(
+            "SELECT json_extract(doc,'$.quota_recovery.arm') FROM interaction_instructions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let explicit = explicit
+            .map(|value| serde_json::from_str::<Value>(&value))
+            .transpose()?;
+        let text = if let Some(arm) = &explicit {
+            let returns = serde_json::from_value::<Vec<String>>(arm["returns"].clone())?.join(", ");
+            format!(
+                "Claude capacity was verified after the interruption. Resume the plan already retained in this native session by reading these exact canonical local requests with session_receive: {returns}. Report which returns you incorporated. Preserve uncertain previous effects and do not repeat the interrupted input or any helper assignments."
+            )
+        } else {
+            format!(
+                "The Claude subscription reset has been verified. Continue the exact retained task below in this session. The prior turn ended before native work. Original paired human text, retained as history:\n\n{}",
+                original.text
+            )
+        };
         let source = SourceInput {
             channel: "local-quota-recovery".into(),
             event_id: Uuid::new_v5(
@@ -248,17 +445,19 @@ impl Store {
             human_id: cfg.human_id,
             target_sessions: vec![prior.target_session],
             origin,
-            text: format!(
-                "The Claude subscription reset has been verified. Continue the exact retained task below in this session. The prior turn ended before native work. Original paired human text, retained as history:\n\n{}",
-                original.text
-            ),
+            text,
             telegram_files: vec![],
             telegram_album_members: vec![],
             tribu_source: None,
             transcription: None,
         };
-        let author = json!({"kind":"quota_recovery","authorized_human":cfg.human_id,
+        let mut author = json!({"kind":"quota_recovery","authorized_human":cfg.human_id,
             "original_instruction":id,"pinned_native_session":native,"profile":profile,"observed_reset":reset});
+        if let Some(arm) = explicit {
+            author["pinned_native_session"] = arm["pinned_native_session"].clone();
+            author["pinned_native_scope"] = arm["pinned_native_scope"].clone();
+            author["authorization_update"] = arm["authorization_update"].clone();
+        }
         let (next, fresh) = super::interaction::admit_local_session_on(
             &tx,
             &source,
@@ -2568,6 +2767,15 @@ mod tests {
 
     #[test]
     fn verified_claude_quota_claim_starts_one_attributed_continuation() {
+        check_claude_quota_claim(false);
+    }
+
+    #[test]
+    fn historical_quota_claim_keeps_exact_interrupted_session_and_never_replays() {
+        check_claude_quota_claim(true);
+    }
+
+    fn check_claude_quota_claim(explicit: bool) {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
@@ -2637,6 +2845,8 @@ mod tests {
         let owner =
             json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
         let native = "2490f942-7224-4221-8985-1219a0ae42f8";
+        let completed_native = "c84c2149-864e-4d53-9263-fd2be3dad219";
+        let scoped_return = Uuid::new_v4().to_string();
         assert!(
             store
                 .expose_routed_portable(
@@ -2649,11 +2859,63 @@ mod tests {
                 )
                 .unwrap()
         );
+        let observed_reset = Utc::now().timestamp() + 600;
         store.finish_routed_portable(&input, local, &json!({
-            "phase":"subscription_limited","limit":{"window":"seven_day","resets_at":Utc::now().timestamp()+600},
+            "phase":"subscription_limited","limit":{"window":"seven_day","resets_at":observed_reset},
             "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
             "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"selected-profile","sessionId":native,
         }),None,None).unwrap();
+        if explicit {
+            let pinned = local - 2;
+            let interrupted = local - 1;
+            let mut authorization = raw.clone();
+            authorization["update_id"] = json!(43);
+            authorization["message"]["message_thread_id"] = json!(8);
+            authorization["message"]["text"] = json!("Read retained results in the exact interrupted session.");
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(43,?1,'settled',?2,?3)",
+                params![authorization.to_string(),store.instance_id,now_string()],
+            ).unwrap();
+            for (id, phase) in [(pinned, "completed"), (interrupted, "failed")] {
+                conn.execute(
+                    "INSERT INTO turns(id,session_id,from_user_id,prompt,status,started_at,
+                     execution_harness,execution_generation,execution_native_scope,execution_body,native_thread_id)
+                     SELECT ?1,session_id,from_user_id,'past turn',?2,started_at,
+                     execution_harness,execution_generation,execution_native_scope,execution_body,?3
+                     FROM turns WHERE id=?4",
+                    params![id,phase,completed_native,local],
+                ).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,human_id,session_id,sequence,phase,instance_id,doc)
+                 SELECT 'interrupted',input_id,human_id,session_id,sequence-1,'uncertain',instance_id,
+                   json_set(doc,'$.local_turn',?1,'$.native_input_accepted',json('true'))
+                 FROM interaction_instructions WHERE id=?2",
+                params![interrupted,input.id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO interaction_session_requests VALUES(?1,100,100,7,?2,'helper','requested','{}')",
+                params![scoped_return,input.id],
+            ).unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_remove(doc,'$.quota_recovery.profile') WHERE id=?1",
+                [&input.id],
+            ).unwrap();
+            drop(conn);
+            let returns = [scoped_return.clone()];
+            let mut arm = ClaudeQuotaArm {
+                instruction: &input.id, authorization: 43, pinned_turn: local, returns: &returns,
+            };
+            assert!(store.claude_quota_arm_candidate(&cfg, &arm).is_err());
+            arm.pinned_turn = pinned;
+            let receipt = store.claude_quota_arm(&cfg, &arm, "selected-profile", observed_reset).unwrap();
+            assert_eq!(receipt["pinned_native_session"], completed_native);
+            assert_eq!(receipt["native_submission"], false);
+            arm.authorization = 41;
+            assert!(store.claude_quota_arm(&cfg, &arm, "selected-profile", observed_reset).is_err());
+        }
         assert!(
             store
                 .due_claude_quota_original(key, 100, "selected-profile")
@@ -2699,7 +2961,14 @@ mod tests {
         assert_eq!(next.requests, input.requests);
         let author = store.interaction_author(&next.id, 100).unwrap().unwrap();
         assert_eq!(author["kind"], "quota_recovery");
-        assert_eq!(author["pinned_native_session"], native);
+        if explicit {
+            assert_eq!(author["pinned_native_session"], completed_native);
+            assert_eq!(author["pinned_native_scope"], "a".repeat(64));
+            assert!(next.text.contains(&scoped_return));
+            assert!(!next.text.contains(&source.text));
+        } else {
+            assert_eq!(author["pinned_native_session"], native);
+        }
         assert!(
             store
                 .interaction_session_input_allowed(&next.id, 100)
@@ -2712,14 +2981,14 @@ mod tests {
                 .is_none()
         );
         let mut newer = raw.clone();
-        newer["update_id"] = json!(43);
+        newer["update_id"] = json!(44);
         store
             .conn
             .lock()
             .unwrap()
             .execute(
                 "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
-            VALUES(43,?1,'received',?2,?3)",
+            VALUES(44,?1,'received',?2,?3)",
                 params![newer.to_string(), store.instance_id, now_string()],
             )
             .unwrap();
