@@ -1,5 +1,8 @@
 # Goose ACP foreground turn
 
+The [Gateway harness capability inventory](gateway-coverage.md) tracks the
+shared workflows, native features and qualification evidence across harnesses.
+
 `runGooseTurn` is the native ACP client for the Goose candidate in
 [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
 It takes an explicit executable, working directory, isolated environment, MCP
