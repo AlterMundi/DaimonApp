@@ -1318,7 +1318,12 @@ During an active paired-human turn in a Claude work topic, discover
 paired originals and their confirmed final replies in the same topic and
 logical generation, including records tied to a different native Claude
 session. It searches the most recent 192 completed turns and returns up to three
-complete, bounded exchanges. It ranks exact phrases first and can also find
+complete, bounded exchanges. When a Claude turn also accepted follow-up input,
+the lookup returns it as one exchange only if the original and every follow-up
+can be matched to the exact same-topic paired text or caption. Follow-ups are
+labelled in Gateway journal order. Turns with uncertain steering coverage, other
+authors, or a voice transcript without a verified text or caption are excluded
+from this multi-input lookup. It ranks exact phrases first and can also find
 unversioned work by matching several complete words in one exchange. Use it
 when a question refers to prior work missing from the resumed context. A no-match
 result describes the retained, searchable records. The tool starts no
