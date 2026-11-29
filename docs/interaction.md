@@ -34,17 +34,20 @@ existing intent and keep the existing recovery rules.
 
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-antigravity/v1`,
-submit the exact human original, title and reason, an empty
-`context_selectors` list, and `empty_profile` with `harness`, `model` and
-`effort`. The model and effort must match the installed Antigravity direct
-worker. Gateway verifies the owned workspace and enrolls the selection
-before releasing input. The creation request is retained for attribution
-and never sent to the new topic. A successful response identifies an empty
-logical binding without a native session. Subsequent work still needs its
-own input. The worker validates the retained model and effort before
-opening the native session. Existing creation and uncertain receipt recovery
-continue through the same operator controls.
+When `create.empty_profile` advertises `owner-selected-worker/v2`, submit
+the exact human original, title and reason, an empty `context_selectors`
+list, and an `empty_profile` selecting an installed direct worker.
+For Antigravity, include the exact configured `model` and `effort`. For
+Qwen and MiniMax, specify only `harness`. Their owner-installed profiles
+select the account and model. The older `owner-selected-antigravity/v1`
+capability supports only the explicit Antigravity selection.
+
+Gateway verifies the workspace and enrolls the binding before releasing
+input. It retains the creation original for attribution and opens no
+native session. A later user input starts the selected worker. If the
+binding's workspace or the required worker selection no longer matches,
+recover it through the existing owner controls before submitting work.
+Creation and uncertain receipts retain the same recovery controls.
 
 ## DaimonGateway and TeleDaimon boundary
 

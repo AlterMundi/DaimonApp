@@ -354,6 +354,8 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         ForegroundEngine::Antigravity,
         ForegroundEngine::Goose,
         ForegroundEngine::Muse,
+        ForegroundEngine::Qwen,
+        ForegroundEngine::MiniMax,
     ] {
         if config
             .foreground(engine)
@@ -374,8 +376,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
                 .map(|binding| binding.conversation_id);
             *runtime = current.for_topic(topic_id);
             if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
-                runtime["model"] = json!(selected.model);
-                runtime["effort"] = json!(selected.effort);
+                if let Some(model) = selected.model {
+                    runtime["model"] = json!(model);
+                }
+                if let Some(effort) = selected.effort {
+                    runtime["effort"] = json!(effort);
+                }
             }
             return Ok(());
         }
@@ -436,8 +442,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         };
         let mut status = runtime.for_topic(Some(binding.conversation_id));
         if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
-            status["model"] = json!(selected.model);
-            status["effort"] = json!(selected.effort);
+            if let Some(model) = selected.model {
+                status["model"] = json!(model);
+            }
+            if let Some(effort) = selected.effort {
+                status["effort"] = json!(effort);
+            }
         }
         portable_status.insert(
             format!("{}:{}", key.chat_id, key.thread_id),

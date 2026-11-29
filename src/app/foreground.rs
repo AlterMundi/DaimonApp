@@ -20,6 +20,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub session: &'a str,
     pub resume: &'a [ClaudeContinuation],
     pub(super) acp_topic: Option<AcpTopicTurn<'a>>,
+    pub bounded_acp_resume: Option<&'a str>,
     pub human_original: bool,
     pub native_goal_command: bool,
     pub routed_human: bool,
@@ -165,6 +166,8 @@ pub(in crate::app) async fn execute_worker(
         ForegroundEngine::Antigravity if turn.acp_topic.is_some() => {
             "daimon-gateway.antigravity-turn/v2"
         }
+        ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
+        ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
         ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
     };
     let WorkerTurn {
@@ -172,6 +175,7 @@ pub(in crate::app) async fn execute_worker(
         session,
         resume,
         acp_topic,
+        bounded_acp_resume,
         human_original,
         native_goal_command,
         routed_human,
@@ -313,10 +317,12 @@ pub(in crate::app) async fn execute_worker(
         }
         if let Some(profile) = selected_profile {
             anyhow::ensure!(
-                agy.is_some() && engine.harness() == profile.harness,
+                engine.harness() == profile.harness,
                 "Topic worker selection changed"
             );
-            start["selectedProfile"] = json!({"model":profile.model,"effort":profile.effort});
+            if agy.is_some() {
+                start["selectedProfile"] = json!({"model":profile.model,"effort":profile.effort});
+            }
         }
         if agy.is_some() {
             if controller.is_some() {
@@ -332,6 +338,14 @@ pub(in crate::app) async fn execute_worker(
                         .collect::<Vec<_>>()
                 );
             }
+        }
+        if matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax) {
+            let path = workspace
+                .and_then(std::path::Path::to_str)
+                .filter(|path| path.len() <= 4096 && std::path::Path::new(path).is_absolute())
+                .context("Selected ACP workspace is invalid")?;
+            start["workspace"] = json!(path);
+            start["resume"] = json!(bounded_acp_resume);
         }
         send(&mut input, start).await?;
         let mut frame = receive(&mut output, schema, id, session).await?;
@@ -363,6 +377,18 @@ pub(in crate::app) async fn execute_worker(
                         uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id)
                     })
                     .context("Muse preparation omitted the native session")?,
+                ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+                    let native = observed
+                        .and_then(Value::as_str)
+                        .context("ACP preparation omitted its native session")?;
+                    anyhow::ensure!(
+                        bounded_acp_resume
+                            .or((engine == ForegroundEngine::Qwen).then_some(session))
+                            .is_none_or(|expected| expected == native),
+                        "ACP preparation returned another native session"
+                    );
+                    native
+                }
                 ForegroundEngine::Goose => observed
                     .and_then(Value::as_str)
                     .context("Goose preparation omitted its native session")?,
@@ -425,6 +451,14 @@ pub(in crate::app) async fn execute_worker(
                 if let Some(store_id) = topic.store_id {
                     prepared["store_id"] = json!(store_id);
                 }
+            }
+            if matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax) {
+                let requested = workspace.and_then(std::path::Path::to_str);
+                anyhow::ensure!(
+                    frame["workspace"].as_str() == requested,
+                    "ACP preparation omitted or changed the selected workspace"
+                );
+                prepared["workspace"] = json!(requested);
             }
             let committed = commit(prepared)?;
             let allow_long_agy_turn = committed
@@ -723,6 +757,7 @@ pub(in crate::app) async fn execute_worker(
                                 ForegroundEngine::Muse => false,
                                 ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
                                     acp_topic.is_some() && outcome.get("cancelled").is_none(),
+                                ForegroundEngine::Qwen | ForegroundEngine::MiniMax => false,
                             },
                     Some("not_submitted") => true,
                     _ => false,
@@ -991,6 +1026,7 @@ pub(super) async fn run_portable_turn(
                 session: &input.id,
                 resume: resume.as_slice(),
                 acp_topic: None,
+                bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command: input.paired_actor
                     && crate::interaction::native_claude_goal(&input.text),
@@ -1113,6 +1149,14 @@ pub(super) async fn run_routed_portable(
         .filter(|session| session.id == input.target_session)
         .context("Selected topic session changed")?;
     let selected_profile = store.empty_topic_profile(input.target, input.human_id)?;
+    if let Some(profile) = selected_profile.as_ref()
+        && matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+    {
+        anyhow::ensure!(
+            super::creation::empty_workspace(&cfg, profile)? == session.cwd,
+            "Selected topic worker workspace changed"
+        );
+    }
     let (local, routed_host_access) = store.begin_routed_portable(input, request)?;
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
@@ -1260,6 +1304,11 @@ pub(super) async fn run_routed_portable(
                 "Antigravity return cannot resume its requesting native session"
             );
         }
+        let bounded_acp_resume = if matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax) {
+            store.routed_bounded_acp_continuation(local, engine.harness(), &body)?
+        } else {
+            None
+        };
         let human_original = direct_original || conversation_goal;
         let (history_seed, project_checkpoint, verified_checkpoint) = if engine == ForegroundEngine::Claude
             && routed_host_access
@@ -1318,6 +1367,7 @@ pub(super) async fn run_routed_portable(
                         native_session_id: acp_resume.as_deref(),
                         store_id: goose_store,
                     }),
+                    bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
                     native_goal_command,
                     routed_human: !human_original,
@@ -1326,7 +1376,8 @@ pub(super) async fn run_routed_portable(
                     topic_id: (engine == ForegroundEngine::Claude && routed_host_access
                         && config.worker_command.last().is_some_and(|arg| arg == "--topic-models-v1"))
                         .then_some(session.id),
-                    workspace: (engine == ForegroundEngine::Claude && routed_host_access)
+                    workspace: ((engine == ForegroundEngine::Claude && routed_host_access)
+                        || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
                         .then_some(session.cwd.as_path()),
                     output_directory: output_workspace.as_ref().map(|w| w.out_dir.as_path()),
                     selected_profile: selected_profile.as_ref(),

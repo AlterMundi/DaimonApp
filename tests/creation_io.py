@@ -364,7 +364,11 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False):
         j.close()
 
 
-def empty_profile_creation(binary):
+def empty_profile_creation(binary, harness='antigravity'):
+    label = {'antigravity': 'Antigravity', 'qwen': 'Qwen Code', 'minimax': 'MiniMax Code'}[harness]
+    title = {'antigravity': 'Empty Neon', 'qwen': 'Qwen', 'minimax': 'MiniMax'}[harness]
+    section = f'interaction.{harness}_foreground'
+    completion = f'{label} completed the fixture.'
     from warm_controller_io import Warm
 
     class EmptyCreation(Warm):
@@ -372,11 +376,11 @@ def empty_profile_creation(binary):
 
         def start(self):
             config = self.config.read_text()
-            if self.routed and '[interaction.antigravity_foreground]' not in config:
+            if self.routed and f'[{section}]' not in config:
                 profile = self.root / 'empty-profile.json'
                 profile.write_text(json.dumps({'adapter': 'agy', 'model': 'gemini-4-neon',
                                                'effort': 'medium', 'cwd': str(self.root)}))
-                worker = self.root / 'paired-agy-worker.py'
+                worker = self.root / 'paired-portable-worker.py'
                 worker.write_text('''
 import json
 import sys
@@ -390,28 +394,35 @@ if sys.argv[-1] == '--body-status':
     sys.exit(0)
 first = json.loads(sys.stdin.readline())
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
-session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
+harness, completion = sys.argv[2:4]
+resume_key = 'resumeNativeSessionId' if harness == 'antigravity' else 'resume'
+resume = first.get(resume_key)
+session = resume or first['sessionId']
+if harness != 'qwen':
+    session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
 if 'Continue this topic from Conversation.' in json.dumps(first):
-    assert first['resumeNativeSessionId'] == session
+    assert resume and resume == session
 def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
          'targetedInterrupt':True,'longTurn':True})
 decision = json.loads(sys.stdin.readline())
-assert decision['committed'] and decision['observeAcceptance'] and decision['longTurn']
-respond({'type':'input_accepted','nativeSessionId':session})
+assert decision['committed']
+if harness == 'antigravity':
+    assert decision['observeAcceptance'] and decision['longTurn']
+    respond({'type':'input_accepted','nativeSessionId':session})
 time.sleep(float(sys.argv[1]))
 respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
-                                    'text':'Antigravity completed the fixture.'}})
+                                    'text':completion}})
 ''')
                 delay = 135 if os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1' else 0
                 self.config.write_text(config + f"""
-[interaction.antigravity_foreground]
+[{section}]
 interaction_direct=true
-agy_cli=true
-worker_command=["/usr/bin/python3",{json.dumps(str(worker))},"{delay}","--profile",{json.dumps(str(profile))}]
-[interaction.antigravity_foreground.transport]
+agy_cli={json.dumps(harness == "antigravity")}
+worker_command=["/usr/bin/python3",{json.dumps(str(worker))},"{delay}",{json.dumps(harness)},{json.dumps(completion)},"--profile",{json.dumps(str(profile))}]
+[{section}.transport]
 command=["/usr/bin/python3",{json.dumps(str(worker))}]
 source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
 timeout_seconds=5
@@ -420,14 +431,14 @@ timeout_seconds=5
 
         def created_topic(self, payload):
             self.topic_calls += 1
-            assert payload == {'chat_id': 100, 'name': 'Empty Neon'}
+            assert payload == {'chat_id': 100, 'name': title}
             return {'message_thread_id': 77, 'name': payload['name']}
 
     j = EmptyCreation(binary)
     try:
         j.prepare(seed_entry=True)
         j.allow_native_launch = True
-        original = j.admit('Create Empty Neon with Antigravity Neon medium and no first turn.', topic=7)
+        original = j.admit(f'Create {title} using {label} with no first turn.', topic=7)
         j.wait(lambda: j.row('SELECT count(*) FROM interaction_direct_parents') == [(1,)])
         alpha = j.access(7)
         parent = j.cli(alpha, 'coordination_inputs')['inputs'][0]
@@ -437,8 +448,10 @@ timeout_seconds=5
         })['new_admission']
         j.wait(lambda: j.instructions(1) and j.instructions(1)[0][1] == 'accepted')
         entry = j.access(1)
-        selected = {'harness': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'medium'}
-        args = {'input_ref': original, 'name': 'Empty Neon', 'reason': 'Explicitly requested empty topic.',
+        selected = {'harness': harness}
+        if harness == 'antigravity':
+            selected.update(model='gemini-4-neon', effort='medium')
+        args = {'input_ref': original, 'name': title, 'reason': 'Explicitly requested empty topic.',
                 'context_selectors': [], 'empty_profile': selected}
         j.cli(entry, 'create', {**args, 'empty_profile': {**selected, 'effort': 'high'}}, ok=False)
         j.cli(entry, 'create', {**args, 'context_selectors': ['Alpha']}, ok=False)
@@ -465,13 +478,13 @@ timeout_seconds=5
         j.admit("First explicit input after initialization.", topic=77)
         j.wait(lambda: bool(j.instructions(77)))
         first = json.loads(j.instructions(77)[0][2])
-        assert first['target_execution']['harness'] == 'antigravity'
+        assert first['target_execution']['harness'] == harness
         j.admit('/status', topic=77)
-        j.wait(lambda: j.has('Antigravity is ', 77))
+        j.wait(lambda: j.has(f'{label} is ', 77))
         assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
-        j.wait(lambda: j.has('Antigravity completed the fixture.', 77), seconds=155)
-        assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness='antigravity'",
-                     (binding['conversation_id'],)) == [('completed',)]
+        j.wait(lambda: j.has(completion, 77), seconds=155)
+        assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness=?",
+                     (binding['conversation_id'], harness)) == [('completed',)]
         workspace = j.read('input', 'workspace')['result']
         status = workspace['portable_status']['100:77']
         assert status['session'] == binding['conversation_id']
@@ -486,18 +499,20 @@ timeout_seconds=5
         submitted = j.read('input', 'submit-human', json.dumps(original))['result']
         assert submitted['routing']['target'] == {'chat_id': 100, 'thread_id': 77}
         j.wait(lambda: j.row(
-            "SELECT count(*) FROM turns WHERE session_id=? AND execution_harness='antigravity' AND status='completed'",
-            (binding['conversation_id'],)) == [(2,)], seconds=155)
+            "SELECT count(*) FROM turns WHERE session_id=? AND execution_harness=? AND status='completed'",
+            (binding['conversation_id'], harness)) == [(2,)], seconds=155)
         assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
                      (binding['conversation_id'],)) == [(1,)]
         assert j.row("SELECT phase FROM conversation_inputs WHERE id=?", (original['id'],)) == [('routed',)]
         final = json.loads(j.instructions(77)[-1][2])
-        assert final['native_input_accepted'] and final['target_execution']['harness'] == 'antigravity'
-        assert j.row("SELECT count(*) FROM interaction_results WHERE body='Antigravity completed the fixture.'") == [(2,)]
+        assert final['target_execution']['harness'] == harness
+        if harness == 'antigravity':
+            assert final['native_input_accepted']
+        assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         assert j.topic_calls == 1
-        print('PASS profiled empty topic and paired Conversation send reusing the Telegram native session')
+        print(f'PASS {label} empty topic and Conversation send reusing the Telegram native session')
     finally:
         j.close()
 
@@ -514,4 +529,5 @@ if __name__=='__main__':
     first_hop_creation(binary)
     first_hop_creation(binary, unknown=True)
     first_hop_creation(binary, withdrawn=True)
-    empty_profile_creation(binary)
+    for harness in ("antigravity", "qwen", "minimax"):
+        empty_profile_creation(binary, harness)
