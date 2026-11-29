@@ -484,7 +484,16 @@ fn projected_phase_on<'a>(
 // their integrating conversation. The admitted route fixes the actual source
 // and target. Raw Telegram traffic from unrelated topics stays scoped locally.
 const DIRECT_PORTABLE_TELEGRAM_OUTCOME: &str = "(
-    SELECT json_array(r.phase,coalesce(json_extract(r.doc,'$.native_tool_declined'),0)=1,
+    SELECT json_array(
+        CASE WHEN r.phase='submitting' AND json_extract(r.doc,'$.native_input_accepted')=1
+              AND EXISTS(SELECT 1 FROM turns t
+                JOIN conversation_entry_generations g ON g.session_id=t.session_id AND g.generation=t.execution_generation
+                WHERE t.id=json_extract(r.doc,'$.local_turn') AND t.session_id=w.id
+                  AND t.from_user_id=x.human_id AND t.status='running'
+                  AND t.execution_harness=json_extract(r.doc,'$.target_execution.harness')
+                  AND t.native_thread_id=json_extract(r.doc,'$.native_thread'))
+             THEN 'accepted' ELSE r.phase END,
+        coalesce(json_extract(r.doc,'$.native_tool_declined'),0)=1,
         json_extract(r.doc,'$.subscription_limit')) FROM interaction_sources x
     JOIN interaction_instructions r ON r.input_id=x.id
     JOIN sessions w ON w.id=r.session_id
@@ -493,7 +502,7 @@ const DIRECT_PORTABLE_TELEGRAM_OUTCOME: &str = "(
       AND w.thread_id=x.origin_thread AND x.origin_message IS NOT NULL
       AND x.origin_thread=COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)
       AND x.origin_message=json_extract(i.payload_json,'$.message.message_id')
-      AND json_extract(r.doc,'$.target_execution.harness') IN ('claude','antigravity','goose','muse')
+      AND json_extract(r.doc,'$.target_execution.harness') IN ('claude','antigravity','goose','muse','qwen','minimax')
       AND json_type(x.doc,'$.tribu_source') IS NOT 'object'
       AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
     LIMIT 1)";

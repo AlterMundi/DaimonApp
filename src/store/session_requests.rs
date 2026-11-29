@@ -1920,12 +1920,12 @@ mod tests {
         if early_handoff {
             assert!(
                 !store
-                    .record_routed_input_acceptance(&delivered, local, "another-session")
+                    .record_routed_input_acceptance(&delivered, local, "another-session", None)
                     .unwrap()
             );
             assert!(
                 store
-                    .record_routed_input_acceptance(&delivered, local, &native)
+                    .record_routed_input_acceptance(&delivered, local, &native, None)
                     .unwrap()
             );
             let observed = store
@@ -1937,7 +1937,7 @@ mod tests {
             assert_eq!(visible_early(), 1);
             assert!(
                 !store
-                    .record_routed_input_acceptance(&delivered, local, &native)
+                    .record_routed_input_acceptance(&delivered, local, &native, None)
                     .unwrap()
             );
             let handoff = store

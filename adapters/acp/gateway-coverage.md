@@ -219,13 +219,24 @@ DaimonCraft design has separate evidence requirements.
 
 ### Current ITACA receiving evidence
 
+- ITACA selected Gateway source `30457a6a` with the paired Qwen and MiniMax
+  workers from the same qualified tree. It includes the coordination and
+  long-turn behavior already selected at `e672ae6c` and adds the qualified
+  native steering paths. The existing native collector and uncertain
+  inputs survived the scoped switch. The exact release passed the paired
+  Qwen and MiniMax Gateway fixtures. First live topic replies remain open.
 - The selected Gateway has distinct Antigravity, Muse Code, Qwen Code and
   MiniMax Code topics. Qwen and MiniMax were opened empty with their native
   profiles selected before inference. Both signed worker profiles expose
   the receiving status, shared skill and DMK readers. The Qwen worker still
   needs its Singapore Token Plan credential. MiniMax's isolated Global
-  Token Plan OAuth profile is selected. Neither new topic has an observed
-  live reply yet.
+  Token Plan OAuth profile is selected. Its real model completed a paired
+  Telegram and Conversation fixture through the selected Gateway artifact.
+  The test recovered a marker from the same native session and observed
+  the Conversation original and reply on the same synthetic Telegram
+  topic. MiniMax also delegated one request through the native controller
+  and incorporated its canonical return on the original session.
+  Neither new topic has an observed live reply yet.
 - Antigravity CLI 1.5.19 and the selected Google account completed the
   joined two-surface fixture with Gateway's ordinary projection settings.
   The Telegram original produced a full Conversation presentation item.

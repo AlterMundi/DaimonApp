@@ -2317,6 +2317,7 @@ impl Store {
         root: &Instruction,
         local: i64,
         ids: &[&str],
+        projection_entry: Option<SessionKey>,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2345,7 +2346,7 @@ impl Store {
                     && next.target_execution == active.target_execution,
                 "Claude incorporation does not match the retained input"
             );
-            super::interaction::transport_on(
+            let incorporated = super::interaction::transport_on(
                 &tx,
                 id,
                 root.human_id,
@@ -2353,6 +2354,14 @@ impl Store {
                 Phase::Accepted,
                 Some(&anchor),
             )?;
+            if let Some(entry) = projection_entry {
+                super::topic_publications::accepted_portable_original_on(
+                    &tx,
+                    &incorporated,
+                    local,
+                    entry,
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -2365,6 +2374,7 @@ impl Store {
         input: &Instruction,
         local: i64,
         native: &str,
+        projection_entry: Option<SessionKey>,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2386,6 +2396,9 @@ impl Store {
         )?;
         if changed == 1 {
             super::topic_publications::accepted_handoff_projection_on(&tx, input, local)?;
+            if let Some(entry) = projection_entry {
+                super::topic_publications::accepted_portable_original_on(&tx, input, local, entry)?;
+            }
         }
         tx.commit()?;
         Ok(changed == 1)
@@ -2514,7 +2527,7 @@ impl Store {
                                 && steered.local_turn == Some(local),
                             "Claude steering receipt does not match the retained input"
                         );
-                        super::interaction::transport_on(
+                        let incorporated = super::interaction::transport_on(
                             &tx,
                             id,
                             input.human_id,
@@ -2522,6 +2535,14 @@ impl Store {
                             Phase::Accepted,
                             Some(&result_anchor),
                         )?;
+                        if let Some(entry) = projection_entry {
+                            super::topic_publications::accepted_portable_original_on(
+                                &tx,
+                                &incorporated,
+                                local,
+                                entry,
+                            )?;
+                        }
                     }
                     if let Some(reply) = reply {
                         followups.push((selected, result_anchor, reply));

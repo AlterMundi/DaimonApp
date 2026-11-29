@@ -128,6 +128,22 @@ real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
 
+## Confirmed topic inputs across surfaces
+
+The integrating Conversation also lists originals sent directly by the
+paired human to a portable Telegram topic. A receipt from that same running
+native session updates the original in place while the answer is pending.
+The listing and exact original read use the same ownership checks.
+
+With Telegram projection selected, an ordinary paired Conversation original
+is mirrored to its topic after Gateway receives an exact native incorporation
+receipt. It can appear while the turn is still running. A verified correction
+uses the same publication path and may arrive later if its adapter verifies
+incorporation through history. When a worker cannot report receipt separately,
+Gateway can still mirror the original with the final exchange. A retained
+early mirror suppresses the later copy, including when Telegram delivery is
+uncertain. The assistant reply keeps its own publication and acknowledgment.
+
 ## Antigravity topic lifetime
 
 Paired Antigravity topic turns have a bounded startup and owner-acceptance
@@ -302,6 +318,14 @@ Set `MINIMAX_TEST_ACP_BINARY` to the pinned executable then run
 runtime. The test configures a disposable loopback provider and verifies
 both refusal paths and native context after reopening ACP. The provider
 request contains the guidance and both originals after the reopen.
+
+The opt-in `MINIMAX_TEST_GLOBAL_GATEWAY_CONFIG` journey in
+`tests/creation_io.py` takes the selected Global Token Plan worker from a
+Gateway configuration. It uses the same OAuth account with a disposable
+workspace and synthetic Telegram, Matrix status and peer. It checks native
+resume and replies published across Telegram and Conversation, then one
+scoped handoff and its canonical result on the same MiniMax session. This
+is separate from using the newly enrolled live topic.
 
 The owner-selected Global Token Plan account completed a real ACP turn on
 ITACA. For a topic, set `harness = "minimax"` and configure
