@@ -276,6 +276,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
   if(options.replyActivity){
     const activity=options.replyActivity;activity.levels=[];activity.clears=0;
+    context.document.documentElement={dataset:{conversationLegacyAvatar:'true'}};
     context.window.AvatarWorkshopUI={mount:()=>({bind(){},reset(){},speechLevel:v=>activity.levels.push(v)})};
     context.window.WebRtcNativeAudio={watchElement(element,hooks){activity.element=element;activity.hooks=hooks;
       return {clear(){activity.clears++;hooks.onActivity(0);}};}};

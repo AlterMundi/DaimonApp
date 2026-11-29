@@ -108,6 +108,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     daimon_name = config.get('daimon_name', 'Daimon')
     if not isinstance(daimon_name, str) or not 1 <= len(daimon_name) <= 80 or any(ord(c) < 32 for c in daimon_name):
         raise ValueError('daimon_name must be a display name of 1 to 80 characters')
+    conversation_legacy_avatar = config.get('conversation_legacy_avatar', False)
+    if not isinstance(conversation_legacy_avatar, bool):
+        raise ValueError('conversation_legacy_avatar must be a boolean')
     conversation_appearance = config.get('conversation_appearance', 'inherit')
     if conversation_appearance not in ('inherit', 'authored'):
         raise ValueError('conversation_appearance must be inherit or authored')
@@ -372,6 +375,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             body = body.replace('</head>', '<link rel="manifest" href="manifest.webmanifest">'
                 '<meta name="theme-color" content="#0b1018">'
                 '<link rel="apple-touch-icon" href="assets/interaction-192.png"></head>')
+        if standalone_entry and conversation_legacy_avatar:
+            body = body.replace('<html lang="en"', '<html lang="en" data-conversation-legacy-avatar="true"', 1)
         if standalone_entry and conversation_appearance == 'authored':
             body = body.replace('<html lang="en"', '<html lang="en" data-style-policy="authored"', 1)
         if appearance and not (standalone_entry and conversation_appearance == 'authored'):

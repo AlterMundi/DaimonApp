@@ -780,6 +780,7 @@ class DashboardAppearance(unittest.TestCase):
             with TestClient(create_app({**config,'conversation_appearance':'authored'},Receiver()),base_url='https://example.test') as client:
                 standalone=client.get('/?view=conversation&client=standalone').text
                 self.assertIn('data-style-policy="authored"',standalone)
+                self.assertNotIn('data-conversation-legacy-avatar',standalone)
                 self.assertIn('<body class="conversation-mode standalone-conversation">',standalone)
                 self.assertIn('<h1>Daimon</h1>',standalone)
                 self.assertNotIn('<h1>Sessions</h1>',standalone)
@@ -789,6 +790,10 @@ class DashboardAppearance(unittest.TestCase):
                 self.assertNotIn('data-home-style',standalone)
                 self.assertNotIn('home-style.js',standalone)
                 self.assertIn('data-home-style',client.get('/').text)
+            with TestClient(create_app({**config,'conversation_legacy_avatar':True},Receiver()),base_url='https://example.test') as client:
+                self.assertIn('data-conversation-legacy-avatar="true"',client.get('/?view=conversation&client=standalone').text)
+                self.assertNotIn('data-conversation-legacy-avatar',client.get('/').text)
+            with self.assertRaises(ValueError): create_app({**config,'conversation_legacy_avatar':'false'},Receiver())
             with self.assertRaises(ValueError): create_app({**config,'conversation_appearance':'wrong'},Receiver())
             for origin in ('http://home.example.test','https://home.example.test/path','https://secret@home.example.test','https://home.example.test?token=x'):
                 with self.assertRaises(ValueError):create_app({**config,'appearance_origin':origin},Receiver())
