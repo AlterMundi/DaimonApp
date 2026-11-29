@@ -103,10 +103,10 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.match(JSON.stringify(requests[1].messages), /Second ACP portability turn/);
     const cancelled = await runQwenTurn({
       binary, cwd, env, mcpServers: [], nativeSessionId: first.result.sessionId, model: 'fixture',
-      text: 'Interrupt this ACP turn.', signal: interrupt.signal, beforeSubmit: () => true,
+      text: 'Interrupt this ACP turn.', interruptSignal: interrupt.signal, beforeSubmit: () => true,
     });
     assert.deepEqual(cancelled, {
-      phase: 'uncertain', reason: 'native_result_unconfirmed', sessionId: first.result.sessionId,
+      phase: 'interrupted', sessionId: first.result.sessionId,
     });
     assert.equal(requests.length, 3);
   } finally {

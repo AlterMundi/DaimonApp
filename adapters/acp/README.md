@@ -241,6 +241,13 @@ Qwen uses its explicit CLI MCP configuration and checks the native MCP
 inventory before the Gateway journal releases an original.
 Attachments, steering and native goals require their own receiving work.
 
+The Qwen and MiniMax topic workers negotiate targeted interruption with
+Gateway. The interrupt applies to the already selected native ACP session.
+Gateway records cancellation only after that prompt returns `cancelled`.
+If the connection closes before the matching receipt, the ordinary
+unconfirmed outcome holds and the original is never submitted again
+automatically. A later original can resume the same native history.
+
 ## MiniMax Code
 
 `runMiniMaxTurn` uses the shared ACP transport with the pinned MiniMax Code

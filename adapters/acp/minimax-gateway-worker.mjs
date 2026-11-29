@@ -38,7 +38,7 @@ async function run(path) {
       || await realpath(profile.cwd) !== profile.cwd) {
     throw new Error('Invalid MiniMax state directory or workspace');
   }
-  await runBoundedWorker(SCHEMA, profile, async (input, signal, beforeSubmit) => {
+  await runBoundedWorker(SCHEMA, profile, async (input, signal, beforeSubmit, interruptSignal) => {
     const env = {
       HOME: profile.stateRoot,
       MINIMAX_DATA_DIR: join(profile.stateRoot, '.minimax'),
@@ -49,7 +49,7 @@ async function run(path) {
     await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
     await requireSelectedAccount(profile, env, signal);
     return runMiniMaxTurn({
-      binary: profile.binary, cwd: profile.cwd, env, signal, beforeSubmit,
+      binary: profile.binary, cwd: profile.cwd, env, signal, beforeSubmit, interruptSignal,
       nativeSessionId: input.resume ?? undefined, text: input.text,
       guidanceFile: profile.bodyGuidanceFile, mcpServers: boundedMcpServers(profile),
     });
