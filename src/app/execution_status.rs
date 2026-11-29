@@ -428,6 +428,43 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn quota_observer_samples_only_the_selected_topic_and_new_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("profile.json");
+        let fixture = temp.path().join("observer.sh");
+        std::fs::write(&owner, r#"{"subscriptionEmail":"owner@example.invalid"}"#).unwrap();
+        let reset = Utc::now().timestamp();
+        std::fs::write(
+            &fixture,
+            format!(
+                "test \"$1\" = --observe-runtime && test \"$3\" = 17 || exit 2\nprintf '%s' '{}'",
+                json!({"weekly":{"available":75,"resets_at":reset+600},
+                       "session":{"available":0,"resets_at":reset+600}})
+            ),
+        )
+        .unwrap();
+        let args = vec![
+            "/bin/sh".to_owned(),
+            fixture.to_string_lossy().to_string(),
+            "--profile".into(),
+            owner.to_string_lossy().to_string(),
+            "--topic-models-v1".into(),
+        ];
+        let profile = claude_quota_profile(&args).unwrap();
+        assert!(claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 18, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 17, &profile, "five_hour", reset).await);
+        assert!(!claude_reset_available(&args, 17, &profile, "seven_day_opus", reset).await);
+        assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset + 600).await);
+        std::fs::write(
+            &owner,
+            r#"{"subscriptionEmail":"different@example.invalid"}"#,
+        )
+        .unwrap();
+        assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
+    }
+
     #[test]
     fn only_the_bound_topic_displays_its_configured_claude_model() {
         let mut runtime = PortableRuntime {
