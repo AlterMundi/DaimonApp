@@ -29,12 +29,13 @@ pub(super) async fn run(app: App) {
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
         }
-        if codex_enabled && let Some(settings) = &settings.alerts {
-            if publish_alerts(&app, settings).await.is_err() {
-                tracing::warn!(
-                    "Goal recovery Alerts acceptance unavailable; immutable projection retained"
-                );
-            }
+        if codex_enabled
+            && let Some(settings) = &settings.alerts
+            && publish_alerts(&app, settings).await.is_err()
+        {
+            tracing::warn!(
+                "Goal recovery Alerts acceptance unavailable; immutable projection retained"
+            );
         }
     }
 }
