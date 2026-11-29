@@ -240,6 +240,15 @@ add `shared_skill` and `dmk_recall` using the same catalog as MiniMax.
 Qwen uses its explicit CLI MCP configuration and checks the native MCP
 inventory before the Gateway journal releases an original.
 Attachments, steering and native goals require their own receiving work.
+The [Qwen tool-boundary drain](https://github.com/QwenLM/qwen-code/blob/v0.28.7/docs/design/2026-10-08-send-mid-turn-messages-now.md)
+provides a native path for ordinary steering. The pinned 0.28.7 CLI pulled
+one queued correction after the tool returned in an isolated probe. Its
+next model request carried both the correction and the tool result, within
+the original ACP prompt. The correction appeared as a user message when
+the same session was loaded by a fresh process without any model call.
+The live update stream did not include that message in the probe. Gateway
+still needs to correlate the drain receipt with the retained original and
+verify incorporation.
 
 The Qwen and MiniMax topic workers negotiate targeted interruption with
 Gateway. The interrupt applies to the already selected native ACP session.
@@ -247,6 +256,12 @@ Gateway records cancellation only after that prompt returns `cancelled`.
 If the connection closes before the matching receipt, the ordinary
 unconfirmed outcome holds and the original is never submitted again
 automatically. A later original can resume the same native history.
+
+Paired Qwen and MiniMax topic turns keep bounded startup and submission
+handshakes. Once the Gateway journal commits the selected native session,
+the worker and Gateway release the startup timers. The foreground turn
+continues until native completion, targeted interruption or a lost
+connection. Finite private adapter uses keep their existing deadline.
 
 Paired originals and their authorized handoffs can use the same
 `interaction_controller` tool as the other portable topics. The bounded
