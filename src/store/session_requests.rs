@@ -4,6 +4,22 @@ use crate::interaction::{InputReference, Instruction, RequestRelation, SourceInp
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(crate) const MAX_LOCAL_SESSION_DEPENDENCIES: i64 = 16;
+
+#[derive(Debug)]
+pub(crate) struct SessionDependencyLimit;
+
+impl std::fmt::Display for SessionDependencyLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The original reached its limit of {MAX_LOCAL_SESSION_DEPENDENCIES} local dependencies"
+        )
+    }
+}
+
+impl std::error::Error for SessionDependencyLimit {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRequest {
     pub id: String,
@@ -970,7 +986,7 @@ impl Store {
     }
 
     /// The caller's accepted human instruction is the causal grant. One level,
-    /// at most four dependencies per original instruction, and no self-addressing.
+    /// bounded dependencies per original instruction, and no self-addressing.
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     pub fn interaction_session_request(
@@ -1161,8 +1177,8 @@ impl Store {
             [&root.id],
             |r| r.get(0),
         )?;
-        if existing.is_none() && count >= 4 {
-            return Err(anyhow!("Human parent dependency budget exhausted"));
+        if existing.is_none() && count >= MAX_LOCAL_SESSION_DEPENDENCIES {
+            return Err(SessionDependencyLimit.into());
         }
         let (mut i, fresh) = super::interaction::admit_local_session_on(
             &tx,
@@ -1287,6 +1303,26 @@ impl Store {
         session_input_allowed_on(&conn, id, human)
     }
 
+    pub(crate) fn retained_portable_preparation_failure(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .expect("store mutex poisoned")
+            .query_row(
+                "SELECT json_extract(i.doc,'$.preparation_failure') FROM interaction_instructions i
+             JOIN interaction_sources src ON src.id=i.input_id
+             WHERE i.id=?1 AND src.human_id=?2 AND i.phase='retained_unsent'",
+                params![id, human],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Requeue an admitted, known-unsent handoff without changing its source,
     /// destination, dependency budget or original admission generation.
     pub(crate) fn interaction_session_recover_unsent(
@@ -1312,6 +1348,33 @@ impl Store {
         }
 
         let parent = instruction_on(&tx, &call.parent_instruction, human)?;
+        let never_submitted = match helper.local_turn {
+            None => true,
+            Some(_)
+                if helper.native_thread.is_some() || helper.native_muse_command_id.is_some() =>
+            {
+                false
+            }
+            Some(local) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                  JOIN bot_state root ON root.key='execution_root:'||t.id
+                  WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3
+                    AND t.status='failed' AND t.completed_at IS NOT NULL
+                    AND t.execution_harness=?4 AND t.native_thread_id IS NULL
+                    AND t.execution_native_scope IS NULL AND json_extract(root.value,'$')=?5)",
+                params![
+                    local,
+                    helper.target_session,
+                    human,
+                    helper
+                        .target_execution
+                        .as_ref()
+                        .map(|target| target.harness.name()),
+                    helper.id
+                ],
+                |row| row.get(0),
+            )?,
+        };
         let viable: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns t
                 JOIN sessions s ON s.id=t.session_id
@@ -1342,11 +1405,13 @@ impl Store {
                 && super::interaction::target_execution_allowed_on(&tx, &helper)?
                 && coordination_root_on(&tx, human, &parent)?.is_some()
                 && session_input_allowed_on(&tx, &helper.id, human)?
-                && helper.local_turn.is_none()
+                && never_submitted
+                && !helper.native_input_accepted
                 && helper.native_turn.is_none(),
             "The original local handoff is no longer eligible for recovery"
         );
         helper.phase = Phase::Queued;
+        helper.local_turn = None;
         tx.execute(
             "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3 WHERE id=?1",
             params![helper.id, serde_json::to_string(&helper)?, self.instance_id],
@@ -1844,7 +1909,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (_, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
+        let (call, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
         let authorship = store
             .interaction_author(&delivered.id, 100)
             .unwrap()
@@ -1892,6 +1957,35 @@ mod tests {
                 )
                 .unwrap()
         };
+        if paired && !recover_onward {
+            let (failed, _) = begin(&delivered);
+            store
+                .finish_routed_portable(
+                    &delivered,
+                    failed,
+                    &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .retained_portable_preparation_failure(&delivered.id, 100)
+                    .unwrap()
+                    .as_deref(),
+                Some("gateway_submission_not_recorded")
+            );
+            let (retry, requeued) = store
+                .interaction_session_recover_unsent(100, &call.id)
+                .unwrap();
+            assert!(requeued);
+            assert_eq!(retry.id, delivered.id);
+            assert!(retry.local_turn.is_none());
+            assert_eq!(
+                store.turn_status(failed).unwrap().as_deref(),
+                Some("failed")
+            );
+        }
         let (local, host_access) = begin(&delivered);
         assert_eq!(host_access, paired);
         let native = Uuid::now_v7().to_string();
@@ -2632,8 +2726,8 @@ mod tests {
             s.interaction_author(&second.id, 100).unwrap().unwrap()["parent_instruction"],
             first.id
         );
-        for client in ["third", "fourth"] {
-            assert!(send(&b, "first-turn", &first, client, c.key).is_ok());
+        for n in 2..MAX_LOCAL_SESSION_DEPENDENCIES {
+            assert!(send(&b, "first-turn", &first, &format!("onward-{n}"), c.key).is_ok());
         }
         assert!(send(&a, "parent-turn", &p, "exhausted", c.key).is_err());
 
@@ -2843,10 +2937,14 @@ mod tests {
             )
             .is_err()
         );
-        for client in ["second", "third", "fourth"] {
-            send(client, "Another selected dependency").unwrap();
+        for n in 1..MAX_LOCAL_SESSION_DEPENDENCIES {
+            send(&format!("dependency-{n}"), "Another selected dependency").unwrap();
         }
-        assert!(send("fifth", "No unbounded fanout").is_err());
+        assert!(
+            send("exhausted", "No unbounded fanout")
+                .unwrap_err()
+                .is::<SessionDependencyLimit>()
+        );
         let d = result(&s, &b, &i);
         assert!(
             s.interaction_session_request(

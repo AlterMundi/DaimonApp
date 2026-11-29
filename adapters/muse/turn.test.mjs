@@ -47,22 +47,45 @@ test('Muse MSP returns a durable exact session and submits only journaled origin
   }
 });
 
-test('Muse retains a Meta original when the effective credential has no subscription', async () => {
+test('Muse uses the effective browser login independently of usage telemetry', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'muse-subscription-'));
   try {
-    const binary = join(cwd, 'muse');
-    await writeFile(binary, `#!/bin/sh
-[ "$*" = "usage --json" ] || exit 42
-printf '%s\n' '{"allowance":null,"reason":"api_key","schemaVersion":1}'
+    const fixture = join(cwd, 'muse');
+    const sessionId = randomUUID();
+    await writeFile(fixture, `#!${process.execPath}
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+assert.equal(process.argv[2], 'serve');
+assert.ok(process.argv.includes('muse-wonder-1.0-contributor'));
+const respond = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const request = JSON.parse(line);
+  switch (request.method) {
+    case 'initialize':
+      assert.equal(request.params.capabilities.experimentalApi, true);
+      return respond(request.id, {schema:{version:1},sessionDurability:'durable',experimentalApi:true});
+    case 'initialized': return;
+    case 'account/read': return respond(request.id, {state:process.env.MUSE_TEST_ACCOUNT,credentialRequired:true});
+    case 'session/start':
+      assert.equal(process.env.MUSE_TEST_ACCOUNT, 'accountLogin');
+      return respond(request.id, {session:{sessionId:${JSON.stringify(sessionId)},
+        workspaceRoot:process.cwd(),status:'idle'}});
+    default: process.exit(42);
+  }
+});
 `, { mode: 0o700 });
-    const outcome = await runMuseTurn({
-      binary, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
-      commandId: museCommandId(), text: 'Keep this original retained',
-      beforeSubmit() { assert.fail('Unqualified account reached the Gateway journal'); },
-    });
-    assert.deepEqual(outcome, {
-      phase: 'not_submitted', reason: 'muse_subscription_credential_required',
-    });
+    const allowed = [];
+    for (const state of ['apiKey', 'envKey', 'loggedOut', 'accountLogin']) {
+      const outcome = await runMuseTurn({
+        binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+        env: {MUSE_TEST_ACCOUNT: state}, commandId: museCommandId(), text: 'Keep this original retained',
+        timeoutMs: 5000,
+        beforeSubmit(selected) { allowed.push(selected); return false; },
+      });
+      assert.deepEqual(outcome, {phase: 'not_submitted', reason: state === 'accountLogin'
+        ? 'gateway_submission_not_recorded' : 'muse_subscription_credential_required'});
+    }
+    assert.deepEqual(allowed.map(row => row.sessionId), [sessionId]);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

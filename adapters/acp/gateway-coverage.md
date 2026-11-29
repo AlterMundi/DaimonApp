@@ -32,8 +32,11 @@ each establish different stages of readiness.
 
 | Harness | Observed receiving state | Next live acceptance |
 | --- | --- | --- |
+| Codex | Primary App Server route. The paired human's four Telegram steers reached one private Codex turn and its final was retained. Direct replies in separate turns reached Telegram. | Confirm one separate human reply from a private turn in the live topic. [DaimonApp #1185](https://github.com/AlterMundi/DaimonApp/pull/1185) |
+| Claude Code | Agent SDK route. Char Design switched to Opus 5.5 medium on the same native session. A direct Telegram `/goal` activated the native goal on that session. | Conditional goal controls by the session itself, paused-state and quota recovery, and interactive Code Mode. |
 | Antigravity | The designated topic uses native Antigravity through ACP. Live Telegram turns and an attributed delegation return used the same native session. A retained Conversation original and two Telegram originals each match an exact user step in that native session. Their Gateway outcomes remain unconfirmed. | Verify a fresh Conversation answer and its Telegram projection. The retained native user steps establish input receipt only. |
-| Muse Code | The signed body is active and the designated MSP topic has completed subscription-backed direct turns. Gateway supports private attributed local requests under a paired original using the same MSP receipt path. | Verify an attributed request from the live caller with native admission and return. Visible reports, outbound coordination and mid-turn steering remain separate capabilities. |
+| Muse Code | The signed body and native MSP topic completed direct turns. Gateway admitted its first live attributed request, which did not reach a native turn. The selected CLI subsequently reported `server_sent_no_usage` on the old preflight while the selected MSP process reported `accountLogin`. | Retry the exact retained request after the receiving fix and verify native admission and return. Visible reports, outbound coordination and steering remain separate capabilities. |
+| Goose | The native ACP worker passed local-provider resume, interruption and catalog fixtures. | Observe a signed production topic from both clients, then delegated work and its return. |
 | Qwen Code | The signed body is active. The Gateway Qwen worker and read-only catalog are deployed. The real Qwen CLI with a loopback provider passed exact native resume and tool inventory checks. The designated topic was created and verified in Telegram and Conversation before its first native turn. The worker’s Singapore Token Plan credential is pending. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) · [Catalog](https://github.com/AlterMundi/DaimonApp/pull/1167) | Verify a live Singapore Token Plan turn and the same history across both surfaces. |
 | MiniMax Code | The signed body and Gateway worker are available. A standalone Global Token Plan run completed. The designated topic was created and verified in Telegram and Conversation before its first native turn. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) | Verify the live OAuth route and the same history across both surfaces. The [native steer probe](README.md#minimax-code) qualifies admission and model uptake in isolation. Gateway steering and lost-ack recovery remain open. The [native goal probe](README.md#minimax-code) verifies controls, accounting fields and paused-state persistence without model calls. |
 
@@ -146,6 +149,31 @@ send a mid-turn correction, lose its insertion acknowledgement, reconnect,
 and verify one attributed correction on the same session. The
 [Agentic AI Foundation](https://aaif.io/projects) is a related venue for
 shared work on Goose, MCP and Agent Skills.
+
+## Subscription and provider quota recovery
+
+Quota recovery is part of the baseline for every supported harness. Separate
+the account lane, current usage telemetry, a verified quota refusal, and
+recovery. Missing telemetry is not a quota refusal. A short rate limit or
+overload needs a different policy from exhausted subscription allowance.
+
+The receiving adapter must retain the selected account, logical topic,
+generation and exact native session. Arm one continuation only from a
+verified reset or an authorized non-generative capacity check. Uncertain
+execution stays in reconciliation. Preserve paused goals and later controls,
+deduplicate notices, and prove across restart that the continuation enters
+the same session exactly once. Test reset unknown, accepted work before the
+limit, a repeated limit, a changed account, and explicit pause before reset.
+
+| Harness | Recovery evidence and next test |
+| --- | --- |
+| Codex | The existing native overload recovery and quota readback are separate. Qualify subscription-window return on the exact native goal. |
+| Claude Code | One-shot recovery and same-session guards are present for selected topics. Prove the automatic arm, reset, one notice and same-session continuation together. Qualify native goal pause and resume separately. |
+| Antigravity | Native session load is qualified. Identify the structured provider refusal and the installed adapter's reset/readback evidence. |
+| Goose | Observe the selected provider's quota signal through ACP or its native side channel and qualify resumed work on the same Goose session. |
+| Qwen Code | Qualify Singapore Token Plan exhaustion and recovery with the same signed topic and OAuth selection. |
+| MiniMax Code | Qualify Global Token Plan exhaustion, reset and resumed work with the original native goal/accounting. |
+| Muse Code | MSP documents `usage/read` and `usage/changed`. The selected account may omit usage. Qualify an actual terminal quota refusal and independently observable reset before scheduling recovery. [Muse Code release notes](https://dev.meta.ai/docs/muse-code/changelog) |
 
 ## Upstream contribution map
 

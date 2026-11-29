@@ -1486,7 +1486,7 @@ generation and target remain valid. An uncertain handoff is inspection-only.
 A helper can coordinate with one further topic through `session_request` using
 the active attributed instruction as its parent. Our general conversation uses
 `coordination_inputs` to discover that parent. This preserves session authorship,
-uses the same four-request budget as the original human instruction, and
+uses the same bounded dependency budget as the original human instruction, and
 returns the result through each originating session. Looping back to the root,
 further chains and public topic reports are excluded from this continuation.
 

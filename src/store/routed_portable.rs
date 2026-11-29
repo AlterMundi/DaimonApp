@@ -2800,6 +2800,25 @@ impl Store {
                 }
             }
         }
+        if current.phase == Phase::Queued {
+            let reason = match outcome["reason"].as_str() {
+                Some(
+                    reason @ ("muse_subscription_unconfirmed"
+                    | "muse_subscription_credential_required"
+                    | "muse_host_unavailable"
+                    | "muse_native_session_unconfirmed"
+                    | "gateway_submission_not_recorded"),
+                ) => Some(reason),
+                _ if outcome.is_null() => Some("adapter_preparation_failed"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.preparation_failure',?2) WHERE id=?1",
+                    params![input.id, reason],
+                )?;
+            }
+        }
         let missing = (outcome["reason"] == "claude_resume_session_missing")
             .then_some(&outcome["resumeUnavailable"]);
         let missing_scope =
