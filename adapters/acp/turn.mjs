@@ -13,13 +13,14 @@ export function validateSessionId(value) {
   return value;
 }
 
-export async function loadAcpSession(request, initialized, { cwd, mcpServers, sessionId }) {
+export async function loadAcpSession(request, initialized, { cwd, mcpServers, sessionId, onUpdate }) {
   validateSessionId(sessionId);
   if (initialized.agentCapabilities?.loadSession !== true) {
     throw new Error('ACP session load unavailable');
   }
   const loaded = await request('session/load', { cwd, mcpServers, sessionId }, update => {
     if (update?.sessionId !== sessionId) throw new Error('ACP history came from another session');
+    return onUpdate?.(update.update);
   });
   if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)
       || ('sessionId' in loaded && loaded.sessionId !== sessionId)) {
@@ -31,7 +32,7 @@ export async function loadAcpSession(request, initialized, { cwd, mcpServers, se
 export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
-  onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn,
+  onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn, onPromptRequest, afterPrompt,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -121,9 +122,11 @@ export async function runAcpTurn({
               await send({ id: value.id, result: { outcome: optionId && !interruptSent
                 ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } } });
             } else {
-              await send({
-                id: value.id, error: { code: -32601, message: 'Client operation unavailable' },
-              });
+              const result = method === 'session/prompt' && value.params?.sessionId === nativeSessionId
+                ? await onPromptRequest?.(value.method, value.params, interruptSent) : undefined;
+              await send(result === undefined
+                ? { id: value.id, error: { code: -32601, message: 'Client operation unavailable' } }
+                : { id: value.id, result });
             }
           } else if (value.method === 'session/update') {
             await onUpdate?.(value.params);
@@ -201,7 +204,21 @@ export async function runAcpTurn({
         reason: rejectedTool && !interruptSent ? 'native_tool_declined_without_reply' : reason,
         sessionId: nativeSessionId };
     }
-    return { phase: 'completed', sessionId: nativeSessionId, text: answer };
+    let evidence;
+    if (afterPrompt) {
+      // A long prompt releases its startup deadline. Optional receipt reads
+      // are finite even after the model has returned.
+      const receiptDeadline = setTimeout(() => child.kill('SIGKILL'), 5_000);
+      try {
+        evidence = await afterPrompt(request, initialized, nativeSessionId);
+      } catch {
+        // Preserve the confirmed root final when supplemental history cannot
+        // be read. The adapter still reports the inputs it exposed.
+      } finally {
+        clearTimeout(receiptDeadline);
+      }
+    }
+    return { phase: 'completed', sessionId: nativeSessionId, text: answer, ...evidence };
   } catch {
     return exposed
       ? { phase: 'uncertain',

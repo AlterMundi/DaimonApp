@@ -2273,7 +2273,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn routed_claude_steer_allowed(
+    pub(crate) fn routed_worker_steer_allowed(
         &self,
         root: &Instruction,
         local: i64,
@@ -2496,7 +2496,7 @@ impl Store {
                         .context("Claude result lacks its final steer ID")?;
                     let reply = result["text"].as_str();
                     let result_anchor = if reply.is_some() {
-                        format!("gateway:claude:{selected}")
+                        format!("gateway:{}:{selected}", harness.name())
                     } else {
                         anchor.clone()
                     };
@@ -2509,6 +2509,7 @@ impl Store {
                                 || (steered.phase == Phase::Accepted
                                     && steered.native_turn.as_deref()
                                         == Some(result_anchor.as_str())))
+                                && steered.target_execution == current.target_execution
                                 && steered.native_thread.as_deref() == Some(native)
                                 && steered.local_turn == Some(local),
                             "Claude steering receipt does not match the retained input"
@@ -2575,9 +2576,10 @@ impl Store {
                 job["portable_projection"] = json!(true);
                 super::artifacts::artifact_job_stage_on(&tx, local, input.human_id, &job)?;
             }
-            if outcome["steerSubmitted"]
-                .as_array()
-                .is_some_and(|submitted| submitted.len() > covered_steers + cancelled_steers)
+            if harness == Harness::Claude
+                && outcome["steerSubmitted"]
+                    .as_array()
+                    .is_some_and(|submitted| submitted.len() > covered_steers + cancelled_steers)
             {
                 tx.execute(
                     "UPDATE interaction_instructions

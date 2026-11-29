@@ -36,7 +36,7 @@ export async function readBodyGuidance(path) {
   return guidance;
 }
 
-export async function runBoundedWorker(schema, profile, controllerTitle, runTurn) {
+export async function runBoundedWorker(schema, profile, controllerTitle, runTurn, { toolBoundarySteering = false } = {}) {
   const pipe = frames(process.stdin);
   const stop = new AbortController();
   const interrupt = new AbortController();
@@ -58,6 +58,9 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     const nativeTools = new Map();
     let reportAcceptance = false;
     let longTurn = false;
+    let steering = false;
+    const corrections = [];
+    const correctionIds = new Set();
     async function onInputAccepted(nativeSessionId) {
       if (reportAcceptance) {
         await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
@@ -93,6 +96,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
         targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
+        ...(toolBoundarySteering ? { steering: true } : {}),
       }, stop.signal);
       const decision = (await pipe.next()).value;
       const targeted = decision?.targetedInterrupt === true;
@@ -100,6 +104,8 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       if (targeted) fields.push('targetedInterrupt');
       longTurn = decision?.longTurn === true;
       if (longTurn) fields.push('longTurn');
+      steering = decision?.steering === true && toolBoundarySteering;
+      if (steering) fields.push('steering');
       reportAcceptance = decision?.observeAcceptance === true;
       if (reportAcceptance) fields.push('observeAcceptance');
       if (reportAcceptance && decision?.requireWork === true) fields.push('requireWork');
@@ -116,6 +122,18 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
             bridge?.interrupt();
             continue;
           }
+          if (steering && command?.type === 'steer') {
+            if (!closed(command, ['schema', 'type', 'inputId', 'sessionId', 'id', 'text'])
+                || !Object.entries(correlation).every(([name, value]) => command[name] === value)
+                || !UUID.test(command.id) || correctionIds.has(command.id) || correctionIds.size >= 8
+                || typeof command.text !== 'string' || !command.text.trim()
+                || Buffer.byteLength(command.text) > 16 * 1024) {
+              throw new Error('Invalid ACP correction command');
+            }
+            correctionIds.add(command.id);
+            corrections.push({ id: command.id, text: command.text });
+            continue;
+          }
           yield command;
         }
       }
@@ -125,13 +143,25 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       } else {
         void pending.next().then(() => stop.abort(), () => stop.abort());
       }
+      if (steering) await writeFrame(process.stdout, { ...correlation, type: 'steer_ready' }, stop.signal);
       return true;
     }
     const outcome = await runTurn(input, {
       signal: stop.signal, beforeSubmit, interruptSignal: interrupt.signal,
       allowLongTurn: () => longTurn,
       mcpServers: boundedMcpServers(profile, bridge?.access), onInputAccepted, onToolUpdate,
+      ...(toolBoundarySteering ? { takeCorrections: limit => corrections.splice(0, limit) } : {}),
     });
+    if (toolBoundarySteering) {
+      const { steerIncorporated } = outcome;
+      delete outcome.steerIncorporated;
+      if (!steering) delete outcome.steerSubmitted;
+      if (steering && Array.isArray(steerIncorporated) && steerIncorporated.length) {
+        await writeFrame(process.stdout, {
+          ...correlation, type: 'steer_result', ids: steerIncorporated, text: null,
+        }, stop.signal);
+      }
+    }
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);
   } finally {
     process.stdin.destroy();
