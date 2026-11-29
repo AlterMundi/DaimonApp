@@ -10,7 +10,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{}}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{}}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -148,10 +148,12 @@
     const localSubmissions=new Map();
     let activeHistory,retryDirection,historyBusy=false,refreshAfterRead=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
     function selected(){return expanded||pin;}
+    const canOpen=row=>!!(row&&(row.is_entry||row.destination||row.view_available===true));
     function capture(){const value=selected();if(value&&!value.is_entry&&!value.destination)throw Error('Your saved session is unavailable. Select a destination before sending.');return value?copy({selected:true,...(!value.is_entry?{reference:value.destination}:{})}):undefined;}
     function changed(){remember();renderSelection();onTarget();}
     function renderSelection(){
-      const current=selected();target.textContent=current&&!current.is_entry?`To ${current.title}`:'To the conversation';target.title=target.textContent;
+      const current=selected();target.textContent=current&&!current.is_entry
+        ?(current.readOnly?`Viewing ${current.title}`:`To ${current.title}`):'To the conversation';target.title=target.textContent;
       back.hidden=hosted||!expanded;
       const backLabel=expanded?.is_entry?'Show all session updates':'Back to the conversation';
       back.title=backLabel;back.setAttribute('aria-label',backLabel);
@@ -181,10 +183,10 @@
     function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;localSubmissions.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
-      if(!row.destination){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
-      expanded={id:row.id,title:row.title,destination:copy(row.destination),audio_key:row.audio_key};
+      if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
+      expanded={id:row.id,title:row.title,destination:copy(row.destination),audio_key:row.audio_key,readOnly:!row.destination};
       technical=false;syncView();clearHistory();view.hidden=false;timeline.hidden=true;heading.textContent=row.title;
-      showRail(false);changed();if(!restore)focusComposer();void history();
+      showRail(false);changed();if(!restore){if(expanded.readOnly)entries.focus?.();else focusComposer();}void history();
     }
     function annotate(row){
       const states=[];
@@ -263,6 +265,10 @@
         // Never silently redirect a selected target after grant/binding loss.
         for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
           const row=inventory.get(selection.id);
+          if(selection.readOnly){
+            if(row?.view_available!==true)status.textContent='The selected session is unavailable.';
+            continue;
+          }
           if(!row?.destination || row.destination.source!==selection.destination?.source || row.destination.revision!==selection.destination?.revision)
             status.textContent='Your selected session changed. Select it again before sending; the current destination has not been replaced.';
         }
@@ -270,9 +276,9 @@
           restoreChecked=true;const previous=saved();showAll=typeof previous?.all==='boolean'?previous.all:value.default_filter==='all';syncScope();
           if(previous?.id){const row=inventory.get(previous.id);pin=row?.destination&&!row.is_entry?{id:row.id,title:row.title,destination:copy(row.destination)}:{id:previous.id,title:'Unavailable saved session'};}
           const viewId=previous?.view,viewRow=inventory.get(viewId);
-          if(viewRow?.is_entry||viewRow?.destination)open(viewRow,{restore:true});
+          if(canOpen(viewRow))open(viewRow,{restore:true});
           else if(viewId)expanded={id:viewId,title:'Unavailable saved session'};
-          if((pin&&!pin.destination)||(expanded&&!expanded.is_entry&&!expanded.destination))status.textContent='Your saved session is unavailable. Select a destination before sending.';
+          if((pin&&!pin.destination)||(expanded&&!expanded.is_entry&&!expanded.destination&&!expanded.readOnly))status.textContent='Your saved session is unavailable. Select a destination before sending.';
           renderSelection();onTarget();
         }
         reviewVisibleResult();render();onReady(true);
@@ -295,12 +301,41 @@
       }
       if(typeof room!=='string'||!/^[a-f0-9]{64}$/.test(room)||!await refresh(nextBinding)||
         !maySelect()||nextBinding!==binding||!allowed||!complete)return null;
-      const matches=[...inventory.values()].filter(row=>row.topic_ref===room&&!row.is_entry&&row.destination);
+      const matches=[...inventory.values()].filter(row=>row.topic_ref===room&&!row.is_entry&&canOpen(row));
       if(matches.length!==1)return null;
       pin=undefined;
       const row=matches[0];
       open(row,{restore:true});
       return {room};
+    }
+    async function hostedRoom(room,nextBinding,current){
+      if(!hosted||!resultId(room)||!nextBinding||!current()||!await refresh(nextBinding)||
+        !current()||nextBinding!==binding||!allowed||!complete)return null;
+      const matches=[...inventory.values()].filter(row=>row.topic_ref===room);
+      return matches.length===1?matches[0]:null;
+    }
+    async function readHostedResult(room,nextBinding,current){
+      const row=await hostedRoom(room,nextBinding,current);
+      if(!row||row.is_entry||row.result_available!==true)return null;
+      const revision=row.result_revision;
+      const portable=['claude','antigravity','goose'].includes(row.runtime?.harness);
+      if(!sessionId(row.id)||!portable&&!resultId(revision))return null;
+      const path=`interaction/sessions/${row.id}`,owned=epoch;
+      const authorized=()=>current()&&owned===epoch&&allowed&&nextBinding===binding&&
+        inventory.get(row.id)?.result_available===true&&inventory.get(row.id)?.result_revision===revision;
+      const page=await api(path);
+      if(!authorized()||page.schema!=='daimon.session-view/v1'||page.session!==row.id||!resultId(page.revision)||
+        !Array.isArray(page.items)||page.items.length>80)return null;
+      const item=[...page.items].reverse().find(entry=>entry.kind==='message'&&entry.role==='assistant'&&
+        (portable||entry.result_revision===revision));
+      if(!item||typeof item.text!=='string'||!Number.isSafeInteger(item.position))return null;
+      return {title:row.title,item,async part(offset){
+        if(!authorized())return null;
+        const value=await api(path+'?'+new URLSearchParams({revision:page.revision,event:item.position,text_offset:offset}));
+        const next=value.items?.[0];
+        return authorized()&&value.revision===page.revision&&value.session===row.id&&
+          next?.id===item.id&&next.offset===offset?next:null;
+      }};
     }
     function revoke(){
       clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
@@ -335,7 +370,12 @@
     }
     function appendItem(item,prepend=false){
       const found=[...entries.children].find(box=>box.dataset.event===item.id);
-      if(found)return;
+      const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
+      if(found){
+        const status=found.children[2];
+        if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
+        return;
+      }
       const ordinary=!technical&&item.kind==='message';
       const messageStyle=ordinary?'session-message reply'+(item.role==='user'?' human-message':''):'session-message';
       const box=el('article',undefined,messageStyle);box.dataset.event=item.id;box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);
@@ -352,7 +392,7 @@
       };
       renderText();
       box.append(caption,text);
-      if(item.local)box.append(el('p',item.status||'Sending…','reply-status'));
+      if(item.local||delivery)box.append(el('p',delivery||item.status||'Sending…','reply-status'));
       if(item.timestamp){
         const time=el('time');time.dateTime=item.timestamp;
         const stamp=new Date(item.timestamp);
@@ -397,6 +437,21 @@
         box.remove();
       }
     }
+    function showReplyNotes(value){
+      if(technical||!Array.isArray(value))return;
+      const notes=new Map(value.slice(0,32).filter(note=>note?.author==='foundation_monk'&&
+        /^publication:[1-9][0-9]*$/.test(note.id)&&resultId(note.result_revision)&&
+        typeof note.text==='string'&&note.text.length<=4096)
+        .map(note=>[note.result_revision,note]));
+      for(const reply of entries.children){
+        const note=notes.get(reply.dataset.resultRevision);
+        if(!note||[...reply.children].some(child=>child.dataset.replyNote===note.id))continue;
+        const aside=el('aside',undefined,'session-reply-note');aside.dataset.replyNote=note.id;
+        const text=el('div',note.text);
+        if(window.ConversationMarkdown)window.ConversationMarkdown.render(text,note.text);
+        aside.append(el('strong','Foundation Monk'),text);reply.append(aside);
+      }
+    }
     async function history(direction,recovered=false){
       if(!allowed||!expanded||expanded.is_entry||historyBusy)return;
       historyBusy=true;lastHistoryAttempt=Date.now();retryHistory.hidden=true;const owned=historyEpoch,selection=expanded;
@@ -413,14 +468,16 @@
         const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
         if(direction==='before')for(const item of [...result.items].reverse())appendItem(item,true);
         else for(const item of result.items)appendItem(item);
+        showReplyNotes(result.reply_notes);
         // Keep only a bounded DOM window. Removed messages remain in native
         // history and can be read again with its existing cursors.
         trimHistory(direction==='before');
         if(direction!=='before'&&!technical){
           for(const item of result.items)if(item.role==='user')localSubmissions.delete(item.input_id);
           const pending=Array.isArray(result.pending_items)
-            ?result.pending_items.slice(0,8).filter(item=>item.pending===true&&item.role==='user'):[];
-          for(const item of pending)localSubmissions.delete(item.input_id);
+            ?result.pending_items.slice(0,8).filter(item=>item.pending===true&&
+              (item.role==='user'||(item.role==='assistant'&&item.handoff===true))):[];
+          for(const item of pending)if(item.role==='user')localSubmissions.delete(item.input_id);
           pending.push(...localSubmissions.values());
           const visible=new Set(pending.map(item=>item.id));
           for(const box of [...entries.children])if(box.dataset.pending&&!visible.has(box.dataset.event))box.remove();
@@ -455,6 +512,7 @@
       const current=inventory.get(expanded.id);
       if(!current)return {};
       if(current.is_entry===true&&expanded.is_entry===true)return current;
+      if(expanded.readOnly)return current.view_available===true?current:{};
       return current.destination?.source===expanded.destination?.source
         &&expanded.destination&&current.destination.revision===expanded.destination.revision?current:{};
     }
@@ -464,10 +522,11 @@
       if(!current)return [...inventory.values()].find(row=>row.is_entry)?.runtime;
       const row=inventory.get(current.id);
       if(current.is_entry)return row?.is_entry?row.runtime:undefined;
+      if(current.readOnly)return row?.view_available===true?row.runtime:undefined;
       if(row?.destination?.revision===current.destination?.revision &&
           row?.destination?.source===current.destination?.source)return row?.runtime;
     }
-    return {refresh,selectHostedTopic,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
+    return {refresh,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
       canSend(){const value=selected();if(!value||value.is_entry)return true;const row=inventory.get(value.id);return !!(allowed&&value.destination&&row?.destination?.source===value.destination.source&&row.destination.revision===value.destination.revision);}};
   }
   window.SessionWorkspace={mount};

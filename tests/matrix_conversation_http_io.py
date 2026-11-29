@@ -317,6 +317,13 @@ def qualify(binary, *, funded=False):
         if funded:
             assert state.store.funding_status("episode")["calls"] == 1
             assert state.store.funding_status("episode")["reserved"] == 30
+        # Accepted paired human turns retain a controller parent. Those receipts
+        # are separate from local worker dispatches.
+        def dispatched_work():
+            return j.row("""SELECT i.id FROM interaction_instructions i
+                WHERE NOT EXISTS (SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)""")
+        assert dispatched_work() == []
+        before_peer_read = j.row("SELECT id FROM interaction_instructions ORDER BY id")
         # A new native original has no prior human-origin Matrix request.
         # Read and retain it through the SAME authenticated integrator while
         # heartbeat admission stays paused; no fabricated human/work input.
@@ -347,7 +354,7 @@ def qualify(binary, *, funded=False):
         assert duplicate["items"]==[] and duplicate["next_cursor"]==intake["next_cursor"]
         assert inbox_reads==[0,intake["next_cursor"]]
         assert j.row("SELECT count(*) FROM interaction_matrix_inbox")==[(3,)]
-        assert j.row("SELECT count(*) FROM interaction_instructions")==[(0,)]
+        assert j.row("SELECT id FROM interaction_instructions ORDER BY id") == before_peer_read
         assert j.read("heartbeat","status")["result"]["admission_paused"] is True
         assert len(observed)==1 and not j.messages
         # A contextual response carries the selected canonical event, not an
@@ -392,7 +399,7 @@ def qualify(binary, *, funded=False):
             },
             ok=False,
         )
-        assert j.row("SELECT count(*) FROM interaction_instructions") == [(0,)]
+        assert dispatched_work() == []
         assert not j.messages
         # The native journal retains the actual send when the child loses its
         # response; normal controller retries and restart never submit it again.

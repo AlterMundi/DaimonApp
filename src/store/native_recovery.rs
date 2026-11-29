@@ -116,7 +116,11 @@ impl Store {
     pub fn native_collection_next(&self) -> Result<Option<NativeCollection>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let row=tx.query_row("SELECT n.local_turn,t.from_user_id,s.chat_id,s.thread_id,t.native_thread_id,n.anchor,(SELECT NULLIF(later.first_turn,'') FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),n.client_id,(SELECT later.client_id FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),(SELECT later.local_turn FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1) FROM native_collections n JOIN turns t ON t.id=n.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE n.phase='open' AND t.native_thread_id IS NOT NULL AND t.execution_harness='codex' AND (
+        let row=tx.query_row("SELECT n.local_turn,t.from_user_id,s.chat_id,s.thread_id,t.native_thread_id,n.anchor,(SELECT NULLIF(later.first_turn,'') FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),n.client_id,(SELECT later.client_id FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),(SELECT later.local_turn FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1) FROM native_collections n JOIN turns t ON t.id=n.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE n.phase='open' AND (t.status NOT IN ('completed','failed','cancelled','interrupted') OR n.anchor!='' OR n.client_id IS NOT NULL) AND (
+        n.detail!='Native observation temporarily unavailable; retained output recovery pending'
+        OR t.status NOT IN ('completed','failed','cancelled','interrupted')
+        OR julianday(n.checked_at)<=julianday('now','-15 minutes')
+        ) AND t.native_thread_id IS NOT NULL AND t.execution_harness='codex' AND (
         t.execution_generation IS NULL OR t.execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=t.session_id)) AND s.creator_user_id=t.from_user_id AND u.allowed=1 AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0 ORDER BY n.checked_at,n.local_turn LIMIT 1",[],|r|Ok(NativeCollection{local:r.get(0)?,human:r.get(1)?,key:SessionKey::new(r.get(2)?,Some(r.get(3)?)),native:r.get(4)?,anchor:r.get(5)?,stop_before:r.get(6)?,client_id:r.get(7)?,stop_client:r.get(8)?,next_local:r.get(9)?})).optional()?;
         if let Some(r) = &row {
             tx.execute(
@@ -159,7 +163,7 @@ impl Store {
     }
 
     pub fn native_collection_failed(&self, local: i64) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE native_collections SET detail='Native observation unavailable; retained output recovery pending' WHERE local_turn=?",[local])?;
+        self.conn.lock().expect("store mutex poisoned").execute("UPDATE native_collections SET detail='Native observation temporarily unavailable; retained output recovery pending' WHERE local_turn=? AND phase='open'",[local])?;
         Ok(())
     }
 
@@ -276,6 +280,7 @@ impl Store {
                 }
             }
         }
+        super::topic_publications::settle_foundation_on(&tx, selected.local, Some(turns))?;
         let last = turns.last().context("Empty native recovery snapshot")?;
         let terminal = last["status"]
             .as_str()
@@ -467,6 +472,30 @@ mod tests {
         );
     }
     #[test]
+    fn failed_terminal_observation_yields_without_retiring_receipts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, _) = start(&store);
+        store.record_turn_finished(local, "failed", None).unwrap();
+        assert_eq!(
+            store.native_collection_next().unwrap().unwrap().local,
+            local
+        );
+        store.native_collection_failed(local).unwrap();
+        assert!(store.native_collection_next().unwrap().is_none());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE native_collections SET checked_at=datetime('now','-16 minutes') WHERE local_turn=?",
+                [local],
+            ).unwrap();
+        }
+        let reread = store.native_collection_next().unwrap().unwrap();
+        assert_eq!(reread.local, local);
+        assert_eq!(reread.anchor, "first");
+    }
+
+    #[test]
     fn explicit_session_removal_retires_delivery_without_erasing_original_receipts() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
@@ -527,6 +556,78 @@ mod tests {
                 .unwrap()
         );
     }
+    #[test]
+    fn pending_foundation_needs_exact_native_completion_after_restart() {
+        for fenced in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let (local, key) = start(&s);
+            let epoch = s.stop_admission_epoch(key).unwrap();
+            assert!(
+                !s.foundation_publication_notice(local, key, 100, "first", &epoch, "Reading")
+                    .unwrap()
+            );
+            let pending: i64 = s.conn.lock().unwrap().query_row(
+                "SELECT id FROM topic_publications WHERE kind='foundation' AND phase='awaiting_completion'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                s.thread_control_notices(100, "native", None).unwrap()["items"],
+                json!([])
+            );
+            drop(s);
+
+            let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            assert_eq!(
+                s.thread_control_notices(100, "native", None).unwrap()["items"],
+                json!([])
+            );
+            if fenced {
+                s.save_bot_state("stop_admission_epoch:100", "fixture-new-epoch")
+                    .unwrap();
+            }
+            {
+                let mut conn = s.conn.lock().unwrap();
+                let tx = conn.transaction().unwrap();
+                super::super::topic_publications::settle_foundation_on(
+                    &tx,
+                    local,
+                    Some(&[snapshot("different", "completed", "Other answer")]),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            assert_eq!(
+                s.thread_control_notices(100, "native", None).unwrap()["items"],
+                json!([])
+            );
+            let selected = s.native_collection_next().unwrap().unwrap();
+            s.native_collection_observed(
+                &selected,
+                &[snapshot("first", "completed", "Recovered answer")],
+                false,
+            )
+            .unwrap();
+
+            let feed = s
+                .thread_control_notices(100, "native", Some(pending))
+                .unwrap();
+            let notices = feed["items"].as_array().unwrap();
+            assert_eq!(notices.len(), usize::from(!fenced));
+            if !fenced {
+                assert_eq!(notices[0]["native_turn"], "first");
+                assert_eq!(notices[0]["author"], "foundation_monk");
+            }
+            while let Some(publication) = s.topic_publication_claim(key, 100).unwrap() {
+                assert_ne!(
+                    publication.kind, "foundation",
+                    "Recovery exposes only the owner notice"
+                );
+                s.topic_publication_not_selected(publication.id).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn missed_completion_is_recovered_once_and_pending_delivery_survives_restart() {
         let file = tempfile::NamedTempFile::new().unwrap();

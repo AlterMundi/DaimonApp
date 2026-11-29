@@ -323,6 +323,7 @@ def qualify(binary):
 
 def mixed_origin_returns(binary):
     journey=Inputs(binary)
+    journey.acknowledged_updates=True
     forbidden={'sendMessage','sendMessageDraft','editMessageText','sendPhoto','sendDocument','sendVideo','sendAudio','sendVoice','sendChatAction'}
     try:
         journey.start();journey.admit('Seed existing conversation',topic=1)
@@ -353,9 +354,27 @@ def mixed_origin_returns(binary):
         assert artifact.read_text()=='Canonical-only generated artifact'
         assert not forbidden.intersection(journey.telegram_methods),(journey.telegram_methods,journey.messages)
         assert not any(answer.get('result',{}).get('decision') in ('accept','acceptForSession') for answer in journey.native_answers)
-        journey.stop();journey.start();journey.telegram_methods.clear()
-        journey.admit('Continue the same native context after restart.',topic=1)
+        continuation=journey.sequence+1
+        poll_waiting=threading.Event()
+        release_poll=threading.Event()
+
+        def hold_old_poll(batch):
+            if any(update['update_id']==continuation for update in batch):
+                poll_waiting.set()
+                release_poll.wait(8)
+
+        journey.before_poll_reply=hold_old_poll
+        try:
+            assert journey.admit('Continue the same native context after restart.',topic=1)==continuation
+            assert poll_waiting.wait(5),'The old Gateway did not request the continuation'
+            journey.stop()
+        finally:
+            release_poll.set()
+            del journey.before_poll_reply
+        assert journey.row('SELECT count(*) FROM incoming_updates WHERE update_id=?',(continuation,))==[(0,)]
+        journey.start();journey.telegram_methods.clear()
         journey.wait(lambda:len(journey.packets)==3)
+        assert journey.row('SELECT count(*) FROM incoming_updates WHERE update_id=?',(continuation,))==[(1,)]
         journey.finish(journey.web_thread,journey.web_turn);journey.idle()
         journey.wait(lambda:journey.has('Initial goal turn delivered.',1))
         assert sum(m['text']=='Initial goal turn delivered.' for m,_ in journey.messages)==1
@@ -810,6 +829,42 @@ def independent_telegram_polling(binary, *, named_roles=False, embedded_binary=N
           ("sendMessage","background"), ("editMessageText","foreground"),
           ("deleteMessage","foreground"), ("editForumTopic","background")]
         print("PASS tokenless Activity relay binds the topic, bot, method and priority")
+        # An accepted portable turn on a newly profiled topic has no Codex ID.
+        with sqlite3.connect(journey.root / 'state.sqlite') as db:
+            owner_topic = db.execute("""INSERT INTO sessions(
+                chat_id,thread_id,creator_user_id,cwd,sandbox_mode,approval_policy,
+                search_mode,add_dirs_json,created_at,updated_at)
+                SELECT chat_id,87,creator_user_id,cwd,sandbox_mode,approval_policy,
+                       search_mode,add_dirs_json,created_at,updated_at FROM sessions WHERE thread_id=1
+            """).lastrowid
+            portable_native = str(uuid.uuid4())
+            portable_turn = db.execute("""INSERT INTO turns(session_id,from_user_id,prompt,status,
+                started_at,execution_harness,execution_generation,native_thread_id)
+                SELECT ?1,100,'Activity qualification','running',datetime('now'),'antigravity',
+                    generation,?2 FROM conversation_entry_generations WHERE session_id=?1
+            """, (owner_topic, portable_native)).lastrowid
+            db.execute("""INSERT INTO interaction_sources
+                VALUES('activity-source',100,NULL,'conversation','activity-event',100,87,NULL,'{}',datetime('now'))
+            """)
+            db.execute("""INSERT INTO interaction_instructions
+                SELECT 'activity-instruction','activity-source',?1,1,'submitting',?2,instance_id
+                    FROM app_instance_lock WHERE key='main'
+            """, (owner_topic, json.dumps({"local_turn": portable_turn, "native_input_accepted": True,
+                                            "target_execution": {"harness": "antigravity"}})))
+        portable_payload = {"chat_id": 100, "message_thread_id": 87, "text": "Antigravity working"}
+        delivered = activity_client.call('sendMessage', portable_payload, native_thread=portable_native)
+        assert delivered['result']['message_thread_id'] == 87
+        portable_card = delivered['result']['message_id']
+        atomic_json(activity_state / 'messages.json', {
+            '100:87': {'message_id': portable_card, 'chat_id': 100, 'topic': 87, 'native_thread': portable_native},
+        })
+        with sqlite3.connect(journey.root / 'state.sqlite') as db:
+            db.execute("UPDATE turns SET status='completed',completed_at=datetime('now') WHERE id=?", (portable_turn,))
+        assert activity_client.call('sendMessage', portable_payload, native_thread=portable_native) == {
+            'ok': False, 'not_submitted': True}
+        assert activity_client.call('deleteMessage', {"chat_id": 100, "message_id": portable_card},
+                                    topic=87, native_thread=portable_native)['ok']
+        print("PASS tokenless portable Activity publication and completed-turn retirement without a Codex binding")
         journey.idle()
         stop_adapter(adapter)
         adapter = None

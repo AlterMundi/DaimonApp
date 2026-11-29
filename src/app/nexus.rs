@@ -1038,6 +1038,7 @@ async fn steer(app: &App, id: &str, active: ActiveTurnSteerHandle) -> Result<()>
     if active
         .sender
         .send(CodexSteerRequest {
+            attributed_context: None,
             tool_output: None,
             observation: None,
             images: vec![],

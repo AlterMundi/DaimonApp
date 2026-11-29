@@ -87,6 +87,38 @@ def result_revision(item_id):
         return hashlib.sha256(item_id.encode()).hexdigest()
 
 
+def foundation_reply_notes(db, session, human, native):
+    """Recent retained readings with an exact, visible Codex reply anchor."""
+    # Older receiver journals can still serve the native reply during a rollout.
+    tables = db.execute('''SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND name IN ('topic_publications','native_collections',
+                     'conversation_entry_generations','interaction_native_messages')''').fetchone()[0]
+    if tables != 4:
+        return []
+    prefix = '**Foundation Monk**\n\n'
+    rows = db.execute('''SELECT p.id, p.body, (
+            SELECT m.item_id FROM interaction_native_messages m
+            WHERE m.local_turn=t.id AND m.native_thread=t.native_thread_id
+              AND m.native_turn=n.first_turn AND m.phase IN ('final_answer','final')
+            ORDER BY m.rowid DESC LIMIT 1
+        ) AS item_id
+        FROM topic_publications p JOIN turns t ON t.id=p.local_turn AND t.session_id=p.session_id
+        JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id
+        JOIN native_collections n ON n.local_turn=t.id
+        JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+        WHERE p.session_id=? AND p.human_id=? AND p.kind='foundation'
+          AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND u.allowed=1
+          AND s.codex_thread_id=? AND t.native_thread_id=s.codex_thread_id
+          AND s.force_fresh_thread=0 AND t.execution_harness='codex' AND n.first_turn<>''
+          AND ((t.status='completed' AND p.phase NOT IN ('awaiting_completion','withheld'))
+               OR p.phase='recovered_completed')
+          AND length(CAST(p.body AS BLOB)) BETWEEN 1 AND ?
+        ORDER BY p.id DESC LIMIT 32''', (session, human, native, len(prefix.encode()) + 4096))
+    return [{'id':f'publication:{ident}', 'author':'foundation_monk', 'text':body[len(prefix):],
+             'result_revision':result_revision(item_id)}
+            for ident, body, item_id in rows if item_id and body.startswith(prefix)]
+
+
 def _event(record,technical,routed_original):
     if not isinstance(record,dict):return None
     p=record.get('payload',{})
@@ -303,10 +335,22 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     final = """r.local_turn=t.id AND r.native_thread=t.native_thread_id
           AND r.native_turn=json_extract(i.doc,'$.native_turn') AND r.item_id='final'
           AND length(trim(r.body))>0 AND t.status='completed'"""
+    # An older Gateway can serve this dashboard during a rolling update. Its
+    # selected answer remains readable before it exposes the scoped request view.
+    has_request_view = db.execute("""SELECT 1 FROM sqlite_schema
+        WHERE type='view' AND name='visible_portable_report_requests'""").fetchone()
+    handoff_view = ('visible_portable_report_requests' if has_request_view else
+                    '(SELECT id,source,session_id,human_id,local_turn,body FROM topic_publications WHERE 0)')
     source = f"""{accepted} JOIN interaction_results r ON {final}
         LEFT JOIN topic_publications p ON p.kind='portable_report' AND p.source=r.id
           AND p.session_id=i.session_id AND p.human_id=s.human_id AND p.local_turn=t.id
-        WHERE {ownership} AND (p.id IS NOT NULL OR {human_original})"""
+        LEFT JOIN topic_publications selected ON p.id IS NOT NULL AND selected.kind='portable_report_request'
+          AND selected.source=p.source AND selected.session_id=p.session_id
+          AND selected.human_id=p.human_id AND selected.local_turn=p.local_turn
+        LEFT JOIN {handoff_view} handoff ON p.id IS NOT NULL AND handoff.source=r.id
+          AND handoff.session_id=p.session_id AND handoff.human_id=p.human_id AND handoff.local_turn=p.local_turn
+        WHERE {ownership} AND ({human_original}
+          OR (p.id IS NOT NULL AND (selected.id IS NULL OR handoff.id IS NOT NULL)))"""
     scope = (session, human, harness, generation)
     # Keep outstanding originals separate from the append-only result cursor.
     # A final result can arrive out of order and still has its own position.
@@ -318,28 +362,60 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
         dispatch_binding = hashlib.sha256(json.dumps(
             [human, {'chat_id':chat, 'thread_id':topic}, session, generation],
             ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        running_here = """t.status='running' AND t.session_id=i.session_id
+            AND t.from_user_id=s.human_id AND t.execution_harness=?3 AND t.execution_generation=?4"""
+        native_receipt = """i.phase='submitting'
+            AND json_extract(i.doc,'$.native_input_accepted')=1
+            AND json_extract(i.doc,'$.native_thread')=t.native_thread_id"""
         pending = db.execute(f"""SELECT i.id,COALESCE(s.created_at,t.started_at),
-                substr(json_extract(s.doc,'$.text'),1,1001),{original_id}
+                substr(json_extract(s.doc,'$.text'),1,1001),{original_id},
+                CASE WHEN {native_receipt} AND {running_here} THEN 'accepted' ELSE i.phase END,
+                coalesce(json_extract(i.doc,'$.native_tool_declined'),0),
+                json_extract(i.doc,'$.subscription_limit')
             FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
             LEFT JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
             WHERE i.session_id=?1 AND s.human_id=?2 AND {human_original}
-            AND ((i.phase='accepted' AND t.status='running' AND t.session_id=i.session_id
-                  AND t.from_user_id=s.human_id AND t.execution_harness=?3 AND t.execution_generation=?4
+            AND (((i.phase='accepted' OR ({native_receipt})) AND {running_here}
                   AND NOT EXISTS (SELECT 1 FROM interaction_results r WHERE {final}))
-                OR (i.phase IN ('queued','submitting','steering','retained_unsent','uncertain')
+                OR ((i.phase IN ('queued','submitting','steering','retained_unsent','uncertain')
+                  OR (i.phase='rejected' AND json_type(i.doc,'$.subscription_limit')='object'))
                   AND json_extract(i.doc,'$.target_execution.harness')=?3
                   AND json_extract(i.doc,'$.target_execution.revision')=?5
-                  AND s.origin_chat=?6 AND s.origin_thread=?7 AND s.channel LIKE 'telegram:%'
-                  AND s.update_id IS NOT NULL AND s.origin_message IS NOT NULL
-                  AND json_type(s.doc,'$.tribu_source') IS NOT 'object'))
+                  AND ((s.origin_chat=?6 AND s.origin_thread=?7 AND s.channel LIKE 'telegram:%'
+                    AND s.update_id IS NOT NULL AND s.origin_message IS NOT NULL
+                    AND json_type(s.doc,'$.tribu_source') IS NOT 'object')
+                    OR (s.channel='conversation'
+                      AND ((i.phase='uncertain' AND json_extract(i.doc,'$.native_tool_declined')=1)
+                        OR json_type(i.doc,'$.subscription_limit')='object')
+                      AND t.status='failed' AND t.session_id=i.session_id
+                      AND t.from_user_id=s.human_id AND t.execution_harness=?3
+                      AND t.execution_generation=?4))))
             ORDER BY i.sequence DESC LIMIT 8""", (*scope, dispatch_binding, chat, topic))
-        for instruction, started, text, input_id in reversed(pending.fetchall()):
+        for instruction, started, text, input_id, phase, tool_declined, limit in reversed(pending.fetchall()):
             if isinstance(text, str) and text.strip():
                 if len(text)>1000:text=text[:1000]+'…'
                 item_id = hashlib.sha256(f'{identity}:pending:{instruction}'.encode()).hexdigest()[:32]
                 pending_items.append({'id':item_id,'kind':'message','role':'user','text':text,
-                                      'timestamp':started,'pending':True})
+                                      'timestamp':started,'pending':True,'portable_phase':phase})
                 if input_id:pending_items[-1]['input_id']=input_id
+                if tool_declined:pending_items[-1]['native_tool_declined']=True
+                if limit:pending_items[-1]['subscription_limit']=json.loads(limit)
+        has_early_view = db.execute("""SELECT 1 FROM sqlite_schema
+            WHERE type='view' AND name='visible_portable_handoff_inputs'""").fetchone()
+        if has_early_view:
+            handoffs = db.execute("""SELECT h.source,t.started_at,substr(h.body,1,1001)
+                FROM visible_portable_handoff_inputs h JOIN turns t ON t.id=h.local_turn
+                WHERE h.session_id=? AND h.human_id=? AND t.execution_harness=?
+                  AND t.execution_generation=? AND t.status='running'
+                ORDER BY h.id DESC LIMIT 8""", scope)
+            for instruction, started, text in reversed(handoffs.fetchall()):
+                if len(text) > 1000:
+                    text = text[:1000] + '…'
+                item_id = hashlib.sha256(f'{identity}:handoff:{instruction}'.encode()).hexdigest()[:32]
+                pending_items.append({'id':item_id,'kind':'message','role':'assistant','text':text,
+                                      'timestamp':started,'pending':True,'handoff':True})
+            pending_items.sort(key=lambda item: item['timestamp'] or '')
+            pending_items = pending_items[-8:]
     ordered = after is not None
     bound = after // 2 if ordered else (before // 2 if before is not None else 2**62)
     order = 'ASC' if ordered else 'DESC'
@@ -348,13 +424,14 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     else:
         where = 'r.rowid>=?' if ordered else 'r.rowid<=?'
     rows = db.execute(f'''SELECT r.rowid,t.started_at,t.completed_at,
-        CASE WHEN p.id IS NULL THEN json_extract(s.doc,'$.text') END,r.body,{original_id} {source} AND {where}
+        CASE WHEN p.id IS NULL THEN json_extract(s.doc,'$.text') ELSE handoff.body END,
+        r.body,{original_id},handoff.id IS NOT NULL {source} AND {where}
         ORDER BY r.rowid {order} LIMIT {MAX_ITEMS + 1}''', (*scope, bound))
     items = deque()
     total = 0
     examined_through = after
-    for sequence, started, completed, original, answer, input_id in rows:
-        pair = [(sequence * 2, 'user', started, original),
+    for sequence, started, completed, original, answer, input_id, handoff in rows:
+        pair = [(sequence * 2, 'assistant' if handoff else 'user', started, original),
                 (sequence * 2 + 1, 'assistant', completed, _conversation_answer(answer))]
         for position, role, timestamp, text in (pair if ordered else reversed(pair)):
             if (event is not None and position != event
@@ -391,5 +468,5 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     return {'schema':'daimon.session-view/v1', 'revision':identity, 'technical':technical,
             'items':list(items), 'pending_items':pending_items, 'links_input_ids':not technical, 'before':first, 'after':following, 'has_earlier':bool(earlier),
             'more':bool(newer), 'before_scan':False, 'after_scan':False, 'skipped_records':0,
-            'role_meaning':'Human originals and their retained assistant responses.',
+            'role_meaning':'Human originals, selected attributed handoffs and retained assistant responses.',
             'source_meaning':'Read-only portable conversation history.'}

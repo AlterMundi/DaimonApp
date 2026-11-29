@@ -305,6 +305,15 @@ class Provider:
                 suffix+=f' {publications}'
         return self.presentation(f'presentation {operation} {delivery} {native}'+suffix)
 
+    def conversation_commands(self, topic):
+        self.check_reply(topic)
+        if topic is not None and (topic.get('context_only') or not topic['source'].startswith('session:')):
+            raise ValueError('Select an owned topic')
+        result = self.presentation('input commands ' + json.dumps(topic, separators=(',', ':')))
+        if result.get('schema') != 'daimon.command-catalog/v1':
+            raise ProviderUnavailable('Command list unavailable')
+        return {key: result[key] for key in ('harness', 'available', 'native')}
+
     def session_workspace(self):
         """All owned session metadata, without opening native/model processes."""
         self.assert_binding()
@@ -383,7 +392,8 @@ class Provider:
                 is_entry=chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id']
                 runtime=runtime_view(entry_runtime if is_entry else runtimes.get(row['key']))
                 observation=portable_status.get(row['key'])
-                if isinstance(observation,dict) and observation.get('session')==row['session']:
+                portable_view=isinstance(observation,dict) and observation.get('session')==row['session']
+                if portable_view:
                     execution=observation.get('execution')
                     sampled=observation.get('observed_at')
                     selected_runtime=runtime_view(observation.get('runtime'))
@@ -399,6 +409,7 @@ class Provider:
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,
                     'results_review':'unknown','result_available':available,'destination':destinations.get(row['key']),
+                    'view_available':portable_view,
                     'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':entry_latest if chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id'] else latest_replies.get(row['key']),
                     'is_entry':is_entry})
@@ -422,6 +433,12 @@ class Provider:
             selected={'room':row['topic_ref'],'title':row['title'],'general':row['is_entry'],
                       'direct_available':row['is_entry'] or row['destination'] is not None}
             if include_projects and room is not None:
+                execution=row['execution']
+                selected['work']={
+                    'execution':execution if row['fresh'] and execution in ('working','queued','idle') else 'unknown',
+                    'question':row['human_action_pending'] is True,
+                    'result':not row['is_entry'] and row['result_available'] is True,
+                }
                 chat,topic=map(int,row['audio_key'].split(':'))
                 target={'chat_id':chat,'thread_id':topic}
                 selection={**target, **({'cursor':project_cursor} if project_cursor is not None else {})}
@@ -514,9 +531,10 @@ class Provider:
         path=Path(row['rollout_path']).resolve()
         if not path.is_relative_to((self.native_home/'sessions').resolve()):
             raise ProviderUnavailable('Selected history is outside the native root')
-        from .session_view import read
+        from .session_view import foundation_reply_notes, read
         meta=path.stat()
         with closing(readonly(self.receiver['db_path'])) as db:
+            db.execute('BEGIN')
             def routed_original(instruction):
                 row=db.execute('''SELECT json_extract(src.doc,'$.text'),
                     CASE WHEN src.channel='conversation' THEN src.event_id END
@@ -528,6 +546,8 @@ class Provider:
                 return tuple(row) if row else None
             value=read(path,selected['codex_thread_id'],expected_file=(meta.st_dev,meta.st_ino),
                 routed_original=routed_original,**window)
+            if not value['technical'] and window.get('event') is None:
+                value['reply_notes']=foundation_reply_notes(db,selected['id'],self.human,selected['codex_thread_id'])
         self.assert_binding()
         current=next((r for r in self.bindings() if self.identity(r)==ident),None)
         if current is None or self.identity(current)!=self.identity(selected) or not self.authorized(self.human):
@@ -1319,7 +1339,8 @@ class Provider:
                 raise ProviderUnavailable('Live recovery cannot select a file recognizer')
         return {'current':current,'command':completed,'media':directory/metadata['id'],'timeout':timeout}
 
-    def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None, defer_foreground=False):
+    def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None,
+                                  defer_foreground=False, paired=False):
         import re
         if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt'}:
             raise ValueError('Select one original voice recording')
@@ -1399,7 +1420,14 @@ class Provider:
                 archive_pending = True
         # The controller reserves original order/authority before asynchronous ASR.
         # A retry names the same clip and only inspects existing capture state.
-        value = self.decorate_input(self.presentation('input voice submit '+json.dumps(metadata)))
+        prefix = 'input voice submit '
+        if paired is True:
+            capabilities = capabilities or self.presentation('input voice capabilities')
+            if capabilities.get('binding') != metadata['binding']:
+                raise ProviderUnavailable('Original conversation binding changed')
+            if capabilities.get('voice_paired_actor') == 'v1':
+                prefix = 'input voice submit-human '
+        value = self.decorate_input(self.presentation(prefix + json.dumps(metadata)))
         self.retire_voice_capture(value)
         if archive_pending:
             value['media_retention'] = {'state':'pending', 'original_retained':True,

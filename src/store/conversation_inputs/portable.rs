@@ -214,6 +214,7 @@ fn signed_predecessor(
             .map(|(session_id, scope)| ClaudeContinuation {
                 session_id: session_id.into(),
                 scope: scope.into(),
+                quota_boundary: false,
             }),
     ))
 }
@@ -347,7 +348,11 @@ impl Store {
             return Ok((status == "completed"
                 && valid_claude_scope(&scope)
                 && serde_json::from_str::<Value>(&identity)? == *body)
-                .then_some(ClaudeContinuation { session_id, scope }));
+                .then_some(ClaudeContinuation {
+                    session_id,
+                    scope,
+                    quota_boundary: false,
+                }));
         }
         Ok(None)
     }
@@ -425,6 +430,9 @@ impl Store {
             _ => bail!("Portable turn is already settled or unexposed"),
         };
         let visible = reply.map(crate::interaction::visible_answer);
+        if current.phase == "sending" {
+            super::super::retain_claude_session_usage_on(&tx, local, outcome)?;
+        }
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3
             WHERE id=?4 AND status='running' AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
             params![status,visible,now_string(),local,self.instance_id])?==1,"Portable result owner changed");
@@ -454,7 +462,7 @@ impl Store {
                 |row| row.get(0),
             )?;
             if let Some(native) = native {
-                deliveries = crate::store::routing::later_completion_result_on(
+                deliveries = crate::store::routing::later_dependency_result_on(
                     &tx,
                     &self.instance_id,
                     current.human,

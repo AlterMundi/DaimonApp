@@ -1,7 +1,8 @@
 //! Retained creation intents and enrollment in the existing interaction registry.
 use super::*;
 use crate::interaction::{
-    InputReference, InteractionConfig, RequestRelation, ReturnRoute, SourceInput, Target,
+    EmptyTopicProfile, InputReference, InteractionConfig, RequestRelation, ReturnRoute,
+    SourceInput, Target,
 };
 use anyhow::bail;
 use serde_json::{Value, json};
@@ -12,6 +13,26 @@ pub(crate) enum TelegramUpdateAdmission {
     Duplicate,
     Dispatch,
     HeldForTopic,
+}
+
+pub(super) fn empty_topic_profile_on(
+    conn: &Connection,
+    key: SessionKey,
+    human: i64,
+) -> Result<Option<EmptyTopicProfile>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(c.doc,'$.context.empty_profile') FROM interaction_enrollments e
+         JOIN interaction_creations c ON c.id=e.creation_id
+         JOIN sessions s ON s.id=e.session_id
+         WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND e.human_id=?3",
+            params![key.chat_id, key.thread_id, human],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    raw.map(|value| serde_json::from_str(&value).map_err(Into::into))
+        .transpose()
 }
 
 pub(super) fn creation_scope_for_update(
@@ -32,7 +53,8 @@ pub(super) fn creation_scope_for_update(
         "SELECT id FROM interaction_creations
          WHERE topic=?1 AND COALESCE(json_extract(doc,'$.target_chat'),entry_chat)=?2
            AND (phase IN ('topic_known','retained_topic') OR (phase='ready' AND topic_release_ready=0))
-           AND json_extract(doc,'$.context.topic_workspace_root') IS NOT NULL",
+           AND (json_extract(doc,'$.context.topic_workspace_root') IS NOT NULL
+                OR json_extract(doc,'$.context.empty_profile') IS NOT NULL)",
         params![topic, message.chat.id], |r| r.get(0),
     ).optional()?;
     let control = id.is_some()
@@ -84,17 +106,35 @@ impl Store {
     pub fn interaction_profile(&self, base: &InteractionConfig) -> Result<InteractionConfig> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut cfg = base.clone();
-        let mut q=conn.prepare("SELECT e.target_topic,e.name FROM interaction_enrollments e JOIN sessions s ON s.id=e.session_id JOIN users u ON u.tg_user_id=s.creator_user_id WHERE e.human_id=?1 AND e.entry_chat=?2 AND e.entry_topic=?3 AND s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=e.entry_chat AND s.thread_id=e.target_topic ORDER BY e.target_topic")?;
+        let mut q=conn.prepare("SELECT e.target_topic,e.name,json_extract(c.doc,'$.context.empty_profile.harness') FROM interaction_enrollments e JOIN interaction_creations c ON c.id=e.creation_id JOIN sessions s ON s.id=e.session_id JOIN users u ON u.tg_user_id=s.creator_user_id WHERE e.human_id=?1 AND e.entry_chat=?2 AND e.entry_topic=?3 AND s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=e.entry_chat AND s.thread_id=e.target_topic ORDER BY e.target_topic")?;
         let rows = q.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
             Ok(Target {
                 topic_id: r.get(0)?,
                 name: r.get(1)?,
-                harness: None,
+                harness: r
+                    .get::<_, Option<String>>(2)?
+                    .map(|value| serde_json::from_value(json!(value)))
+                    .transpose()
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
             })
         })?;
         for target in rows {
             let target = target?;
-            if !cfg.targets.iter().any(|t| t.topic_id == target.topic_id) {
+            if let Some(current) = cfg
+                .targets
+                .iter_mut()
+                .find(|t| t.topic_id == target.topic_id)
+            {
+                if target.harness.is_some() {
+                    current.harness = target.harness;
+                }
+            } else {
                 cfg.targets.push(target);
             }
         }
@@ -167,11 +207,16 @@ impl Store {
                             && !label.chars().any(char::is_control)
                     })
                     .unwrap_or(&target.name);
-                Ok(json!({
+                let mut selection = json!({
                     "name": target.name,
                     "display_name": display_name,
                     "stable_selector": format!("t{}", target.topic_id)
-                }))
+                });
+                if cfg.supports_visible_handoff(SessionKey::new(cfg.chat_id, Some(target.topic_id)))
+                {
+                    selection["visible_handoff"] = json!(true);
+                }
+                Ok(selection)
             })
             .collect()
     }
@@ -252,9 +297,9 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         loop {
-            let row: Option<(i64, String, bool)> = tx
+            let row: Option<(i64, String, Option<String>, bool)> = tx
                 .query_row(
-                    "SELECT i.update_id,i.payload_json,
+                    "SELECT i.update_id,i.payload_json,i.media_group_id,
                     COALESCE(e.value=COALESCE(current.value,'initial') AND u.allowed=1
                         AND u.tg_user_id=s.creator_user_id AND c.human_id=s.creator_user_id
                         AND s.id=c.topic_session_id,0)
@@ -271,10 +316,10 @@ impl Store {
                AND COALESCE(json_extract(c.doc,'$.target_chat'),c.entry_chat)=?1
              ORDER BY i.update_id LIMIT 1",
                     params![key.chat_id, key.thread_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((update_id, payload, eligible)) = row else {
+            let Some((update_id, payload, group, eligible)) = row else {
                 tx.commit()?;
                 return Ok(None);
             };
@@ -285,7 +330,7 @@ impl Store {
             tx.execute("UPDATE incoming_updates SET status=?1,updated_at=?2,instance_id=?3 WHERE update_id=?4",
             params![if eligible {"processing"} else {"retired_creation"}, now_string(), self.instance_id, update_id])?;
             if eligible {
-                let update = serde_json::from_str(&payload)?;
+                let update = crate::telegram::Update::from_journal(&payload, group)?;
                 tx.commit()?;
                 return Ok(Some(update));
             }
@@ -393,6 +438,29 @@ impl Store {
         id.map(|id| creation_on(&conn, &id, human)).transpose()
     }
 
+    pub(crate) fn interaction_creation_original(
+        &self,
+        entry: SessionKey,
+        human: i64,
+        native: &str,
+        reference: &InputReference,
+        channel: &str,
+        allow_relay: bool,
+    ) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (source, message, _) = creation_original_on(
+            &conn,
+            entry,
+            human,
+            native,
+            reference,
+            channel,
+            allow_relay,
+            false,
+        )?;
+        Ok((source, message))
+    }
+
     /// Freeze one original, attributed context package before a topic RPC.
     #[allow(clippy::too_many_arguments)]
     pub fn interaction_prepare_creation(
@@ -410,9 +478,17 @@ impl Store {
         let update = update.into();
         update.validate()?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let (source, _) =
-            super::dialogue::original_on(&tx, key, human, native, &update, "", false)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (source, _, relay) = creation_original_on(
+            &tx,
+            key,
+            human,
+            native,
+            &update,
+            "",
+            context["purpose"] != "interview",
+            false,
+        )?;
         let text = source.text;
         let transcription = source.transcription;
         let tribu_source = source.tribu_source;
@@ -432,6 +508,10 @@ impl Store {
         )
         .to_string();
         let mut doc = json!({"id":id,"human":human,"entry":key,"entry_native":native,"input_update":update,"name":name,"reason":reason,"context":context,"original_text":text,"origin":source.origin});
+        if let Some(relay) = relay {
+            doc["original_relay"] = relay;
+            doc["original_channel"] = json!(source.channel);
+        }
         if let Some(source) = tribu_source {
             doc["tribu_source"] = serde_json::to_value(source)?;
         }
@@ -471,10 +551,21 @@ impl Store {
             }
             return Ok((creation_on(&tx, &id, human)?, false));
         }
+        let reserved_elsewhere: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_creations WHERE human_id=?1 AND input_update=?2)",
+            params![human, update],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            !reserved_elsewhere,
+            "Original input already has a retained creation"
+        );
         // A mixed original may already have an immutable dispatch. Creation
         // adds exactly its confirmed topic; it never rewrites that source plan.
         let prior: Option<(String, String)> = tx.query_row(
-            "SELECT id,doc FROM interaction_sources WHERE human_id=?1 AND ((update_id=?2 AND ?2 IS NOT NULL) OR (channel='conversation' AND event_id=?3 AND ?2 IS NULL))",
+            "SELECT id,doc FROM interaction_sources WHERE human_id=?1
+             AND json_array_length(doc,'$.target_sessions')>0
+             AND ((update_id=?2 AND ?2 IS NOT NULL) OR (channel='conversation' AND event_id=?3 AND ?2 IS NULL))",
             params![human, update.update(), update.event()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
@@ -764,6 +855,77 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn empty_topic_profile(
+        &self,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<Option<EmptyTopicProfile>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        empty_topic_profile_on(&conn, key, human)
+    }
+
+    /// Commit the selection and open ingress together, without a native admission.
+    pub(crate) fn interaction_empty_creation_finish(
+        &self,
+        id: &str,
+        human: i64,
+        selected: &EmptyTopicProfile,
+    ) -> Result<Value> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let operation = creation_on(&tx, id, human)?;
+        eligible(&tx, &operation)?;
+        let d = &operation["intent"];
+        anyhow::ensure!(
+            operation["phase"] == "topic_known"
+                && d["context"]["empty_profile"] == serde_json::to_value(selected)?,
+            "Confirmed empty topic selection changed"
+        );
+        let entry: SessionKey = serde_json::from_value(d["entry"].clone())?;
+        let topic = operation["topic"].as_i64().context("Missing topic")?;
+        let session: i64 = tx.query_row(
+            "SELECT s.id FROM sessions s
+            WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+            AND s.codex_thread_id IS NULL AND s.force_fresh_thread=1 AND s.cwd=?4
+            AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id)
+            AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id)",
+            params![
+                entry.chat_id,
+                topic,
+                human,
+                d["context"]["empty_workspace"].as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        let name = d["name"].as_str().context("Missing retained topic name")?;
+        let selector = if name.contains(' ') {
+            format!("t{topic}")
+        } else {
+            name.to_owned()
+        };
+        tx.execute("INSERT INTO interaction_enrollments(human_id,entry_chat,entry_topic,target_topic,session_id,name,creation_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",params![human,entry.chat_id,entry.thread_id,topic,session,selector,id])?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE interaction_creations SET phase='ready',
+            topic_session_id=?2,topic_release_ready=1 WHERE id=?1 AND instance_id=?3",
+                params![id, session, self.instance_id]
+            )? == 1,
+            "Empty topic creation owner changed"
+        );
+        let revision = super::presentation::entry_binding(
+            &tx,
+            human,
+            SessionKey::new(entry.chat_id, Some(topic)),
+            session,
+        )?;
+        tx.commit()?;
+        Ok(
+            json!({"revision":revision,"conversation_id":session,"native_session":null,
+            "harness":selected.harness,"model":selected.model,"effort":selected.effort}),
+        )
+    }
+
     /// Enroll the actual owned destination and admit its original input atomically.
     pub fn interaction_creation_finish(
         &self,
@@ -779,11 +941,16 @@ impl Store {
             return Err(anyhow!("Creation has no confirmed topic"));
         }
         let d = &operation["intent"];
+        anyhow::ensure!(
+            d["context"]["empty_profile"].is_null(),
+            "Empty topic cannot admit its creation original"
+        );
         let entry: SessionKey = serde_json::from_value(d["entry"].clone())?;
         let topic = operation["topic"].as_i64().context("Missing topic")?;
         let session:i64=tx.query_row("SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3 AND codex_thread_id IS NULL AND force_fresh_thread=1",params![entry.chat_id,topic,human],|r|r.get(0))?;
         let source = SourceInput {
             telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: serde_json::from_value(
                 d.get("tribu_source").cloned().unwrap_or(Value::Null),
             )?,
@@ -793,7 +960,7 @@ impl Store {
             channel: if d["input_update"].is_string() {
                 "conversation".into()
             } else {
-                channel.into()
+                d["original_channel"].as_str().unwrap_or(channel).into()
             },
             event_id: serde_json::from_value::<InputReference>(d["input_update"].clone())?.event(),
             update_id: d["input_update"].as_i64(),
@@ -864,6 +1031,9 @@ impl Store {
         let doc:Option<String>=conn.query_row("SELECT c.doc FROM interaction_enrollments e JOIN interaction_creations c ON c.id=e.creation_id JOIN sessions s ON s.id=e.session_id WHERE e.human_id=?1 AND s.creator_user_id=?1 AND s.chat_id=?2 AND s.thread_id=?3",params![human,key.chat_id,key.thread_id],|r|r.get(0)).optional()?;
         doc.map(|d| {
             let mut context = serde_json::from_str::<Value>(&d)?["context"].clone();
+            if context["empty_profile"].is_object() {
+                return Ok(Value::Null);
+            }
             if let Some(object) = context.as_object_mut() {
                 object.remove("independent_workspace");
                 object.remove("topic_workspace_root");
@@ -871,6 +1041,7 @@ impl Store {
             Ok(context)
         })
         .transpose()
+        .map(|value| value.filter(|context| !context.is_null()))
     }
 }
 
@@ -947,6 +1118,41 @@ pub(super) fn workflow_continuation_on(
     Ok(())
 }
 
+type CreationOriginal = (SourceInput, Option<crate::telegram::Message>, Option<Value>);
+
+#[allow(clippy::too_many_arguments)]
+fn creation_original_on(
+    conn: &Connection,
+    entry: SessionKey,
+    human: i64,
+    native: &str,
+    reference: &InputReference,
+    channel: &str,
+    allow_relay: bool,
+    committed: bool,
+) -> Result<CreationOriginal> {
+    if allow_relay
+        && let Some((source, message, receipt)) =
+            super::session_requests::relayed_telegram_original_on(
+                conn, human, entry, None, reference,
+            )?
+    {
+        let (_, current_native) = super::presentation::entry_on(conn, human, entry)?;
+        anyhow::ensure!(current_native == native, "Creation entry changed");
+        super::matrix::unclaimed_on(
+            conn,
+            human,
+            &source.channel,
+            &source.event_id,
+            source.update_id,
+        )?;
+        return Ok((source, Some(message), Some(receipt)));
+    }
+    let (source, message) =
+        super::dialogue::original_on(conn, entry, human, native, reference, channel, committed)?;
+    Ok((source, message, None))
+}
+
 fn eligible(conn: &Connection, operation: &Value) -> Result<()> {
     let d = &operation["intent"];
     if d["kind"] == "telegram_topic" {
@@ -954,15 +1160,22 @@ fn eligible(conn: &Connection, operation: &Value) -> Result<()> {
     }
     let key: SessionKey = serde_json::from_value(d["entry"].clone())?;
     let reference: InputReference = serde_json::from_value(d["input_update"].clone())?;
-    let (original, _) = super::dialogue::original_on(
+    let (original, _, relay) = creation_original_on(
         conn,
         key,
         d["human"].as_i64().context("Missing human")?,
         d["entry_native"].as_str().context("Missing native")?,
         &reference,
         "",
+        d["original_relay"].is_object(),
         true,
     )?;
+    if let Some(frozen) = d.get("original_relay") {
+        anyhow::ensure!(
+            relay.as_ref() == Some(frozen) && d["original_channel"] == original.channel,
+            "Exact creation relay authority changed"
+        );
+    }
     eligible_original(conn, operation, original)
 }
 
@@ -1397,6 +1610,7 @@ mod tests {
             claude_foreground: None,
             goose_foreground: None,
             antigravity_foreground: None,
+            antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
             matrix_publication: None,
             targets: vec![Target {
@@ -1663,6 +1877,7 @@ mod tests {
         store.set_session_codex_thread(old, "old-native").unwrap();
         let input = SourceInput {
             telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: None,
             transcription: None,
             channel: "telegram:fixture".into(),
@@ -1844,6 +2059,7 @@ mod tests {
         store.set_session_codex_thread(old, "old-native").unwrap();
         let input = SourceInput {
             telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: None,
             transcription: None,
             channel: "telegram:fixture".into(),
@@ -1986,6 +2202,7 @@ mod tests {
             claude_foreground: None,
             goose_foreground: None,
             antigravity_foreground: None,
+            antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
             matrix_publication: None,
             targets: vec![Target {

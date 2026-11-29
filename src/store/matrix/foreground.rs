@@ -102,6 +102,8 @@ pub(crate) struct WeAttempt {
 pub(crate) struct ClaudeContinuation {
     pub session_id: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quota_boundary: bool,
 }
 
 pub(crate) fn valid_claude_scope(scope: &str) -> bool {
@@ -343,6 +345,7 @@ impl Store {
                 .then(|| ClaudeContinuation {
                     session_id: native.into(),
                     scope: scope.into(),
+                    quota_boundary: false,
                 })
             } else {
                 None

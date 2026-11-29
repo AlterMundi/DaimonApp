@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dashboard.session_view import read,read_portable,MAX_LINE,TEXT_PART,WINDOW
+from dashboard.session_view import foundation_reply_notes,read,read_portable,MAX_LINE,TEXT_PART,WINDOW
 
 
 def encoded(value):return (json.dumps(value,ensure_ascii=False)+'\n').encode()
@@ -190,6 +190,40 @@ class SelectedHistory(unittest.TestCase):
         self.assertNotIn('xxx',json.dumps(page))
 
 
+class FoundationNotes(unittest.TestCase):
+    def test_note_waits_for_completed_turn_and_anchors_to_its_exact_final_item(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript('''
+                CREATE TABLE topic_publications(id,local_turn,session_id,human_id,kind,body,phase);
+                CREATE TABLE turns(id,session_id,from_user_id,execution_harness,execution_generation,status,native_thread_id);
+                CREATE TABLE sessions(id,creator_user_id,codex_thread_id,force_fresh_thread);
+                CREATE TABLE users(tg_user_id,allowed);
+                CREATE TABLE native_collections(local_turn,first_turn);
+                CREATE TABLE conversation_entry_generations(session_id,generation);
+                CREATE TABLE interaction_native_messages(local_turn,native_thread,native_turn,item_id,phase);
+                INSERT INTO users VALUES(10,1);
+                INSERT INTO sessions VALUES(20,10,'thread',0);
+                INSERT INTO conversation_entry_generations VALUES(20,'current');
+                INSERT INTO turns VALUES(100,20,10,'codex','current','completed','thread');
+                INSERT INTO native_collections VALUES(100,'exact-turn');
+                INSERT INTO interaction_native_messages VALUES
+                    (100,'thread','exact-turn','exact-item','final_answer'),
+                    (100,'thread','different-turn','wrong-item','final_answer'),
+                    (100,'thread','exact-turn','commentary','commentary');
+            ''')
+            db.execute("INSERT INTO topic_publications VALUES(1,100,20,10,'foundation',?,'awaiting_completion')",
+                       ('**Foundation Monk**\n\nA reading.',))
+            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[])
+            db.execute("UPDATE topic_publications SET phase='ready'")
+            ident=hashlib.sha256(b'exact-item').hexdigest()
+            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[
+                {'id':'publication:1','author':'foundation_monk','text':'A reading.','result_revision':ident}])
+            self.assertEqual(foundation_reply_notes(db,20,11,'thread'),[])
+            self.assertEqual(foundation_reply_notes(db,20,10,'different-thread'),[])
+            db.execute("UPDATE conversation_entry_generations SET generation='replacement'")
+            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[])
+
+
 class PortableHistory(unittest.TestCase):
     def test_owned_generation_has_human_exchanges_only(self):
         with closing(sqlite3.connect(':memory:')) as db:
@@ -202,7 +236,7 @@ class PortableHistory(unittest.TestCase):
                     update_id, origin_chat, origin_thread, origin_message, created_at);
                 CREATE TABLE interaction_session_authors(input_id);
                 CREATE TABLE interaction_results(id,local_turn,native_thread,native_turn,item_id,body);
-                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn);
+                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body);
                 CREATE TABLE turns(id, session_id, from_user_id, execution_harness,
                   execution_generation, status, assistant_text, started_at, completed_at, native_thread_id);
                 INSERT INTO users VALUES(10,1);
@@ -250,15 +284,62 @@ class PortableHistory(unittest.TestCase):
             self.assertEqual([(row['input_id'],row['text']) for row in before_reply['pending_items']],
                              [('input7','Human 7'),('telegram:20','Telegram 20'),('telegram:21','Telegram 21')])
             self.assertEqual(before_reply['after'],page['after'])
+            exchange(25,'Unconfirmed reply',status='failed')
+            declined = {'local_turn':25,'native_tool_declined':True,
+                        'target_execution':{'harness':'claude','revision':binding}}
+            db.execute("UPDATE interaction_instructions SET phase='uncertain',doc=? WHERE sequence=25",
+                       (json.dumps(declined),))
+            ended = read_portable(db,20,10,'claude')
+            self.assertEqual(ended['items'],page['items'])
+            saved = next(row for row in ended['pending_items'] if row['input_id']=='input25')
+            self.assertTrue(saved['native_tool_declined'])
+            self.assertEqual(saved['portable_phase'],'uncertain')
+            db.execute("UPDATE turns SET execution_generation='old' WHERE id=25")
+            self.assertNotIn('input25',[row['input_id'] for row in read_portable(db,20,10,'claude')['pending_items']])
+            limit = {'window':'five_hour','resets_at':1795874400}
+            doc = {'target_execution':{'harness':'claude','revision':binding},
+                   'subscription_limit':limit}
+            db.execute("UPDATE interaction_instructions SET phase='rejected',doc=? WHERE sequence=21",
+                       (json.dumps(doc),))
+            limited = read_portable(db,20,10,'claude')
+            self.assertEqual(limited['items'],page['items'])
+            saved = next(row for row in limited['pending_items'] if row['input_id']=='telegram:21')
+            self.assertEqual(saved['subscription_limit'],limit)
+            self.assertEqual(saved['portable_phase'],'rejected')
             db.execute('DELETE FROM interaction_instructions WHERE sequence>=20')
+            db.execute("INSERT INTO topic_publications VALUES(4,'portable_handoff_input','instruction8',20,10,8,'Handoff from #Design')")
+            db.execute("INSERT INTO topic_publications VALUES(5,'portable_handoff_input','foreign',20,11,8,'Foreign handoff')")
+            db.execute("CREATE VIEW visible_portable_handoff_inputs AS SELECT * FROM topic_publications WHERE id IN (4,5)")
+            early = read_portable(db,20,10,'claude')
+            self.assertEqual(early['items'],page['items'])
+            self.assertEqual([(item['role'],item['text']) for item in early['pending_items']],
+                             [('user','Human 7'),('assistant','Handoff from #Design')])
+            self.assertTrue(early['pending_items'][1]['handoff'])
+            self.assertNotIn('input_id',early['pending_items'][1])
+            db.execute("UPDATE turns SET status='completed' WHERE id=8")
+            self.assertEqual(read_portable(db,20,10,'claude')['pending_items'],page['pending_items'])
             end=page['after']
             revision=page['revision']
             self.assertEqual(read_portable(db,20,10,'claude',after=end,revision=revision)['items'],[])
             self.assertEqual(read_portable(db,20,10,'claude',before=10,revision=revision)['after'],4)
-            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2)")
+            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2,'Private result')")
             report=read_portable(db,20,10,'claude')
             self.assertEqual([item['text'] for item in report['items']],
                              ['Human 1','First','Private result','Human 5','Last'])
+            db.execute("INSERT INTO topic_publications VALUES(2,'portable_report_request',2,20,10,2,?)",
+                       ('Handoff from #Design\n\nInspect the rig.',))
+            db.execute("INSERT INTO topic_publications VALUES(3,'portable_report_request',2,20,11,2,'Foreign handoff')")
+            self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
+                             ['Human 1','First','Human 5','Last'])
+            db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id IN (2,3)")
+            report=read_portable(db,20,10,'claude')
+            self.assertEqual([(item['role'],item['text']) for item in report['items'][2:4]],
+                             [('assistant','Handoff from #Design\n\nInspect the rig.'),('assistant','Private result')])
+            self.assertNotIn('input_id',report['items'][2])
+            db.execute('DROP VIEW visible_portable_report_requests')
+            db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id=3")
+            self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
+                             ['Human 1','First','Human 5','Last'])
             exchange(6,'<daimon-result>{"requests":[],"covered":[]}</daimon-result>')
             empty=read_portable(db,20,10,'claude',after=end,revision=revision)
             self.assertEqual([v['text'] for v in empty['items']],['Human 6'])

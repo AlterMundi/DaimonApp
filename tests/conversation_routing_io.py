@@ -52,8 +52,9 @@ topic_id=8
                                              for line in text.splitlines()
                                              if line.startswith('Transport provenance: ')))
                 assert provenance['via'] == 'interaction-controller'
-                if getattr(self, 'allow_local_dependencies', False) and provenance['source_channel'] == 'local-session':
-                    assert provenance['author']['kind'] == 'session_request'
+                dependencies = {'local-session': 'session_request', 'local-session-result': 'session_result'}
+                if getattr(self, 'allow_local_dependencies', False) and provenance['source_channel'] in dependencies:
+                    assert provenance['author']['kind'] == dependencies[provenance['source_channel']]
                     assert provenance['author']['authorized_human'] == 100
                     assert provenance['original_human_author'] is None
                 else:
@@ -86,13 +87,16 @@ topic_id=8
     def instructions(self, topic):
         return self.row('SELECT i.id,i.phase,i.doc FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE s.thread_id=? AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence', (topic,))
 
-    def answer_worker(self, topic, text, *, item=None, finish=True, phase="final_answer"):
+    def answer_worker(self, topic, text, *, item=None, finish=True, phase="final_answer", complete=True):
         native = self.row('SELECT codex_thread_id FROM sessions WHERE thread_id=?', (topic,))[0][0]
         # A durable queued instruction precedes the simulated peer's native ACK.
         self.wait(lambda: native in self.workers)
         rows = self.instructions(topic)
         requests = sorted({request for _, _, doc in rows for request in json.loads(doc)['requests']})
-        claim = {'requests': requests, 'covered': [row[0] for row in rows], 'completed': requests}
+        covered = [row[0] for row in rows]
+        claim = {'requests': requests, 'covered': covered, 'completed': requests if complete else []}
+        if not complete:
+            claim['deferred'] = covered
         self.broadcast(native, 'item/completed', {'turnId': self.workers[native], 'item': {
             'id': item or 'canonical-answer-'+str(topic), 'type': 'agentMessage', 'phase': phase,
             'text': text+'\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})

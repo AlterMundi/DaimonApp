@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import sqlite3
 import sys
+import threading
 from routing_io import Routing
 
 
@@ -121,8 +122,17 @@ def live_return(binary):
         assert provenance['original_human_author'] is None and provenance['author']['kind']=='session_result'
         j.internal_delivery('Selected dependency completed.')
         assert len(j.runs)==2
-        ok,status=j.tool(7,'session_requests',{});assert ok and status['requests'][0]['phase']=='returned'
-        ok,status=j.tool(7,'session_receive',{'request_id':admitted['request']['id']});assert ok and status['new_return_instruction'] is None
+        local_request=admitted['request']['id']
+        assert 'text' not in admitted['instruction']
+        ok,status=j.tool(7,'session_requests',{})
+        assert ok and status['latest_request_id']==local_request and 'requests' not in status
+        ok,status=j.tool(7,'session_requests',{'request_id':local_request})
+        assert ok and status['request']['phase']=='returned' and 'requests' not in status
+        ok,status=j.tool(7,'session_requests',{'list':True})
+        assert ok and status['requests'][0]['phase']=='returned'
+        ok,status=j.tool(7,'session_receive',{'request_id':admitted['request']['id']});assert ok and status['new_return_instruction'] is None and 'requests' not in status
+        ok,status=j.tool(7,'session_receive',{'request_id':local_request,'include_requests':True})
+        assert ok and status['new_return_instruction'] is None and status['requests'][0]['id']==local_request
         j.answer(7,'Original task completed with the attributed dependency.')
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_public_deliveries WHERE phase!='delivered'")==[(0,)] and j.has('Original task completed with the attributed dependency.',1),seconds=25)
         j.idle()
@@ -219,10 +229,27 @@ def private_draft_does_not_become_public(binary):
         # journal and must not enter the actual completion's coverage.
         with sqlite3.connect(j.root / 'state.sqlite') as conn:
             conn.execute("DELETE FROM interaction_instructions WHERE id='fixture-later-human'")
+        j.allow_native_launch = True
+        human_text = 'Please answer directly in this topic.'
+        update = j.admit(human_text, topic=8)
+        j.wait(lambda: j.row("SELECT status FROM incoming_updates WHERE update_id=?", (update,))
+               == [('queued',)])
+        assert j.runs[thread] == turn
         j.answer(8, 'The authorized dependency result.')
         j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
         j.internal_delivery('The authorized dependency result.')
-        print('PASS in-progress private draft stays private after later human admission')
+        j.wait(lambda: j.runs[thread] != turn)
+        human_packets = [packet for packet in j.rpc if packet.get('method') in ('turn/start', 'turn/steer')
+                         and packet['params'].get('clientUserMessageId') == f'telegram:100:100:{update}']
+        assert [packet['method'] for packet in human_packets] == ['turn/start']
+        reply = 'A visible answer for the independent human original.'
+        j.broadcast(thread, 'item/completed', {'turnId': j.runs[thread], 'item': {
+            'id': 'direct-after-private', 'type': 'agentMessage', 'phase': 'final_answer', 'text': reply}})
+        j.broadcast(thread, 'turn/completed', {'turn': {'id': j.runs[thread], 'status': 'completed'}})
+        j.wait(lambda: j.has(reply, 8))
+        assert not j.has('Private prefix.', 8)
+        assert sum(reply in message['text'] for message, _ in j.messages) == 1
+        print('PASS private draft stays private and a later human original gets a visible turn in the same topic')
     finally:
         j.close()
 
@@ -326,9 +353,12 @@ def one_slot_deferred_return(binary):
         j.broadcast('native-topic-7','item/completed',{'turnId':j.runs['native-topic-7'],'item':{'id':'internal-narration','type':'agentMessage','phase':'final_answer','text':'Original logical task resumed using returned evidence.\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_results WHERE body='Original logical task resumed using returned evidence.'")==[(1,)])
         hidden=j.internal_delivery('Original logical task resumed using returned evidence.')
-        # A genuine later human correction keeps its own public reply. Retained
-        # internal evidence must stay hidden even after this input joins the turn.
+        # The human correction gets a separate public execution after the
+        # private result collector reaches its exact native terminal.
         j.admit('#Alpha Correct the selected original requirement.',topic=1,reply=original)
+        j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='queued')
+        source_thread='native-topic-7'
+        j.broadcast(source_thread,'turn/completed',{'turn':{'id':j.runs[source_thread],'status':'completed'}})
         j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='accepted')
         j.internal_delivery('Original logical task resumed using returned evidence.')
         j.answer(7,'Corrected original task completed using internal evidence.',item='corrected-final')
@@ -370,6 +400,33 @@ def deferred_logical_completion(binary):
     finally:j.close()
 
 
+def local_preparation_wait_stays_private(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare(max_active_workers=2)
+        j.admit('#Alpha Work here and ask Beta about the selected detail.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        j.block_binding = True
+        _, admitted = j.request()
+        j.wait(j.binding_held.is_set)
+        assert j.instructions(8)[0][1] == 'queued'
+        # The tool receipt omits source payload. Verify the retained origin
+        # through the fixture journal before asserting that it stays private.
+        assert j.row("""SELECT s.origin_message IS NOT NULL FROM interaction_instructions i
+                         JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?""",
+                     (admitted['instruction']['id'],)) == [(1,)]
+        # Allow the 10 s notice and Telegram's outbound pacing to elapse.
+        threading.Event().wait(15)
+        assert j.instructions(8)[0][1] == 'queued'
+        assert not j.has('native submission has not started', 1)
+        j.release_binding.set()
+        j.wait(lambda: j.instructions(8)[0][1] == 'accepted')
+        print('PASS internal handoff preparation stays out of the human Telegram topic')
+    finally:
+        j.release_binding.set()
+        j.close()
+
+
 def later_helper_completion(binary):
     j = Sessions(binary, control=True)
     j.allow_native_launch = True
@@ -398,6 +455,19 @@ def later_helper_completion(binary):
 
         helper = j.instructions(8)[0]
         selected = json.loads(helper[2])['requests']
+        advance = 'Beta measured the artifact and left validation open.'
+        progress_claim = {'requests': selected, 'covered': [helper[0]], 'completed': [], 'deferred': [helper[0]]}
+        interim = {'turnId': j.runs[native], 'item': {'id': 'later-progress', 'type': 'agentMessage',
+            'phase': 'final_answer', 'text': advance + '\n<daimon-result>' + json.dumps(progress_claim) + '</daimon-result>'}}
+        j.broadcast(native, 'item/completed', interim)
+        j.broadcast(native, 'item/completed', interim)
+        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('requested',)]
+        assert len(j.internal_delivery(advance)) == 1
+        assert 'left this dependency open' in json.loads(j.instructions(7)[1][2])['text']
+        j.defer(7)
+        j.wait(lambda: j.row("SELECT status FROM turns WHERE session_id=(SELECT id FROM sessions WHERE thread_id=7) ORDER BY id DESC LIMIT 1") == [('completed',)])
+
         claim = {'requests': selected, 'covered': [helper[0]], 'completed': selected}
         answer = 'Beta finished the exact deferred dependency.'
         params = {'turnId': j.runs[native], 'item': {'id': 'later-completion',
@@ -406,13 +476,13 @@ def later_helper_completion(binary):
         j.broadcast(native, 'item/completed', params)
         j.broadcast(native, 'item/completed', params)
         j.broadcast(native, 'turn/completed', {'turn': {'id': j.runs[native], 'status': 'completed'}})
-        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        j.wait(lambda: len(j.instructions(7)) == 3 and j.instructions(7)[2][1] == 'accepted')
         assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('returned',)]
         assert len(j.internal_delivery(answer)) == 1
         assert len(j.instructions(8)) == 2
         j.answer(7, 'The consultation returned to its original caller.')
         j.idle()
-        print('PASS a later ordinary native turn links one exact pending helper, with one internal return on duplicate final observation')
+        print('PASS a later native turn returns one private advance without closing its dependency, then returns one final after duplicate observations')
     finally:
         j.close()
 
@@ -456,7 +526,7 @@ def cancelled_caller(binary):
         j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
         _,admitted=j.request()
         j.wait(lambda:j.instructions(8) and j.instructions(8)[0][1]=='accepted')
-        j.admit('#Alpha /interrupt',topic=1)
+        j.admit('/stop',topic=7)
         j.wait(lambda:j.row('SELECT phase FROM interaction_session_requests WHERE id=?',(admitted['request']['id'],))==[('withdrawn',)])
         j.answer(8,'Completed already accepted helper work after caller interruption.')
         j.wait(lambda:j.row('SELECT count(*) FROM interaction_deliveries')[0][0]>=1,seconds=25)
@@ -464,7 +534,7 @@ def cancelled_caller(binary):
         j.idle()
         assert len(j.instructions(7))==1
         assert len([r for r in j.rpc if r.get('method')=='turn/start' and r['params']['threadId']=='native-topic-7'])==source_starts+1
-        print('PASS scoped caller interruption withdraws automatic return and causal grant; completed accepted helper work remains canonical without restarting caller')
+        print('PASS scoped caller stop withdraws automatic return and causal grant; completed accepted helper work remains canonical without restarting caller')
     finally:j.close()
 
 
@@ -475,6 +545,7 @@ if __name__=='__main__':
     private_draft_does_not_become_public(binary)
     direct_topic_request_and_return(binary)
     one_slot_deferred_return(binary)
+    local_preparation_wait_stays_private(binary)
     deferred_logical_completion(binary)
     later_helper_completion(binary)
     completed_group_not_renarrated(binary)

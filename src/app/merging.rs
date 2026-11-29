@@ -388,6 +388,7 @@ async fn deliver(app: &App, id: &str, chat_kind: &str) -> Result<()> {
         if active
             .sender
             .send(CodexSteerRequest {
+                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: vec![],

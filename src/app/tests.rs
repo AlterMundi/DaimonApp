@@ -1214,9 +1214,22 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
             .is_err()
     );
     store.set_session_busy(key, true).unwrap();
+    let turn = store
+        .record_turn_started(stored.id, &sample_turn_request(key))
+        .unwrap();
+    let hold = "native_writer_hold:100:13";
+    store.save_bot_state(hold, "fixture-hold").unwrap();
     assert!(creation::workspace_owner_command(&app, 100, &selected).is_err());
-    store.set_session_busy(key, false).unwrap();
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    store.take_bot_state(hold).unwrap();
     let adopted = creation::workspace_owner_command(&app, 100, &selected).unwrap();
+    assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
+    let active = store.get_session(key).unwrap().unwrap();
+    assert!(active.busy);
+    assert_eq!(
+        active.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
     assert_eq!(adopted["folder_ready"], true);
     assert_eq!(
         adopted["working_directory"],
@@ -1248,11 +1261,7 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
         .reserve_topic_folder(interrupted, 100, &reserved, Some(session.id))
         .unwrap();
     store.set_session_busy(interrupted, true).unwrap();
-    assert!(
-        creation::workspace_owner_command(&app, 100, &format!("adopt 14 {}", session.id)).is_err()
-    );
     assert!(!reserved.exists());
-    store.set_session_busy(interrupted, false).unwrap();
     assert_eq!(
         creation::workspace_owner_command(&app, 100, &format!("adopt 14 {}", session.id)).unwrap()
             ["folder_ready"],
@@ -1315,6 +1324,7 @@ async fn sends_plain_text_to_the_active_turn() {
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                attributed_root: false,
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
@@ -1363,6 +1373,7 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                attributed_root: false,
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
@@ -1398,6 +1409,7 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                attributed_root: false,
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
@@ -3515,7 +3527,7 @@ async fn backend_serves_owner_controls_with_no_telegram_credentials_or_api() {
     assert_eq!(app.shared.bot_id, 0);
     assert!(app.shared.bot_username().is_none());
     let cancellation = app.shared.shutdown.clone();
-    let mut running = tokio::spawn(app.run());
+    let mut running = tokio::spawn(app.run(std::future::pending()));
     let mut stream = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match UnixStream::connect(&socket).await {
@@ -3686,7 +3698,12 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     );
     let interaction = config.interaction.as_mut().unwrap();
     interaction.goose_foreground = interaction.claude_foreground.clone();
-    interaction.antigravity_foreground = interaction.claude_foreground.clone();
+    interaction.antigravity_matrix_foreground = interaction.claude_foreground.clone();
+    let mut agy = interaction.claude_foreground.clone().unwrap();
+    agy.agy_cli = true;
+    agy.interaction_direct = true;
+    agy.worker_command = vec!["/unused-agy-topic-worker".into()];
+    interaction.antigravity_foreground = Some(agy);
     let app = App::bootstrap(config.clone()).await.unwrap();
     let antigravity_id = uuid::Uuid::now_v7().to_string();
     let antigravity_missing_id = uuid::Uuid::now_v7().to_string();

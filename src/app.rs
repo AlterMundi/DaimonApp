@@ -32,6 +32,7 @@ mod dialogue;
 mod execution_status;
 mod foreground;
 mod forum;
+mod foundation_reading;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
@@ -209,10 +210,17 @@ struct SessionWorkerHandle {
 struct ActiveTurnSteerHandle {
     harness: crate::execution::Harness,
     turn_id: i64,
+    attributed_root: bool,
     physical_turn: Arc<StdMutex<Option<String>>>,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
     attachments: Arc<SteeredFiles>,
     controller_hint: Option<String>,
+}
+
+impl ActiveTurnSteerHandle {
+    fn requires_human_turn(&self, store: &Store) -> Result<bool> {
+        Ok(self.attributed_root || store.native_turn_private(self.turn_id)?)
+    }
 }
 
 /// Keep downloaded steer inputs alive through their exact native execution.
@@ -528,24 +536,32 @@ impl App {
         })
     }
 
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, os_shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+        let owner_shutdown = self.shared.shutdown.clone();
+        let shutdown = async move {
+            tokio::select! {
+                _ = os_shutdown => {}
+                _ = owner_shutdown.cancelled() => {}
+            }
+        };
+        tokio::pin!(shutdown);
         self.start_gateway().await?;
         let telegram = (self.shared.telegram.is_available()
             && !self.shared.config.telegram.external_polling)
             .then(|| self.clone());
         if let Some(adapter) = telegram {
-            if let Err(error) = adapter.run_telegram_ingress().await {
+            if let Err(error) = adapter.run_telegram_ingress(shutdown.as_mut()).await {
                 if self.shared.config.interaction.is_none() {
                     return Err(error);
                 }
                 tracing::error!(
                     "Telegram ingress stopped; DaimonGateway remains available: {error:#}"
                 );
-                shutdown_signal(self.shared.shutdown.clone()).await;
+                shutdown.await;
             }
         } else {
             tracing::info!("DaimonGateway running without embedded Telegram ingress");
-            shutdown_signal(self.shared.shutdown.clone()).await;
+            shutdown.await;
         }
         Ok(())
     }
@@ -787,6 +803,9 @@ impl App {
         {
             return Ok(());
         }
+        if voice::handle(self, &message, from.id, direct_human_attachment).await? {
+            return Ok(());
+        }
         if let Some((engine, profile)) = routing::portable_topic(&self.shared, topic_key) {
             if !message.has_own_attachment()
                 && is_foreign_bot_command(text, self.shared.bot_username().as_deref())
@@ -866,12 +885,10 @@ impl App {
                 from.id,
                 topic_key,
                 (direct_human_text, direct_human_attachment),
-                (engine, &profile.transport.source),
+                engine,
+                profile,
             )
             .await;
-        }
-        if voice::handle(self, &message, from.id).await? {
-            return Ok(());
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {
             return Ok(());
@@ -1564,10 +1581,11 @@ impl App {
                         )
                         .await?;
                     } else {
-                        let session = self.ensure_resolved_session(session_key, user.tg_user_id)?;
                         if let Some(profile) = self.shared.config.interaction.as_ref()
-                            && let Some((engine, _)) = profile.portable_route(session_key)
+                            && let Some((engine, _)) =
+                                routing::portable_topic(&self.shared, session_key)
                         {
+                            let session = self.ensure_session(session_key, user.tg_user_id)?;
                             let (started, queued) = self.shared.store.routed_portable_status(
                                 session.id,
                                 user.tg_user_id,
@@ -1595,7 +1613,8 @@ impl App {
                             }
                             let runtime =
                                 execution_status::portable_runtime(&self.shared, profile, engine)
-                                    .await;
+                                    .await
+                                    .for_topic(Some(session.id));
                             if let Some(model) = runtime["model"].as_str() {
                                 text.push_str(&format!("\nModel: {model}"));
                                 if let Some(effort) = runtime["effort"].as_str() {
@@ -1623,6 +1642,7 @@ impl App {
                                 .await?;
                             return Ok(());
                         }
+                        let session = self.ensure_resolved_session(session_key, user.tg_user_id)?;
                         let uncertain = self
                             .shared
                             .store
@@ -1696,8 +1716,13 @@ impl App {
                     self.send_plain_status(message.chat.id, message.message_thread_id, &text)
                         .await?;
                 }
-                BridgeCommand::Stop => {
-                    if self.stop_session(session_key).await {
+                command @ (BridgeCommand::Stop | BridgeCommand::Interrupt) => {
+                    let requested = if matches!(command, BridgeCommand::Interrupt) {
+                        self.interrupt_session(session_key).await
+                    } else {
+                        self.stop_session(session_key).await
+                    };
+                    if requested {
                         self.send_status(
                             message.chat.id,
                             message.message_thread_id,
@@ -3091,6 +3116,9 @@ impl App {
         let Some(active) = active else {
             return Ok(false);
         };
+        if active.requires_human_turn(&self.shared.store)? {
+            return Ok(false);
+        }
         let admission_epoch = stopping::input_epoch(&self.shared, session_key)?;
 
         let update_id = HUMAN_UPDATE_ID.try_with(|id| *id).ok();
@@ -3131,6 +3159,7 @@ impl App {
         if active
             .sender
             .send(CodexSteerRequest {
+                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: attachments
@@ -3140,7 +3169,12 @@ impl App {
                     .collect(),
                 admission_check: Some({
                     let shared = self.shared.clone();
+                    let local = active.turn_id;
                     crate::codex::SteerInputAdmission::Sync(Arc::new(move || {
+                        anyhow::ensure!(
+                            !shared.store.native_turn_private(local)?,
+                            "The human input requires its own turn"
+                        );
                         shared
                             .store
                             .voice_validate(update_id, session_key, from_user_id)
@@ -3430,6 +3464,10 @@ impl App {
             tracing::warn!("Local dependency withdrawal could not be confirmed");
             return false;
         }
+        self.interrupt_session(key).await
+    }
+
+    async fn interrupt_session(&self, key: SessionKey) -> bool {
         let handle = self.workers.lock().await.get(&key).cloned();
         let Some(handle) = handle else {
             return false;
@@ -3562,24 +3600,24 @@ fn is_text_only_steer_candidate(message: &Message, text: &str) -> bool {
     !text.is_empty() && message.is_text_only()
 }
 
-pub(crate) async fn shutdown_signal(shutdown: CancellationToken) {
+pub(crate) fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
         let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-            _ = shutdown.cancelled() => {}
+            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = shutdown.cancelled() => {}
-        }
+    async {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

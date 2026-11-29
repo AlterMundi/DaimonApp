@@ -18,11 +18,55 @@ window.Conversation = (() => {
     element.title=date.toLocaleString(locale,{dateStyle:"full",timeStyle:"long",hour12:false});
   }
   function mount({api, headers, setCsrf, modeChanged, telegram, readOnly=false, standalone=false, onUnauthorized}) {
-    let hostedTopic;
+    let hostedTopic,hostedResult;
+    function closeHostedResult(){hostedResult?.close();hostedResult=undefined;}
+    async function openHostedResult(room,current){
+      const result=await workspace?.readHostedResult(room,binding,current);
+      if(!result||!current()||document.querySelector('dialog[open]'))return false;
+      const dialog=node('dialog',undefined,'conversation-decision-dialog');
+      const heading=node('h2',result.title),body=node('div',undefined,'reply-text');
+      dialog.setAttribute('aria-label',`Result from ${result.title}`);
+      const close=node('button','Close'),more=node('button','Continue reading');
+      const status=node('p');status.setAttribute('role','status');
+      close.onclick=()=>dialog.close();
+      let item=result.item,text=item.text;
+      const render=()=>{
+        if(window.ConversationMarkdown)window.ConversationMarkdown.render(body,text);
+        else body.textContent=text;
+        more.hidden=!item.more;
+      };
+      more.onclick=async()=>{
+        if(more.disabled)return;
+        more.disabled=true;
+        try{
+          const part=await result.part(item.next);
+          if(!part||!dialog.open)throw Error('Result changed');
+          item=part;text+=part.text;render();
+        }catch{if(dialog.open)status.textContent='This result changed or is no longer available.';}
+        finally{more.disabled=false;}
+      };
+      dialog.addEventListener('close',()=>{if(hostedResult===dialog)hostedResult=undefined;dialog.remove();},{once:true});
+      dialog.append(heading,close,body,more,status);
+      render();
+      document.body.append(dialog);hostedResult=dialog;dialog.showModal();close.focus();
+      return true;
+    }
     const hostSurface=window.ConversationSurface?.create({
       readTopics:readOnly?undefined:room=>api('interaction/sessions?'+new URLSearchParams({
         projection:'holodeck',...(room?{room}:{})
       })),
+      openResult:readOnly?undefined:openHostedResult,closeResult:closeHostedResult,
+      openQuestion:readOnly?undefined:async(room,current)=>{
+        const row=await workspace?.hostedRoom(room,binding,current);
+        if(!row||!current()||!pendingNavigation||document.querySelector('dialog[open]'))return false;
+        const match=/^(-?\d+):(\d+)$/.exec(row.audio_key||'');
+        if(!match)return false;
+        const target={chat_id:Number(match[1]),thread_id:Number(match[2])};
+        if(!Object.values(target).every(Number.isSafeInteger))return false;
+        const questions=await requestControls.questionIds(target,current);
+        return pendingNavigation.openSelected(questions,current);
+      },
+      closeQuestion:()=>pendingNavigation?.closeSelected(),
       selectTopic:readOnly?undefined:async(room,current)=>{
         const allowed=()=>current()&&!posting&&!captureBusy&&!transcriptPreview&&
           !voiceMode?.active&&!microphone?.ownsSend?.()&&!attachedFiles?.hasFiles();
@@ -925,16 +969,29 @@ window.Conversation = (() => {
     const claudeReplied = phase => ["matrix_replied","claude_replied"].includes(phase);
     const claudeFailure = phase => ["claude_rejected","claude_unconfirmed"].includes(phase);
     const savedWaiting=value=>value.routing ? value.routing.phase==="queued" : ["retained","queued"].includes(value.phase);
+    const contextUnavailable=route=>route?.phase==="retained_unsent" && route.context_unavailable;
+    const goalControlUnavailable=route=>route?.phase==="retained_unsent" && route.goal_control_unavailable;
+    const nativeToolDeclinedText="A tool request was declined and the session ended without a reply. Your message is saved.";
     function inputNotice(value){
       if(savedWaiting(value))return composerNotice('',false);
-      composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection'].includes(value.phase) || (!value.phase && !value.routing));
+      composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection'].includes(value.phase) || (!value.phase && !value.routing));
     }
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
     let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
     let telegramNewest=0,telegramLoaded=false,telegramReading=false;
-    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
+    const portableDeliveryText = (phase,toolDeclined,limit) => limit ? subscriptionLimitText(limit) : toolDeclined ? nativeToolDeclinedText : ({
+      queued:"Saved · waiting for the session",
+      submitting:"Sending to the session…",
+      steering:"Waiting for the session to pick up this message",
+      accepted:"Received by the session",
+      retained_unsent:"Saved · waiting to send",
+      uncertain:"Saved · delivery unconfirmed",
+      rejected:"Saved · the session did not receive this message",
+      cancelled:"Saved · sending cancelled",
+    })[phase];
+    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? portableDeliveryText(value.portable_phase,value.native_tool_declined,value.subscription_limit) ?? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
       : value.subscription_limit ? subscriptionLimitText(value.subscription_limit)
-      : value.routing?.subscription_limit ? routeText(value.routing)
+      : (value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) ? routeText(value.routing)
       : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Saved. Claude Code did not receive this message.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
       : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
@@ -951,17 +1008,67 @@ window.Conversation = (() => {
       return `Claude Code reached its ${window}. Your message is saved.${when}`;
     }
     function routeText(route) {
+      if(route.native_tool_declined)return `#${route.label}: ${nativeToolDeclinedText}`;
+      if(goalControlUnavailable(route))return `#${route.label}: Claude Code cannot pause or resume a goal. The goal was not changed. Use /goal to check its status.`;
+      if(contextUnavailable(route))return `#${route.label}: Your message is saved. Claude Code could not recover the earlier context it needs.`;
       if(route.subscription_limit)return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");
       return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[route.phase]||"route retained; inspect its current state.");
     }
-    function clearFocus() {replyFocus=undefined;focusVersion++;$("#conversation-focus").hidden=true;}
+    const commandPanel=$("#conversation-commands"), commandList=$("#conversation-commands-list");
+    let commandRead=0;
+    function closeCommands(){
+      commandRead++;
+      commandPanel.hidden=true;
+      commandList.replaceChildren();
+    }
+    $("#conversation-commands-close").addEventListener("click",()=>{
+      closeCommands();
+      draft.focus();
+    });
+    async function showCommands(){
+      const read=++commandRead, owned=inputGeneration, version=focusVersion;
+      const context=inputReference();
+      const topic=context?.source?.startsWith("session:")?context:workspace?.capture()?.reference;
+      const query=topic?new URLSearchParams({source:topic.source,revision:topic.revision}):null;
+      const current=()=>read===commandRead && owned===inputGeneration && version===focusVersion;
+      commandPanel.hidden=false;
+      commandList.textContent="Loading commands…";
+      try {
+        const result=await api("interaction/commands"+(query?"?"+query:""));
+        if(!current())return;
+        const available=node("ul"), availableNames=new Set();
+        for(const command of result.available){
+          availableNames.add(command.name);
+          available.append(node("li",`/${command.name} · ${command.description}`));
+        }
+        commandList.replaceChildren(node("strong","Available in Conversation"),available);
+        if(result.harness==="claude"){
+          if(!Array.isArray(result.native)){
+            commandList.append(node("p","Claude Code’s command list is temporarily unavailable."));
+            return;
+          }
+          const native=result.native.filter(name=>!availableNames.has(name));
+          if(native.length)commandList.append(
+            node("strong","Reported by Claude Code"),
+            node("p","These commands are listed for reference. Conversation has no action for them yet."),
+            node("p",native.map(name=>`/${name}`).join(" · ")),
+          );
+        }
+      }catch(e){
+        if(!current())return;
+        commandList.textContent="Couldn’t load commands for this topic.";
+        if(e.status===401)failed(e);
+      }
+    }
+    function clearFocus() {closeCommands();replyFocus=undefined;focusVersion++;$("#conversation-focus").hidden=true;}
     function selectFocus(reference,label) {
+      closeCommands();
       replyFocus={reference:JSON.parse(JSON.stringify(reference)),label};focusVersion++;
       $("#conversation-focus-label").textContent=`Reply to ${label}`;$("#conversation-focus").hidden=false;
       draft.focus?.();compose.scrollIntoView?.({block:"nearest"});
     }
-    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
+    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
       onTarget:()=>{clearFocus();syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
       focusComposer:()=>draft.focus?.({preventScroll:true}),onReply:selectFocus,
       audio:row=>{const key=workspaceAudioKey(row);return {muted:mutedSessions.has(key),solo:soloSessions.has(key),filtered:mutedSessions.size>0||soloSessions.size>0};},
@@ -1303,6 +1410,7 @@ window.Conversation = (() => {
       if(typeof value.preview==="string" && value.preview!==card.value.preview){
         card.originalText=undefined;card.originalOffset=undefined;card.autoRevision=undefined;
       }
+      if(card.value.portable_phase==="accepted")value={...value,portable_phase:"accepted"};
       card.value = {...card.value, ...value};
       messageTime(card.time,card.value.received_at);
       if(card.fileList)card.fileList.remove();
@@ -1405,6 +1513,18 @@ window.Conversation = (() => {
       if(microphone?.ownsSend?.())return microphone.submit();
       if (readOnly || posting || !ready || !binding || inputBinding !== binding) return;
       const text = draft.value;
+      if(text.trim()==="/commands" && !attachedFiles?.hasFiles() && !visual?.hasImages()){
+        try {
+          draft.value="";
+          draft.dispatchEvent(new Event("input",{bubbles:true}));
+          await showCommands();
+        } catch {
+          draft.value=text;
+          draft.dispatchEvent(new Event("input",{bubbles:true}));
+          composerNotice("Select your topic again to see its commands.");
+        }
+        return;
+      }
       if(draftState?.hasUnconfirmed(text)){composerNotice('Check message status before sending another message.');return;}
       if (!text.trim() && !attachedFiles?.hasFiles() || text.includes("\0") || new TextEncoder().encode(text).length > 32768) {
         composerNotice("Write a message of at most 32 KiB."); return;

@@ -186,7 +186,7 @@ class LiveTranscription(unittest.TestCase):
         # Upload through the same enrolled-device action scope, not an admin cookie.
         self.provider.receiver['voice']['transcription_profiles']={'openai-live':{},'previous-live':{}}
         retained=[]
-        self.provider.conversation_voice_submit=lambda meta,data: retained.append(meta) or {'id':meta['id'],'phase':'preparing'}
+        self.provider.conversation_voice_submit=lambda meta,data,*,paired: retained.append(meta) or {'id':meta['id'],'phase':'preparing'}
         with TestClient(create_app(self.config,self.provider,lambda raw,bot:int(raw)),base_url='https://example.test') as client:
             headers={'Origin':'https://example.test','Authorization':device['authorization'],
                 'x-dashboard-csrf':device['csrf'],'content-type':'audio/wav',
