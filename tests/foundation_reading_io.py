@@ -74,7 +74,7 @@ text = sys.stdin.read()
 prefix = 'Consider the foundation in this synthetic request: '
 assert text.startswith(prefix)
 mode = text.removeprefix(prefix)
-assert mode in {'early', 'late', 'late-retained', 'rejected', 'uncertain', 'unqualified', 'silence', 'error'}
+assert mode in {'early', 'late', 'late-retained', 'rejected', 'uncertain', 'unqualified', 'silence', 'error', 'disabled'}
 root = Path(__file__).parent
 (root / (mode + '.read')).write_text(text)
 if mode == 'error':
@@ -160,8 +160,22 @@ if mode != 'silence':
         assert not (j.root / "unqualified.read").exists()
         assert j.row("SELECT count(*) FROM audit_log WHERE action='foundation_reading_failed'") == [(1,)]
 
+        j.stop()
+        del j.extra_env["DAIMON_FOUNDATION_READER_TOPICS"]
+        j.context_supported = True
+        j.start()
+        j.wait(lambda: j.row("SELECT value FROM bot_state WHERE key='foundation_reader_topics'") == [('[]',)])
+        last_packet = len(j.packets[native])
+        j.admit("Consider the foundation in this synthetic request: disabled", topic=7)
+        j.wait(lambda: len(j.packets[native]) == last_packet + 1)
+        j.finish(native, j.runs[native])
+        j.wait(lambda: j.row("SELECT status FROM turns WHERE prompt LIKE '%: disabled'") == [("completed",)])
+        assert len(j.contexts) == last_context
+        assert not (j.root / "disabled.read").exists()
+        assert "gateway.foundation_monk" not in j.packets[native][-1].get("additionalContext", {})
+
         with sqlite3.connect(j.root / "state.sqlite") as fixture:
-            fixture.execute("UPDATE conversation_entry_generations SET generation=generation+1 WHERE session_id=?", (local_topic,))
+            assert fixture.execute("SELECT count(*) FROM topic_publications WHERE kind='foundation'").fetchone()[0] > 0
         reply = subprocess.run(
             [j.binary, "--control", str(j.config), "topics", "notices", native],
             capture_output=True, text=True, check=True, timeout=20,

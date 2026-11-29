@@ -445,6 +445,9 @@
         .map(note=>[note.result_revision,note]));
       for(const reply of entries.children){
         const note=notes.get(reply.dataset.resultRevision);
+        for(const child of [...reply.children]){
+          if(child.dataset.replyNote&&child.dataset.replyNote!==note?.id)child.remove();
+        }
         if(!note||[...reply.children].some(child=>child.dataset.replyNote===note.id))continue;
         const aside=el('aside',undefined,'session-reply-note');aside.dataset.replyNote=note.id;
         const text=el('div',note.text);

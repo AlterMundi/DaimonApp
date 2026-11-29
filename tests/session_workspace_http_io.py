@@ -90,11 +90,15 @@ def qualify(binary):
             db.execute('''INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
                 VALUES(?,?,?,'foundation','fixture-reading',?,'recovered_completed','')''',
                 (local,session,human,'**Foundation Monk**\n\nA late fixture reading.'))
+            db.execute("UPDATE bot_state SET value=? WHERE key='foundation_reader_topics'", (json.dumps([session]),))
         refresh=b.get(url+'?revision='+ordinary['revision']+'&after='+str(ordinary['after']))
         assert refresh['items']==[] and len(refresh['reply_notes'])==1, refresh
         assert refresh['reply_notes'][0]=={'id':refresh['reply_notes'][0]['id'],'author':'foundation_monk',
             'text':'A late fixture reading.','result_revision':anchor}
         assert 'reply_notes' not in b.get(url+'?technical=true')
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute("UPDATE bot_state SET value='[]' WHERE key='foundation_reader_topics'")
+        assert b.get(url)['reply_notes']==[]
         print('PASS owned unregistered pin and exact latest-message reply: text + retained ASR voice start/steer the busy native worker without integrating work; selected technical-history HTTP waits for complete appended records; original receipts preserved; zero models.')
     finally:
         if b:b.client.close();b.provider.close()

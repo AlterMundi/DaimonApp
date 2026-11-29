@@ -38,8 +38,11 @@ in `DAIMON_FOUNDATION_READER_TOPICS` and provides absolute paths in
 `DAIMON_FOUNDATION_READER` and `MONK_STATE`. Use a dedicated Monk runtime
 state directory. Gateway runs the selected command with `prelude`, bounded
 to a 65-second process lifetime, 16 KiB input, 4 KiB output and at most eight
-concurrent processes. It launches no recurring job. Remove the topic
-selection to disable it.
+concurrent processes. It launches no recurring job. An absent or empty topic
+selection disables the reader and the note projection. The Gateway publishes its
+loaded topic selection as an empty or populated `foundation_reader_topics`
+journal value for readback and the dashboard. Existing notes are retained.
+The native turn never waits for Monk.
 
 This branch qualifies the Gateway-to-Codex contract with a synthetic native
 peer. Production canaries require the compatible App Server, Conversation

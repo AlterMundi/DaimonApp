@@ -436,6 +436,10 @@ impl App {
             })
             .to_string(),
         )?;
+        store.save_bot_state(
+            "foundation_reader_topics",
+            &serde_json::to_string(foundation_reading::selected_topics())?,
+        )?;
         let (telegram, me) = telegram_ingress::connect(&config, &store).await?;
         store.topic_projection_entry_selection(config.interaction.as_ref())?;
         let codex = CodexRunner::new(config.codex.binary.clone())

@@ -26,14 +26,33 @@ enum Source {
     PairedUpdate(i64),
 }
 
-fn topic_selected(local_session: i64) -> bool {
-    std::env::var("DAIMON_FOUNDATION_READER_TOPICS").is_ok_and(|topics| {
-        topics.len() <= 160
-            && topics.split(',').count() <= 8
-            && topics
-                .split(',')
-                .any(|id| id.parse::<i64>().ok() == Some(local_session))
+pub(super) fn selected_topics() -> &'static [i64] {
+    static TOPICS: std::sync::OnceLock<Vec<i64>> = std::sync::OnceLock::new();
+    TOPICS.get_or_init(|| {
+        let Ok(value) = std::env::var("DAIMON_FOUNDATION_READER_TOPICS") else {
+            return vec![];
+        };
+        if value.is_empty()
+            || value.len() > 160
+            || value.split(',').count() > 8
+            || !["DAIMON_FOUNDATION_READER", "MONK_STATE"]
+                .iter()
+                .all(|name| {
+                    std::env::var_os(name).is_some_and(|path| PathBuf::from(path).is_absolute())
+                })
+        {
+            return vec![];
+        }
+        value
+            .split(',')
+            .map(|id| id.parse::<i64>().ok().filter(|id| *id > 0))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
     })
+}
+
+fn topic_selected(local_session: i64) -> bool {
+    selected_topics().contains(&local_session)
 }
 
 pub(super) fn wake_settled(

@@ -70,6 +70,10 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const reading=reply.children.filter(child=>child.dataset.replyNote);
   assert.deepEqual(reading.map(child=>child.textContent),['Foundation MonkA late reading.']);
   assert(!noted.root.textContent.includes('Different answer.'));
+  noted.notes([]);
+  await noted.control.refresh('binding');await tick();
+  assert(!reply.children.some(child=>child.dataset.replyNote));
+  assert(reply.textContent.includes('Retained answer'));
 
   const readOnly=boot(),portableId='7'.repeat(24);
   readOnly.setSessions(readOnly.getSessions().map(row=>row.id==='b'?{

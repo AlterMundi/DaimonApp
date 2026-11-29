@@ -201,6 +201,8 @@ class FoundationNotes(unittest.TestCase):
                 CREATE TABLE native_collections(local_turn,first_turn);
                 CREATE TABLE conversation_entry_generations(session_id,generation);
                 CREATE TABLE interaction_native_messages(local_turn,native_thread,native_turn,item_id,phase);
+                CREATE TABLE bot_state(key TEXT PRIMARY KEY,value TEXT);
+                INSERT INTO bot_state VALUES('foundation_reader_topics','[20]');
                 INSERT INTO users VALUES(10,1);
                 INSERT INTO sessions VALUES(20,10,'thread',0);
                 INSERT INTO conversation_entry_generations VALUES(20,'current');
@@ -220,6 +222,9 @@ class FoundationNotes(unittest.TestCase):
                 {'id':'publication:1','author':'foundation_monk','text':'A reading.','result_revision':ident}])
             self.assertEqual(foundation_reply_notes(db,20,11,'thread'),[])
             self.assertEqual(foundation_reply_notes(db,20,10,'different-thread'),[])
+            db.execute("UPDATE bot_state SET value='[]' WHERE key='foundation_reader_topics'")
+            self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[])
+            db.execute("UPDATE bot_state SET value='[20]' WHERE key='foundation_reader_topics'")
             db.execute("UPDATE conversation_entry_generations SET generation='replacement'")
             self.assertEqual(foundation_reply_notes(db,20,10,'thread'),[])
 

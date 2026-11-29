@@ -436,6 +436,16 @@ fn foundation_publication_current(
     local: i64,
     source: &str,
 ) -> Result<bool> {
+    let enabled = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_state setting, json_each(setting.value) topic
+         JOIN turns t ON t.session_id=topic.value WHERE setting.key='foundation_reader_topics'
+           AND topic.type='integer' AND t.id=?1)",
+        [local],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !enabled {
+        return Ok(false);
+    }
     let Some(epoch) = source.strip_prefix(&format!("foundation:{local}:")) else {
         return Ok(false);
     };
@@ -712,8 +722,9 @@ impl Store {
                 AND s.codex_thread_id=?2 AND s.force_fresh_thread=0
                 AND p.kind IN ('control','task_control','foundation')
                 AND ((p.kind IN ('control','task_control') AND {CONTROL_NOTICE_SCOPE})
-                     OR (p.kind='foundation' AND
-                         ((t.status='completed' AND p.phase NOT IN ('awaiting_completion','withheld'))
+                     OR (p.kind='foundation' AND EXISTS(SELECT 1 FROM bot_state setting, json_each(setting.value) topic
+                         WHERE setting.key='foundation_reader_topics' AND topic.type='integer' AND topic.value=p.session_id)
+                         AND ((t.status='completed' AND p.phase NOT IN ('awaiting_completion','withheld'))
                           OR p.phase='recovered_completed')
                          AND t.native_thread_id=?2 AND t.from_user_id=?1 AND t.execution_harness='codex'
                          AND n.first_turn <> '' AND EXISTS(SELECT 1 FROM conversation_entry_generations g

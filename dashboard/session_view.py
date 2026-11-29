@@ -92,8 +92,10 @@ def foundation_reply_notes(db, session, human, native):
     # Older receiver journals can still serve the native reply during a rollout.
     tables = db.execute('''SELECT count(*) FROM sqlite_schema WHERE type='table'
         AND name IN ('topic_publications','native_collections',
-                     'conversation_entry_generations','interaction_native_messages')''').fetchone()[0]
-    if tables != 4:
+                     'conversation_entry_generations','interaction_native_messages','bot_state')''').fetchone()[0]
+    if tables != 5 or db.execute('''SELECT 1 FROM bot_state setting, json_each(setting.value) topic
+        WHERE setting.key='foundation_reader_topics' AND topic.type='integer' AND topic.value=?''',
+        (session,)).fetchone() is None:
         return []
     prefix = '**Foundation Monk**\n\n'
     rows = db.execute('''SELECT p.id, p.body, (
