@@ -3058,8 +3058,10 @@ timeout_seconds=5
             journey.wait(source_execution)
             native, scope = source_execution()[0]
             result = "The general conversation verified the synthetic design summary."
+            existing_request, = journey.row("SELECT id FROM interaction_session_requests")[0]
             expected_return = {
                 "text": result, "native": native, "scope": scope, "parent_prompt": provider.original,
+                "request_id": existing_request,
             }
             recover = os.environ.get("FOREGROUND_TEST_TELEGRAM_DEPENDENCY_RECEIVE") == "1"
             provider.test_session_request = False

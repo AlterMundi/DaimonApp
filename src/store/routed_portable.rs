@@ -1283,25 +1283,39 @@ impl Store {
                   AND NOT EXISTS (SELECT 1 FROM interaction_instructions i
                     WHERE i.session_id=p.session_id AND i.phase='rejected'
                     AND json_extract(i.doc,'$.local_turn')=p.id
-                    AND json_type(i.doc,'$.subscription_limit')='object')
+                    AND json_type(i.doc,'$.subscription_limit')='object'
+                    AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT p.native_thread_id
+                         OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT p.id))
              ), ranked AS (
                 SELECT *,row_number() OVER (PARTITION BY scope ORDER BY id DESC) AS position
                 FROM prior WHERE id>coalesce((SELECT max(id) FROM prior WHERE scope='resume_unavailable'),0)
              )
-             SELECT native_thread_id,scope FROM ranked
+             SELECT native_thread_id,scope,EXISTS(
+                 SELECT 1 FROM interaction_instructions q
+                 WHERE ranked.status='failed' AND q.phase IN ('rejected','uncertain')
+                   AND json_extract(q.doc,'$.local_turn')=ranked.id
+                   AND json_extract(q.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
+                   AND json_extract(q.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id
+               ) FROM ranked
              WHERE position=1
                AND (?3 OR NOT EXISTS(
                    SELECT 1 FROM prior exposed JOIN interaction_instructions i
                      ON json_extract(i.doc,'$.local_turn')=exposed.id
                    WHERE exposed.native_thread_id=ranked.native_thread_id AND exposed.scope=ranked.scope
                      AND (json_extract(i.doc,'$.native_claude_resume_fenced')=1
-                          OR (exposed.status='failed' AND i.phase='uncertain'))
+                          OR (exposed.status='failed' AND i.phase='uncertain'
+                              AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT exposed.native_thread_id
+                                   OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)))
                ))
                AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
-                   SELECT 1 FROM interaction_instructions i WHERE i.phase='cancelled'
-                     AND json_extract(i.doc,'$.local_turn')=ranked.id
-                     AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
-                     AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id
+                   SELECT 1 FROM interaction_instructions i
+                    WHERE json_extract(i.doc,'$.local_turn')=ranked.id
+                      AND ((i.phase='cancelled'
+                            AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
+                            AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id)
+                        OR (i.phase IN ('rejected','uncertain')
+                            AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
+                            AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
@@ -1312,6 +1326,7 @@ impl Store {
                 Ok(ClaudeContinuation {
                     session_id: row.get(0)?,
                     scope: row.get(1)?,
+                    quota_boundary: row.get(2)?,
                 })
             },
         )?;
@@ -2147,6 +2162,22 @@ impl Store {
                     SET doc=json_set(doc,'$.subscription_limit',json(?2)) WHERE id=?1",
                     params![input.id, serde_json::to_string(&limit)?],
                 )?;
+                if matches!(phase, Phase::Rejected | Phase::Uncertain)
+                    && outcome["quotaResumeBound"] == true
+                    && crate::interaction::SubscriptionLimit::refused_before_work(outcome)
+                    && outcome["steerSubmitted"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                    && let Some(native) = current.native_thread.as_deref()
+                {
+                    // This qualifies the binding for a different original.
+                    // It neither settles this input nor authorizes replay.
+                    tx.execute(
+                        "UPDATE interaction_instructions
+                         SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?2,'turn',?3)) WHERE id=?1",
+                        params![input.id, native, local],
+                    )?;
+                }
             }
         }
         let missing = (outcome["reason"] == "claude_resume_session_missing")
@@ -3150,6 +3181,81 @@ mod tests {
             .unwrap();
         assert_eq!(scopes.len(), 1);
         assert_eq!(scopes[0].session_id, confirmed_native);
+
+        let (cut, quota_native) = record("failed", &first, &body);
+        let (following, _) = record("running", "", &body);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                VALUES('quota',100,'conversation','quota',100,7,'{}','2026-11-28')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                (id,input_id,session_id,sequence,phase,doc,instance_id)
+                VALUES('quota','quota',?1,?2,'uncertain',?3,'test')",
+                params![
+                    session.id,
+                    cut,
+                    json!({"local_turn":cut,"subscription_limit":{"window":"seven_day"}})
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        }
+        for (receipt, receipt_turn, expected) in [
+            (None, cut, false),
+            (Some("other-native"), cut, false),
+            (Some(quota_native.as_str()), cut - 1, false),
+            (Some(quota_native.as_str()), cut, true),
+        ] {
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?1,'turn',?2)) WHERE id='quota'",
+                params![receipt, receipt_turn],
+            ).unwrap();
+            let candidates = store
+                .routed_claude_continuations(following, &body, false)
+                .unwrap();
+            assert_eq!(
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.session_id == quota_native),
+                expected
+            );
+        }
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT phase FROM interaction_instructions WHERE id='quota'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "uncertain"
+        );
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id='quota'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .routed_claude_continuations(following, &body, false)
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.session_id == quota_native)
+        );
 
         record("failed", "resume_unavailable", &body);
         let (next, _) = record("running", "", &body);
