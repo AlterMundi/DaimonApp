@@ -47,11 +47,17 @@ class Provider(BaseHTTPRequestHandler):
         namespace = next((item["name"] for item in body.get("tools", [])
                           if item.get("type") == "namespace"
                           and any(tool["name"] == tool_name for tool in item["tools"])), None)
-        if namespace and not self.server.called:
+        arguments = None
+        call_id = "fixture_call"
+        if namespace and hasattr(self.server, "next_call"):
+            arguments, call_id = self.server.next_call(body)
+        elif namespace and not self.server.called:
+            arguments = self.server.arguments
+        if arguments is not None:
             self.server.called = True
-            tool = {"type": "function_call", "id": "fc_fixture", "call_id": "fixture_call",
+            tool = {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id,
                     "name": f"{namespace}.{tool_name}", "status": "completed",
-                    "arguments": json.dumps(self.server.arguments)}
+                    "arguments": json.dumps(arguments)}
             deltas = [
                 {"type": "response.output_item.added", "item": {**tool, "status": "in_progress",
                     "arguments": ""}, "output_index": 0},
@@ -291,8 +297,29 @@ def qualify_gateway(gateway, muse):
             home = journey.root / "muse-home"
             home.mkdir()
             server.tool_name = "interaction_controller"
-            server.arguments = {"operation": "capabilities", "arguments": {}}
-            server.expected_output = "session_request"
+            server.expected_output = "Exact canonical return from Beta."
+            original = "Coordinate one fixture task and retain the result."
+            calls = []
+
+            def next_call(body):
+                entries = body.get("input", [])
+                if original not in json.dumps(entries) or len(calls) >= 2:
+                    return None, ""
+                if not calls:
+                    calls.append("coordination_inputs")
+                    return {"operation": calls[0], "arguments": {}}, "fixture_inputs"
+                output = next((item["output"] for item in entries if item.get("type") == "function_call_output"
+                    and item.get("call_id") == "fixture_inputs"), None)
+                if not output:
+                    return None, ""
+                inputs = json.loads(output)["inputs"]
+                calls.append("session_request")
+                return {"operation": calls[1], "arguments": {
+                    "parent_instruction": inputs[0]["instruction"], "request_id": "muse-fixture-return",
+                    "selector": "Beta", "text": "Relay back the selected canonical fixture result.",
+                }}, "fixture_request"
+
+            server.next_call = next_call
             thread = fixture(server, home)
             body, command, worker = worker_fixture(muse, home)
             worker[0] = "/usr/bin/node"
@@ -307,16 +334,22 @@ source={{kind="body",being_ref="{body["beingRef"]}",embodiment_id="{body["embodi
 timeout_seconds=5
 """)
             journey.start()
-            journey.admit("Read my permitted coordination operations.", topic=7)
+            journey.allow_native_launch = True
+            journey.admit(original, topic=7)
             journey.wait(lambda: journey.has("Fixture answer.", 7), seconds=20)
-            assert server.called and server.received_output
-            assert journey.row("""
-                SELECT count(*) FROM interaction_instructions i JOIN turns t
+            journey.wait(lambda: journey.instructions(8) and journey.instructions(8)[-1][1] == "accepted")
+            assert calls == ["coordination_inputs", "session_request"]
+            journey.answer(8, server.expected_output)
+            journey.wait(lambda: journey.row("""
+                SELECT count(*),count(DISTINCT t.native_thread_id) FROM interaction_instructions i JOIN turns t
                   ON t.id=json_extract(i.doc,'$.local_turn')
                 WHERE t.execution_harness='muse' AND t.status='completed'
                   AND json_extract(i.doc,'$.native_input_accepted')=1
-            """) == [(1,)]
-            print("PASS the live Gateway controller replies on the current Muse topic")
+            """) == [(2, 1)], seconds=20)
+            assert server.received_output
+            assert len(journey.instructions(8)) == 1
+            assert journey.row("SELECT phase FROM interaction_session_requests WHERE caller_topic=7") == [("returned",)]
+            print("PASS attributed Muse handoff returns once to the requesting native session")
         finally:
             journey.close()
             if "thread" in locals():

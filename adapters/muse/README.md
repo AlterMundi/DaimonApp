@@ -74,8 +74,11 @@ On a canonical return, Gateway checks the recorded requesting native session
 before admission. This path does not provide in-turn steering or Matrix
 messaging.
 
-The optional Gateway argument runs the loopback journey through the built
-Gateway and verifies that the actual owned controller replies to Muse.
+The optional Gateway argument runs an attributed request through the built
+Gateway. Muse discovers the exact accepted original, sends work to a second
+topic, and resumes the same native session with the verified canonical result.
+The fixture checks the target's single accepted instruction and the two
+distinct receipts on the requesting session.
 
 ```sh
 timeout 45 python3 -B tests/muse_mcp_io.py /path/to/installed/muse-bin /path/to/telecodex
