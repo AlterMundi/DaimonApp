@@ -2978,6 +2978,11 @@ mod tests {
         s.record_turn_native_thread(local, "native-7").unwrap();
         s.begin_update(10).unwrap();
         s.begin_update_steer(10, local).unwrap();
+        assert!(
+            s.interaction_recent_target_direct_inputs(a.key, 100)
+                .unwrap()
+                .is_empty()
+        );
         s.native_direct_input_receipt(a.key, 100, local, "paired-turn", "telegram:100:100:10", 55)
             .unwrap();
         s.accept_update_steer(10).unwrap();
@@ -2990,6 +2995,48 @@ mod tests {
                 [],
                 |row| row.get(0),
             )
+            .unwrap();
+        let direct_inputs = s
+            .interaction_recent_target_direct_inputs(a.key, 100)
+            .unwrap();
+        assert_eq!(direct_inputs.len(), 1);
+        assert_eq!(direct_inputs[0]["instruction"], parent_id);
+        assert_eq!(direct_inputs[0]["input_ref"], 10);
+        assert_eq!(direct_inputs[0]["local_turn"], local);
+        assert_eq!(direct_inputs[0]["native_turn"], "paired-turn");
+        assert_eq!(direct_inputs[0]["transport_phase"], "accepted");
+        assert!(
+            s.interaction_recent_target_inputs(a.key, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            s.interaction_recent_target_direct_inputs(b.key, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            s.interaction_recent_target_direct_inputs(a.key, 101)
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch("SAVEPOINT direct_inputs_test").unwrap();
+            conn.execute(
+                "UPDATE conversation_entry_generations SET generation='replaced' WHERE session_id=?1",
+                [a.id],
+            ).unwrap();
+        }
+        assert!(
+            s.interaction_recent_target_direct_inputs(a.key, 100)
+                .unwrap()
+                .is_empty()
+        );
+        s.conn
+            .lock()
+            .unwrap()
+            .execute_batch("ROLLBACK TO direct_inputs_test; RELEASE direct_inputs_test")
             .unwrap();
         let open = tokio_util::sync::CancellationToken::new();
         let (_, hop, _) = s
