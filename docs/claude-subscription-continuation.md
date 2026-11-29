@@ -6,7 +6,11 @@ After native acceptance, a quota failure leaves the original and any unresolved
 effects unconfirmed. Keep the two cases observable. A provider quota notice is
 an operational status that belongs beside the original, outside assistant
 history. Project that status at most once per topic and quota window through
-the existing publication receipt.
+the existing publication receipt. Direct paired Telegram topics with an exact
+future reset now use that durable notice reservation. Identical later reports
+from the same topic and window reuse it. A lost acknowledgment stays uncertain
+through the ordinary publication writer. Web originals keep their existing
+per-input status. The one-time continuation remains separate from this notice.
 
 ## Proposed receiving contract
 

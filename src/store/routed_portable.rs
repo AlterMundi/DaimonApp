@@ -2162,6 +2162,7 @@ impl Store {
                     SET doc=json_set(doc,'$.subscription_limit',json(?2)) WHERE id=?1",
                     params![input.id, serde_json::to_string(&limit)?],
                 )?;
+                super::topic_publications::claude_quota_notice_on(&tx, &input.id, local, &limit)?;
                 if matches!(phase, Phase::Rejected | Phase::Uncertain)
                     && outcome["quotaResumeBound"] == true
                     && crate::interaction::SubscriptionLimit::refused_before_work(outcome)
@@ -2343,6 +2344,72 @@ mod tests {
             .unwrap();
             assert_eq!(claude_interruption_on(&conn, active, &owner).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn direct_claude_quota_notice_uses_one_owned_publication_per_reset_window() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let local = store
+            .record_turn_started(
+                session.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "Review this draft.".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        let reset = Utc::now().timestamp() + 600;
+        let limit = crate::interaction::SubscriptionLimit {
+            window: Some("seven_day".into()),
+            resets_at: Some(reset),
+        };
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE turns SET status='failed',execution_harness='claude',
+                execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?2)
+              WHERE id=?1", params![local, session.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO interaction_sources VALUES('quota',100,42,'telegram:123','42',100,7,52,'{}',?1)",
+            [now_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO interaction_instructions VALUES('quota','quota',?1,1,'rejected',?2,?3)",
+            params![
+                session.id,
+                json!({"local_turn":local,"subscription_limit":limit}).to_string(),
+                store.instance_id
+            ],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            super::super::topic_publications::claude_quota_notice_on(&conn, "quota", local, &limit)
+                .unwrap();
+        }
+        drop(conn);
+        assert!(store.topic_publication_claim(key, 101).unwrap().is_none());
+        let notice = store.topic_publication_claim(key, 100).unwrap().unwrap();
+        assert!(notice.direct);
+        assert_eq!(notice.kind, "claude_quota_notice");
+        assert_eq!(notice.source, format!("seven_day:{reset}"));
+        store
+            .topic_publication_parts(notice.id, &[notice.body])
+            .unwrap();
+        assert!(store.topic_publication_reserve(notice.id, 0).unwrap());
+        store
+            .topic_publication_receipt(notice.id, 0, None, true)
+            .unwrap();
+        store.topic_publication_finish(notice.id).unwrap();
+        assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
     }
 
     #[test]

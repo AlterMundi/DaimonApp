@@ -1417,7 +1417,15 @@ pub(super) async fn run_routed_portable(
             );
         } else if human_authored && instruction.native_tool_declined {
             super::routing::notice_native_tool_declined(app.shared.clone(), &instruction, local);
-        } else if let Some(limit) = instruction.subscription_limit {
+        } else if human_authored
+            && let Some(limit) = instruction.subscription_limit
+            && (!direct_original
+                || !store.claude_quota_notice_retained(
+                    input.target_session,
+                    input.human_id,
+                    &limit,
+                )?)
+        {
             super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
         }
     }
