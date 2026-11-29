@@ -130,6 +130,11 @@ synthetic memory and a loopback model responder.
 
 ## Confirmed topic inputs across surfaces
 
+The integrating Conversation also lists originals sent directly by the
+paired human to a portable Telegram topic. A receipt from that same running
+native session updates the original in place while the answer is pending.
+The listing and exact original read use the same ownership checks.
+
 With Telegram projection selected, an ordinary paired Conversation original
 is mirrored to its topic after Gateway receives an exact native incorporation
 receipt. It can appear while the turn is still running. A verified correction

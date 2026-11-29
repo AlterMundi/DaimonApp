@@ -432,6 +432,12 @@ if harness == 'antigravity':
     assert decision['observeAcceptance']
 if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
+if 'Hold the final for Telegram ingress projection.' in first['text']:
+    marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
+    until = time.monotonic() + 14
+    while not marker.is_file():
+        assert time.monotonic() < until, 'The native final was never released'
+        time.sleep(0.03)
 if harness == 'antigravity' and 'Continue this topic from Conversation.' in first['text']:
     release = Path(first['workspace']) / 'release-accepted-original-fixture'
     until = time.monotonic() + 14
@@ -625,14 +631,32 @@ timeout_seconds=5
               'destinations': [{'selector': 't77', 'relation': 'new', 'requests': []}]}, ok=False)
         assert j.instructions(77) == []
         assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
-        j.admit(first_prompt, topic=77)
+        if not live_provider:
+            first_prompt += ' Hold the final for Telegram ingress projection.'
+        first_update = j.admit(first_prompt, topic=77)
         j.wait(lambda: bool(j.instructions(77)))
+        if not live_provider:
+            def accepted_original():
+                page = j.read('input', 'telegram-list', '0', 'before')['result']
+                items = [item for item in page['items'] if item['id'] == f'telegram:{first_update}']
+                return len(items) == 1 and items[0]['preview'] == first_prompt and items[0]['portable_phase'] == 'accepted'
+
+            j.wait(accepted_original)
+            trace = j.read('input', 'trace', f'telegram:{first_update}')['result']
+            assert trace['text'] == first_prompt
+            assert j.row(
+                'SELECT COUNT(*) FROM interaction_results r JOIN turns t ON t.id=r.local_turn WHERE t.session_id=?',
+                (binding['conversation_id'],),
+            ) == [(0,)]
+            (j.root / 'release-telegram-ingress-fixture').touch()
         first = json.loads(j.instructions(77)[0][2])
         assert first['target_execution']['harness'] == harness
         j.admit('/status', topic=77)
         j.wait(lambda: j.has(f'{label} is ', 77))
         assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
         j.wait(lambda: j.has(completion, 77), seconds=155)
+        if not live_provider:
+            assert accepted_original()
         assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness=?",
                      (binding['conversation_id'], harness)) == [('completed',)]
         workspace = j.read('input', 'workspace')['result']
