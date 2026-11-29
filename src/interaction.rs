@@ -1087,6 +1087,8 @@ pub struct Instruction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) native_muse_command_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_muse_turn_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,

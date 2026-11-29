@@ -27,6 +27,7 @@ async function main() {
   const profile = await readProfile(path);
   if (mode === '--check-profile') return;
   const stop = new AbortController();
+  const interrupt = new AbortController();
   const timer = setTimeout(() => stop.abort(), 16 * 60 * 1_000);
   const pipe = frames(process.stdin);
   try {
@@ -42,19 +43,41 @@ async function main() {
       throw new Error('Invalid owned topic execution');
     }
     const correlation = { schema, inputId: start.inputId, sessionId: start.sessionId };
+    let observeAcceptance = false;
     const outcome = await runMuseTurn({
       ...profile, cwd: start.workspace, nativeSessionId: start.resumeNativeSessionId ?? undefined,
       env: { HOME: profile.home, PATH: '/usr/bin:/bin' }, text: start.text,
-      commandId: museCommandId(), signal: stop.signal, timeoutMs: 15 * 60 * 1_000,
+      commandId: museCommandId(), signal: stop.signal, interruptSignal: interrupt.signal, timeoutMs: 15 * 60 * 1_000,
+      onInputAccepted(nativeSessionId) {
+        if (!observeAcceptance) return;
+        return writeFrame(process.stdout, {
+          ...correlation, type: 'input_accepted', nativeSessionId,
+        }, stop.signal);
+      },
       async beforeSubmit({ sessionId, commandId }) {
         await writeFrame(process.stdout, {
           ...correlation, type: 'prepare_submission', nativeSessionId: sessionId,
           workspace: start.workspace, commandId, longTurn: true,
+          inputAcceptance: true, workAcceptance: true, targetedInterrupt: true,
         }, stop.signal);
         const decision = (await pipe.next()).value;
-        return decision?.schema === schema && decision.type === 'submission_decision'
+        const committed = decision?.schema === schema && decision.type === 'submission_decision'
           && decision.inputId === start.inputId && decision.sessionId === start.sessionId
           && decision.committed === true;
+        observeAcceptance = committed && decision.observeAcceptance === true;
+        if (committed && decision.targetedInterrupt === true) {
+          void (async () => {
+            for await (const command of pipe) {
+              if (!closed(command, ['schema', 'type', 'inputId', 'sessionId'])
+                  || command.type !== 'interrupt'
+                  || !Object.entries(correlation).every(([key, value]) => command[key] === value)) {
+                throw new Error('Invalid targeted Muse control');
+              }
+              interrupt.abort();
+            }
+          })().catch(() => stop.abort());
+        }
+        return committed;
       },
     });
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome });

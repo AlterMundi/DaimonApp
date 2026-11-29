@@ -455,6 +455,7 @@ fn admit_selected_with_origin_on(
         native_turn: None,
         native_input_accepted: false,
         native_muse_command_id: None,
+        native_muse_turn_id: None,
         codex_recovery_refusal: None,
         codex_successor_reservation: None,
     };

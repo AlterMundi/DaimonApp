@@ -20,7 +20,7 @@ const exec = promisify(execFile);
 
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
-  binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
+  binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, onInputAccepted, signal, interruptSignal,
   timeoutMs = 90_000,
 }) {
   if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
@@ -33,6 +33,8 @@ export async function runMuseTurn({
   let child;
   let closed;
   let cancellation;
+  let interruptListener;
+  let interruptDeadline;
   let selected;
   let exposed = false;
   let reason = 'muse_host_unavailable';
@@ -108,16 +110,33 @@ export async function runMuseTurn({
       return { phase: 'not_submitted', reason };
     }
 
+    if (interruptSignal?.aborted) {
+      return { phase: 'not_submitted', reason: 'native_interrupt_before_prompt' };
+    }
     exposed = true;
     reason = 'muse_native_result_unconfirmed';
     let finalItem;
     let terminal;
     let nativeTurn;
+    let userTurn;
+    let reported = false;
+    async function reportInput() {
+      if (reported || !nativeTurn || userTurn !== nativeTurn || !onInputAccepted) return;
+      reported = true;
+      await onInputAccepted(selected);
+    }
     function event(packet) {
       const data = packet.params;
       if (data?.sessionId !== selected) return;
-      if (packet.method === 'item/completed' && data.item?.kind === 'agentMessage'
-          && data.item.messagePhase === 'finalAnswer') finalItem = data.item;
+      if (packet.method === 'item/completed') {
+        const item = data.item;
+        if (item?.kind === 'userMessage' && item.commandId === commandId && item.text === text
+            && typeof item.turnId === 'string' && (!nativeTurn || item.turnId === nativeTurn)) {
+          userTurn = item.turnId;
+        } else if (item?.kind === 'agentMessage' && item.messagePhase === 'finalAnswer') {
+          finalItem = item;
+        }
+      }
       if (packet.method === 'turn/completed') terminal = data;
     }
     const accepted = await request('turn/start', {
@@ -128,7 +147,25 @@ export async function runMuseTurn({
         || !accepted.startedNewTurn || accepted.status !== 'accepted' || accepted.disposition !== 'started') {
       throw new Error('MSP original was not confirmed on an independent native turn');
     }
-    while (terminal?.turnId !== nativeTurn) event(await receive());
+    let submittedInterrupt;
+    if (interruptSignal && UUID.test(nativeTurn)) {
+      interruptListener = addAbortListener(interruptSignal, () => {
+        if (terminal?.turnId === nativeTurn || stop.aborted) return;
+        submittedInterrupt = send({
+          id: ++nextId, method: 'turn/interrupt',
+          params: { commandId: museCommandId(), sessionId: selected, turnId: nativeTurn },
+        }).then(() => true, () => false);
+        interruptDeadline = setTimeout(() => child.kill('SIGTERM'), 5_000);
+      });
+    }
+    await reportInput();
+    while (terminal?.turnId !== nativeTurn) {
+      event(await receive());
+      await reportInput();
+    }
+    if (terminal.terminal === 'cancelled' && await submittedInterrupt === true) {
+      return { phase: 'interrupted', sessionId: selected, commandId, nativeTurn };
+    }
     if (terminal.terminal !== 'completed' || finalItem?.turnId !== nativeTurn
         || typeof finalItem.text !== 'string' || !finalItem.text.trim()
         || Buffer.byteLength(finalItem.text) > MAX_TEXT) {
@@ -140,6 +177,8 @@ export async function runMuseTurn({
       : { phase: 'not_submitted', reason };
   } finally {
     cancellation?.[Symbol.dispose]();
+    interruptListener?.[Symbol.dispose]();
+    clearTimeout(interruptDeadline);
     if (child) {
       child.stdin.end();
       child.stdout.destroy();

@@ -50,3 +50,18 @@ python3 -B tests/muse_topic_io.py /path/to/telecodex /path/to/installed/muse-bin
 This journey has no Meta requests. Live topic activation requires its own
 authenticated receiving selection and a verified subscription-backed reply.
 [MSP wire guide](https://meta-models.github.io/muse-code-sdk/1.4/guides/msp-wire/)
+
+## Native input and interruption receipts
+
+The worker reports incorporation after MSP records the exact user text with
+the selected session, turn and command ID. The Gateway can use that receipt
+to project the original before Muse finishes answering. An unrelated item
+or a turn-start acknowledgment alone supplies no incorporation receipt.
+
+When Gateway negotiates targeted interruption, the worker uses
+[`turn/interrupt`](https://meta-models.github.io/muse-code-sdk/1.4/generated/msp/methods/turn-interrupt/)
+with the selected native turn ID and a distinct command ID. The matching
+cancelled terminal event is the settlement evidence. A completed answer can
+still win the race. Without a terminal receipt, the original remains
+uncertain. Echo and wire fixtures qualify these controls without a Meta
+provider request.

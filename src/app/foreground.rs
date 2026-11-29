@@ -769,7 +769,13 @@ pub(in crate::app) async fn execute_worker(
                             && outcome["sessionId"].as_str() == native_session.as_deref()
                             && match engine {
                                 ForegroundEngine::Claude => outcome["cancelled"].is_array(),
-                                ForegroundEngine::Muse => false,
+                                ForegroundEngine::Muse =>
+                                    acp_topic.is_some()
+                                        && outcome.get("cancelled").is_none()
+                                        && outcome["nativeTurn"]
+                                            .as_str()
+                                            .is_some_and(|id| uuid::Uuid::parse_str(id)
+                                                .is_ok_and(|uuid| uuid.to_string() == id)),
                                 ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
                                     acp_topic.is_some() && outcome.get("cancelled").is_none(),
                                 ForegroundEngine::Qwen | ForegroundEngine::MiniMax =>
@@ -1437,7 +1443,7 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                    acceptance: ((matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Muse) || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {

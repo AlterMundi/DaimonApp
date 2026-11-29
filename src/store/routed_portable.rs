@@ -2618,6 +2618,7 @@ impl Store {
                         | Harness::Goose
                         | Harness::Qwen
                         | Harness::MiniMax
+                        | Harness::Muse
                 )
             })
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
@@ -2746,6 +2747,24 @@ impl Store {
         }
         if current.phase == Phase::Submitting {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            if (reply.is_some() || outcome["phase"] == "interrupted")
+                && current.native_thread.as_deref() == outcome["sessionId"].as_str()
+                && current
+                    .target_execution
+                    .as_ref()
+                    .is_some_and(|binding| binding.harness == Harness::Muse)
+                && current.native_muse_command_id.is_some_and(|command| {
+                    outcome["commandId"].as_str() == Some(command.to_string().as_str())
+                })
+                && let Some(native_turn) = outcome["nativeTurn"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_muse_turn_id',?2) WHERE id=?1",
+                    params![input.id, native_turn.to_string()],
+                )?;
+            }
         }
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),

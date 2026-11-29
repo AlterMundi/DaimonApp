@@ -43,13 +43,17 @@ timeout_seconds=5
             journey.admit(original, topic=7)
             journey.wait(lambda: journey.has(original, 7), seconds=15)
         rows = journey.row("""
-            SELECT t.status,t.native_thread_id,json_extract(i.doc,'$.native_muse_command_id')
+            SELECT t.status,t.native_thread_id,json_extract(i.doc,'$.native_muse_command_id'),
+                   json_extract(i.doc,'$.native_input_accepted'),json_extract(i.doc,'$.native_muse_turn_id')
             FROM turns t JOIN sessions s ON s.id=t.session_id
             JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
             WHERE s.thread_id=7 AND t.execution_harness='muse' ORDER BY t.id
         """)
-        assert len(rows) == 2 and all(status == "completed" and session and command for status, session, command in rows), rows
-        assert rows[0][1] == rows[1][1] and rows[0][2] != rows[1][2], rows
+        assert len(rows) == 2 and all(
+            status == "completed" and session and command and receipt == 1 and native_turn
+            for status, session, command, receipt, native_turn in rows
+        ), rows
+        assert rows[0][1] == rows[1][1] and rows[0][2] != rows[1][2] and rows[0][4] != rows[1][4], rows
         assert journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=7") == [("native-topic-7",)]
         requests_before_rename = len(journey.rpc)
         journey.command("/rename Named Muse topic", "Telegram topic renamed.", topic=7)
