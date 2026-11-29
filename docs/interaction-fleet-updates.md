@@ -47,7 +47,9 @@ Use the existing collector-preserving cutover and retain the observed worker and
 projection outcomes in the same deployment checkpoint. Apply the private
 [foreground acceptance procedure](interaction.md#qualify-a-private-matrix-foreground-route)
 for each newly selected harness. A staged binary and a live functional exchange
-have separate evidence.
+have separate evidence. Gateway handles normal process shutdown before it
+opens the journal. Stopping during optional Telegram identity or menu setup
+releases the same writer without waiting for a Telegram response.
 
 For collector-preserving listener replacement, snapshot every owned goal's
 identity, revision, pause state and accounting, but enumerate turns only for

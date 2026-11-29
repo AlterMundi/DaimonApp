@@ -280,6 +280,7 @@ impl Store {
                 }
             }
         }
+        super::topic_publications::settle_foundation_on(&tx, selected.local, Some(turns))?;
         let last = turns.last().context("Empty native recovery snapshot")?;
         let terminal = last["status"]
             .as_str()
@@ -555,6 +556,78 @@ mod tests {
                 .unwrap()
         );
     }
+    #[test]
+    fn pending_foundation_needs_exact_native_completion_after_restart() {
+        for fenced in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let (local, key) = start(&s);
+            let epoch = s.stop_admission_epoch(key).unwrap();
+            assert!(
+                !s.foundation_publication_notice(local, key, 100, "first", &epoch, "Reading")
+                    .unwrap()
+            );
+            let pending: i64 = s.conn.lock().unwrap().query_row(
+                "SELECT id FROM topic_publications WHERE kind='foundation' AND phase='awaiting_completion'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                s.thread_control_notices(100, "native", None).unwrap()["items"],
+                json!([])
+            );
+            drop(s);
+
+            let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            assert_eq!(
+                s.thread_control_notices(100, "native", None).unwrap()["items"],
+                json!([])
+            );
+            if fenced {
+                s.save_bot_state("stop_admission_epoch:100", "fixture-new-epoch")
+                    .unwrap();
+            }
+            {
+                let mut conn = s.conn.lock().unwrap();
+                let tx = conn.transaction().unwrap();
+                super::super::topic_publications::settle_foundation_on(
+                    &tx,
+                    local,
+                    Some(&[snapshot("different", "completed", "Other answer")]),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            assert_eq!(
+                s.thread_control_notices(100, "native", None).unwrap()["items"],
+                json!([])
+            );
+            let selected = s.native_collection_next().unwrap().unwrap();
+            s.native_collection_observed(
+                &selected,
+                &[snapshot("first", "completed", "Recovered answer")],
+                false,
+            )
+            .unwrap();
+
+            let feed = s
+                .thread_control_notices(100, "native", Some(pending))
+                .unwrap();
+            let notices = feed["items"].as_array().unwrap();
+            assert_eq!(notices.len(), usize::from(!fenced));
+            if !fenced {
+                assert_eq!(notices[0]["native_turn"], "first");
+                assert_eq!(notices[0]["author"], "foundation_monk");
+            }
+            while let Some(publication) = s.topic_publication_claim(key, 100).unwrap() {
+                assert_ne!(
+                    publication.kind, "foundation",
+                    "Recovery exposes only the owner notice"
+                );
+                s.topic_publication_not_selected(publication.id).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn missed_completion_is_recovered_once_and_pending_delivery_survives_restart() {
         let file = tempfile::NamedTempFile::new().unwrap();

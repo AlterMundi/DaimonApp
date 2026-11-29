@@ -3527,7 +3527,7 @@ async fn backend_serves_owner_controls_with_no_telegram_credentials_or_api() {
     assert_eq!(app.shared.bot_id, 0);
     assert!(app.shared.bot_username().is_none());
     let cancellation = app.shared.shutdown.clone();
-    let mut running = tokio::spawn(app.run());
+    let mut running = tokio::spawn(app.run(std::future::pending()));
     let mut stream = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match UnixStream::connect(&socket).await {

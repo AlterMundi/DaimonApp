@@ -1380,6 +1380,7 @@ fn steer(
         crate::files::rendered(&app.shared.config.db_path, &input.files)?
     );
     let packet = CodexSteerRequest {
+        attributed_context: None,
         tool_output: None,
         observation: None,
         images: crate::visual::attachments(&app.shared.config.db_path, input.visual.as_ref())?

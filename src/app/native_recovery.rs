@@ -70,7 +70,7 @@ pub(super) async fn tick(app: &App) -> Result<()> {
                         && let Some(observation)=app.shared.codex.terminal_observation(&selected.native,physical).await?
                     {
                         let (response,received)=oneshot::channel();
-                        if active.sender.send(CodexSteerRequest{tool_output:None,observation:Some(observation),images:vec![],text:String::new(),client_message_id:None,goal:None,admission_check:None,response}).is_ok()
+                        if active.sender.send(CodexSteerRequest{attributed_context:None,tool_output:None,observation:Some(observation),images:vec![],text:String::new(),client_message_id:None,goal:None,admission_check:None,response}).is_ok()
                             && matches!(tokio::time::timeout(std::time::Duration::from_secs(2),received).await,Ok(Ok(Ok(_)))) {
                             // Only lifecycle was reconciled. Full output and its
                             // collection checkpoint remain retained and unread.
@@ -132,6 +132,7 @@ pub(super) async fn tick(app: &App) -> Result<()> {
                                 .map(str::to_owned);
                             let (response, _) = oneshot::channel();
                             let _ = active.sender.send(CodexSteerRequest {
+                attributed_context: None,
                 tool_output: None,
                                 observation: Some(crate::codex::NativeTerminalObservation {
                                     turn_id: turn["id"]
