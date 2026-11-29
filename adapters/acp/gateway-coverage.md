@@ -219,13 +219,12 @@ DaimonCraft design has separate evidence requirements.
 
 ### Current ITACA receiving evidence
 
-- ITACA selected Gateway source `e672ae6c` with the paired Qwen and MiniMax
-  workers from the same qualified tree. This release includes retained
-  session requests and returns, targeted interruption and long paired
-  turns. The existing native collector, progress and uncertain inputs
-  survived the scoped Gateway switch. Readback after deployment verified
-  the signed status, skill and DMK catalog for both receiving bodies.
-  Native steering and early mirror changes have their own receiving checks.
+- ITACA selected Gateway source `30457a6a` with the paired Qwen and MiniMax
+  workers from the same qualified tree. It includes the coordination and
+  long-turn behavior already selected at `e672ae6c` and adds the qualified
+  native steering paths. The existing native collector and uncertain
+  inputs survived the scoped switch. The exact release passed the paired
+  Qwen and MiniMax Gateway fixtures. First live topic replies remain open.
 - The selected Gateway has distinct Antigravity, Muse Code, Qwen Code and
   MiniMax Code topics. Qwen and MiniMax were opened empty with their native
   profiles selected before inference. Both signed worker profiles expose
