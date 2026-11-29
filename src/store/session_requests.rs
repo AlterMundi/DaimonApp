@@ -170,6 +170,9 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
     let Some(author) = author_on(conn, &i.input_id)? else {
         return Ok(true);
     };
+    if author["kind"] == "quota_recovery" {
+        return super::routed_portable::quota_continuation_allowed_on(conn, &i, &author);
+    }
     if author["kind"] == "workflow_step" {
         return super::workflows::input_allowed_on(conn, &author, &i);
     }

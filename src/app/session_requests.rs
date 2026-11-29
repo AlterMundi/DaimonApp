@@ -110,7 +110,7 @@ pub(super) fn tool_call(
             let args:Envelope=serde_json::from_value(request.arguments.clone())?;
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
-                    .is_some_and(|author| author["kind"]=="session_result");
+                    .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
             if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_receive" | "topic_history" | "project_checkpoint_shadow") {
                 bail!("Operation is unavailable for this work session");
             }

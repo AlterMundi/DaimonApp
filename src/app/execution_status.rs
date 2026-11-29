@@ -83,8 +83,26 @@ async fn observe_claude(
     {
         return value.clone();
     }
+    let observed = sample_claude_runtime(command, index, key, None).await;
+    let ttl = if observed.is_object() { 90 } else { 20 };
+    cache.observation = Some((
+        key,
+        Instant::now() + Duration::from_secs(ttl),
+        observed.clone(),
+    ));
+    observed
+}
+
+async fn sample_claude_runtime(
+    command: &[String],
+    index: usize,
+    key: [u8; 32],
+    topic: Option<i64>,
+) -> Value {
     let mut invocation = command.to_owned();
+    invocation.truncate(index + 2);
     invocation[index] = "--observe-runtime".into();
+    invocation.extend(topic.map(|id| id.to_string()));
     let mut child = tokio::process::Command::new(&invocation[0]);
     child
         .args(&invocation[1..])
@@ -93,7 +111,7 @@ async fn observe_claude(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let sample = tokio::time::timeout(Duration::from_secs(12), child.output()).await;
-    let observed = match sample {
+    match sample {
         Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 2048 => {
             serde_json::from_slice::<Value>(&output.stdout).ok()
         }
@@ -102,14 +120,51 @@ async fn observe_claude(
     .filter(|_| {
         profile_bytes(&command[index + 1]).is_some_and(|bytes| fingerprint(command, &bytes) == key)
     })
-    .unwrap_or(Value::Null);
-    let ttl = if observed.is_object() { 90 } else { 20 };
-    cache.observation = Some((
-        key,
-        Instant::now() + Duration::from_secs(ttl),
-        observed.clone(),
-    ));
-    observed
+    .unwrap_or(Value::Null)
+}
+
+fn claude_profile(command: &[String]) -> Option<(usize, [u8; 32])> {
+    let index = command
+        .windows(2)
+        .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())?;
+    let bytes = profile_bytes(&command[index + 1])?;
+    let profile: Value = serde_json::from_slice(&bytes).ok()?;
+    profile["subscriptionEmail"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some((index, fingerprint(command, &bytes)))
+}
+
+pub(super) fn claude_quota_profile(command: &[String]) -> Option<String> {
+    let (_, key) = claude_profile(command)?;
+    Some(format!("{:x}", sha2::digest::Output::<Sha256>::from(key)))
+}
+
+pub(super) async fn claude_reset_available(
+    command: &[String],
+    topic: i64,
+    profile: &str,
+    window: &str,
+    reset: i64,
+) -> bool {
+    let Some((index, key)) = claude_profile(command) else {
+        return false;
+    };
+    if claude_quota_profile(command).as_deref() != Some(profile) {
+        return false;
+    }
+    let field = match window {
+        "five_hour" => "session",
+        "seven_day" => "weekly",
+        _ => return false,
+    };
+    let observed = sample_claude_runtime(command, index, key, Some(topic)).await;
+    observed[field]["available"]
+        .as_f64()
+        .is_some_and(|n| n > 0.0 && n <= 100.0)
+        && observed[field]["resets_at"]
+            .as_i64()
+            .is_some_and(|n| n > reset && n > Utc::now().timestamp())
 }
 
 fn fingerprint(command: &[String], bytes: &[u8]) -> [u8; 32] {

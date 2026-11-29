@@ -51,6 +51,9 @@ pub struct InteractionConfig {
     pub matrix_targets: Vec<MatrixTarget>,
     pub matrix_transport: Option<MatrixTransportConfig>,
     pub claude_foreground: Option<ForegroundConfig>,
+    /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
+    #[serde(default)]
+    pub claude_quota_resume_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
     pub antigravity_foreground: Option<ForegroundConfig>,
     /// Existing SDK worker for signed Matrix originals when a topic uses agy.
@@ -466,6 +469,17 @@ impl InteractionConfig {
         {
             bail!("Invalid interaction owner, entry, target count or active worker limit");
         }
+        anyhow::ensure!(
+            self.claude_quota_resume_topics.len() <= 8
+                && self.claude_quota_resume_topics.iter().all(|id| {
+                    *id > 0
+                        && *id != self.topic_id
+                        && self
+                            .portable_route(SessionKey::new(self.chat_id, Some(*id)))
+                            .is_some_and(|(engine, _)| engine == ForegroundEngine::Claude)
+                }),
+            "Claude quota recovery requires explicitly selected owned Claude work topics"
+        );
         if self.observer_model.as_ref().is_some_and(|v| {
             v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control() || c.is_whitespace())
         }) || self.observer_reasoning_effort.as_deref().is_some_and(|v| {
@@ -1240,6 +1254,7 @@ mod tests {
             matrix_targets: vec![],
             matrix_transport: None,
             claude_foreground: None,
+            claude_quota_resume_topics: vec![],
             goose_foreground: None,
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,

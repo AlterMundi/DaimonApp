@@ -162,6 +162,12 @@ pub(super) fn result_on(
 ) -> Result<Vec<Delivery>> {
     let root = super::interaction::instruction_on(tx, root_id, human)?
         .context("Interaction root missing")?;
+    let quota_reply = match super::session_requests::author_on(tx, &root.input_id)? {
+        Some(author) if author["kind"] == "quota_recovery" => {
+            super::routed_portable::quota_continuation_allowed_on(tx, &root, &author)?
+        }
+        _ => false,
+    };
     let (body, claim) = worker_result(text);
     if capture {
         super::interaction::record_native_message_on(
@@ -307,7 +313,8 @@ pub(super) fn result_on(
                 let internal =
                     super::session_requests::author_on(tx, &candidate.input_id)?.is_some();
                 internal_input |= internal;
-                human_input |= !internal && (claim.is_none() || covered.contains(&candidate.id));
+                human_input |= (quota_reply && candidate.id == root.id)
+                    || !internal && (claim.is_none() || covered.contains(&candidate.id));
             }
         }
         // A deferred logical task can genuinely finish after its original

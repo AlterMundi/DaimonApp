@@ -93,6 +93,72 @@ async fn tick(app: &App, batch: usize) -> Result<()> {
             )?;
         }
     }
+    if let Err(_error) = recover_claude_quota(app).await {
+        tracing::warn!("Claude quota continuation remains pending");
+    }
+    Ok(())
+}
+
+async fn recover_claude_quota(app: &App) -> Result<()> {
+    use crate::interaction::ForegroundEngine;
+    let Some(base) = app.shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    if base.claude_quota_resume_topics.is_empty() {
+        return Ok(());
+    }
+    let cfg = app.shared.store.interaction_profile(base)?;
+    for topic in &cfg.claude_quota_resume_topics {
+        if app.shared.shutdown.is_cancelled() {
+            break;
+        }
+        let key = SessionKey::new(cfg.chat_id, Some(*topic));
+        if app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .contains_key(&key)
+            || app.shared.store.native_writer_held(key)?
+        {
+            continue;
+        }
+        let Some((ForegroundEngine::Claude, worker)) = cfg.portable_route(key) else {
+            continue;
+        };
+        let Some(profile) = super::execution_status::claude_quota_profile(&worker.worker_command)
+        else {
+            continue;
+        };
+        let Some((id, window, reset, session)) =
+            app.shared
+                .store
+                .due_claude_quota_original(key, cfg.human_id, &profile)?
+        else {
+            continue;
+        };
+        let available = tokio::select! {
+            biased;
+            _=app.shared.shutdown.cancelled()=>return Ok(()),
+            available=super::execution_status::claude_reset_available(&worker.worker_command,session,&profile,&window,reset)=>available,
+        };
+        if available
+            && !app
+                .shared
+                .routing_runs
+                .lock()
+                .expect("routing mutex poisoned")
+                .contains_key(&key)
+            && let Some(next) = app
+                .shared
+                .store
+                .claim_claude_quota_original(&cfg, key, &id, &profile, reset)?
+        {
+            super::routing::dispatch(app, &next.id, cfg.human_id).await?;
+        }
+        // One bounded account observation per existing backend tick.
+        break;
+    }
     Ok(())
 }
 

@@ -12,9 +12,19 @@ from the same topic and window reuse it. A lost acknowledgment stays uncertain
 through the ordinary publication writer. Web originals keep their existing
 per-input status. The one-time continuation remains separate from this notice.
 
-## Proposed receiving contract
+## Receiving contract
 
-Add a bounded deferred continuation to the existing Gateway due-work driver.
+The Gateway due-work driver can continue explicitly selected direct Claude
+work topics after an independently observed reset. Selection defaults to empty.
+Set `claude_quota_resume_topics` under `[interaction]` for the chosen existing
+topics. The existing `goal_recovery.enabled` driver must be running.
+The first route requires the adapter's exact no-work terminal receipt, a pinned
+session, and a supported five-hour or account-wide weekly window. Uncertain
+external work, attachments, commands, provider-specific windows and historical
+cuts without a captured profile stay retained for ordinary scoped handling.
+The drive makes at most four model-free observations per cut, with five minutes
+between samples and a one-day expiry after reset. It observes at most one account
+per existing tick.
 It is owned by the exact enrolled Claude topic and the retained authorization
 for the interrupted work. It keeps the original instruction and execution
 identities, provider account and model, observed reset and hold/generation
@@ -29,10 +39,9 @@ maintenance. Pause or cancel the pending continuation on an explicit hold.
 A newer human turn that continues the work supersedes the deferred intent.
 An expired lease or unknown native submission never creates another attempt.
 
-Resume the pinned Claude native session when the same effective owner scope
-and native resume target still qualify. A confirmed missing session may use
-the owned logical topic's last complete exchanges and exact interrupted
-original as attributed historical context. Start only a continuation of
+Resume the pinned Claude native session only when the same resolved owner scope,
+provider profile and prepared native target still qualify. If that session is
+unavailable, defer to the ordinary separately qualified resume/history path. Start only a continuation of
 the retained task. Keep user inputs already accepted, unresolved effects
 and canonical returns attached to their original receipts. Keep other queued
 originals and attributed returns in their existing ordered admission lane.

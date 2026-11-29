@@ -1093,6 +1093,19 @@ pub(super) async fn run_routed_portable(
         .interaction_source(&input.id, input.human_id)?
         .transcription
         .is_some();
+    let quota_profile = (engine == ForegroundEngine::Claude
+        && direct_original
+        && cfg
+            .claude_quota_resume_topics
+            .contains(&input.target.thread_id)
+        && !transcribed_original
+        && request.attachments.is_empty()
+        && selected_profile.is_none()
+        && !input.text.trim_start().starts_with('/')
+        && input.text.len() <= 8000)
+        .then(|| super::execution_status::claude_quota_profile(&config.worker_command))
+        .flatten();
+    let quota_context = author.as_ref().filter(|a| a["kind"] == "quota_recovery");
     // Retain the controller catalog on a canonical result so its receiving
     // turn can resume the requesting session. The journal checks each action
     // against its current input, and a result cannot authorize new work.
@@ -1100,7 +1113,7 @@ pub(super) async fn run_routed_portable(
         || author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
-                Some("session_request" | "session_result")
+                Some("session_request" | "session_result" | "quota_recovery")
             )
         });
     let output_workspace = (engine == ForegroundEngine::Claude
@@ -1137,7 +1150,7 @@ pub(super) async fn run_routed_portable(
             }
         });
 
-    let outcome = async {
+    let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
         // files using the paired authority they inherit for host tools.
@@ -1176,6 +1189,15 @@ pub(super) async fn run_routed_portable(
         } else {
             Vec::new()
         };
+        if let Some(quota)=quota_context {
+            let pinned=quota["pinned_native_session"].as_str();
+            anyhow::ensure!(
+                cfg.claude_quota_resume_topics.contains(&input.target.thread_id)
+                    && selected_profile.is_none()
+                    && super::execution_status::claude_quota_profile(&config.worker_command).as_deref()==quota["profile"].as_str()
+                    && resume.first().is_some_and(|row| Some(row.session_id.as_str())==pinned),
+                "Claude quota continuation no longer matches the selected native session or provider profile");
+        }
         let goose_store = config.goose_topic_store_id.as_deref();
         let acp_workspace = if config.agy_cli || goose_store.is_some() {
             anyhow::ensure!(routed_host_access && paired_work,
@@ -1290,6 +1312,10 @@ pub(super) async fn run_routed_portable(
                 },
                 |prepared| {
                     if cancel.is_cancelled()
+                        || quota_context.is_some_and(|quota| {
+                            prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
+                            || super::execution_status::claude_quota_profile(&config.worker_command).as_deref()!=quota["profile"].as_str()
+                        })
                         || missing_resume.as_ref().is_some_and(|(scope, _)| {
                             prepared["native_session_scope"].as_str() != Some(scope.as_str())
                         })
@@ -1359,6 +1385,15 @@ pub(super) async fn run_routed_portable(
             missing_resume = Some((scope.to_owned(), outcome));
         }
     }.await.unwrap_or(Value::Null);
+    if let Some(obj) = outcome.as_object_mut() {
+        obj.remove("gatewayQuotaRecoveryProfile");
+        if let Some(profile) = quota_profile
+            && super::execution_status::claude_quota_profile(&config.worker_command).as_deref()
+                == Some(profile.as_str())
+        {
+            obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
+        }
+    }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
         if outcome["phase"] == "completed" {
