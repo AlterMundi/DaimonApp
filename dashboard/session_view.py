@@ -89,6 +89,12 @@ def result_revision(item_id):
 
 def foundation_reply_notes(db, session, human, native):
     """Recent retained readings with an exact, visible Codex reply anchor."""
+    # Older receiver journals can still serve the native reply during a rollout.
+    tables = db.execute('''SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND name IN ('topic_publications','native_collections',
+                     'conversation_entry_generations','interaction_native_messages')''').fetchone()[0]
+    if tables != 4:
+        return []
     prefix = '**Foundation Monk**\n\n'
     rows = db.execute('''SELECT p.id, p.body, (
             SELECT m.item_id FROM interaction_native_messages m
