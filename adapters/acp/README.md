@@ -293,3 +293,10 @@ in a new CLI process used no provider request and replayed one
 neither the request ID nor the native turn ID from the steer receipt.
 The adapter still needs an exact correlation method before it can reconcile
 a lost acknowledgment from reloaded history.
+
+The native `mcode/session/goal/{get,create,patch,clear}` methods verified an
+exact lifecycle on 0.8.0. The paused state, goal ID and selected token budget
+survived loading the same session in a fresh process. The run then resumed,
+completed and cleared that synthetic goal without a model request. The
+readback includes provider request, token, turn and time accounting. The
+Gateway commands and their concurrent-writer checks still need qualification.
