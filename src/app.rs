@@ -2295,7 +2295,7 @@ impl App {
             message.chat.id,
             message.message_thread_id,
             &format!(
-                "Fresh Codex session armed for this topic.\ncwd=`{}`",
+                "The next message will start a fresh session in this topic.\ncwd=`{}`",
                 session.cwd.display()
             ),
         )

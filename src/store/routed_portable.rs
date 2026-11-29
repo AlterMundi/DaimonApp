@@ -3007,6 +3007,63 @@ mod tests {
             None
         );
 
+        let generation = || -> String {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT generation FROM conversation_entry_generations WHERE session_id=?1",
+                    [topic.id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let prior_generation = generation();
+        let (_, prior) = record(topic.id, &prior_generation, Some(&scope), &body);
+        store.clear_session_conversation(topic.key).unwrap();
+        let next_generation = generation();
+        assert_ne!(next_generation, prior_generation);
+        let (next_turn, next_native) = record(topic.id, &next_generation, None, &body);
+        assert_eq!(
+            store
+                .routed_acp_session(
+                    next_turn,
+                    Harness::Antigravity,
+                    &body,
+                    "/workspace/topic",
+                    None
+                )
+                .unwrap(),
+            None
+        );
+        let (after_next, _) = record(topic.id, &next_generation, None, &body);
+        {
+            let conn = store.conn.lock().unwrap();
+            assert!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND native_thread_id=?2)",
+                params![topic.id, prior],
+                |row| row.get::<_, bool>(0),
+            ).unwrap());
+            conn.execute(
+                "UPDATE turns SET execution_native_scope=?2 WHERE id=?1",
+                params![next_turn, &scope],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .routed_acp_session(
+                    after_next,
+                    Harness::Antigravity,
+                    &body,
+                    "/workspace/topic",
+                    None
+                )
+                .unwrap(),
+            Some(next_native)
+        );
+
         let conn = store.conn.lock().unwrap();
         conn.execute(
             "UPDATE conversation_entry_generations SET generation='current' WHERE session_id=?1",

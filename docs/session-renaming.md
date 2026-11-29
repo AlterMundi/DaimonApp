@@ -27,3 +27,10 @@ Telegram or poll for them.
 The local deployment must preserve input journals and existing native bindings.
 Install the qualified binary at an idle boundary; retain the prior executable
 for rollback and never restore an older conversation database over new input.
+
+
+`/new` prepares the existing topic for a fresh native session on its selected
+harness. For Antigravity and other portable routes that load by topic
+generation, the next eligible original opens a new native ID. The previous
+native session and retained turn records remain available. The command
+itself starts no inference.
