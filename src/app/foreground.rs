@@ -573,6 +573,12 @@ pub(in crate::app) async fn execute_worker(
                     receipt.input,
                     receipt.local_turn,
                     native,
+                    receipt
+                        .shared
+                        .config
+                        .interaction
+                        .as_ref()
+                        .map(|config| config.entry()),
                 )? {
                     super::topic_publications::wake(receipt.shared.clone(), receipt.input.target);
                 }
@@ -627,7 +633,15 @@ pub(in crate::app) async fn execute_worker(
                     adapter.root,
                     adapter.active.turn_id,
                     &selected,
+                    adapter
+                        .app
+                        .shared
+                        .config
+                        .interaction
+                        .as_ref()
+                        .map(|config| config.entry()),
                 )?;
+                super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
                 frame = Value::Null;
                 continue;
             }

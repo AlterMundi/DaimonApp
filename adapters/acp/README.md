@@ -128,6 +128,17 @@ real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
 
+## Confirmed topic inputs across surfaces
+
+With Telegram projection selected, an ordinary paired Conversation original
+is mirrored to its topic after Gateway receives an exact native incorporation
+receipt. It can appear while the turn is still running. A verified correction
+uses the same publication path and may arrive later if its adapter verifies
+incorporation through history. When a worker cannot report receipt separately,
+Gateway can still mirror the original with the final exchange. A retained
+early mirror suppresses the later copy, including when Telegram delivery is
+uncertain. The assistant reply keeps its own publication and acknowledgment.
+
 ## Antigravity topic lifetime
 
 Paired Antigravity topic turns have a bounded startup and owner-acceptance

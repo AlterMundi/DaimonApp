@@ -398,6 +398,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
 import json
 import sys
 import time
+from pathlib import Path
 if sys.argv[-1] == '--body-status':
     source = json.load(sys.stdin)['source']
     assert source == {'being_ref':'dm:being:v1:'+'a'*43,'embodiment_id':'synthetic-agy'}
@@ -428,6 +429,12 @@ if harness == 'antigravity':
     assert decision['observeAcceptance']
 if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
+if harness == 'antigravity' and 'Continue this topic from Conversation.' in first['text']:
+    release = Path(first['workspace']) / 'release-accepted-original-fixture'
+    until = time.monotonic() + 14
+    while not release.is_file():
+        assert time.monotonic() < until, 'The native final was never released'
+        time.sleep(0.03)
 if first['text'] == 'Coordinate one fixture task and retain the result.':
     assert first['controller']
     def controller(call_id, operation, arguments):
@@ -473,9 +480,11 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                 delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
                                 os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
                 command = ['/usr/bin/python3', str(worker), str(delay), harness, completion]
+                projection = '[interaction]\ntelegram_projection=true\n'
+                if harness == 'antigravity':
+                    projection += 'telegram_entry_projection=true\n'
+                config = config.replace('[interaction]\n', projection, 1)
                 if real_antigravity:
-                    config = config.replace('[interaction]\n',
-                        '[interaction]\ntelegram_projection=true\ntelegram_entry_projection=true\n', 1)
                     node = shutil.which('node')
                     assert node is not None
                     adapter = pathlib.Path(__file__).resolve().parents[1] / 'adapters/acp/gateway-worker.mjs'
@@ -620,6 +629,14 @@ timeout_seconds=5
         # submit is the restricted companion path without local host access.
         submitted = j.read('input', 'submit-human', json.dumps(original))['result']
         assert submitted['routing']['target'] == {'chat_id': 100, 'thread_id': 77}
+        if harness == 'antigravity' and not real_antigravity:
+            j.wait(lambda: j.has(resume_prompt, 77))
+            assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(1,)]
+            j.wait(lambda: j.row(
+                "SELECT phase FROM topic_publications WHERE kind='portable_topic_original' AND body LIKE ?",
+                ('%' + resume_prompt,),
+            ) == [('sent',)])
+            (j.root / 'release-accepted-original-fixture').touch()
         j.wait(lambda: j.row(
             "SELECT count(*) FROM turns WHERE session_id=? AND execution_harness=? AND status='completed'",
             (binding['conversation_id'], harness)) == [(2,)], seconds=155)
@@ -630,14 +647,14 @@ timeout_seconds=5
         assert final['target_execution']['harness'] == harness
         if harness == 'antigravity':
             assert final['native_input_accepted']
-        if real_antigravity:
-            j.wait(lambda: j.has(continuation, 77) and j.has(resume_prompt, 77))
-            assert_projected(continuation)
-            assert j.row(
+            j.wait(lambda: j.row(
                 "SELECT p.kind,p.phase FROM topic_publications p JOIN turns t ON t.id=p.local_turn "
                 "WHERE t.session_id=? AND p.kind IN ('portable_topic_original','portable_topic_exchange') "
                 "ORDER BY p.kind", (binding['conversation_id'],),
-            ) == [('portable_topic_exchange', 'sent'), ('portable_topic_original', 'sent')]
+            ) == [('portable_topic_exchange', 'sent'), ('portable_topic_original', 'sent')])
+        if real_antigravity:
+            j.wait(lambda: j.has(continuation, 77) and j.has(resume_prompt, 77))
+            assert_projected(continuation)
             assert j.row("SELECT count(*) FROM interaction_results WHERE body IN (?,?)",
                          (completion, continuation)) == [(2,)]
         else:
@@ -671,7 +688,12 @@ timeout_seconds=5
             previously = len(j.instructions(77))
             j.admit('Open a tool boundary for corrections.', topic=77)
             j.wait(lambda: len(j.instructions(77)) == previously + 1 and j.instructions(77)[-1][1] == 'submitting')
-            j.admit('Apply the confirmed correction.', topic=77)
+            correction_text = 'Apply the confirmed correction.'
+            workspace = j.read('input', 'workspace')['result']
+            active_topic = next(item for item in workspace['items'] if item['audio_key'] == '100:77')
+            correction = {'id': str(uuid.uuid4()), 'binding': workspace['binding'],
+                          'text': correction_text, 'reply': active_topic['destination']}
+            j.read('input', 'submit-human', json.dumps(correction))
             j.wait(lambda: len(j.instructions(77)) == previously + 2 and j.instructions(77)[-1][1] == 'steering')
             j.admit('Preserve the uncertain correction.', topic=77)
             j.wait(lambda: len(j.instructions(77)) == previously + 3 and j.instructions(77)[-1][1] == 'steering')
@@ -688,6 +710,11 @@ timeout_seconds=5
             assert docs[0]['native_turn'] == docs[1]['native_turn'] == f'gateway:{harness}:{root[0]}'
             assert j.row("SELECT count(*) FROM interaction_results WHERE body='Confirmed portable correction final.'") == [(1,)]
             assert not docs[0].get('native_claude_resume_fenced')
+            j.wait(lambda: j.row(
+                "SELECT phase FROM topic_publications WHERE kind='portable_topic_original' AND source=?",
+                (confirmed[0],),
+            ) == [('sent',)], seconds=20)
+            assert j.has(correction_text, 77)
             fresh_doc = json.loads(fresh[2])
             assert fresh_doc['native_thread'] == docs[0]['native_thread']
             assert fresh_doc['local_turn'] != docs[0]['local_turn']
