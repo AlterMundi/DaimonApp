@@ -8,6 +8,7 @@ mod config;
 mod control_client;
 mod execution;
 mod files;
+mod identity_prompt;
 mod interaction;
 mod limits;
 mod models;
@@ -55,6 +56,26 @@ async fn main() -> Result<()> {
     } else {
         config::Config::load
     };
+    if gateway && first == Some("--identity-prompt") {
+        anyhow::ensure!(
+            args.len() == 4,
+            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix"
+        );
+        let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
+        let topic = if args[3] == "matrix" {
+            None
+        } else {
+            Some(args[3].parse::<i64>()?)
+        };
+        let preview = config
+            .identity_prompt
+            .as_ref()
+            .map(|identity| identity.preview_claude(topic))
+            .transpose()?
+            .flatten();
+        println!("{}", serde_json::to_string_pretty(&preview)?);
+        return Ok(());
+    }
     if gateway && first == Some("--preflight") {
         anyhow::ensure!(args.len() == 3, "Usage: daimon-gateway --preflight CONFIG");
         let config = config::Config::load_gateway_preflight(args[2].clone().into())?;

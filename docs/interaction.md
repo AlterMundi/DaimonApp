@@ -1794,6 +1794,38 @@ fit whole. Source-read failures emit fixed diagnostic categories, without privat
 conversation text. `tests/observer_io.py` exercises a long active turn and unchanged
 reinspection without new source work or repeated synthesis.
 
+### Owner-selected standing identity for Claude
+
+Gateway can read one UTF-8 standing identity file from the receiving being's
+identity checkout and compose it into the Claude Code system preset. Select this
+in the local Gateway profile:
+
+```toml
+[identity_prompt]
+being_ref = "dm:being:v1:example"
+file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
+claude_topics = [123] # Gateway session record IDs
+claude_matrix = false
+```
+
+The source is a regular file owned by the Gateway user, with no group or world
+write access, at most 8 KiB. Update its bytes atomically. Gateway reads them at
+turn preparation and checks the selected, authenticated worker's being. Claude
+receives those bytes first in the preset's append, before Gateway's other
+guidance. The preset's own base instructions retain their position. For a
+selected route, Claude removes the legacy `## Essence floor` section from its
+existing body guidance before assembly. Tools, turn authority and Claude native
+session selection use their existing inputs. Each new SDK invocation, including
+native resume, carries the same selected source independently of chat history.
+
+Use `daimon-gateway --identity-prompt CONFIG SESSION_ID` on the operator host to
+read the configured content, source file, SHA-256 revision and position. Use
+`matrix` in place of the session ID for the separate Claude Matrix entry. A
+null result means the supplied config does not select that route. Preview uses
+the supplied profile and does not contact a provider or assess the currently
+selected runtime. Keep the path and raw output in the owner's operation scope.
+To roll back the configuration, restore the previous selection.
+
 ### Native runtime fragment limits
 
 Native App Server truncates each additional-context value at 1,000 approximate

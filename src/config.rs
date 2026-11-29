@@ -32,6 +32,7 @@ pub struct Config {
     pub session_control: Option<SessionControlConfig>,
     pub activity_projection_state: Option<PathBuf>,
     pub interaction: Option<crate::interaction::InteractionConfig>,
+    pub identity_prompt: Option<crate::identity_prompt::IdentityPromptConfig>,
 }
 
 /// Configuration consumed by the polling process. The same file may also
@@ -324,6 +325,9 @@ impl Config {
     }
 
     fn validate(&mut self, prepare: bool) -> Result<()> {
+        if let Some(identity) = &self.identity_prompt {
+            identity.validate()?;
+        }
         if !(5..=3600).contains(&self.goal_recovery.interval_seconds)
             || !(1..=16).contains(&self.goal_recovery.batch_size)
         {

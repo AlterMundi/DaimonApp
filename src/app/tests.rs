@@ -295,6 +295,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
         goal_recovery: crate::config::GoalRecoveryConfig::default(),
         voice: None,
         interaction: None,
+        identity_prompt: None,
         nexus: None,
         activity_projection_state: None,
         session_control: None,
