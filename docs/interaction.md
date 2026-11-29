@@ -1657,8 +1657,10 @@ The integrating controller's `target_inputs` operation reads up to sixteen recen
 inputs for one explicitly selected owned target. It returns receiver-retained
 request IDs, relations, source references, bounded attributed excerpts and transport
 states without a native read, summary synthesis or dispatch. These records are
-separate from observer interpretations and do not certify task completion. Use
-these IDs to link corrections with `amends` or additional material with `context`.
+separate from observer interpretations and do not certify task completion.
+The separate `direct_inputs` list reports up to sixteen direct human originals
+accepted by the current Codex binding, with source and exact turn references.
+Use the routed `inputs` IDs to link corrections with `amends` or additional material with `context`.
 If the intended earlier request is absent or ambiguous, ask rather than inventing
 an ID or turning the correction into a new task. Existing native conversations
 can discover this operation through the stable controller's `capabilities` call.
