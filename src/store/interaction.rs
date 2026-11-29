@@ -110,7 +110,7 @@ pub(super) fn admit_local_session_on(
     anyhow::ensure!(
         matches!(
             source.channel.as_str(),
-            "local-session" | "local-session-result"
+            "local-session" | "local-session-result" | "local-quota-recovery"
         ) && source.update_id.is_none()
             && source.tribu_source.is_none()
             && source.transcription.is_none()
@@ -199,7 +199,7 @@ fn admit_selected_with_origin_on(
         || (source.origin.message_id.is_none()
             && !matches!(
                 source.channel.as_str(),
-                "conversation" | "local-session" | "local-session-result"
+                "conversation" | "local-session" | "local-session-result" | "local-quota-recovery"
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64
@@ -454,6 +454,7 @@ fn admit_selected_with_origin_on(
         native_thread: if route.is_none() { native } else { None },
         native_turn: None,
         native_input_accepted: false,
+        native_muse_command_id: None,
         codex_recovery_refusal: None,
         codex_successor_reservation: None,
     };
@@ -905,16 +906,73 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn native_turn_private(&self, local: i64) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row(
+    /// The paired owner can steer an internal turn in their own topic. Freeze
+    /// its audience before accepting the steer, including before the first draft.
+    pub(crate) fn human_steer_allowed(
+        &self,
+        local: i64,
+        key: SessionKey,
+        human: i64,
+        attributed_root: bool,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let private: bool = tx.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=?1 AND ({}))",
                 super::presentation::ONLY_INTERNAL_HANDOFF
             ),
             [local],
             |row| row.get(0),
-        )?)
+        )?;
+        if !attributed_root && !private {
+            return Ok(true);
+        }
+        let selected = tx.execute(
+            "UPDATE turns AS t SET private_handoff=1
+             WHERE t.id=?1 AND t.status='running' AND t.from_user_id=?4
+             AND NOT EXISTS (
+                SELECT 1 FROM interaction_native_messages m
+                WHERE m.local_turn=t.id AND m.phase='final_answer'
+             )
+             AND EXISTS (
+                SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+                WHERE s.id=t.session_id AND s.chat_id=?2 AND s.thread_id=?3
+                  AND s.creator_user_id=?4 AND u.allowed=1
+             )
+             AND (EXISTS (
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                JOIN interaction_session_authors author ON author.input_id=src.id
+                JOIN interaction_session_requests req
+                  ON req.id=json_extract(author.doc,'$.local_request')
+                WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.human_id=?4 AND req.human_id=?4
+                  AND json_extract(author.doc,'$.authorized_human')=?4
+                  AND (
+                    (json_extract(author.doc,'$.kind')='session_request'
+                        AND req.target_instruction=i.id)
+                    OR (json_extract(author.doc,'$.kind')='session_result'
+                        AND req.caller_chat=?2 AND req.caller_topic=?3)
+                  )
+             ) OR EXISTS (
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                JOIN interaction_session_authors author ON author.input_id=src.id
+                JOIN interaction_instructions prior
+                  ON prior.id=json_extract(author.doc,'$.original_instruction') AND prior.session_id=i.session_id
+                WHERE t.execution_harness='claude' AND i.session_id=t.session_id
+                  AND i.phase='submitting' AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.channel='local-quota-recovery' AND src.human_id=?4
+                  AND json_extract(author.doc,'$.kind')='quota_recovery'
+                  AND json_extract(author.doc,'$.authorized_human')=?4
+                  AND json_extract(author.doc,'$.pinned_native_session')=t.native_thread_id
+                  AND json_extract(prior.doc,'$.quota_recovery.claim')=i.id
+             ))",
+            params![local, key.chat_id, key.thread_id, human],
+        )?;
+        tx.commit()?;
+        Ok(selected == 1)
     }
 
     /// Keep an attributed-only execution private once native output starts.

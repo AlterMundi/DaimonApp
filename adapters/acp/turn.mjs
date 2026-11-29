@@ -13,10 +13,27 @@ export function validateSessionId(value) {
   return value;
 }
 
+export async function loadAcpSession(request, initialized, { cwd, mcpServers, sessionId, onUpdate }) {
+  validateSessionId(sessionId);
+  if (initialized.agentCapabilities?.loadSession !== true) {
+    throw new Error('ACP session load unavailable');
+  }
+  const loaded = await request('session/load', { cwd, mcpServers, sessionId }, update => {
+    if (update?.sessionId !== sessionId) throw new Error('ACP history came from another session');
+    return onUpdate?.(update.update);
+  });
+  if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)
+      || ('sessionId' in loaded && loaded.sessionId !== sessionId)) {
+    throw new Error('ACP session load did not confirm the selected session');
+  }
+  return loaded;
+}
+
 export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
-  onInputAccepted, interruptSignal, allowLongTurn,
+  onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn, onPromptRequest, afterPrompt,
+  startPromptRequests, preserveMessageBoundaries = false,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -33,6 +50,8 @@ export async function runAcpTurn({
   let cancellation;
   let cancellationDeadline;
   let interruptListener;
+  let unsubscribePromptRequests;
+  let promptOpen = false;
   let interruptSent = false;
   let nativeSessionId;
   let exposed = false;
@@ -77,6 +96,7 @@ export async function runAcpTurn({
     }
     const replies = acpFrames(child.stdout, { allowLargeCommandList });
     let nextId = 0;
+    const promptRequests = new Map();
     async function send(message, onWritten) {
       stop.throwIfAborted();
       const writable = child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -84,6 +104,14 @@ export async function runAcpTurn({
       if (!writable) {
         await once(child.stdin, 'drain', { signal: stop });
       }
+    }
+    function submitDuringPrompt(method, params, onWritten, onReply) {
+      if (!promptOpen || interruptSent || stop.aborted) return;
+      const id = ++nextId;
+      promptRequests.set(id, onReply);
+      // The main reader dispatches sideband replies. A write failure cannot
+      // prove whether the adapter received the operation.
+      void send({ id, method, params }, onWritten).catch(() => child.stdin.destroy());
     }
     async function request(method, params, onUpdate, onWritten) {
       const id = ++nextId;
@@ -106,13 +134,21 @@ export async function runAcpTurn({
               await send({ id: value.id, result: { outcome: optionId && !interruptSent
                 ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } } });
             } else {
-              await send({
-                id: value.id, error: { code: -32601, message: 'Client operation unavailable' },
-              });
+              const result = method === 'session/prompt' && value.params?.sessionId === nativeSessionId
+                ? await onPromptRequest?.(value.method, value.params, interruptSent) : undefined;
+              await send(result === undefined
+                ? { id: value.id, error: { code: -32601, message: 'Client operation unavailable' } }
+                : { id: value.id, result });
             }
           } else if (value.method === 'session/update') {
             await onUpdate?.(value.params);
           }
+          continue;
+        }
+        if (promptRequests.has(value.id)) {
+          const onReply = promptRequests.get(value.id);
+          promptRequests.delete(value.id);
+          onReply?.(value);
           continue;
         }
         if (value.id !== id || !('result' in value) || 'error' in value) {
@@ -152,6 +188,7 @@ export async function runAcpTurn({
 
     let answer = '';
     let answerBytes = 0;
+    let messageId;
     const terminal = await request('session/prompt', {
       sessionId: nativeSessionId,
       prompt: [
@@ -161,16 +198,28 @@ export async function runAcpTurn({
       ],
     }, async ({ sessionId, update } = {}) => {
       if (sessionId !== nativeSessionId) throw new Error('ACP update came from another session');
+      if (!interruptSent && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
+        await onToolUpdate?.(update, acceptInput);
+      }
       if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
       const chunk = update.content.text;
       if (typeof chunk !== 'string') throw new Error('Invalid response text');
-      answerBytes += Buffer.byteLength(chunk);
+      const nextId = typeof update.messageId === 'string' ? update.messageId : undefined;
+      const separator = preserveMessageBoundaries && answer && messageId
+        && nextId && nextId !== messageId ? '\n\n' : '';
+      answerBytes += Buffer.byteLength(chunk) + separator.length;
       if (answerBytes > MAX_REPLY_BYTES) throw new Error('ACP response exceeds bound');
       if (chunk.trim()) await acceptInput();
-      answer += chunk;
+      answer += separator + chunk;
+      messageId = nextId;
     }, () => {
       if (interruptSignal) interruptListener = addAbortListener(interruptSignal, requestInterrupt);
+      promptOpen = true;
+      unsubscribePromptRequests = startPromptRequests?.(nativeSessionId, submitDuringPrompt);
     });
+    promptOpen = false;
+    unsubscribePromptRequests?.();
+    unsubscribePromptRequests = undefined;
     if (interruptSent && terminal?.stopReason === 'cancelled') {
       return { phase: 'interrupted', sessionId: nativeSessionId };
     }
@@ -183,7 +232,21 @@ export async function runAcpTurn({
         reason: rejectedTool && !interruptSent ? 'native_tool_declined_without_reply' : reason,
         sessionId: nativeSessionId };
     }
-    return { phase: 'completed', sessionId: nativeSessionId, text: answer };
+    let evidence;
+    if (afterPrompt) {
+      // A long prompt releases its startup deadline. Optional receipt reads
+      // are finite even after the model has returned.
+      const receiptDeadline = setTimeout(() => child.kill('SIGKILL'), 5_000);
+      try {
+        evidence = await afterPrompt(request, initialized, nativeSessionId);
+      } catch {
+        // Preserve the confirmed root final when supplemental history cannot
+        // be read. The adapter still reports the inputs it exposed.
+      } finally {
+        clearTimeout(receiptDeadline);
+      }
+    }
+    return { phase: 'completed', sessionId: nativeSessionId, text: answer, ...evidence };
   } catch {
     return exposed
       ? { phase: 'uncertain',
@@ -191,6 +254,8 @@ export async function runAcpTurn({
         sessionId: nativeSessionId }
       : { phase: 'not_submitted', reason };
   } finally {
+    promptOpen = false;
+    unsubscribePromptRequests?.();
     clearTimeout(deadline);
     interruptListener?.[Symbol.dispose]();
     cancellation?.[Symbol.dispose]();

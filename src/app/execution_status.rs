@@ -83,8 +83,26 @@ async fn observe_claude(
     {
         return value.clone();
     }
+    let observed = sample_claude_runtime(command, index, key, None).await;
+    let ttl = if observed.is_object() { 90 } else { 20 };
+    cache.observation = Some((
+        key,
+        Instant::now() + Duration::from_secs(ttl),
+        observed.clone(),
+    ));
+    observed
+}
+
+async fn sample_claude_runtime(
+    command: &[String],
+    index: usize,
+    key: [u8; 32],
+    topic: Option<i64>,
+) -> Value {
     let mut invocation = command.to_owned();
+    invocation.truncate(index + 2);
     invocation[index] = "--observe-runtime".into();
+    invocation.extend(topic.map(|id| id.to_string()));
     let mut child = tokio::process::Command::new(&invocation[0]);
     child
         .args(&invocation[1..])
@@ -93,7 +111,7 @@ async fn observe_claude(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let sample = tokio::time::timeout(Duration::from_secs(12), child.output()).await;
-    let observed = match sample {
+    match sample {
         Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 2048 => {
             serde_json::from_slice::<Value>(&output.stdout).ok()
         }
@@ -102,14 +120,103 @@ async fn observe_claude(
     .filter(|_| {
         profile_bytes(&command[index + 1]).is_some_and(|bytes| fingerprint(command, &bytes) == key)
     })
-    .unwrap_or(Value::Null);
-    let ttl = if observed.is_object() { 90 } else { 20 };
-    cache.observation = Some((
-        key,
-        Instant::now() + Duration::from_secs(ttl),
-        observed.clone(),
-    ));
-    observed
+    .unwrap_or(Value::Null)
+}
+
+fn read_claude_profile(command: &[String]) -> Option<(usize, Vec<u8>, Value)> {
+    let index = command
+        .windows(2)
+        .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())?;
+    let bytes = profile_bytes(&command[index + 1])?;
+    let profile: Value = serde_json::from_slice(&bytes).ok()?;
+    profile["subscriptionEmail"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some((index, bytes, profile))
+}
+
+fn claude_profile(command: &[String]) -> Option<(usize, [u8; 32])> {
+    let (index, bytes, _) = read_claude_profile(command)?;
+    Some((index, fingerprint(command, &bytes)))
+}
+
+pub(super) fn claude_quota_profiles(command: &[String]) -> Option<[String; 2]> {
+    let (_, bytes, mut profile) = read_claude_profile(command)?;
+    let raw_key = fingerprint(command, &bytes);
+    // Live body validation still checks the signed manifest. This pin is for
+    // the same provider profile and native body across authority revisions.
+    if let Some(body) = profile["body"].as_object_mut() {
+        body.remove("manifestHash");
+    }
+    let canonical = serde_json::to_vec(&profile).ok()?;
+    let key = fingerprint(command, &canonical);
+    Some([
+        format!("v2:{:x}", sha2::digest::Output::<Sha256>::from(key)),
+        format!("{:x}", sha2::digest::Output::<Sha256>::from(raw_key)),
+    ])
+}
+
+pub(super) fn claude_quota_profile(command: &[String]) -> Option<String> {
+    let [current, _] = claude_quota_profiles(command)?;
+    Some(current)
+}
+
+pub(super) fn claude_quota_profile_matches(command: &[String], expected: Option<&str>) -> bool {
+    expected.is_some_and(|expected| {
+        claude_quota_profiles(command)
+            .is_some_and(|profiles| profiles.iter().any(|p| p == expected))
+    })
+}
+
+pub(super) async fn claude_quota_still_limited(
+    command: &[String],
+    topic: i64,
+    profile: &str,
+    window: &str,
+    reset: i64,
+) -> bool {
+    let Some((index, key)) = claude_profile(command) else {
+        return false;
+    };
+    if !claude_quota_profile_matches(command, Some(profile)) {
+        return false;
+    }
+    let field = match window {
+        "five_hour" => "session",
+        "seven_day" => "weekly",
+        _ => return false,
+    };
+    let observed = sample_claude_runtime(command, index, key, Some(topic)).await;
+    observed[field]["available"].as_f64() == Some(0.0)
+        && observed[field]["resets_at"].as_i64() == Some(reset)
+        && reset > Utc::now().timestamp()
+}
+
+pub(super) async fn claude_reset_available(
+    command: &[String],
+    topic: i64,
+    profile: &str,
+    window: &str,
+    reset: i64,
+) -> bool {
+    let Some((index, key)) = claude_profile(command) else {
+        return false;
+    };
+    if !claude_quota_profile_matches(command, Some(profile)) {
+        return false;
+    }
+    let field = match window {
+        "five_hour" => "session",
+        "seven_day" => "weekly",
+        _ => return false,
+    };
+    let observed = sample_claude_runtime(command, index, key, Some(topic)).await;
+    observed[field]["available"]
+        .as_f64()
+        .is_some_and(|n| n > 0.0 && n <= 100.0)
+        && observed[field]["resets_at"]
+            .as_i64()
+            .is_some_and(|n| n > reset && n > Utc::now().timestamp())
 }
 
 fn fingerprint(command: &[String], bytes: &[u8]) -> [u8; 32] {
@@ -274,6 +381,9 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         ForegroundEngine::Claude,
         ForegroundEngine::Antigravity,
         ForegroundEngine::Goose,
+        ForegroundEngine::Muse,
+        ForegroundEngine::Qwen,
+        ForegroundEngine::MiniMax,
     ] {
         if config
             .foreground(engine)
@@ -294,8 +404,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
                 .map(|binding| binding.conversation_id);
             *runtime = current.for_topic(topic_id);
             if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
-                runtime["model"] = json!(selected.model);
-                runtime["effort"] = json!(selected.effort);
+                if let Some(model) = selected.model {
+                    runtime["model"] = json!(model);
+                }
+                if let Some(effort) = selected.effort {
+                    runtime["effort"] = json!(effort);
+                }
             }
             return Ok(());
         }
@@ -356,8 +470,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         };
         let mut status = runtime.for_topic(Some(binding.conversation_id));
         if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
-            status["model"] = json!(selected.model);
-            status["effort"] = json!(selected.effort);
+            if let Some(model) = selected.model {
+                status["model"] = json!(model);
+            }
+            if let Some(effort) = selected.effort {
+                status["effort"] = json!(effort);
+            }
         }
         portable_status.insert(
             format!("{}:{}", key.chat_id, key.thread_id),
@@ -372,6 +490,82 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quota_observer_samples_only_the_selected_topic_and_new_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("profile.json");
+        let fixture = temp.path().join("observer.sh");
+        std::fs::write(&owner, r#"{"subscriptionEmail":"owner@example.invalid"}"#).unwrap();
+        let reset = Utc::now().timestamp();
+        std::fs::write(
+            &fixture,
+            format!(
+                "test \"$1\" = --observe-runtime && test \"$3\" = 17 || exit 2\nprintf '%s' '{}'",
+                json!({"weekly":{"available":75,"resets_at":reset+600},
+                       "session":{"available":0,"resets_at":reset+600}})
+            ),
+        )
+        .unwrap();
+        let args = vec![
+            "/bin/sh".to_owned(),
+            fixture.to_string_lossy().to_string(),
+            "--profile".into(),
+            owner.to_string_lossy().to_string(),
+            "--topic-models-v1".into(),
+        ];
+        let profile = claude_quota_profile(&args).unwrap();
+        assert!(claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 18, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 17, &profile, "five_hour", reset).await);
+        assert!(!claude_reset_available(&args, 17, &profile, "seven_day_opus", reset).await);
+        assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset + 600).await);
+        std::fs::write(
+            &owner,
+            r#"{"subscriptionEmail":"different@example.invalid"}"#,
+        )
+        .unwrap();
+        assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
+    }
+
+    #[test]
+    fn quota_profile_survives_a_signed_manifest_update_without_crossing_body_or_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join("profile.json");
+        let args = vec![
+            "/fixture/claude".into(),
+            "--profile".into(),
+            owner.to_string_lossy().into_owned(),
+        ];
+        let mut body = json!({
+            "beingRef": "being",
+            "embodimentId": "body",
+            "incarnationId": "incarnation",
+            "manifestHash": "predecessor"
+        });
+        let write_profile = |body, email| {
+            std::fs::write(
+                &owner,
+                serde_json::to_vec(&json!({"subscriptionEmail":email,"body":body})).unwrap(),
+            )
+            .unwrap();
+        };
+        write_profile(body.clone(), "owner@example.invalid");
+        let [current, legacy] = claude_quota_profiles(&args).unwrap();
+        assert!(claude_quota_profile_matches(&args, Some(&legacy)));
+
+        body["manifestHash"] = json!("successor");
+        write_profile(body.clone(), "owner@example.invalid");
+        assert!(claude_quota_profile_matches(&args, Some(&current)));
+        assert!(!claude_quota_profile_matches(&args, Some(&legacy)));
+
+        write_profile(body.clone(), "other@example.invalid");
+        assert!(!claude_quota_profile_matches(&args, Some(&current)));
+        body["incarnationId"] = json!("different");
+        write_profile(body, "owner@example.invalid");
+        assert!(!claude_quota_profile_matches(&args, Some(&current)));
+        assert!(!claude_quota_profile_matches(&args, None));
+    }
 
     #[test]
     fn only_the_bound_topic_displays_its_configured_claude_model() {

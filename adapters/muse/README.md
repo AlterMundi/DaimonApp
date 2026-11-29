@@ -1,0 +1,55 @@
+# Muse MSP foreground candidate
+
+This client uses the installed `muse serve` session protocol. It opens a
+durable session in the selected workspace or resumes the exact retained
+session. Gateway's caller must retain the UUIDv7 command ID and native
+session before allowing the client to send an original. The worker verifies
+the matching acknowledgement and terminal event before returning a reply.
+A lost or unconfirmed result retains the command ID and native session
+for reconciliation. The client sends each command once.
+
+The local qualification uses Muse Code's echo provider with tools disabled.
+It verifies a fresh process resumes the same native session, and that a
+denied original and a missing session cause no provider submission.
+
+```sh
+MUSE_TEST_BINARY=/absolute/muse node --test adapters/muse/turn.test.mjs
+```
+
+## Gateway topic route
+
+An operator can select a Muse-only target with `harness = "muse"` and
+`interaction.muse_foreground.interaction_direct = true`. Select the installed
+receiving binary and private worker profile with `gateway-worker.mjs --profile`
+and use `--check-profile` for package preflight. The profile identifies the
+absolute executable, its selected home, the provider and model. A Meta
+profile selects `muse-wonder-1.0-contributor` using the current subscription.
+Check the effective subscription with `muse usage --json` using the same
+binary, home and environment as the worker. A visible Contributor model
+or an MSP credential-lane label alone does not verify the subscription.
+The Meta worker checks the allowance before opening a native session or
+registering the original for submission. Missing evidence leaves the
+original retained. An explicit echo profile with its own home is used for
+isolated tests.
+
+The normal routed Gateway owner authenticates the configured Matrix body
+before the worker opens a session. MSP resumes only the native session retained
+for the selected owner, workspace and generation. Gateway records the UUIDv7
+command before allowing submission. Direct Telegram text and workspace status
+are supported. The topic can receive private session work under a paired
+human original (8 KiB maximum for attributed task text). Gateway binds the
+result to the original request and returns it to the caller. Visible handoff
+reports, outbound controller calls from Muse, mid-turn steering and Matrix
+messaging require separate adapter support.
+
+Run the local journey with the real Muse executable and a disposable echo
+account home. The native launcher script can use HOME to resolve its binary, so
+use the exact installed binary for this fixture.
+
+```sh
+python3 -B tests/muse_topic_io.py /path/to/telecodex /path/to/installed/muse-bin
+```
+
+This journey has no Meta requests. Live topic activation requires its own
+authenticated receiving selection and a verified subscription-backed reply.
+[MSP wire guide](https://meta-models.github.io/muse-code-sdk/1.4/guides/msp-wire/)

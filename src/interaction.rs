@@ -51,7 +51,13 @@ pub struct InteractionConfig {
     pub matrix_targets: Vec<MatrixTarget>,
     pub matrix_transport: Option<MatrixTransportConfig>,
     pub claude_foreground: Option<ForegroundConfig>,
+    /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
+    #[serde(default)]
+    pub claude_quota_resume_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
+    pub muse_foreground: Option<ForegroundConfig>,
+    pub qwen_foreground: Option<ForegroundConfig>,
+    pub minimax_foreground: Option<ForegroundConfig>,
     pub antigravity_foreground: Option<ForegroundConfig>,
     /// Existing SDK worker for signed Matrix originals when a topic uses agy.
     pub antigravity_matrix_foreground: Option<ForegroundConfig>,
@@ -157,8 +163,10 @@ pub struct Target {
 #[serde(deny_unknown_fields)]
 pub(crate) struct EmptyTopicProfile {
     pub harness: crate::execution::Harness,
-    pub model: String,
-    pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// Explicit owner setup for technical sends; never a model-selected command.
@@ -212,6 +220,9 @@ pub struct ForegroundConfig {
 pub(crate) enum ForegroundEngine {
     Claude,
     Goose,
+    Muse,
+    Qwen,
+    MiniMax,
     Antigravity,
 }
 
@@ -226,6 +237,9 @@ impl ForegroundEngine {
             Harness::Codex => None,
             Harness::Claude => Some(Self::Claude),
             Harness::Goose => Some(Self::Goose),
+            Harness::Muse => Some(Self::Muse),
+            Harness::Qwen => Some(Self::Qwen),
+            Harness::MiniMax => Some(Self::MiniMax),
             Harness::Antigravity => Some(Self::Antigravity),
         }
     }
@@ -235,6 +249,9 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Harness::Claude,
             Self::Goose => Harness::Goose,
+            Self::Muse => Harness::Muse,
+            Self::Qwen => Harness::Qwen,
+            Self::MiniMax => Harness::MiniMax,
             Self::Antigravity => Harness::Antigravity,
         }
     }
@@ -247,6 +264,7 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
+            Self::Muse | Self::Qwen | Self::MiniMax => Some(8192),
             Self::Goose | Self::Antigravity => None,
         }
     }
@@ -466,6 +484,17 @@ impl InteractionConfig {
         {
             bail!("Invalid interaction owner, entry, target count or active worker limit");
         }
+        anyhow::ensure!(
+            self.claude_quota_resume_topics.len() <= 8
+                && self.claude_quota_resume_topics.iter().all(|id| {
+                    *id > 0
+                        && *id != self.topic_id
+                        && self
+                            .portable_route(SessionKey::new(self.chat_id, Some(*id)))
+                            .is_some_and(|(engine, _)| engine == ForegroundEngine::Claude)
+                }),
+            "Claude quota recovery requires explicitly selected owned Claude work topics"
+        );
         if self.observer_model.as_ref().is_some_and(|v| {
             v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control() || c.is_whitespace())
         }) || self.observer_reasoning_effort.as_deref().is_some_and(|v| {
@@ -505,6 +534,9 @@ impl InteractionConfig {
         for foreground in [
             &self.claude_foreground,
             &self.goose_foreground,
+            &self.muse_foreground,
+            &self.qwen_foreground,
+            &self.minimax_foreground,
             &self.antigravity_foreground,
             &self.antigravity_matrix_foreground,
         ]
@@ -528,10 +560,14 @@ impl InteractionConfig {
                 bail!("Invalid explicit native foreground configuration");
             }
         }
-        if [&self.claude_foreground, &self.goose_foreground]
-            .into_iter()
-            .flatten()
-            .any(|foreground| foreground.agy_cli)
+        if [
+            &self.claude_foreground,
+            &self.goose_foreground,
+            &self.muse_foreground,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|foreground| foreground.agy_cli)
             || self
                 .antigravity_foreground
                 .as_ref()
@@ -541,6 +577,7 @@ impl InteractionConfig {
         }
         if [
             &self.claude_foreground,
+            &self.muse_foreground,
             &self.antigravity_foreground,
             &self.antigravity_matrix_foreground,
         ]
@@ -593,10 +630,16 @@ impl InteractionConfig {
                 bail!("Interaction requires a fixed same-being Claude route");
             }
         }
-        if [&self.goose_foreground, &self.antigravity_foreground]
-            .into_iter()
-            .flatten()
-            .any(|foreground| foreground.interaction_origin.is_some())
+        if [
+            &self.goose_foreground,
+            &self.muse_foreground,
+            &self.antigravity_foreground,
+            &self.qwen_foreground,
+            &self.minimax_foreground,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|foreground| foreground.interaction_origin.is_some())
         {
             bail!("A signed Interaction origin is only supported for Claude");
         }
@@ -674,6 +717,9 @@ impl InteractionConfig {
         match engine {
             ForegroundEngine::Claude => self.claude_foreground.as_ref(),
             ForegroundEngine::Goose => self.goose_foreground.as_ref(),
+            ForegroundEngine::Muse => self.muse_foreground.as_ref(),
+            ForegroundEngine::Qwen => self.qwen_foreground.as_ref(),
+            ForegroundEngine::MiniMax => self.minimax_foreground.as_ref(),
             ForegroundEngine::Antigravity => self.antigravity_foreground.as_ref(),
         }
     }
@@ -684,7 +730,8 @@ impl InteractionConfig {
         {
             return Some(matrix);
         }
-        self.foreground(engine).filter(|worker| !worker.agy_cli)
+        self.foreground(engine)
+            .filter(|worker| engine != ForegroundEngine::Muse && !worker.agy_cli)
     }
 
     pub(crate) fn portable_route(
@@ -708,9 +755,10 @@ impl InteractionConfig {
 
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.portable_route(key).is_some_and(|(engine, config)| {
-            engine
-                .attributed_handoff_text_limit(config.agy_cli)
-                .is_some()
+            engine != ForegroundEngine::Muse
+                && engine
+                    .attributed_handoff_text_limit(config.agy_cli)
+                    .is_some()
         })
     }
 
@@ -1038,6 +1086,8 @@ pub struct Instruction {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_input_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_muse_command_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
@@ -1240,7 +1290,11 @@ mod tests {
             matrix_targets: vec![],
             matrix_transport: None,
             claude_foreground: None,
+            claude_quota_resume_topics: vec![],
             goose_foreground: None,
+            muse_foreground: None,
+            qwen_foreground: None,
+            minimax_foreground: None,
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,

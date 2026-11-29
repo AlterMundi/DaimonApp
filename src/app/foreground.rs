@@ -20,11 +20,13 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub session: &'a str,
     pub resume: &'a [ClaudeContinuation],
     pub(super) acp_topic: Option<AcpTopicTurn<'a>>,
+    pub bounded_acp_resume: Option<&'a str>,
     pub human_original: bool,
     pub native_goal_command: bool,
     pub routed_human: bool,
     pub routed_host_access: bool,
     pub session_instructions: Option<&'a str>,
+    pub standing_identity: Option<&'a crate::identity_prompt::StandingIdentity>,
     pub workspace: Option<&'a std::path::Path>,
     pub topic_id: Option<i64>,
     pub selected_profile: Option<&'a crate::interaction::EmptyTopicProfile>,
@@ -63,7 +65,7 @@ pub(in crate::app) struct WorkerSteering<'a> {
     )>,
 }
 
-const MAX_CLAUDE_STEERS: usize = 8;
+const MAX_WORKER_STEERS: usize = 8;
 
 pub(in crate::app) struct WorkerController<'a> {
     app: &'a super::App,
@@ -161,9 +163,12 @@ pub(in crate::app) async fn execute_worker(
     let schema = match engine {
         ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
         ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
+        ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
         ForegroundEngine::Antigravity if turn.acp_topic.is_some() => {
             "daimon-gateway.antigravity-turn/v2"
         }
+        ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
+        ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
         ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
     };
     let WorkerTurn {
@@ -171,11 +176,13 @@ pub(in crate::app) async fn execute_worker(
         session,
         resume,
         acp_topic,
+        bounded_acp_resume,
         human_original,
         native_goal_command,
         routed_human,
         routed_host_access,
         session_instructions,
+        standing_identity,
         workspace,
         topic_id,
         selected_profile,
@@ -213,6 +220,7 @@ pub(in crate::app) async fn execute_worker(
     child_command.as_std_mut().process_group(0);
     let mut child = child_command.spawn().context("native worker unavailable")?;
     let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+    let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
     let allow_long_claude_turn =
@@ -231,6 +239,12 @@ pub(in crate::app) async fn execute_worker(
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
         if engine == ForegroundEngine::Claude {
+            if let Some(identity) = standing_identity {
+                start["standingIdentity"] = json!(identity.text);
+                if identity.identity_first {
+                    start["standingIdentityFirst"] = json!(true);
+                }
+            }
             if !attachments.is_empty() {
                 anyhow::ensure!(
                     (human_original || routed_host_access) && !native_goal_command,
@@ -312,10 +326,12 @@ pub(in crate::app) async fn execute_worker(
         }
         if let Some(profile) = selected_profile {
             anyhow::ensure!(
-                agy.is_some() && engine.harness() == profile.harness,
+                engine.harness() == profile.harness,
                 "Topic worker selection changed"
             );
-            start["selectedProfile"] = json!({"model":profile.model,"effort":profile.effort});
+            if agy.is_some() {
+                start["selectedProfile"] = json!({"model":profile.model,"effort":profile.effort});
+            }
         }
         if agy.is_some() {
             if controller.is_some() {
@@ -332,11 +348,23 @@ pub(in crate::app) async fn execute_worker(
                 );
             }
         }
+        if matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax) {
+            let path = workspace
+                .and_then(std::path::Path::to_str)
+                .filter(|path| path.len() <= 4096 && std::path::Path::new(path).is_absolute())
+                .context("Selected ACP workspace is invalid")?;
+            start["workspace"] = json!(path);
+            start["resume"] = json!(bounded_acp_resume);
+            if controller.is_some() {
+                start["controller"] = json!(true);
+            }
+        }
         send(&mut input, start).await?;
         let mut frame = receive(&mut output, schema, id, session).await?;
         let mut native_session = None;
         let mut negotiated_steering = false;
         let mut observe_acceptance = false;
+        let mut muse_command = None;
         if frame["type"] == "prepare_submission" {
             let observed = frame.get("nativeSessionId");
             let selected = match engine {
@@ -354,6 +382,24 @@ pub(in crate::app) async fn execute_worker(
                         "Claude preparation returned another native session"
                     );
                     expected
+                }
+                ForegroundEngine::Muse => observed
+                    .and_then(Value::as_str)
+                    .filter(|id| {
+                        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id)
+                    })
+                    .context("Muse preparation omitted the native session")?,
+                ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+                    let native = observed
+                        .and_then(Value::as_str)
+                        .context("ACP preparation omitted its native session")?;
+                    anyhow::ensure!(
+                        bounded_acp_resume
+                            .or((engine == ForegroundEngine::Qwen).then_some(session))
+                            .is_none_or(|expected| expected == native),
+                        "ACP preparation returned another native session"
+                    );
+                    native
                 }
                 ForegroundEngine::Goose => observed
                     .and_then(Value::as_str)
@@ -376,6 +422,18 @@ pub(in crate::app) async fn execute_worker(
                 }
             };
             let mut prepared = json!({"native_session_id":selected});
+            if engine == ForegroundEngine::Muse {
+                let id = frame["commandId"]
+                    .as_str()
+                    .filter(|id| {
+                        uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
+                            uuid.get_version_num() == 7 && uuid.to_string() == *id
+                        })
+                    })
+                    .context("Muse preparation omitted the MSP command ID")?;
+                prepared["native_command_id"] = json!(id);
+                muse_command = Some(id.to_owned());
+            }
             if engine == ForegroundEngine::Claude {
                 prepared["native_session_scope"] = frame["sessionScope"].clone();
                 let requested = workspace.and_then(std::path::Path::to_str);
@@ -396,27 +454,39 @@ pub(in crate::app) async fn execute_worker(
                         && frame["storeId"].as_str() == topic.store_id,
                     "ACP preparation changed the selected session, workspace or store"
                 );
-                prepared["adapter"] = json!(if agy.is_some() { "agy" } else { "goose" });
+                prepared["adapter"] = json!(match engine {
+                    ForegroundEngine::Muse => "msp",
+                    ForegroundEngine::Antigravity => "agy",
+                    _ => "goose",
+                });
                 prepared["workspace"] = json!(topic.workspace);
                 if let Some(store_id) = topic.store_id {
                     prepared["store_id"] = json!(store_id);
                 }
             }
+            if matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax) {
+                let requested = workspace.and_then(std::path::Path::to_str);
+                anyhow::ensure!(
+                    frame["workspace"].as_str() == requested,
+                    "ACP preparation omitted or changed the selected workspace"
+                );
+                prepared["workspace"] = json!(requested);
+            }
             let committed = commit(prepared)?;
-            let allow_long_agy_turn = committed
-                && agy.is_some()
+            let allow_long_portable_turn = committed
+                && (agy.is_some() || bounded_acp || engine == ForegroundEngine::Muse)
                 && (human_original || routed_host_access)
                 && frame["longTurn"] == true;
             if committed {
                 native_session = Some(selected.to_owned());
                 committed_long_turn.store(
-                    allow_long_claude_turn || allow_long_agy_turn,
+                    allow_long_claude_turn || allow_long_portable_turn,
                     Ordering::Relaxed,
                 );
             }
             let mut decision = json!({"schema":schema,"type":"submission_decision",
                 "inputId":id,"sessionId":session,"committed":committed});
-            if allow_long_agy_turn {
+            if allow_long_portable_turn {
                 decision["longTurn"] = json!(true);
             }
             observe_acceptance = committed
@@ -433,18 +503,15 @@ pub(in crate::app) async fn execute_worker(
                     decision["requireWork"] = json!(true);
                 }
             }
-            if committed
-                && engine == ForegroundEngine::Claude
-                && steering.is_some()
-                && frame["steering"] == true
-            {
+            if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
             }
             if committed
                 && frame["targetedInterrupt"] == true
                 && ((engine == ForegroundEngine::Claude && steering.is_some())
-                    || acp_topic.is_some())
+                    || acp_topic.is_some()
+                    || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
             {
                 negotiated_interrupt.store(true, Ordering::Relaxed);
                 decision["targetedInterrupt"] = json!(true);
@@ -514,6 +581,12 @@ pub(in crate::app) async fn execute_worker(
                     receipt.input,
                     receipt.local_turn,
                     native,
+                    receipt
+                        .shared
+                        .config
+                        .interaction
+                        .as_ref()
+                        .map(|config| config.entry()),
                 )? {
                     super::topic_publications::wake(receipt.shared.clone(), receipt.input.target);
                 }
@@ -527,11 +600,11 @@ pub(in crate::app) async fn execute_worker(
                         && !steer_ready
                         && native_session.is_some()
                         && frame.as_object().is_some_and(|object| object.len() == 4),
-                    "Invalid Claude steering readiness"
+                    "Invalid native steering readiness"
                 );
                 let adapter = steering
                     .as_deref()
-                    .context("Unexpected Claude steering readiness")?;
+                    .context("Unexpected native steering readiness")?;
                 steer_ready = true;
                 super::routing::started(
                     adapter.app,
@@ -546,21 +619,21 @@ pub(in crate::app) async fn execute_worker(
                 let adapter = steering
                     .as_deref()
                     .filter(|_| steer_ready)
-                    .context("Unexpected Claude steering receipt")?;
+                    .context("Unexpected native steering receipt")?;
                 let ids = frame["ids"]
                     .as_array()
-                    .filter(|ids| !ids.is_empty() && ids.len() <= MAX_CLAUDE_STEERS)
-                    .context("Invalid Claude steering receipt")?;
+                    .filter(|ids| !ids.is_empty() && ids.len() <= MAX_WORKER_STEERS)
+                    .context("Invalid native steering receipt")?;
                 anyhow::ensure!(
                     frame.as_object().is_some_and(|object| object.len() == 5),
-                    "Invalid Claude steering receipt"
+                    "Invalid native steering receipt"
                 );
                 let mut selected = Vec::with_capacity(ids.len());
                 for id in ids {
-                    let id = id.as_str().context("Invalid Claude steer ID")?;
+                    let id = id.as_str().context("Invalid native correction ID")?;
                     anyhow::ensure!(
                         adapter.sent.iter().any(|(sent, _)| sent == id) && !selected.contains(&id),
-                        "Claude acknowledged an unknown or duplicate steer"
+                        "The native worker acknowledged an unknown or duplicate steer"
                     );
                     selected.push(id);
                 }
@@ -568,16 +641,24 @@ pub(in crate::app) async fn execute_worker(
                     adapter.root,
                     adapter.active.turn_id,
                     &selected,
+                    adapter
+                        .app
+                        .shared
+                        .config
+                        .interaction
+                        .as_ref()
+                        .map(|config| config.entry()),
                 )?;
+                super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
                 frame = Value::Null;
                 continue;
             }
             if frame["type"] == "steer_result" {
-                anyhow::ensure!(steer_ready && steer_results.len() < MAX_CLAUDE_STEERS
+                anyhow::ensure!(steer_ready && steer_results.len() < MAX_WORKER_STEERS
                     && frame.as_object().is_some_and(|object| object.len() == 6)
-                    && frame["ids"].as_array().is_some_and(|ids| !ids.is_empty() && ids.len() <= MAX_CLAUDE_STEERS)
+                    && frame["ids"].as_array().is_some_and(|ids| !ids.is_empty() && ids.len() <= MAX_WORKER_STEERS)
                     && (frame["text"].is_null() || frame["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)),
-                    "Invalid Claude steering result");
+                    "Invalid native steering result");
                 steer_results.push(json!({"ids":frame["ids"].take(),"text":frame["text"].take()}));
                 frame = Value::Null;
                 continue;
@@ -602,7 +683,7 @@ pub(in crate::app) async fn execute_worker(
                     && frame["arguments"].to_string().len() <= 15600,
                 "Invalid native controller call"
             );
-            if agy.is_some() && interrupt_sent {
+            if (agy.is_some() || bounded_acp) && interrupt_sent {
                 next_call += 1;
                 frame = Value::Null;
                 continue;
@@ -636,7 +717,7 @@ pub(in crate::app) async fn execute_worker(
             };
             let reply = tokio::select! {
                 biased;
-                _ = cancel.cancelled(), if agy.is_some() && negotiated_interrupt.load(Ordering::Relaxed) => {
+                _ = cancel.cancelled(), if (agy.is_some() || bounded_acp) && negotiated_interrupt.load(Ordering::Relaxed) => {
                     anyhow::ensure!(!shutdown.is_cancelled(),
                         "Native worker stopped for Gateway shutdown");
                     send(&mut input, interrupt_command.clone()).await?;
@@ -665,6 +746,10 @@ pub(in crate::app) async fn execute_worker(
         let outcome = frame["outcome"].take();
         anyhow::ensure!(
             frame["type"] == "outcome"
+                && (engine != ForegroundEngine::Muse
+                    || outcome["phase"] == "not_submitted"
+                    || (muse_command.is_some()
+                        && outcome["commandId"].as_str() == muse_command.as_deref()))
                 && match outcome["phase"].as_str() {
                     Some("completed") =>
                         outcome["sessionId"].as_str() == native_session.as_deref()
@@ -692,8 +777,11 @@ pub(in crate::app) async fn execute_worker(
                             && outcome["sessionId"].as_str() == native_session.as_deref()
                             && match engine {
                                 ForegroundEngine::Claude => outcome["cancelled"].is_array(),
+                                ForegroundEngine::Muse => false,
                                 ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
                                     acp_topic.is_some() && outcome.get("cancelled").is_none(),
+                                ForegroundEngine::Qwen | ForegroundEngine::MiniMax =>
+                                    outcome.get("cancelled").is_none(),
                             },
                     Some("not_submitted") => true,
                     _ => false,
@@ -710,7 +798,10 @@ pub(in crate::app) async fn execute_worker(
             object.remove("contextUnavailable");
             object.remove("steerResults");
         }
-        if let Some(adapter) = steering.as_deref_mut() {
+        if negotiated_steering {
+            let adapter = steering
+                .as_deref_mut()
+                .context("Missing native steering adapter")?;
             adapter.validate_outcome(&outcome, &steer_results)?;
             outcome["steerResults"] = json!(steer_results);
         }
@@ -767,7 +858,7 @@ impl WorkerSteering<'_> {
                 .as_deref()
                 .context("Steer ID missing")?;
             anyhow::ensure!(
-                self.sent.len() < MAX_CLAUDE_STEERS
+                self.sent.len() < MAX_WORKER_STEERS
                     && !self.sent.iter().any(|(sent, _)| sent == id)
                     && request.images.is_empty()
                     && request.goal.is_none()
@@ -775,19 +866,19 @@ impl WorkerSteering<'_> {
                     && request.tool_output.is_none()
                     && !request.text.trim().is_empty()
                     && request.text.len() <= 16 * 1024,
-                "Claude steer requires a bounded ordinary input"
+                "Native steering requires a bounded ordinary input"
             );
             if let Some(check) = &request.admission_check {
                 check.check().await?;
             }
             anyhow::ensure!(
-                self.app.shared.store.routed_claude_steer_allowed(
+                self.app.shared.store.routed_worker_steer_allowed(
                     self.root,
                     self.active.turn_id,
                     id,
                     self.workspace
                 )?,
-                "Claude steering admission changed"
+                "Native steering admission changed"
             );
             Ok::<_, anyhow::Error>(id.to_owned())
         }
@@ -817,16 +908,18 @@ impl WorkerSteering<'_> {
         }
         let submitted = outcome["steerSubmitted"]
             .as_array()
-            .context("Claude steer accounting missing")?;
+            .context("Native correction accounting missing")?;
         let mut submitted_ids = std::collections::HashSet::new();
         for id in submitted {
-            let id = id.as_str().context("Invalid Claude steer ID")?;
+            let id = id.as_str().context("Invalid native correction ID")?;
             anyhow::ensure!(
                 self.sent.iter().any(|(sent, _)| sent == id) && submitted_ids.insert(id),
-                "Unknown or duplicate Claude submission"
+                "Unknown or duplicate native correction"
             );
         }
-        if outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted" {
+        if self.active.harness == Harness::Claude
+            && (outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted")
+        {
             let cancelled = outcome["cancelled"]
                 .as_array()
                 .context("Claude interrupt receipt missing")?;
@@ -845,16 +938,16 @@ impl WorkerSteering<'_> {
         for (index, result) in results.iter().enumerate() {
             anyhow::ensure!(
                 outcome["phase"] == "completed" && (!result["text"].is_null() || index == 0),
-                "Claude steer result has no matching root outcome"
+                "Native correction result has no matching root outcome"
             );
             for id in result["ids"]
                 .as_array()
-                .context("Claude steer result is missing IDs")?
+                .context("Native correction result is missing IDs")?
             {
-                let id = id.as_str().context("Invalid Claude steer result ID")?;
+                let id = id.as_str().context("Invalid native correction result ID")?;
                 anyhow::ensure!(
                     submitted_ids.contains(id) && covered.insert(id),
-                    "Claude steer result included an unsubmitted or duplicate ID"
+                    "Native correction result included an unsubmitted or duplicate ID"
                 );
             }
         }
@@ -866,7 +959,7 @@ impl WorkerSteering<'_> {
         self.receiver.close();
         while let Ok(request) = self.receiver.try_recv() {
             let _ = request.response.send(Err(CodexSteerError::Rejected(
-                "Claude turn ended before submission".into(),
+                "The native turn ended before submission".into(),
             )));
         }
         for (id, response) in self.sent {
@@ -885,11 +978,11 @@ impl WorkerSteering<'_> {
                     .is_some_and(|submitted| !submitted.iter().any(|value| value == &id)) =>
                 {
                     Err(CodexSteerError::Rejected(
-                        "Claude stream closed before submission".into(),
+                        "Native worker closed before submission".into(),
                     ))
                 }
                 _ => Err(CodexSteerError::Undetermined(
-                    "Claude incorporation unconfirmed".into(),
+                    "Native incorporation unconfirmed".into(),
                 )),
             };
             let _ = response.send(result);
@@ -954,6 +1047,13 @@ pub(super) async fn run_portable_turn(
     let outcome = async {
         let (_, body) = observed?;
         let resume = store.prior_portable_session(input, local, &body)?;
+        let standing_identity = match &app.shared.config.identity_prompt {
+            Some(identity) => match store.get_session(request.session_key)? {
+                Some(session) => identity.for_claude(Some(session.id), &body)?,
+                None => None,
+            },
+            None => None,
+        };
         execute_worker(
             &config.worker_command,
             engine,
@@ -962,12 +1062,14 @@ pub(super) async fn run_portable_turn(
                 session: &input.id,
                 resume: resume.as_slice(),
                 acp_topic: None,
+                bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command: input.paired_actor
                     && crate::interaction::native_claude_goal(&input.text),
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
+                standing_identity: standing_identity.as_ref(),
                 workspace: None,
                 topic_id: None,
                 selected_profile: None,
@@ -1084,6 +1186,14 @@ pub(super) async fn run_routed_portable(
         .filter(|session| session.id == input.target_session)
         .context("Selected topic session changed")?;
     let selected_profile = store.empty_topic_profile(input.target, input.human_id)?;
+    if let Some(profile) = selected_profile.as_ref()
+        && matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+    {
+        anyhow::ensure!(
+            super::creation::empty_workspace(&cfg, profile)? == session.cwd,
+            "Selected topic worker workspace changed"
+        );
+    }
     let (local, routed_host_access) = store.begin_routed_portable(input, request)?;
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
@@ -1093,6 +1203,19 @@ pub(super) async fn run_routed_portable(
         .interaction_source(&input.id, input.human_id)?
         .transcription
         .is_some();
+    let quota_profile = (engine == ForegroundEngine::Claude
+        && direct_original
+        && cfg
+            .claude_quota_resume_topics
+            .contains(&input.target.thread_id)
+        && !transcribed_original
+        && request.attachments.is_empty()
+        && selected_profile.is_none()
+        && !input.text.trim_start().starts_with('/')
+        && input.text.len() <= 8000)
+        .then(|| super::execution_status::claude_quota_profile(&config.worker_command))
+        .flatten();
+    let quota_context = author.as_ref().filter(|a| a["kind"] == "quota_recovery");
     // Retain the controller catalog on a canonical result so its receiving
     // turn can resume the requesting session. The journal checks each action
     // against its current input, and a result cannot authorize new work.
@@ -1100,7 +1223,7 @@ pub(super) async fn run_routed_portable(
         || author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
-                Some("session_request" | "session_result")
+                Some("session_request" | "session_result" | "quota_recovery")
             )
         });
     let output_workspace = (engine == ForegroundEngine::Claude
@@ -1116,7 +1239,17 @@ pub(super) async fn run_routed_portable(
             None
         }
     });
-    let mut steering = (engine == ForegroundEngine::Claude && routed_host_access && human_authored)
+    let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
+    let attributed_steer_root = acp_steering
+        && author.as_ref().is_some_and(|a| {
+            matches!(
+                a["kind"].as_str(),
+                Some("session_request" | "session_result")
+            )
+        });
+    let mut steering = (routed_host_access
+        && ((engine == ForegroundEngine::Claude && (human_authored || quota_context.is_some()))
+            || (acp_steering && (human_authored || attributed_steer_root))))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
@@ -1124,9 +1257,13 @@ pub(super) async fn run_routed_portable(
                 root: input,
                 workspace: session.cwd.as_path(),
                 active: super::ActiveTurnSteerHandle {
-                    harness: Harness::Claude,
+                    harness: match engine {
+                        ForegroundEngine::Qwen => Harness::Qwen,
+                        ForegroundEngine::MiniMax => Harness::MiniMax,
+                        _ => Harness::Claude,
+                    },
                     turn_id: local,
-                    attributed_root: false,
+                    attributed_root: attributed_steer_root,
                     physical_turn: Default::default(),
                     sender,
                     attachments: Default::default(),
@@ -1137,7 +1274,7 @@ pub(super) async fn run_routed_portable(
             }
         });
 
-    let outcome = async {
+    let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
         // files using the paired authority they inherit for host tools.
@@ -1171,13 +1308,32 @@ pub(super) async fn run_routed_portable(
         // A new status or clear command can address a goal that is still
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
-        let resume = if engine == ForegroundEngine::Claude {
+        let explicit_quota_scope = quota_context.and_then(|quota| quota["pinned_native_scope"].as_str());
+        let resume = if let Some(scope) = explicit_quota_scope {
+            let quota = quota_context.context("Missing quota continuation")?;
+            anyhow::ensure!(engine == ForegroundEngine::Claude && crate::store::valid_claude_scope(scope),
+                "Invalid pinned Claude scope");
+            vec![crate::store::ClaudeContinuation {
+                session_id: quota["pinned_native_session"].as_str().context("Missing pinned Claude session")?.to_owned(),
+                scope: scope.to_owned(),
+                quota_boundary: false,
+            }]
+        } else if engine == ForegroundEngine::Claude {
             store.routed_claude_continuations(local, &body, goal_control)?
         } else {
             Vec::new()
         };
+        if let Some(quota)=quota_context {
+            let pinned=quota["pinned_native_session"].as_str();
+            anyhow::ensure!(
+                cfg.claude_quota_resume_topics.contains(&input.target.thread_id)
+                    && selected_profile.is_none()
+                    && super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
+                    && resume.first().is_some_and(|row| Some(row.session_id.as_str())==pinned),
+                "Claude quota continuation no longer matches the selected native session or provider profile");
+        }
         let goose_store = config.goose_topic_store_id.as_deref();
-        let acp_workspace = if config.agy_cli || goose_store.is_some() {
+        let acp_workspace = if engine == ForegroundEngine::Muse || config.agy_cli || goose_store.is_some() {
             anyhow::ensure!(routed_host_access && paired_work,
                 "ACP requires a paired original or attributed handoff in the selected workspace");
             let path = session.cwd.to_str().context("Invalid ACP workspace")?;
@@ -1195,10 +1351,24 @@ pub(super) async fn run_routed_portable(
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
         {
             anyhow::ensure!(
-                store.routed_agy_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
+                store.routed_acp_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
                 "Antigravity return cannot resume its requesting native session"
             );
         }
+        let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
+        let bounded_acp_resume = if bounded_acp {
+            let workspace = session.cwd.to_str().context("Invalid ACP workspace")?;
+            let native = store.routed_bounded_acp_continuation(local, engine.harness(), &body, workspace)?;
+            if let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result") {
+                anyhow::ensure!(
+                    store.routed_acp_return_matches(input, author, native.as_deref(), workspace, &body)?,
+                    "ACP return cannot resume its requesting native session"
+                );
+            }
+            native
+        } else {
+            None
+        };
         let human_original = direct_original || conversation_goal;
         let (history_seed, project_checkpoint, verified_checkpoint) = if engine == ForegroundEngine::Claude
             && routed_host_access
@@ -1231,11 +1401,17 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
+        let standing_identity = match &app.shared.config.identity_prompt {
+            Some(identity) if engine == ForegroundEngine::Claude => {
+                identity.for_claude(Some(session.id), &body)?
+            }
+            _ => None,
+        };
         let mut missing_resume: Option<(String, Value)> = None;
         loop {
             let mut exposed = false;
             let mut quote_unavailable = false;
-            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli) && routed_host_access && paired_work)
+            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
                     key: input.target,
@@ -1257,15 +1433,18 @@ pub(super) async fn run_routed_portable(
                         native_session_id: acp_resume.as_deref(),
                         store_id: goose_store,
                     }),
+                    bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
                     native_goal_command,
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
+                    standing_identity: standing_identity.as_ref(),
                     topic_id: (engine == ForegroundEngine::Claude && routed_host_access
                         && config.worker_command.last().is_some_and(|arg| arg == "--topic-models-v1"))
                         .then_some(session.id),
-                    workspace: (engine == ForegroundEngine::Claude && routed_host_access)
+                    workspace: ((engine == ForegroundEngine::Claude && routed_host_access)
+                        || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
                         .then_some(session.cwd.as_path()),
                     output_directory: output_workspace.as_ref().map(|w| w.out_dir.as_path()),
                     selected_profile: selected_profile.as_ref(),
@@ -1281,15 +1460,20 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli)
-                        && ((routed_host_access && (human_authored || (config.agy_cli && paired_work)))
+                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
-                        shared: &app.shared, input, local_turn: local, require_work: human_authored,
+                        shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),
                     }),
                 },
                 |prepared| {
                     if cancel.is_cancelled()
+                        || quota_context.is_some_and(|quota| {
+                            prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
+                            || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
+                            || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
+                        })
                         || missing_resume.as_ref().is_some_and(|(scope, _)| {
                             prepared["native_session_scope"].as_str() != Some(scope.as_str())
                         })
@@ -1350,6 +1534,9 @@ pub(super) async fn run_routed_portable(
             let Some(scope) = missing_resume_scope(&outcome) else {
                 break Ok(outcome);
             };
+            if quota_context.is_some() {
+                break Ok(outcome);
+            }
             if history_seed.is_none() && interruption.is_none() && !usable_project {
                 if !cancel.is_cancelled() {
                     outcome["contextUnavailable"] = json!(true);
@@ -1359,6 +1546,17 @@ pub(super) async fn run_routed_portable(
             missing_resume = Some((scope.to_owned(), outcome));
         }
     }.await.unwrap_or(Value::Null);
+    if let Some(obj) = outcome.as_object_mut() {
+        obj.remove("gatewayQuotaRecoveryProfile");
+        if let Some(profile) = quota_profile
+            && super::execution_status::claude_quota_profile_matches(
+                &config.worker_command,
+                Some(profile.as_str()),
+            )
+        {
+            obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
+        }
+    }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
         if outcome["phase"] == "completed" {
@@ -1417,7 +1615,15 @@ pub(super) async fn run_routed_portable(
             );
         } else if human_authored && instruction.native_tool_declined {
             super::routing::notice_native_tool_declined(app.shared.clone(), &instruction, local);
-        } else if let Some(limit) = instruction.subscription_limit {
+        } else if human_authored
+            && let Some(limit) = instruction.subscription_limit
+            && (!direct_original
+                || !store.claude_quota_notice_retained(
+                    input.target_session,
+                    input.human_id,
+                    &limit,
+                )?)
+        {
             super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
         }
     }

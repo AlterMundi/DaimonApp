@@ -8,6 +8,7 @@ mod config;
 mod control_client;
 mod execution;
 mod files;
+mod identity_prompt;
 mod interaction;
 mod limits;
 mod models;
@@ -55,6 +56,26 @@ async fn main() -> Result<()> {
     } else {
         config::Config::load
     };
+    if gateway && first == Some("--identity-prompt") {
+        anyhow::ensure!(
+            args.len() == 4,
+            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix"
+        );
+        let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
+        let topic = if args[3] == "matrix" {
+            None
+        } else {
+            Some(args[3].parse::<i64>()?)
+        };
+        let preview = config
+            .identity_prompt
+            .as_ref()
+            .map(|identity| identity.preview_claude(topic))
+            .transpose()?
+            .flatten();
+        println!("{}", serde_json::to_string_pretty(&preview)?);
+        return Ok(());
+    }
     if gateway && first == Some("--preflight") {
         anyhow::ensure!(args.len() == 3, "Usage: daimon-gateway --preflight CONFIG");
         let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
@@ -69,6 +90,7 @@ async fn main() -> Result<()> {
                     ForegroundEngine::Goose,
                     interaction.goose_foreground.as_ref(),
                 ),
+                (ForegroundEngine::Muse, interaction.muse_foreground.as_ref()),
                 (
                     ForegroundEngine::Antigravity,
                     interaction.antigravity_foreground.as_ref(),
@@ -120,7 +142,7 @@ async fn main() -> Result<()> {
     if first == Some("--control") {
         if owner_control_command(&args).is_none() {
             anyhow::bail!(
-                "Usage: {} --control CONFIG stop all|status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic",
+                "Usage: {} --control CONFIG stop all|status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation empty JSON|status-original UPDATE|status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic; quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS",
                 executable.unwrap_or("daimon-gateway")
             );
         }
@@ -206,7 +228,7 @@ fn owner_control_command(args: &[String]) -> Option<String> {
     match args[3].as_str() {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
-        | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" => {
+        | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota" => {
             Some(args[3..].join(" "))
         }
         _ => None,

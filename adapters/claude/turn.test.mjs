@@ -298,6 +298,56 @@ test('unavailable Matrix refuses before spawning Claude', async () => {
   assert.deepEqual(result, { phase: 'not_submitted', reason: 'matrix_identity_unverified' });
 });
 
+test('standing identity is first in the system append on fresh and resumed turns', async () => {
+  const standingIdentity = 'Signed owner fixture.\n';
+  for (const resume of [false, true]) {
+    for (const fullAccess of [false, true]) {
+      const bodyGuidance = 'Orientation.\n\n## Essence floor\n\nOld floor.\n\n## Work\nPreserve.\n';
+      let systemPrompt;
+      await runClaudeTurn(options({
+        input: { ...input, resume },
+        profile: { ...options().profile, standingIdentity, bodyGuidance, fullAccess },
+        query({ options: nativeOptions }) {
+          systemPrompt = nativeOptions.systemPrompt;
+          throw new Error('Stop after inspecting the prompt');
+        },
+      }));
+      assert.equal(systemPrompt?.preset, 'claude_code');
+      const { append } = systemPrompt;
+      assert.ok(append.startsWith(standingIdentity));
+      assert.equal(append.split(standingIdentity).length, 2);
+      assert.doesNotMatch(append, /Old floor/);
+      assert.equal(append.includes('Orientation.'), fullAccess);
+      assert.equal(append.includes('## Work\nPreserve.'), fullAccess);
+    }
+  }
+});
+
+test('identity-first mode preserves the native tool options and replaces the preset on resume', async () => {
+  let preset;
+  let custom;
+  const capture = standingIdentityFirst => runClaudeTurn(options({
+    input: { ...input, resume: true },
+    profile: { ...options().profile, fullAccess: true, hostTools: ['Bash', 'Read', 'Edit'],
+      standingIdentity: 'One exact identity.\n', standingIdentityFirst },
+    query({ options: nativeOptions }) {
+      if (standingIdentityFirst) custom = nativeOptions;
+      else preset = nativeOptions;
+      throw new Error('Stop after inspecting the configuration');
+    },
+  }));
+  await capture(false);
+  await capture(true);
+  assert.ok(custom.systemPrompt.startsWith('One exact identity.\n'));
+  assert.equal(custom.systemPrompt.split('One exact identity.').length, 2);
+  assert.match(custom.systemPrompt, /Use Glob and Grep/);
+  assert.equal(preset.systemPrompt.preset, 'claude_code');
+  assert.equal(custom.resume, input.sessionId);
+  for (const field of ['tools', 'allowedTools', 'mcpServers', 'permissionMode', 'settings']) {
+    assert.deepEqual(custom[field], preset[field], field);
+  }
+});
+
 test('shared DMK guidance distinguishes recall from the selected native writer', async () => {
   const writer = '/fixture tools/dmk';
   for (const sharedDmkWriter of [undefined, writer]) {

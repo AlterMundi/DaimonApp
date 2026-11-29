@@ -101,6 +101,10 @@ pub(super) async fn run_selected(
             && original.thread_id == selected.thread_id,
         "Matrix host returned another original"
     );
+    let standing_identity = match &app.shared.config.identity_prompt {
+        Some(identity) if engine == ForegroundEngine::Claude => identity.for_claude(None, &body)?,
+        _ => None,
+    };
     let text = original.text.clone();
     let id = selected.event_id;
     let cancel = app.shared.shutdown.child_token();
@@ -133,11 +137,13 @@ pub(super) async fn run_selected(
             session: &attempt.session_id,
             resume: attempt.resume.as_slice(),
             acp_topic: None,
+            bounded_acp_resume: None,
             human_original: attempt.human_original,
             native_goal_command: false,
             routed_human: false,
             routed_host_access: false,
             session_instructions: None,
+            standing_identity: standing_identity.as_ref(),
             workspace: None,
             topic_id: None,
             selected_profile: None,

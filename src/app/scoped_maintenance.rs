@@ -330,7 +330,6 @@ async fn restore_collector(
             if attached
                 .sender
                 .send(crate::codex::CodexSteerRequest {
-                    attributed_context: None,
                     tool_output: None,
                     observation: None,
                     images: vec![],

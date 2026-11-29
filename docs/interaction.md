@@ -34,17 +34,33 @@ existing intent and keep the existing recovery rules.
 
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-antigravity/v1`,
-submit the exact human original, title and reason, an empty
-`context_selectors` list, and `empty_profile` with `harness`, `model` and
-`effort`. The model and effort must match the installed Antigravity direct
-worker. Gateway verifies the owned workspace and enrolls the selection
-before releasing input. The creation request is retained for attribution
-and never sent to the new topic. A successful response identifies an empty
-logical binding without a native session. Subsequent work still needs its
-own input. The worker validates the retained model and effort before
-opening the native session. Existing creation and uncertain receipt recovery
-continue through the same operator controls.
+When `create.empty_profile` advertises `owner-selected-worker/v2`, submit
+the exact human original, title and reason, an empty `context_selectors`
+list, and an `empty_profile` selecting an installed direct worker.
+For Antigravity, include the exact configured `model` and `effort`. For
+Qwen and MiniMax, specify only `harness`. Their owner-installed profiles
+select the account and model. The older `owner-selected-antigravity/v1`
+capability supports only the explicit Antigravity selection.
+
+Gateway verifies the workspace and enrolls the binding before releasing
+input. It retains the creation original for attribution and opens no
+native session. A later user input starts the selected worker. If the
+binding's workspace or the required worker selection no longer matches,
+recover it through the existing owner controls before submitting work.
+Creation and uncertain receipts retain the same recovery controls.
+
+The authenticated local owner can use `--control CONFIG creation empty JSON`
+with the same empty-profile request fields. With no source topic specified,
+the command requires an exact Telegram original delivered through an accepted
+first-hop handoff to the current integrating conversation. To select a directly
+incorporated Telegram original from an owned topic in the same forum, also
+supply its numeric `origin_topic`. Gateway verifies the original's native
+receipt, current binding and holds. A failed answer can still have a
+verified input receipt. The current integrating entry stays the
+owner of the new topic. Both paths use the same creation journal and reserve
+one creation per original. Neither can import observer context or send the
+original to the new topic. Use `--control CONFIG creation status-original UPDATE`
+to look up the exact intent before recovering an uncertain call.
 
 ## DaimonGateway and TeleDaimon boundary
 
@@ -1498,6 +1514,15 @@ The backend freezes an internal audience per canonical delivery. Such records
 remain available for dependency return/inspection, but are excluded from ordinary
 presentation reads, direct source reads and final transport reservation. Returning
 context does not publish a helper answer or request an unsolicited caller narration.
+In a Codex turn rooted in an authenticated local session request or return, the
+paired owner can steer the active topic until it has emitted a final answer.
+Gateway freezes the existing internal
+audience before offering the human original. Native acceptance retains the
+human receipt. Existing drafts, result text and the helper return keep their
+original audience. During a known refusal before submission, normal queue
+selection can still give the original its own turn. An uncertain submission
+never authorizes a repeated send.
+
 A current covered human input in the caller's actual execution can still produce
 one ordinary human-facing answer incorporating that evidence. A genuinely deferred
 logical human task can also complete once across physical turns when its cumulative
@@ -1581,7 +1606,10 @@ the original logical caller. A report that explicitly covers and defers the
 dependency returns the advance once and leaves the request open. A completed
 report closes the request and returns the final result. An active caller can
 receive it through steer where supported. Otherwise it enters the same logical
-topic through the existing worker queue and capacity limit. The helper result is attributed evidence, not a
+topic through the existing worker queue and capacity limit. When the exact
+accepted helper turn has a retained final answer without completed coverage,
+Gateway can return that final answer once as `final_unconfirmed` evidence. It
+leaves the dependency open and preserves correction and binding checks. The helper result is attributed evidence, not a
 new human instruction. Original request and return references survive logical
 session renewal, while the original native executions stay in provenance.
 
@@ -1601,10 +1629,13 @@ they are not automatically replayed. Other known-unsent input recovery remains
 explicit. A paired Claude caller can use the same operation from its active
 native turn. The return follows the current scoped route into the same logical
 topic. For a paired Claude caller, the tool also returns `canonical_result`
-when a completed, current answer remains readable under the same owned topic
+when a current answer or progress observation remains readable under the same owned topic
 generation and the original native request had been admitted. The read can
 succeed after a quota cut prevented the old caller from receiving a return.
-It does not submit a new return, assert delivery, or mark deferred work complete.
+`dependency_status` distinguishes `completed`, `progress` and
+`final_unconfirmed`. A later collector failure can still expose already reserved
+evidence from the same binding. The read itself neither asserts delivery nor
+marks deferred work complete.
 A Claude turn opened by an attributed return can use this read with the same
 owned-topic and generation checks. It cannot reserve or dispatch another return.
 This adapter installs no polling or background model attention.
@@ -1793,6 +1824,62 @@ A large current turn must not become an empty source merely because it cannot
 fit whole. Source-read failures emit fixed diagnostic categories, without private
 conversation text. `tests/observer_io.py` exercises a long active turn and unchanged
 reinspection without new source work or repeated synthesis.
+
+### Owner-selected standing identity for Claude
+
+Gateway can read one UTF-8 standing identity file from the receiving being's
+identity checkout and compose it into the Claude Code system preset. Select this
+in the local Gateway profile:
+
+```toml
+[identity_prompt]
+being_ref = "dm:being:v1:example"
+file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
+claude_topics = [123] # Gateway session record IDs
+claude_identity_first_topics = [123] # optional subset, custom SDK prompt
+claude_matrix = false
+```
+
+The source is a regular file owned by the Gateway user, with no group or world
+write access, at most 8 KiB. Update its bytes atomically. Gateway reads them at
+turn preparation and checks the selected, authenticated worker's being. Claude
+receives those bytes first in the preset's append, before Gateway's other
+guidance. The preset's own base instructions retain their position. For a
+selected route, Claude removes the legacy `## Essence floor` section from its
+existing body guidance before assembly. Tools, turn authority and Claude native
+session selection use their existing inputs. Each new SDK invocation, including
+native resume, carries the same selected source independently of chat history.
+
+The optional identity-first subset replaces the Claude Code preset with a
+custom SDK system prompt. The standing identity opens the Gateway-supplied
+text, followed by Gateway's Claude operating guidance. The installed SDK still
+prepends its own short platform banner on the provider request. Remove the
+session ID from this subset to restore preset plus append, or remove it from
+both lists to withdraw the standing file entirely. The Matrix route remains
+preset plus append. Changing this selection does not change the native session
+scope or tool inventory.
+
+Before advancing a selected Claude Code version, run the loopback probes with
+the selected SDK and executable. They use a synthetic provider and no account:
+
+```sh
+node tests/claude_identity_preset_probe.mjs SDK_MODULE CLAUDE_EXECUTABLE PRESET_SHA256
+node tests/claude_identity_tools_probe.mjs SDK_MODULE CLAUDE_EXECUTABLE
+```
+
+Compare the preset digest to the previously qualified version. For Claude Code
+2.1.325 the fixture digest is
+`e9a2314bff7b54ba8d4c6e0c23b6cbb7991c7045d79bf2497bbb41b810012e49`.
+Review the operating guidance when that comparison changes, then qualify tools
+and steering together again.
+
+Use `daimon-gateway --identity-prompt CONFIG SESSION_ID` on the operator host to
+read the configured content, source file, SHA-256 revision and position. Use
+`matrix` in place of the session ID for the separate Claude Matrix entry. A
+null result means the supplied config does not select that route. Preview uses
+the supplied profile and does not contact a provider or assess the currently
+selected runtime. Keep the path and raw output in the owner's operation scope.
+To roll back the configuration, restore the previous selection.
 
 ### Native runtime fragment limits
 

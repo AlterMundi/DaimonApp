@@ -66,7 +66,7 @@ export async function controllerBridge(correlation, output, stop) {
           return;
         }
         const turn = active;
-        if (!turn.claim(controllerCallKey(request.call))) {
+        if (!await turn.claim(controllerCallKey(request.call)) || active !== turn || stop.signal.aborted) {
           socket.destroy();
           return;
         }

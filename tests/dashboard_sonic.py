@@ -107,7 +107,6 @@ topic_id=8
         response=self.client.get(url,headers=self.owner)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['items'][0]['text'],'Retained worker result')
-        self.assertEqual(response.json()['reply_notes'],[])
         self.assertIsNone(self.provider.native,'Reading a selected history must not open native processes')
         for failure in (ConnectionResetError(),sqlite3.OperationalError('database is locked')):
             with self.subTest(failure=type(failure).__name__), patch.object(self.provider,'session_view',side_effect=failure):

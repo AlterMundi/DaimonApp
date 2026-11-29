@@ -318,7 +318,7 @@
       const row=await hostedRoom(room,nextBinding,current);
       if(!row||row.is_entry||row.result_available!==true)return null;
       const revision=row.result_revision;
-      const portable=['claude','antigravity','goose'].includes(row.runtime?.harness);
+      const portable=['claude','antigravity','goose','muse'].includes(row.runtime?.harness);
       if(!sessionId(row.id)||!portable&&!resultId(revision))return null;
       const path=`interaction/sessions/${row.id}`,owned=epoch;
       const authorized=()=>current()&&owned===epoch&&allowed&&nextBinding===binding&&
@@ -437,21 +437,6 @@
         box.remove();
       }
     }
-    function showReplyNotes(value){
-      if(technical||!Array.isArray(value))return;
-      const notes=new Map(value.slice(0,32).filter(note=>note?.author==='foundation_monk'&&
-        /^publication:[1-9][0-9]*$/.test(note.id)&&resultId(note.result_revision)&&
-        typeof note.text==='string'&&note.text.length<=4096)
-        .map(note=>[note.result_revision,note]));
-      for(const reply of entries.children){
-        const note=notes.get(reply.dataset.resultRevision);
-        if(!note||[...reply.children].some(child=>child.dataset.replyNote===note.id))continue;
-        const aside=el('aside',undefined,'session-reply-note');aside.dataset.replyNote=note.id;
-        const text=el('div',note.text);
-        if(window.ConversationMarkdown)window.ConversationMarkdown.render(text,note.text);
-        aside.append(el('strong','Foundation Monk'),text);reply.append(aside);
-      }
-    }
     async function history(direction,recovered=false){
       if(!allowed||!expanded||expanded.is_entry||historyBusy)return;
       historyBusy=true;lastHistoryAttempt=Date.now();retryHistory.hidden=true;const owned=historyEpoch,selection=expanded;
@@ -468,7 +453,6 @@
         const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
         if(direction==='before')for(const item of [...result.items].reverse())appendItem(item,true);
         else for(const item of result.items)appendItem(item);
-        showReplyNotes(result.reply_notes);
         // Keep only a bounded DOM window. Removed messages remain in native
         // history and can be read again with its existing cursors.
         trimHistory(direction==='before');

@@ -462,7 +462,6 @@ pub(super) async fn process_turn(
     let controller_hint = controller_request.runtime_instructions;
 
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-    let foundation_sender = steer_tx.clone();
     let steered_files = Arc::new(SteeredFiles::default());
     if queued.request.review_mode.is_none() {
         let active = ActiveTurnSteerHandle {
@@ -760,7 +759,7 @@ pub(super) async fn process_turn(
         if execution_root.is_some() {
             runtime_request.runtime_instructions.get_or_insert_with(String::new).push_str(&format!("\n\nYour selected local work conversation is {} (#t{}). Perform the task addressed to this worker. The original human message is relayed unchanged and can also contain instructions addressed to the integrating entrance or other workers. Treat those other-role clauses as context: upstream creation/admission has already happened. Do not repeat integrator-only topic creation or routing steps. If the worker task is ambiguous, ask for clarification. A session-authored helper request carries its author and the original task's human authorization; perform that bounded helper task while keeping its authorship distinct. It cannot authorize another dependency. A workflow_step is also internal session-authored work under a retained original human workflow; read its exact declared predecessor through workflow_result before relying on it, preserve its scoped owner/checkpoint and return current cumulative coverage. Workers cannot progress the workflow, transfer ownership or declare completion of the integrating task. A helper request is a bounded consultation, not a transfer of the original request or its human-facing return responsibility. If the human redirects implementation to another owner, preserve the existing checkpoint, stop only the superseded subtask, and report the ownership mismatch to the integrating conversation instead of asking more sessions to decide ownership. Do not mark an unfinished original complete merely because a helper accepted it.",serde_json::to_string(&worker_topic.name)?,worker_topic.topic_id));
         }
-        runtime_request.runtime_instructions.get_or_insert_with(String::new).push_str("\n\nThis enrolled local work session may use interaction_controller capabilities, inputs, session_request and session_requests when those native tools are available. Use coordination_inputs to select the exact accepted direct or routed human original, or its first attributed handoff when coordinating onward, and pass its instruction as parent_instruction to session_request. Select one unambiguous existing local #Topic or /self#Topic, a stable request_id and bounded session-authored text. Never impersonate the human, send a whole transcript, create another session dependency from a returned result or from a second-level handoff, or create a new request_id to hide uncertainty. Requests are nonblocking: continue independent work or finish this turn with the dependency deferred. Local dependency results are internal evidence, not a request to narrate another session to the human. Retain attribution and use them in the single requested human-facing answer only when actual current human work requires it; a return-only wakeup does not request another public update. Do not poll or wait in a tool loop. A worker-declared current completed canonical result returns as attributed context to this logical topic; incorporation is a separate declaration. Existing native threads created before tool registration may lack the tool; never claim an unavailable call.");
+        runtime_request.runtime_instructions.get_or_insert_with(String::new).push_str("\n\nThis enrolled local work session may use interaction_controller capabilities, inputs, session_request and session_requests when those native tools are available. Use coordination_inputs to select the exact accepted direct or routed human original, or its first attributed handoff when coordinating onward, and pass its instruction as parent_instruction to session_request. Select one unambiguous existing local #Topic or /self#Topic, a stable request_id and bounded session-authored text. Never impersonate the human, send a whole transcript, create another session dependency from a returned result or from a second-level handoff, or create a new request_id to hide uncertainty. Requests are nonblocking: continue independent work or finish this turn with the dependency deferred. Local dependency results are internal evidence, not a request to narrate another session to the human. Retain attribution and use them in the single requested human-facing answer only when actual current human work requires it; a return-only wakeup does not request another public update. Do not poll or wait in a tool loop. Current dependency evidence returns as attributed context. Only a worker declaration with current completed coverage closes the dependency. Incorporation is a separate declaration. Existing native threads created before tool registration may lack the tool; never claim an unavailable call.");
     }
     let mut deadline_task = None;
     let mut finish_deadline = None;
@@ -947,19 +946,6 @@ pub(super) async fn process_turn(
                 let attach_native=queued.goal.as_ref().filter(|g|g.attach_turn.is_some()).and_then(|g|g.native_thread.clone());
                 let routing_app=app.clone();
                 let presentation_tx=presentation_tx.clone();
-                let foundation = std::sync::Arc::new(std::sync::Mutex::new(if !attaching
-                    && queued.goal.is_none()
-                    && queued.nexus.is_none()
-                    && queued.merge.is_none()
-                    && queued.stop_resume.is_none()
-                    && queued.workflow_return.is_none()
-                    && queued.tribu_admission.is_none()
-                    && queued.request.review_mode.is_none()
-                {
-                    super::foundation_reading::selected(session.id, &queued, direct_parent_start)
-                } else {
-                    None
-                }));
                 move |event| {
                     let historical_context=historical_context.clone();
                     let history_owner=history_owner.clone();
@@ -984,8 +970,6 @@ pub(super) async fn process_turn(
                     let conversation_native=conversation_native.clone();
                     let result_root=result_root.clone();
                     let routing_app=routing_app.clone();
-                    let foundation=foundation.clone();
-                    let foundation_sender=foundation_sender.clone();
                     let presentation_tx=presentation_tx.clone();
                     async move {
                         match event {
@@ -1129,7 +1113,7 @@ pub(super) async fn process_turn(
                                 super::topic_publications::wake(shared.clone(),session_key);
                                 Ok(CodexEventOutcome::None)
                             }
-                            CodexEvent::NativeInputAccepted { id:native_id, foundation_context_supported } => {
+                            CodexEvent::NativeInputAccepted(native_id) => {
                                 if let (Some(id),Some(attempt))=(workflow_return.as_deref(),workflow_return_attempt) {
                                     shared.store.workflow_native_outcome_attempt(id,attempt,"accepted",Some(&native_id))?;
                                     if let Some(thread)=conversation_native.as_deref() {let _=shared.store.start_response_draft(requester_user_id,session_key,turn_id,thread,&native_id);}
@@ -1149,11 +1133,6 @@ pub(super) async fn process_turn(
                                 if let Some(id)=interaction.as_deref() {shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Accepted,Some(&native_id))?;}
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,"resume_accepted",Some(turn_id),Some(&native_id))?;}
 
-                                if foundation_context_supported
-                                    && let Some(reading)=foundation.lock().expect("foundation reader mutex poisoned").take() {
-                                    super::foundation_reading::beside_turn(reading, shared.clone(), session_key,
-                                        turn_id, native_id.clone(), foundation_sender);
-                                }
                                 shared.store.merge_input_accepted(turn_id,&native_id)?;
                                 shared.store.nexus_input_accepted(turn_id,&native_id)?;
                                 super::topic_publications::wake(shared.clone(),session_key);
@@ -1570,15 +1549,6 @@ pub(super) async fn process_turn(
         if !adopted {
             shared.store.record_turn_finished(turn_id, status, text)?;
         }
-        if status == "completed" {
-            super::foundation_reading::wake_settled(
-                &shared,
-                session.key,
-                session.id,
-                turn_id,
-                &queued.admission_epoch,
-            );
-        }
         shared.store.set_session_busy(session.key, false)?;
         let declaration_exists =
             fs::symlink_metadata(turn_workspace.root.join(interactions::MANIFEST)).is_ok();
@@ -1645,11 +1615,8 @@ pub(super) async fn process_turn(
                     |message| async move { sink_for_failure.lock().await.finish(Some(message)).await },
                 )
                 .await;
-                if result.is_ok() {
-                    super::foundation_reading::wake_settled(&shared, session.key, session.id, turn_id, &queued.admission_epoch);
-                    if !shared.store.conversation_turn_return(turn_id)? {
-                        notify_turn_completion(&shared, session.key, turn_id).await;
-                    }
+                if result.is_ok() && !shared.store.conversation_turn_return(turn_id)? {
+                    notify_turn_completion(&shared, session.key, turn_id).await;
                 }
                 result
             }
@@ -2175,7 +2142,7 @@ impl LiveTurnSink {
             | CodexEvent::NativeInputRejected
             | CodexEvent::NativeInputDeferred
             | CodexEvent::NativeInternalReturnDetached { .. }
-            | CodexEvent::NativeInputAccepted { .. }
+            | CodexEvent::NativeInputAccepted(_)
             | CodexEvent::NativeSteerAccepted { .. }
             | CodexEvent::NativeGoalIdle
             | CodexEvent::NativeTurnStarted(_)

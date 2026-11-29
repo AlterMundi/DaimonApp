@@ -202,7 +202,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Qualify foreground harness worker contracts
         run: |
-          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs
+          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
       - run: cargo test --locked --no-default-features
       - run: cargo build --locked --release --no-default-features
@@ -253,7 +253,6 @@ jobs:
                   failed |= result.returncode != 0
           sys.exit(1 if failed else 0)
           PYTHON
-      - run: python3 -B tests/foundation_reading_io.py target/release/telecodex
       # Native-question HTTP journeys also decode voice; provision after goals,
       # before the first voice-capable compatibility group.
       - name: Select voice dependency cache

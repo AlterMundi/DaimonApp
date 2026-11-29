@@ -294,10 +294,10 @@ pub(super) async fn handle_portable_topic(
     {
         let commands = match engine {
             crate::interaction::ForegroundEngine::Claude => {
-                "Use /status for activity, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
+                "Use /status for activity, /new for a fresh session, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
             }
             _ => {
-                "Use /status to see whether this topic is working, /interrupt to stop the current turn, or /interaction to inspect a saved input."
+                "Use /status for activity, /new for a fresh session, /interrupt to stop the current turn, or /interaction to inspect a saved input."
             }
         };
         notice(app.shared.clone(), origin, commands.into());
@@ -1313,7 +1313,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
     let author = shared.store.interaction_author(&i.id, i.human_id)?;
     if matches!(
         source.channel.as_str(),
-        "local-session" | "local-session-result"
+        "local-session" | "local-session-result" | "local-quota-recovery"
     ) && i
         .target_execution
         .as_ref()
@@ -1441,7 +1441,10 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
     let result_instructions = if i.target_execution.as_ref().is_some_and(|binding| {
         matches!(
             binding.harness,
-            crate::execution::Harness::Goose | crate::execution::Harness::Antigravity
+            crate::execution::Harness::Goose
+                | crate::execution::Harness::Antigravity
+                | crate::execution::Harness::Qwen
+                | crate::execution::Harness::MiniMax
         )
     }) {
         "Return a plain-language answer to the attributed input."
@@ -1766,6 +1769,12 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         return Ok(());
     }
     let claude = active.harness == crate::execution::Harness::Claude;
+    let portable_steer = matches!(
+        active.harness,
+        crate::execution::Harness::Claude
+            | crate::execution::Harness::Qwen
+            | crate::execution::Harness::MiniMax
+    );
     let source = app.shared.store.interaction_source(&i.id, i.human_id)?;
     let attributed = app
         .shared
@@ -1774,8 +1783,8 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         .is_some();
     let needs_human_turn = !attributed
         && source.tribu_source.is_none()
-        && active.requires_human_turn(&app.shared.store)?;
-    let needs_fresh_claude = claude
+        && !active.human_steer_allowed(&app.shared.store, i.target, i.human_id)?;
+    let needs_fresh_worker_turn = portable_steer
         && (source.tribu_source.is_some()
             || !source.telegram_files.is_empty()
             || native_claude_goal(&i.text)
@@ -1798,7 +1807,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     // A physical turn change must not steer them as plain text.
     if needs_human_turn
         || (direct_portable_topic(&i) && source.transcription.is_some())
-        || needs_fresh_claude
+        || needs_fresh_worker_turn
         || app
             .shared
             .store
@@ -1865,7 +1874,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     let sent = active
         .sender
         .send(CodexSteerRequest {
-            attributed_context: None,
             tool_output: None,
             observation: None,
             images: crate::visual::attachments(
@@ -1885,6 +1893,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 let human = i.human_id;
                 let selected = i.clone();
                 let active_local = active.turn_id;
+                let attributed_root = active.attributed_root;
                 let update = source.update_id;
                 let input_id = i.id.clone();
                 crate::codex::SteerInputAdmission::Async(Arc::new(move || {
@@ -1898,8 +1907,10 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         }
                         let original = shared.store.interaction_source(&input_id, human)?;
                         if !attributed && original.tribu_source.is_none() {
-                            anyhow::ensure!(!shared.store.native_turn_private(active_local)?,
-                                "The human input requires its own turn");
+                            anyhow::ensure!(
+                                shared.store.human_steer_allowed(active_local, target, human, attributed_root)?,
+                                "Human steering admission changed"
+                            );
                         }
                         if let Some(external) = &original.tribu_source {
                             super::tribu::validate_integrated_source(&shared, external).await?;
@@ -1925,7 +1936,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                             shared.store.interaction_target_execution_allowed(&selected)?,
                             "Routed target execution changed before native steering"
                         );
-                        if selected.target_execution.is_some() && !claude {
+                        if selected.target_execution.is_some() && !portable_steer {
                             shared.store.validate_codex_submission(active_local, true, None)?;
                         }
                         Ok(())
@@ -1939,8 +1950,8 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         })
         .is_ok();
     tokio::spawn(async move {
-        let result = if sent && claude {
-            // Native Claude may consume this between tools or in its next reply.
+        let result = if sent && portable_steer {
+            // Native corrections may wait for a tool boundary or a final receipt.
             rx.await.ok()
         } else if sent {
             tokio::time::timeout(Duration::from_secs(10), rx)

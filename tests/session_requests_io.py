@@ -103,19 +103,23 @@ def live_return(binary):
         ok,_=j.tool(7,'session_request',{**args,'request_id':'self','selector':'Alpha'});assert not ok
         ok,inputs=j.tool(8,'inputs',{});assert ok and not inputs['inputs'][0]['eligible_human_parent']
         ok,_=j.tool(8,'session_request',{**args,'parent_instruction':helper,'request_id':'recursive','selector':'Alpha'});assert not ok
-        # Missing and incomplete declarations are retained but never public or
-        # treated as a completed helper dependency.
+        # A final item without a declaration wakes the caller once as evidence.
+        # A declaration that omits the helper's coverage cannot settle it.
         thread='native-topic-8';turn=j.runs[thread]
-        j.broadcast(thread,'item/completed',{'turnId':turn,'item':{'id':'unreported','type':'agentMessage','phase':'final_answer','text':'Unreported helper evidence.'}})
-        j.wait(lambda:j.row("SELECT count(*) FROM interaction_native_messages WHERE text='Unreported helper evidence.'")==[(1,)])
+        evidence={'turnId':turn,'item':{'id':'unreported','type':'agentMessage','phase':'final_answer','text':'Unreported helper evidence.'}}
+        j.broadcast(thread,'item/completed',evidence)
+        j.broadcast(thread,'item/completed',evidence)
+        j.wait(lambda:len(j.instructions(7))==2 and j.instructions(7)[1][1]=='accepted')
+        assert 'Task completion was not declared' in json.loads(j.instructions(7)[1][2])['text']
+        assert len(j.internal_delivery('Unreported helper evidence.'))==1
         j.answer(8,'Incomplete helper evidence.',covered=[],item='partial',finish=False)
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_results WHERE body='Incomplete helper evidence.'")==[(1,)])
         assert j.row('SELECT phase FROM interaction_session_requests')==[('requested',)]
         j.internal_delivery('Incomplete helper evidence.')
-        assert len(j.instructions(7))==1
+        assert len(j.instructions(7))==2
         j.answer(8,'Selected dependency completed.')
-        j.wait(lambda:len(j.instructions(7))==2 and j.instructions(7)[1][1]=='accepted')
-        returned=json.loads(j.instructions(7)[1][2]);assert returned['relation']['kind']=='context'
+        j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='accepted')
+        returned=json.loads(j.instructions(7)[2][2]);assert returned['relation']['kind']=='context'
         assert returned['requests']==json.loads(j.instructions(7)[0][2])['requests']
         packet=j.packets['native-topic-7'][-1]['input'][0]['text']
         provenance=json.loads(next(l.removeprefix('Transport provenance: ') for l in packet.splitlines() if l.startswith('Transport provenance: ')))
@@ -136,7 +140,7 @@ def live_return(binary):
         j.answer(7,'Original task completed with the attributed dependency.')
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_public_deliveries WHERE phase!='delivered'")==[(0,)] and j.has('Original task completed with the attributed dependency.',1),seconds=25)
         j.idle()
-        assert len(j.instructions(8))==1 and len(j.instructions(7))==2
+        assert len(j.instructions(8))==1 and len(j.instructions(7))==3
         assert sum('Original task completed with the attributed dependency.' in m['text'] for m,_ in j.messages)==1, [m['text'] for m,_ in j.messages]
         page=j.read('presentation','list','0','0')['result']
         public=[i for i in page['items'] if 'Original task completed with the attributed dependency.' in i.get('preview','')]
@@ -232,24 +236,21 @@ def private_draft_does_not_become_public(binary):
         j.allow_native_launch = True
         human_text = 'Please answer directly in this topic.'
         update = j.admit(human_text, topic=8)
-        j.wait(lambda: j.row("SELECT status FROM incoming_updates WHERE update_id=?", (update,))
-               == [('queued',)])
+        j.wait(lambda: any(packet.get('method') == 'turn/steer'
+                           and packet['params'].get('clientUserMessageId') == f'telegram:100:100:{update}'
+                           for packet in j.rpc))
+        j.wait(lambda: j.row('SELECT native_thread,native_turn FROM native_input_receipts WHERE update_id=?', (update,))
+               == [(thread, turn)])
         assert j.runs[thread] == turn
         j.answer(8, 'The authorized dependency result.')
         j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
         j.internal_delivery('The authorized dependency result.')
-        j.wait(lambda: j.runs[thread] != turn)
         human_packets = [packet for packet in j.rpc if packet.get('method') in ('turn/start', 'turn/steer')
                          and packet['params'].get('clientUserMessageId') == f'telegram:100:100:{update}']
-        assert [packet['method'] for packet in human_packets] == ['turn/start']
-        reply = 'A visible answer for the independent human original.'
-        j.broadcast(thread, 'item/completed', {'turnId': j.runs[thread], 'item': {
-            'id': 'direct-after-private', 'type': 'agentMessage', 'phase': 'final_answer', 'text': reply}})
-        j.broadcast(thread, 'turn/completed', {'turn': {'id': j.runs[thread], 'status': 'completed'}})
-        j.wait(lambda: j.has(reply, 8))
+        assert [packet['method'] for packet in human_packets] == ['turn/steer']
         assert not j.has('Private prefix.', 8)
-        assert sum(reply in message['text'] for message, _ in j.messages) == 1
-        print('PASS private draft stays private and a later human original gets a visible turn in the same topic')
+        assert not j.has('The authorized dependency result.', 8)
+        print('PASS human steering reaches the current private native turn without opening its audience')
     finally:
         j.close()
 
@@ -438,7 +439,8 @@ def later_helper_completion(binary):
         request = admitted['request']['id']
         j.defer(7)
         j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
-        j.defer(8)
+        j.broadcast('native-topic-8','turn/completed',
+                    {'turn':{'id':j.runs['native-topic-8'],'status':'completed'}})
         j.idle()
         assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('requested',)]
         assert len(j.instructions(7)) == 1

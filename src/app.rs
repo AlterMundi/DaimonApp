@@ -32,7 +32,6 @@ mod dialogue;
 mod execution_status;
 mod foreground;
 mod forum;
-mod foundation_reading;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
@@ -218,8 +217,8 @@ struct ActiveTurnSteerHandle {
 }
 
 impl ActiveTurnSteerHandle {
-    fn requires_human_turn(&self, store: &Store) -> Result<bool> {
-        Ok(self.attributed_root || store.native_turn_private(self.turn_id)?)
+    fn human_steer_allowed(&self, store: &Store, key: SessionKey, human: i64) -> Result<bool> {
+        store.human_steer_allowed(self.turn_id, key, human, self.attributed_root)
     }
 }
 
@@ -827,7 +826,10 @@ impl App {
                 if let Some((command, args)) =
                     normalize_command(text, self.shared.bot_username().as_deref())
                 {
-                    if matches!(command.as_str(), "/status" | "/interrupt" | "/stop") {
+                    if matches!(
+                        command.as_str(),
+                        "/status" | "/interrupt" | "/stop" | "/new" | "/rename"
+                    ) {
                         self.dispatch_command_text(&user, &message, text, None)
                             .await?;
                         return Ok(());
@@ -1595,6 +1597,9 @@ impl App {
                                 crate::interaction::ForegroundEngine::Claude => "Claude Code",
                                 crate::interaction::ForegroundEngine::Antigravity => "Antigravity",
                                 crate::interaction::ForegroundEngine::Goose => "Goose",
+                                crate::interaction::ForegroundEngine::Muse => "Muse Code",
+                                crate::interaction::ForegroundEngine::Qwen => "Qwen Code",
+                                crate::interaction::ForegroundEngine::MiniMax => "MiniMax Code",
                             };
                             let activity = if started.is_some() {
                                 "working on a message"
@@ -2285,7 +2290,23 @@ impl App {
         };
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
         let session = self.ensure_session(session_key, user.tg_user_id)?;
-        self.shared.store.clear_session_conversation(session_key)?;
+        if routing::portable_topic(&self.shared, session_key).is_some() {
+            if !self
+                .shared
+                .store
+                .clear_idle_portable_conversation(session_key, user.tg_user_id)?
+            {
+                self.send_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    "This topic is busy or held. Use /new when it is ready for a new session.",
+                )
+                .await?;
+                return Ok(());
+            }
+        } else {
+            self.shared.store.clear_session_conversation(session_key)?;
+        }
         if let Some(title) = title {
             // Reuse /rename for both surfaces after clearing only this binding.
             // An unbound native session receives its saved title at first start.
@@ -2295,7 +2316,7 @@ impl App {
             message.chat.id,
             message.message_thread_id,
             &format!(
-                "Fresh Codex session armed for this topic.\ncwd=`{}`",
+                "The next message will start a fresh session in this topic.\ncwd=`{}`",
                 session.cwd.display()
             ),
         )
@@ -3116,7 +3137,7 @@ impl App {
         let Some(active) = active else {
             return Ok(false);
         };
-        if active.requires_human_turn(&self.shared.store)? {
+        if !active.human_steer_allowed(&self.shared.store, session_key, from_user_id)? {
             return Ok(false);
         }
         let admission_epoch = stopping::input_epoch(&self.shared, session_key)?;
@@ -3159,7 +3180,6 @@ impl App {
         if active
             .sender
             .send(CodexSteerRequest {
-                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: attachments
@@ -3170,10 +3190,16 @@ impl App {
                 admission_check: Some({
                     let shared = self.shared.clone();
                     let local = active.turn_id;
+                    let attributed_root = active.attributed_root;
                     crate::codex::SteerInputAdmission::Sync(Arc::new(move || {
                         anyhow::ensure!(
-                            !shared.store.native_turn_private(local)?,
-                            "The human input requires its own turn"
+                            shared.store.human_steer_allowed(
+                                local,
+                                session_key,
+                                from_user_id,
+                                attributed_root
+                            )?,
+                            "Human steering admission changed"
                         );
                         shared
                             .store

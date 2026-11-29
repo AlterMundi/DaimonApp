@@ -12,6 +12,8 @@ from goals_io import Goals
 
 
 class Routing(Goals):
+    routed_source_topics = (1, 7, 8)
+
     def __init__(self, binary):
         self.question_held = threading.Event()
         self.release_question = threading.Event()
@@ -121,7 +123,7 @@ topic_id=8
                 assert provenance['authorized_human'] == 100
                 assert provenance['author']['kind'] in ('session_request','session_result')
                 assert provenance['source_channel'] in ('local-session','local-session-result')
-            assert provenance['source_message']['thread_id'] in (1, 7, 8)
+            assert provenance['source_message']['thread_id'] in self.routed_source_topics
         if m['method'] == 'turn/interrupt':
             assert p['turnId'] == self.runs[thread]
             send({'id': m['id'], 'result': {}})

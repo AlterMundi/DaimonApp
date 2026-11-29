@@ -1,5 +1,8 @@
 # Goose ACP foreground turn
 
+The [Gateway harness capability inventory](gateway-coverage.md) tracks the
+shared workflows, native features and qualification evidence across harnesses.
+
 `runGooseTurn` is the native ACP client for the Goose candidate in
 [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
 It takes an explicit executable, working directory, isolated environment, MCP
@@ -125,6 +128,22 @@ real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
 
+## Confirmed topic inputs across surfaces
+
+The integrating Conversation also lists originals sent directly by the
+paired human to a portable Telegram topic. A receipt from that same running
+native session updates the original in place while the answer is pending.
+The listing and exact original read use the same ownership checks.
+
+With Telegram projection selected, an ordinary paired Conversation original
+is mirrored to its topic after Gateway receives an exact native incorporation
+receipt. It can appear while the turn is still running. A verified correction
+uses the same publication path and may arrive later if its adapter verifies
+incorporation through history. When a worker cannot report receipt separately,
+Gateway can still mirror the original with the final exchange. A retained
+early mirror suppresses the later copy, including when Telegram delivery is
+uncertain. The assistant reply keeps its own publication and acknowledgment.
+
 ## Antigravity topic lifetime
 
 Paired Antigravity topic turns have a bounded startup and owner-acceptance
@@ -134,6 +153,14 @@ continue until the native turn finishes or the owner interrupts it. Private
 finite profiles and older workers keep their existing deadlines. A closed
 worker connection still cancels the child and an uncertain input is never
 sent again automatically.
+
+The opt-in `AGY_TEST_AUTHENTICATED_BINARY` journey in
+`tests/creation_io.py` exercises the deployed shape with the real agy CLI
+and selected account, an isolated Gateway and disposable Telegram traffic.
+It verifies that a Telegram answer appears in the Conversation presentation,
+then that a Conversation reply returns to the same Telegram topic and uses
+the exact native session. It uses the ordinary projection settings and keeps
+the real topic and its history outside the fixture.
 
 ## Declined tools in an Antigravity topic
 
@@ -183,8 +210,8 @@ Use the subscription the owner selects. Alibaba's
 [Qwen Code setup](https://www.alibabacloud.com/help/en/model-studio/qwen-code)
 distinguishes Singapore Token Plan, Coding Plan and standard API credentials.
 Qwen Code 0.28.7 completed one isolated ACP prompt through the Singapore Token
-Plan using `qwen4-max`. Gateway topic routing and signed body acceptance remain
-separate from the adapter qualification.
+Plan using `qwen4-max`. This proof predates the topic worker. A signed
+receiving body and live topic acceptance remain separate.
 
 ### Model Studio tools through Bailian
 
@@ -207,3 +234,126 @@ Each additional capability has its own model and plan eligibility.
 Model Studio account operations may require separate console or OpenAPI
 authentication, as documented in the
 [Bailian installation guide](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/cli/installation).
+
+### Qwen Code topics through Gateway
+
+Set `harness = "qwen"` for the selected existing topic and configure
+`[interaction.qwen_foreground]` with `interaction_direct = true` and the
+selected Qwen body's authenticated Matrix transport. Set `worker_command`
+to the absolute Node binary and
+`adapters/acp/qwen-gateway-worker.mjs --profile PROFILE`. The private worker
+profile contains `body`, `binary`, `cwd`, `stateRoot`, `model`,
+`providerKeyFile`, `matrixStatusCommand` and `bodyGuidanceFile`. The
+status reader must match the signed body, incarnation and manifest before
+the worker opens Qwen or reads its provider key. The owner-private guidance
+file supplies a separate ACP content block before the retained original.
+Select the same workspace in the topic and the profile.
+Use an owner-private persistent state directory and the trusted pilot workspace.
+The worker uses the Singapore Token Plan endpoint and a dedicated Qwen home.
+Keep the key in the existing credential binding. The pilot refuses user or
+workspace Qwen settings and applicable dotenv files before reading the
+credential. It pins both system settings layers to the shipped pilot settings,
+which disable background model calls and provider retries. After opening or restoring the
+session, the worker verifies the effective runtime model reported through ACP.
+
+Gateway loads the most recent retained Qwen session within the same topic,
+generation and signed incarnation. It checks the workspace and records the
+ACP session before releasing the original. For a new conversation it supplies
+the exact fresh UUID and requires Qwen to return it. A failed load leaves the original
+unsubmitted and preserves the selected binding. The worker covers bounded
+text turns. Its signed read-only MCP catalog includes `daimon_status`.
+Optional private profile fields `sharedSkillsDirectory` and `sharedMemory`
+add `shared_skill` and `dmk_recall` using the same catalog as MiniMax.
+Qwen uses its explicit CLI MCP configuration and checks the native MCP
+inventory before the Gateway journal releases an original. The CLI allowlist
+covers only the selected Matrix catalog. Every call still goes through its
+body verification and, for coordination, the controller's native receipt
+and exact turn authorization.
+The paired Qwen worker can use the native
+[tool-boundary drain](https://github.com/QwenLM/qwen-code/blob/v0.28.7/docs/design/2026-10-08-send-mid-turn-messages-now.md)
+for ordinary text corrections. It gives the original an exact Gateway ID
+before returning it at Qwen's next drain point. The worker records the
+correction as incorporated only if the selected session's native history
+emits its exact user message after the turn. Gateway associates that
+correction with the same native turn and publishes the verified input.
+A correction the worker never handed to Qwen can run next. An exposed
+correction with no matching history receipt stays uncertain and is not
+submitted again automatically. The pinned real CLI test exercises the
+tool boundary with a loopback provider and checks the readback without
+additional inference. Attachments and native goals remain separate.
+
+The Qwen and MiniMax topic workers negotiate targeted interruption with
+Gateway. The interrupt applies to the already selected native ACP session.
+Gateway records cancellation only after that prompt returns `cancelled`.
+If the connection closes before the matching receipt, the ordinary
+unconfirmed outcome holds and the original is never submitted again
+automatically. A later original can resume the same native history.
+
+Paired Qwen and MiniMax topic turns keep bounded startup and submission
+handshakes. Once the Gateway journal commits the selected native session,
+the worker and Gateway release the startup timers. The foreground turn
+continues until native completion, targeted interruption or a lost
+connection. Finite private adapter uses keep their existing deadline.
+
+Paired originals and their authorized handoffs can use the same
+`interaction_controller` tool as the other portable topics. The bounded
+workers bridge a tool call only after the native ACP stream identifies the
+controller, its exact arguments and the active session. A local MCP call
+without a matching native update grants no action. The native request and
+the model-tool update can arrive on separate pipes. The bridge consumes each
+matching receipt once. Gateway retains the canonical return and checks the
+requesting native session, workspace, body incarnation and topic generation
+before delivering it. A selected return never starts a replacement session.
+
+## MiniMax Code
+
+`runMiniMaxTurn` uses the shared ACP transport with the pinned MiniMax Code
+0.8.0 `mcode acp` server. It accepts the owner-selected environment and
+uses the CLI's `--append-system-prompt-file` for receiving guidance. A bound
+native session must load successfully before the adapter calls the journal
+callback. A negative journal decision withholds the original.
+
+Set `MINIMAX_TEST_ACP_BINARY` to the pinned executable then run
+`node --test adapters/acp/minimax-turn.test.mjs` on its compatible Node
+runtime. The test configures a disposable loopback provider and verifies
+both refusal paths and native context after reopening ACP. The provider
+request contains the guidance and both originals after the reopen.
+
+The opt-in `MINIMAX_TEST_GLOBAL_GATEWAY_CONFIG` journey in
+`tests/creation_io.py` takes the selected Global Token Plan worker from a
+Gateway configuration. It uses the same OAuth account with a disposable
+workspace and synthetic Telegram, Matrix status and peer. It checks native
+resume and replies published across Telegram and Conversation, then one
+scoped handoff and its canonical result on the same MiniMax session. This
+is separate from using the newly enrolled live topic.
+
+The owner-selected Global Token Plan account completed a real ACP turn on
+ITACA. For a topic, set `harness = "minimax"` and configure
+`[interaction.minimax_foreground]` with `interaction_direct = true`, the
+signed receiving body's Matrix transport and the absolute Node command for
+`adapters/acp/minimax-gateway-worker.mjs --profile PROFILE`. The private
+profile selects `body`, `binary`, `cwd`, `stateRoot`, `bodyGuidanceFile`
+and `matrixStatusCommand`. The worker checks the signed body and selected
+OAuth account before opening the native topic. Its read-only MCP catalog
+provides `daimon_status`. The optional private profile fields
+`sharedSkillsDirectory` and `sharedMemory` add `shared_skill` and
+`dmk_recall`, respectively. The pinned CLI fixture verifies that this catalog
+reaches the provider. Live signed topic delivery remains separate from the
+provider qualification.
+
+The pinned MiniMax worker uses `mcode/session/steer` while the original ACP
+prompt is active. It supplies the retained Gateway input ID as MiniMax's
+idempotency key and marks the exact input in the text. Gateway records
+incorporation after the same session's history confirms that user message.
+An exact native refusal that guarantees nothing was queued allows ordinary
+next-turn admission. A lost response without history evidence leaves the
+correction uncertain. The isolated pinned CLI test verifies the real
+correction path and separate native assistant messages in the final
+projection. Native queue and goal commands remain separate.
+
+The native `mcode/session/goal/{get,create,patch,clear}` methods verified an
+exact lifecycle on 0.8.0. The paused state, goal ID and selected token budget
+survived loading the same session in a fresh process. The run then resumed,
+completed and cleared that synthetic goal without a model request. The
+readback includes provider request, token, turn and time accounting. The
+Gateway commands and their concurrent-writer checks still need qualification.

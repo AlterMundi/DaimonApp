@@ -270,18 +270,13 @@ speech qualification. Their prompt changes do not repeat unchanged Rust/native
 fixtures. Unknown template paths, mixed native/dependency edits and changed owning
 jobs keep their existing broader checks. See tests/ci_matrix_host_scope.py.
 
-Shared avatar workshop integration continues under the SAME full App goal.
-Read docs/interaction-avatar-workshop.md and the pinned module provenance before
-changing the adapter. Existing App authentication/CSRF own the account scope;
-imports never select a human or grant. Edit/save and explicit active-avatar use
-have separate generation-fenced pointers. Preserve previous versions and exact
-lost-ACK outcomes. The original MIT validator/renderer is reused; Node runs only
-on bounded save/import, never per frame. Editor/renderer and authenticated storage
-journeys are implemented and synthetically qualified; receiving acceptance is
-still open. Do not
-activate peer avatars, voice/provider/default/heartbeat flags or publish school
-media as a side effect. Fixed workshop cues are artistic choices, not emotion or
-agent/microphone measurements. Full original voice/client/UX scope remains open.
+Avatar Workshop and the Conversation ASCII avatar are deprecated. Suspend feature
+work on both until Nicolas explicitly resumes it. Keep the renderer, Workshop
+adapter, stored revisions, active pointers and upstream provenance intact.
+Conversation uses a neutral placeholder by default. The receiving dashboard can
+restore the previous presentation with `conversation_legacy_avatar = true`.
+See docs/interaction-avatar-workshop.md for retained work and docs/interaction-avatar.md
+for the future Holodeck render proposal.
 
 Opt-in `openai_live.continuous_renewal` separates a native logical foreground
 capture from its finite physical calls. Keep the exact server-side confirmed

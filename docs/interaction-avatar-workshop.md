@@ -1,5 +1,18 @@
 # Shared avatar workshop receiving adapter
 
+Avatar Workshop is deprecated and feature work is paused. The entry is hidden
+in Conversation by default. The dashboard option `conversation_legacy_avatar = true`
+restores the legacy entry and ASCII portrait. This also restores the Voice Workshop
+tab accessed through that entry. Stored avatar and voice selections, source
+provenance and the authenticated adapter are retained.
+
+Superseded feature work:
+
+- [#909](https://github.com/AlterMundi/DaimonApp/pull/909), `fix/avatar-theme-context` (ASCII appearance).
+- [#864](https://github.com/AlterMundi/DaimonApp/pull/864), `feat/workshop-landscape` (Workshop landscape).
+
+The source branches remain available for reference.
+
 ## Original source and adapted-byte verification
 
 The selected author source is ASCII-Interfaces

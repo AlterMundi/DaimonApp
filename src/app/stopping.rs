@@ -29,6 +29,12 @@ pub(super) async fn telegram_command(
     {
         bail!("Paired Conversation input controls require the local owner socket");
     }
+    if args.starts_with("quota ") {
+        bail!("Claude quota controls require the local owner socket");
+    }
+    if args.starts_with("creation empty ") {
+        bail!("Empty topic controls require the local owner socket");
+    }
     if args.starts_with("topics workspace ") {
         bail!("Topic workspace controls require the local owner socket");
     }
@@ -46,6 +52,12 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if let Some(selected) = args.strip_prefix("quota arm ") {
+        return goal_recovery::owner_arm_claude_quota(app, human, selected).await;
+    }
+    if let Some(selected) = args.strip_prefix("quota continue-armed ") {
+        return goal_recovery::owner_continue_claude_arm(app, human, selected).await;
+    }
     if let Some(selected) = args.strip_prefix("goal ") {
         return goal_controls::owner_command(app, human, selected).await;
     }
