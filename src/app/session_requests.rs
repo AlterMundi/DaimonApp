@@ -258,7 +258,7 @@ pub(super) fn tool_call(
                 "kind":"session_dependency_limit","admitted":false,"limit":crate::store::MAX_LOCAL_SESSION_DEPENDENCIES,
                 "detail":"This original reached its local dependency limit. Retained results and exact existing requests remain readable."
             }).to_string()),
-            Err(_)=>crate::execution::ToolReply::new(false,"Local session request unavailable for this owner, active parent, generation or selection.".into())
+            Err(e)=>crate::execution::ToolReply::new(false,json!({"kind":"local_session_operation_refused","detail":e.to_string(),"replayed":false}).to_string())
         };
         let _ = send.send(value);
     });
