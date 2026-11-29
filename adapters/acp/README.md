@@ -1,5 +1,8 @@
 # Goose ACP foreground turn
 
+The [Gateway harness capability inventory](gateway-coverage.md) tracks the
+shared workflows, native features and qualification evidence across harnesses.
+
 `runGooseTurn` is the native ACP client for the Goose candidate in
 [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
 It takes an explicit executable, working directory, isolated environment, MCP
@@ -287,3 +290,30 @@ reaches the provider. Live signed topic delivery remains separate from the
 provider qualification. The CLI advertises steering, queue and goals through
 `minimax-code/extensions`. A method in this inventory does not establish
 insertion, replay or goal lifecycle semantics.
+
+The installed MiniMax Code 0.8.0 returned `mode: steered` and a turn ID
+from `mcode/session/steer` while its active ACP request was held at a
+loopback provider. After the provider resumed, one subsequent model request
+contained the original and the correction, and the same ACP prompt returned
+`end_turn`. An idle steer was rejected. The admission receipt arrived
+before the provider saw the correction, and the ACP updates in this run did
+not expose an input marker. Gateway should distinguish admission from model
+incorporation and reconcile a lost acknowledgment before retrying. This
+probe made no subscription calls and exercised the native extension
+directly.
+
+In a second probe, sending the same `clientRequestId` twice on the active
+connection returned `mode: duplicate` on the second request. The following
+provider request contained one copy of the correction. Loading the session
+in a new CLI process used no provider request and replayed one
+`user_message_chunk` with the correction. That history event carried
+neither the request ID nor the native turn ID from the steer receipt.
+The adapter still needs an exact correlation method before it can reconcile
+a lost acknowledgment from reloaded history.
+
+The native `mcode/session/goal/{get,create,patch,clear}` methods verified an
+exact lifecycle on 0.8.0. The paused state, goal ID and selected token budget
+survived loading the same session in a fresh process. The run then resumed,
+completed and cleared that synthetic goal without a model request. The
+readback includes provider request, token, turn and time accounting. The
+Gateway commands and their concurrent-writer checks still need qualification.
