@@ -163,8 +163,10 @@ pub struct Target {
 #[serde(deny_unknown_fields)]
 pub(crate) struct EmptyTopicProfile {
     pub harness: crate::execution::Harness,
-    pub model: String,
-    pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// Explicit owner setup for technical sends; never a model-selected command.

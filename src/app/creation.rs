@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"const":"antigravity"},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness","model","effort"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
+    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["antigravity","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,23 +39,20 @@ pub(super) fn rejection(error: &anyhow::Error) -> Option<Value> {
     }))
 }
 
-fn empty_workspace(
+pub(super) fn empty_workspace(
     cfg: &crate::interaction::InteractionConfig,
     selected: &EmptyTopicProfile,
 ) -> Result<PathBuf> {
     let unavailable = || {
         PreflightRejection(
             "empty_profile_unavailable",
-            "Select the exact model and effort of the owner-configured Antigravity direct worker.",
+            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Qwen and MiniMax use their configured worker defaults.",
         )
     };
+    let engine = ForegroundEngine::for_harness(selected.harness).ok_or_else(unavailable)?;
     let config = cfg
-        .foreground(ForegroundEngine::Antigravity)
-        .filter(|worker| {
-            worker.agy_cli
-                && worker.interaction_direct
-                && selected.harness == ForegroundEngine::Antigravity.harness()
-        })
+        .foreground(engine)
+        .filter(|worker| worker.interaction_direct)
         .ok_or_else(unavailable)?;
     let path = config
         .worker_command
@@ -67,16 +64,27 @@ fn empty_workspace(
         &super::execution_status::profile_bytes(path).ok_or_else(unavailable)?,
     )
     .map_err(|_| unavailable())?;
-    anyhow::ensure!(
-        profile["adapter"] == "agy"
-            && profile["model"].as_str() == Some(&selected.model)
-            && profile["effort"].as_str() == Some(&selected.effort)
-            && !selected.model.trim().is_empty()
-            && selected.model.len() <= 128
-            && !selected.effort.trim().is_empty()
-            && selected.effort.len() <= 32,
-        unavailable()
-    );
+    let matches_profile = match engine {
+        ForegroundEngine::Antigravity => {
+            config.agy_cli
+                && profile["adapter"] == "agy"
+                && selected.model.as_deref().is_some_and(|model| {
+                    !model.trim().is_empty()
+                        && model.len() <= 128
+                        && profile["model"] == model
+                })
+                && selected.effort.as_deref().is_some_and(|effort| {
+                    !effort.trim().is_empty()
+                        && effort.len() <= 32
+                        && profile["effort"] == effort
+                })
+        }
+        ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+            selected.model.is_none() && selected.effort.is_none()
+        }
+        _ => false,
+    };
+    anyhow::ensure!(matches_profile, unavailable());
     let cwd = Path::new(profile["cwd"].as_str().ok_or_else(unavailable)?);
     let actual = App::validate_independent_topic_workspace(cwd).map_err(|_| unavailable())?;
     anyhow::ensure!(cwd == actual, unavailable());
