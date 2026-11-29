@@ -1313,7 +1313,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
     let author = shared.store.interaction_author(&i.id, i.human_id)?;
     if matches!(
         source.channel.as_str(),
-        "local-session" | "local-session-result"
+        "local-session" | "local-session-result" | "local-quota-recovery"
     ) && i
         .target_execution
         .as_ref()
