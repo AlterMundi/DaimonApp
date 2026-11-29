@@ -221,22 +221,16 @@ fn quota_arm_candidate_on(
         Uuid::parse_str(&native)?.to_string() == native && super::valid_claude_scope(&scope),
         "Invalid pinned Claude session"
     );
-    for result in arm.returns {
-        anyhow::ensure!(
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM interaction_session_requests
-                 WHERE id=?1 AND human_id=?2 AND caller_chat=?3 AND caller_topic=?4)",
-                params![
-                    result,
-                    cfg.human_id,
-                    prior.target.chat_id,
-                    prior.target.thread_id
-                ],
-                |row| row.get::<_, bool>(0),
-            )?,
-            "Selected return does not belong to the pinned topic"
-        );
-    }
+    anyhow::ensure!(
+        super::session_requests::pinned_portable_returns_ready_on(
+            conn,
+            prior.target,
+            cfg.human_id,
+            arm.pinned_turn,
+            arm.returns,
+        )?,
+        "A selected canonical return is missing, stale, or belongs to a different thread"
+    );
     Ok((
         prior.target,
         prior.target_session,
@@ -424,7 +418,20 @@ impl Store {
             .map(|value| serde_json::from_str::<Value>(&value))
             .transpose()?;
         let text = if let Some(arm) = &explicit {
-            let returns = serde_json::from_value::<Vec<String>>(arm["returns"].clone())?.join(", ");
+            let pinned_turn = arm["pinned_turn"]
+                .as_i64()
+                .context("Missing completed Claude pin")?;
+            let returns = serde_json::from_value::<Vec<String>>(arm["returns"].clone())?;
+            if !super::session_requests::pinned_portable_returns_ready_on(
+                &tx,
+                key,
+                cfg.human_id,
+                pinned_turn,
+                &returns,
+            )? {
+                return Ok(None);
+            }
+            let returns = returns.join(", ");
             format!(
                 "Claude capacity was verified after the interruption. Resume the plan already retained in this native session by reading these exact canonical local requests with session_receive: {returns}. Report which returns you incorporated. Preserve uncertain previous effects and do not repeat the interrupted input or any helper assignments."
             )
@@ -2771,7 +2778,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_quota_claim_keeps_exact_interrupted_session_and_never_replays() {
+    fn historical_quota_arm_requires_the_exact_interruption_and_canonical_return() {
         check_claude_quota_claim(true);
     }
 
@@ -2871,13 +2878,15 @@ mod tests {
             let mut authorization = raw.clone();
             authorization["update_id"] = json!(43);
             authorization["message"]["message_thread_id"] = json!(8);
-            authorization["message"]["text"] = json!("Read retained results in the exact interrupted session.");
+            authorization["message"]["text"] =
+                json!("Read retained results in the exact interrupted session.");
             let conn = store.conn.lock().unwrap();
             conn.execute(
                 "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
                  VALUES(43,?1,'settled',?2,?3)",
-                params![authorization.to_string(),store.instance_id,now_string()],
-            ).unwrap();
+                params![authorization.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
             for (id, phase) in [(pinned, "completed"), (interrupted, "failed")] {
                 conn.execute(
                     "INSERT INTO turns(id,session_id,from_user_id,prompt,status,started_at,
@@ -2889,15 +2898,17 @@ mod tests {
                 ).unwrap();
             }
             conn.execute(
-                "INSERT INTO interaction_instructions(id,input_id,human_id,session_id,sequence,phase,instance_id,doc)
-                 SELECT 'interrupted',input_id,human_id,session_id,sequence-1,'uncertain',instance_id,
+                "INSERT INTO interaction_sources
+                 SELECT 'interrupted-source',human_id,channel,'interrupted',origin_chat,origin_thread,origin_message,doc,created_at
+                 FROM interaction_sources WHERE id=?1",
+                [&input.input_id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,instance_id,doc)
+                 SELECT 'interrupted','interrupted-source',session_id,sequence-1,'uncertain',instance_id,
                    json_set(doc,'$.local_turn',?1,'$.native_input_accepted',json('true'))
                  FROM interaction_instructions WHERE id=?2",
                 params![interrupted,input.id],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO interaction_session_requests VALUES(?1,100,100,7,?2,'helper','requested','{}')",
-                params![scoped_return,input.id],
             ).unwrap();
             conn.execute(
                 "UPDATE interaction_instructions SET doc=json_remove(doc,'$.quota_recovery.profile') WHERE id=?1",
@@ -2906,15 +2917,27 @@ mod tests {
             drop(conn);
             let returns = [scoped_return.clone()];
             let mut arm = ClaudeQuotaArm {
-                instruction: &input.id, authorization: 43, pinned_turn: local, returns: &returns,
+                instruction: &input.id,
+                authorization: 43,
+                pinned_turn: local,
+                returns: &returns,
             };
             assert!(store.claude_quota_arm_candidate(&cfg, &arm).is_err());
             arm.pinned_turn = pinned;
-            let receipt = store.claude_quota_arm(&cfg, &arm, "selected-profile", observed_reset).unwrap();
-            assert_eq!(receipt["pinned_native_session"], completed_native);
-            assert_eq!(receipt["native_submission"], false);
-            arm.authorization = 41;
-            assert!(store.claude_quota_arm(&cfg, &arm, "selected-profile", observed_reset).is_err());
+            let refusal = store
+                .claude_quota_arm(&cfg, &arm, "selected-profile", observed_reset)
+                .unwrap_err();
+            assert!(
+                refusal.to_string().contains("selected canonical return"),
+                "{refusal}"
+            );
+            assert!(
+                store
+                    .due_claude_quota_original(key, 100, "selected-profile")
+                    .unwrap()
+                    .is_none()
+            );
+            return;
         }
         assert!(
             store
@@ -2961,14 +2984,7 @@ mod tests {
         assert_eq!(next.requests, input.requests);
         let author = store.interaction_author(&next.id, 100).unwrap().unwrap();
         assert_eq!(author["kind"], "quota_recovery");
-        if explicit {
-            assert_eq!(author["pinned_native_session"], completed_native);
-            assert_eq!(author["pinned_native_scope"], "a".repeat(64));
-            assert!(next.text.contains(&scoped_return));
-            assert!(!next.text.contains(&source.text));
-        } else {
-            assert_eq!(author["pinned_native_session"], native);
-        }
+        assert_eq!(author["pinned_native_session"], native);
         assert!(
             store
                 .interaction_session_input_allowed(&next.id, 100)
@@ -3001,7 +3017,7 @@ mod tests {
             .conn
             .lock()
             .unwrap()
-            .execute("DELETE FROM incoming_updates WHERE update_id=43", [])
+            .execute("DELETE FROM incoming_updates WHERE update_id=44", [])
             .unwrap();
         let continuation = TurnRequest {
             prompt: next.text.clone(),

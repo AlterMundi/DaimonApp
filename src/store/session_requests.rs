@@ -71,6 +71,123 @@ fn result_status_on(
     Ok(exact.then_some("final_unconfirmed"))
 }
 
+// An exact completed pin can qualify the same read without admitting a turn.
+pub(super) fn pinned_portable_returns_ready_on(
+    conn: &Connection,
+    caller: SessionKey,
+    human: i64,
+    pinned_turn: i64,
+    returns: &[String],
+) -> Result<bool> {
+    for id in returns {
+        let Some(call) = session_requests_on(conn, caller, human, Some(id))?.pop() else {
+            return Ok(false);
+        };
+        if portable_result_on(conn, &call, pinned_turn, "completed")?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(!returns.is_empty())
+}
+
+fn portable_result_on(
+    conn: &Connection,
+    selected: &SessionRequest,
+    current_local: i64,
+    phase: &str,
+) -> Result<Option<Value>> {
+    if !matches!(selected.phase.as_str(), "requested" | "returned")
+        || current_epoch(conn, selected.human)? != selected.epoch
+    {
+        return Ok(None);
+    }
+    let parent = instruction_on(conn, &selected.parent_instruction, selected.human)?;
+    if parent.target != selected.caller
+        || !(parent.phase == crate::interaction::TransportPhase::Accepted
+            || (parent.phase == crate::interaction::TransportPhase::Uncertain
+                && parent.native_input_accepted)
+            || (parent.phase == crate::interaction::TransportPhase::Submitting
+                && phase == "running"
+                && parent.local_turn == Some(current_local)))
+    {
+        return Ok(None);
+    }
+    let bound: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns old JOIN turns live ON live.id=?1
+            JOIN sessions s ON s.id=old.session_id
+            JOIN conversation_entry_generations g ON g.session_id=s.id
+            JOIN users h ON h.tg_user_id=s.creator_user_id
+            JOIN interaction_session_requests request ON request.id=?8 AND request.human_id=h.tg_user_id
+              AND request.caller_chat=s.chat_id AND request.caller_topic=s.thread_id
+              AND request.parent_instruction=?7 AND request.target_instruction=?9
+              AND request.phase IN ('requested','returned')
+            WHERE old.id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND h.tg_user_id=?5
+              AND h.allowed=1 AND old.from_user_id=?5 AND live.from_user_id=?5
+              AND old.session_id=live.session_id AND old.execution_generation=g.generation
+              AND live.execution_generation=g.generation AND live.status=?10
+                  AND (?10='running' OR live.native_thread_id=old.native_thread_id)
+              AND old.execution_harness='claude' AND live.execution_harness='claude'
+              AND json_extract(old.execution_body,'$.beingRef')=json_extract(live.execution_body,'$.beingRef')
+              AND json_extract(old.execution_body,'$.embodimentId')=json_extract(live.execution_body,'$.embodimentId')
+              AND json_extract(old.execution_body,'$.incarnationId')=json_extract(live.execution_body,'$.incarnationId')
+              AND old.native_thread_id=?6
+              AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=?7))",
+        params![current_local, parent.local_turn, selected.caller.chat_id, selected.caller.thread_id,
+            selected.human, selected.caller_native, selected.parent_instruction, selected.id, selected.target_instruction, phase],
+        |row| row.get(0),
+    )?;
+    if !bound
+        || coordination_root_with(conn, selected.human, &parent, current_return_parent_on)?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let helper = instruction_on(conn, &selected.target_instruction, selected.human)?;
+    let bound = current_bound_turn_on(conn, &helper)?;
+    if !bound && !bound_turn_on(conn, &helper, true)? {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT d.doc,r.id,r.native_thread,r.native_turn,r.item_id FROM interaction_deliveries d
+            JOIN interaction_results r ON r.id=d.result_id
+            WHERE d.request_id=?1 AND d.human_id=?2
+            ORDER BY json_extract(d.doc,'$.completed') DESC, d.rowid DESC LIMIT 16",
+    )?;
+    let mut rows = stmt.query(params![selected.target_instruction, selected.human])?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+        let result: String = row.get(1)?;
+        if !bound
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interaction_session_authors
+             WHERE json_extract(doc,'$.kind')='session_result'
+               AND json_extract(doc,'$.local_request')=?1
+               AND json_extract(doc,'$.canonical_result')=?2)",
+                params![selected.id, result],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            continue;
+        }
+        if let Some(status) = result_status_on(conn, &delivery, &result, &helper)? {
+            let text: String = delivery.body.chars().take(4000).collect();
+            return Ok(Some(json!({
+                "kind":"session_result",
+                "result_id":result,
+                "dependency_status":status,
+                "topic":delivery.target,
+                "native_thread":row.get::<_,String>(2)?,
+                "native_turn":row.get::<_,String>(3)?,
+                "item_id":row.get::<_,String>(4)?,
+                "text_truncated":text.len()<delivery.body.len(),
+                "text":text,
+            })));
+        }
+    }
+    Ok(None)
+}
+
 fn local_portable_route(
     config: Option<&crate::interaction::InteractionConfig>,
     target: SessionKey,
@@ -1242,94 +1359,7 @@ impl Store {
         current_local: i64,
     ) -> Result<Option<Value>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if !matches!(selected.phase.as_str(), "requested" | "returned")
-            || current_epoch(&conn, selected.human)? != selected.epoch
-        {
-            return Ok(None);
-        }
-        let parent = instruction_on(&conn, &selected.parent_instruction, selected.human)?;
-        if parent.target != selected.caller
-            || !(parent.phase == crate::interaction::TransportPhase::Accepted
-                || (parent.phase == crate::interaction::TransportPhase::Uncertain
-                    && parent.native_input_accepted)
-                || (parent.phase == crate::interaction::TransportPhase::Submitting
-                    && parent.local_turn == Some(current_local)))
-        {
-            return Ok(None);
-        }
-        let bound: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM turns old JOIN turns live ON live.id=?1
-                JOIN sessions s ON s.id=old.session_id
-                JOIN conversation_entry_generations g ON g.session_id=s.id
-                JOIN users h ON h.tg_user_id=s.creator_user_id
-                JOIN interaction_session_requests request ON request.id=?8 AND request.human_id=h.tg_user_id
-                  AND request.caller_chat=s.chat_id AND request.caller_topic=s.thread_id
-                  AND request.parent_instruction=?7 AND request.target_instruction=?9
-                  AND request.phase IN ('requested','returned')
-                WHERE old.id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND h.tg_user_id=?5
-                  AND h.allowed=1 AND old.from_user_id=?5 AND live.from_user_id=?5
-                  AND old.session_id=live.session_id AND old.execution_generation=g.generation
-                  AND live.execution_generation=g.generation AND live.status='running'
-                  AND old.execution_harness='claude' AND live.execution_harness='claude'
-                  AND json_extract(old.execution_body,'$.beingRef')=json_extract(live.execution_body,'$.beingRef')
-                  AND json_extract(old.execution_body,'$.embodimentId')=json_extract(live.execution_body,'$.embodimentId')
-                  AND json_extract(old.execution_body,'$.incarnationId')=json_extract(live.execution_body,'$.incarnationId')
-                  AND old.native_thread_id=?6
-                  AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=?7))",
-            params![current_local, parent.local_turn, selected.caller.chat_id, selected.caller.thread_id,
-                selected.human, selected.caller_native, selected.parent_instruction, selected.id, selected.target_instruction],
-            |row| row.get(0),
-        )?;
-        if !bound
-            || coordination_root_with(&conn, selected.human, &parent, current_return_parent_on)?
-                .is_none()
-        {
-            return Ok(None);
-        }
-        let helper = instruction_on(&conn, &selected.target_instruction, selected.human)?;
-        let bound = current_bound_turn_on(&conn, &helper)?;
-        if !bound && !bound_turn_on(&conn, &helper, true)? {
-            return Ok(None);
-        }
-        let mut stmt = conn.prepare(
-            "SELECT d.doc,r.id,r.native_thread,r.native_turn,r.item_id FROM interaction_deliveries d
-                JOIN interaction_results r ON r.id=d.result_id
-                WHERE d.request_id=?1 AND d.human_id=?2
-                ORDER BY json_extract(d.doc,'$.completed') DESC, d.rowid DESC LIMIT 16",
-        )?;
-        let mut rows = stmt.query(params![selected.target_instruction, selected.human])?;
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
-            let result: String = row.get(1)?;
-            if !bound
-                && !conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM interaction_session_authors
-                 WHERE json_extract(doc,'$.kind')='session_result'
-                   AND json_extract(doc,'$.local_request')=?1
-                   AND json_extract(doc,'$.canonical_result')=?2)",
-                    params![selected.id, result],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                continue;
-            }
-            if let Some(status) = result_status_on(&conn, &delivery, &result, &helper)? {
-                let text: String = delivery.body.chars().take(4000).collect();
-                return Ok(Some(json!({
-                    "kind":"session_result",
-                    "result_id":result,
-                    "dependency_status":status,
-                    "topic":delivery.target,
-                    "native_thread":row.get::<_,String>(2)?,
-                    "native_turn":row.get::<_,String>(3)?,
-                    "item_id":row.get::<_,String>(4)?,
-                    "text_truncated":text.len()<delivery.body.len(),
-                    "text":text,
-                })));
-            }
-        }
-        Ok(None)
+        portable_result_on(&conn, selected, current_local, "running")
     }
 
     /// Explicit recovery selects retained evidence, never another helper turn.
@@ -2028,6 +2058,29 @@ mod tests {
                 .read_portable_session_result(&chosen, local)
                 .unwrap()
                 .unwrap();
+            {
+                let conn = store.conn.lock().unwrap();
+                let requests = [call.id.clone()];
+                assert!(
+                    !pinned_portable_returns_ready_on(&conn, target.key, 100, local, &requests)
+                        .unwrap()
+                );
+                conn.execute(
+                    "UPDATE turns SET status='completed', native_thread_id=?2 WHERE id=?1",
+                    params![local, native],
+                )
+                .unwrap();
+                assert!(
+                    pinned_portable_returns_ready_on(&conn, target.key, 100, local, &requests)
+                        .unwrap()
+                );
+                assert!(
+                    !pinned_portable_returns_ready_on(&conn, target.key, 100, -1, &requests)
+                        .unwrap()
+                );
+                conn.execute("UPDATE turns SET status='running' WHERE id=?1", [local])
+                    .unwrap();
+            }
             let original_generation = helper_generation(Some("replacement"));
             assert!(
                 store
