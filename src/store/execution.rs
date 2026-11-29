@@ -62,7 +62,9 @@ impl Store {
     /// replacement may advance the generation, but cannot revive an old turn.
     pub(crate) fn bind_codex_turn(&self, local: i64, native: &str) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        // Take the writer slot before reading guards. A deferred WAL read
+        // cannot be promoted while another connection holds the writer slot.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let session: i64 = tx.query_row(
             "SELECT t.session_id FROM turns t JOIN conversation_entry_generations g ON g.session_id=t.session_id
              WHERE t.id=?1 AND t.native_thread_id=?2 AND t.execution_harness='codex'
@@ -200,6 +202,62 @@ pub(super) fn controller_execution_on(
 mod tests {
     use super::*;
     use crate::models::UserRole;
+
+    #[test]
+    fn codex_binding_waits_for_a_competing_journal_writer() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(17));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let local = store
+            .record_turn_started(
+                session.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "Original".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, "owned-native")
+            .unwrap();
+
+        let mut other = Connection::open(file.path()).unwrap();
+        let writer = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('fixture-writer','retained')",
+                [],
+            )
+            .unwrap();
+        std::thread::scope(|scope| {
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (result_tx, result) = std::sync::mpsc::channel();
+            let store = &store;
+            scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                result_tx
+                    .send(store.bind_codex_turn(local, "owned-native"))
+                    .unwrap();
+            });
+            entered.recv().unwrap();
+            let early = result.recv_timeout(std::time::Duration::from_millis(100));
+            writer.commit().unwrap();
+            if let Ok(outcome) = early {
+                panic!("Binding finished before the competing writer committed: {outcome:?}");
+            }
+            result.recv().unwrap().unwrap();
+        });
+        store.validate_codex_submission(local, true, None).unwrap();
+    }
 
     #[test]
     fn logical_identity_survives_materialization_and_fences_replaced_turns() {
