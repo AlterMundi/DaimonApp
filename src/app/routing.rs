@@ -1774,7 +1774,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         .is_some();
     let needs_human_turn = !attributed
         && source.tribu_source.is_none()
-        && active.requires_human_turn(&app.shared.store)?;
+        && !active.human_steer_allowed(&app.shared.store, i.target, i.human_id)?;
     let needs_fresh_claude = claude
         && (source.tribu_source.is_some()
             || !source.telegram_files.is_empty()
@@ -1884,6 +1884,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 let human = i.human_id;
                 let selected = i.clone();
                 let active_local = active.turn_id;
+                let attributed_root = active.attributed_root;
                 let update = source.update_id;
                 let input_id = i.id.clone();
                 crate::codex::SteerInputAdmission::Async(Arc::new(move || {
@@ -1897,8 +1898,10 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         }
                         let original = shared.store.interaction_source(&input_id, human)?;
                         if !attributed && original.tribu_source.is_none() {
-                            anyhow::ensure!(!shared.store.native_turn_private(active_local)?,
-                                "The human input requires its own turn");
+                            anyhow::ensure!(
+                                shared.store.human_steer_allowed(active_local, target, human, attributed_root)?,
+                                "Human steering admission changed"
+                            );
                         }
                         if let Some(external) = &original.tribu_source {
                             super::tribu::validate_integrated_source(&shared, external).await?;

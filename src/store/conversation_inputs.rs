@@ -2594,7 +2594,7 @@ impl Store {
         if super::workflows::native_only_on(&conn, local_turn)? {
             return Ok(true);
         }
-        let selected:Option<bool>=conn.query_row("SELECT EXISTS(SELECT 1 FROM conversation_returns p WHERE p.native_thread=COALESCE(t.native_thread_id,s.codex_thread_id) AND p.human_id=t.from_user_id AND p.source_input NOT LIKE 'telegram:%') FROM turns t LEFT JOIN sessions s ON s.id=t.session_id WHERE t.id=?1",[local_turn],|r|r.get(0)).optional()?;
+        let selected:Option<bool>=conn.query_row("SELECT t.private_handoff=1 OR EXISTS(SELECT 1 FROM conversation_returns p WHERE p.native_thread=COALESCE(t.native_thread_id,s.codex_thread_id) AND p.human_id=t.from_user_id AND p.source_input NOT LIKE 'telegram:%') FROM turns t LEFT JOIN sessions s ON s.id=t.session_id WHERE t.id=?1",[local_turn],|r|r.get(0)).optional()?;
         // A deleted/unknown execution is not authority to publish its output.
         Ok(selected.unwrap_or(true))
     }
