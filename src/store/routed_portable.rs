@@ -737,6 +737,84 @@ fn history_terms(text: &str) -> impl Iterator<Item = &str> {
         .filter(|term| term.chars().count() >= 4)
 }
 
+const HISTORY_FOLLOWUP_LABEL: &str = "\n\n[Later paired input from the same turn]\n";
+
+// A final answer following a live steer belongs to the whole turn. Expose
+// that exchange only when every accepted input has a retained paired original.
+fn paired_history_followups(
+    conn: &Connection,
+    local: i64,
+    root: &str,
+    human: &str,
+    assistant_bytes: usize,
+) -> Result<Option<Vec<String>>> {
+    let native_turn = format!("gateway:claude:{root}");
+    let mut query = conn.prepare(
+        "WITH members AS (
+            SELECT i.input_id,i.id=?2 AS is_root,i.sequence,i.phase
+            FROM turns prior JOIN interaction_instructions i ON i.session_id=prior.session_id
+            WHERE prior.id=?1 AND json_extract(i.doc,'$.local_turn')=prior.id
+              AND ((i.phase='accepted' AND json_extract(i.doc,'$.native_turn')=?3)
+                   OR i.phase IN ('uncertain','submitting'))
+         )
+         SELECT member.is_root, CASE WHEN member.phase='accepted'
+                       AND source.human_id=prior.from_user_id
+                       AND source.origin_chat=owner.chat_id
+                       AND source.origin_thread=owner.thread_id
+                       AND json_type(source.doc,'$.text')='text'
+                       AND json_type(source.doc,'$.tribu_source') IS NOT 'object'
+                       AND NOT EXISTS (SELECT 1 FROM interaction_session_authors author
+                           WHERE author.input_id=source.id)
+                       AND ((source.channel LIKE 'telegram:%' AND EXISTS (
+                           SELECT 1 FROM incoming_updates original
+                           WHERE original.update_id=source.update_id AND original.status='handled'
+                             AND source.event_id=CAST(original.update_id AS TEXT)
+                             AND json_extract(original.payload_json,'$.message.from.id')=prior.from_user_id
+                             AND json_extract(original.payload_json,'$.message.chat.id')=owner.chat_id
+                             AND coalesce(json_extract(original.payload_json,'$.message.message_thread_id'),0)=owner.thread_id
+                             AND (json_extract(original.payload_json,'$.direct_human_text')=1
+                               OR json_extract(original.payload_json,'$.direct_human_attachment')=1)
+                             AND trim(coalesce(json_extract(original.payload_json,'$.message.text'),
+                                               json_extract(original.payload_json,'$.message.caption')),char(9)||char(10)||char(13)||' ')
+                                 =json_extract(source.doc,'$.text')))
+                        OR (source.channel='conversation' AND EXISTS (
+                           SELECT 1 FROM conversation_inputs original
+                           WHERE original.id=source.event_id AND original.human_id=prior.from_user_id
+                             AND original.session_id=prior.session_id AND original.retired=0
+                             AND json_extract(original.doc,'$.paired_actor')=1
+                             AND json_extract(original.doc,'$.text')=json_extract(source.doc,'$.text'))))
+                    THEN json_extract(source.doc,'$.text') END
+         FROM turns prior JOIN sessions owner ON owner.id=prior.session_id
+         CROSS JOIN members member
+         LEFT JOIN interaction_sources source ON source.id=member.input_id
+         WHERE prior.id=?1 AND EXISTS(SELECT 1 FROM members WHERE NOT is_root)
+         ORDER BY member.is_root DESC,member.sequence",
+    )?;
+    let rows = query.query_map(params![local, root, native_turn], |r| {
+        Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    let mut followups = Vec::new();
+    let mut bytes = human.len() + assistant_bytes;
+    for (index, row) in rows.enumerate() {
+        let (is_root, text) = row?;
+        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+            return Ok(None);
+        };
+        if index == 0 {
+            if !is_root || text != human {
+                return Ok(None);
+            }
+            continue;
+        }
+        bytes += HISTORY_FOLLOWUP_LABEL.len() + text.len();
+        if bytes >= 12 * 1024 {
+            return Ok(None);
+        }
+        followups.push(text);
+    }
+    Ok(Some(followups))
+}
+
 fn owned_history_seed_on(
     conn: &Connection,
     local: i64,
@@ -781,7 +859,8 @@ fn owned_history_seed_on(
                 OR (NOT ?3 AND p.execution_harness='codex' AND p.native_thread_id=owner.codex_thread_id))
          ), routed AS (
             SELECT prior.id,json_extract(source.doc,'$.text') AS human,result.body AS assistant,
-                   prior.execution_harness AS harness, prior.native_thread_id AS native_thread
+                   prior.execution_harness AS harness, prior.native_thread_id AS native_thread,
+                   CASE WHEN prior.execution_harness='claude' AND ?4 IS NOT NULL THEN instruction.id END AS paired_root
             FROM owned prior
             JOIN bot_state root ON root.key='execution_root:'||prior.id
             JOIN interaction_instructions instruction ON instruction.id=json_extract(root.value,'$')
@@ -790,7 +869,8 @@ fn owned_history_seed_on(
             JOIN interaction_results result ON result.local_turn=prior.id AND result.native_thread=prior.native_thread_id
             WHERE ((prior.execution_harness='claude'
                     AND result.native_turn='gateway:claude:'||instruction.id AND result.item_id='final'
-                    AND ((NOT ?3 AND ?4 IS NULL) OR NOT EXISTS (SELECT 1 FROM interaction_instructions sibling
+                    AND (?4 IS NULL OR json_extract(instruction.doc,'$.native_claude_resume_fenced') IS NOT 1)
+                    AND (NOT ?3 OR NOT EXISTS (SELECT 1 FROM interaction_instructions sibling
                       WHERE sibling.session_id=prior.session_id AND sibling.id<>instruction.id
                         AND sibling.phase='accepted' AND json_extract(sibling.doc,'$.local_turn')=prior.id
                         AND json_extract(sibling.doc,'$.native_turn')=result.native_turn)))
@@ -815,7 +895,8 @@ fn owned_history_seed_on(
             SELECT prior.id,
                    coalesce(json_extract(original.payload_json,'$.message.text'),
                             json_extract(original.payload_json,'$.message.caption')) AS human,
-                   native.text AS assistant, prior.execution_harness AS harness, prior.native_thread_id AS native_thread
+                   native.text AS assistant, prior.execution_harness AS harness, prior.native_thread_id AS native_thread,
+                   NULL AS paired_root
             FROM owned prior
             JOIN bot_state root ON root.key='execution_root:'||prior.id AND json_type(root.value,'$')='null'
             JOIN incoming_updates original ON original.turn_id=prior.id AND original.status='settled'
@@ -849,7 +930,7 @@ fn owned_history_seed_on(
             WHERE human IS NOT NULL AND native_thread IS NOT NULL
               AND (?4 IS NULL OR length(CAST(human AS BLOB))+length(CAST(assistant AS BLOB))<12288)
          )
-         SELECT id,human,assistant,harness,native_thread FROM ranked
+         SELECT id,human,assistant,harness,native_thread,paired_root FROM ranked
          WHERE position=1 OR ?4 IS NOT NULL
          ORDER BY id DESC
          LIMIT (CASE WHEN ?4 IS NULL THEN 3 ELSE 192 END)",
@@ -863,15 +944,35 @@ fn owned_history_seed_on(
     let mut candidates = Vec::new();
     while let Some(row) = rows.next()? {
         let turn: i64 = row.get(0)?;
-        let human: String = row.get(1)?;
+        let mut human: String = row.get(1)?;
         let assistant: String = row.get(2)?;
         let harness: String = row.get(3)?;
         let native_thread: String = row.get(4)?;
         if human.trim().is_empty() || assistant.trim().is_empty() {
             continue;
         }
+        let followups = if let Some(root) = row.get::<_, Option<String>>(5)? {
+            let Some(followups) =
+                paired_history_followups(conn, turn, &root, &human, assistant.len())?
+            else {
+                continue;
+            };
+            followups
+        } else {
+            Vec::new()
+        };
+        let joined;
+        let searchable_human = if followups.is_empty() {
+            human.as_str()
+        } else {
+            joined = std::iter::once(human.as_str())
+                .chain(followups.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            &joined
+        };
         if !references.is_empty() {
-            let candidate_references = numbered_history_references(&human)
+            let candidate_references = numbered_history_references(searchable_human)
                 .chain(numbered_history_references(&assistant))
                 .map(str::to_lowercase)
                 .collect();
@@ -880,7 +981,7 @@ fn owned_history_seed_on(
             }
         }
         let relevance = if let Some(phrase) = &phrase {
-            let human = human.to_lowercase();
+            let human = searchable_human.to_lowercase();
             let assistant = assistant.to_lowercase();
             if human.contains(phrase) {
                 3
@@ -901,6 +1002,10 @@ fn owned_history_seed_on(
         } else {
             0
         };
+        for followup in followups {
+            human.push_str(HISTORY_FOLLOWUP_LABEL);
+            human.push_str(&followup);
+        }
         candidates.push((
             relevance,
             turn,
@@ -2582,6 +2687,119 @@ mod tests {
                     .unwrap()
                     .unwrap();
             assert_eq!(partial, json!({"exchanges":[]}));
+            conn.execute_batch("SAVEPOINT paired_live_steers").unwrap();
+            let search = |query: &str| {
+                owned_history_seed_on(&conn, researching, &body, false, Some(query))
+                    .unwrap()
+                    .unwrap()
+            };
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(41,?1,'handled','test','2026-11-27')",
+                [
+                    json!({"direct_human_text":true,"message":{"text":"Review the layout.",
+                          "from":{"id":100},"chat":{"id":100},"message_thread_id":7}})
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE interaction_sources SET update_id=41,event_id='41' WHERE id='original'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=?1 WHERE id='instruction'",
+                [
+                    json!({"local_turn":prior,"native_turn":"gateway:claude:instruction"})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+            let followup = "Keep the north staircase.";
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(42,?1,'handled','test','2026-11-27')",
+                [json!({"direct_human_text":true,"message":{"text":followup,
+                          "from":{"id":100},"chat":{"id":100},"message_thread_id":7}})
+                .to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                 (id,human_id,channel,event_id,origin_chat,origin_thread,update_id,doc,created_at)
+                 VALUES('followup',100,'telegram:100','42',100,7,42,?1,'2026-11-27')",
+                [json!({"text":followup}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES('followup-instruction','followup',?1,3,'accepted',?2,'test')",
+                params![session.id, json!({"local_turn":prior,"native_turn":"gateway:claude:instruction"}).to_string()],
+            ).unwrap();
+            let found = search("north staircase");
+            assert_eq!(found, search("LAYOUT"));
+            assert_eq!(search("later paired"), json!({"exchanges":[]}));
+            conn.execute("UPDATE incoming_updates SET payload_json=json_set(payload_json,'$.message.text','invalid') WHERE update_id=41", []).unwrap();
+            assert_eq!(search("LAYOUT"), json!({"exchanges":[]}));
+            conn.execute("UPDATE incoming_updates SET payload_json=json_set(payload_json,'$.message.text','Review the layout.') WHERE update_id=41", []).unwrap();
+            assert_eq!(found, search("LAYOUT"));
+            conn.execute("UPDATE interaction_instructions SET phase='uncertain' WHERE id='followup-instruction'", []).unwrap();
+            assert_eq!(search("LAYOUT"), json!({"exchanges":[]}));
+            conn.execute("UPDATE interaction_instructions SET phase='accepted' WHERE id='followup-instruction'", []).unwrap();
+            conn.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.native_claude_resume_fenced',json('true')) WHERE id='instruction'", []).unwrap();
+            assert_eq!(search("LAYOUT"), json!({"exchanges":[]}));
+            conn.execute("UPDATE interaction_instructions SET doc=json_remove(doc,'$.native_claude_resume_fenced') WHERE id='instruction'", []).unwrap();
+            assert_eq!(found["exchanges"][0]["turn"], prior);
+            assert_eq!(
+                found["exchanges"][0]["human"],
+                format!(
+                    "Review the layout.
+
+[Later paired input from the same turn]
+{followup}"
+                )
+            );
+            conn.execute(
+                "INSERT INTO interaction_session_authors(input_id,doc)
+                 VALUES('followup',?1)",
+                [json!({"kind":"session_result"}).to_string()],
+            )
+            .unwrap();
+            assert_eq!(search("LAYOUT"), json!({"exchanges":[]}));
+            conn.execute(
+                "DELETE FROM interaction_session_authors WHERE input_id='followup'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE incoming_updates SET payload_json=json_set(payload_json,'$.message.message_thread_id',8)
+                 WHERE update_id=42", [],
+            ).unwrap();
+            assert_eq!(search("LAYOUT"), json!({"exchanges":[]}));
+            conn.execute(
+                "UPDATE interaction_sources SET channel='conversation',event_id='web-followup',update_id=NULL WHERE id='followup'",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_inputs
+                 (id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                 VALUES('web-followup',100,?1,'source-binding','answered',?2,'test','2026-11-27')",
+                params![
+                    session.id,
+                    json!({"paired_actor":true,"text":followup}).to_string()
+                ],
+            )
+            .unwrap();
+            assert_eq!(search("north staircase")["exchanges"][0]["turn"], prior);
+            conn.execute(
+                "UPDATE conversation_inputs SET retired=1 WHERE id='web-followup'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(search("LAYOUT"), json!({"exchanges":[]}));
+            conn.execute_batch("ROLLBACK TO paired_live_steers; RELEASE paired_live_steers")
+                .unwrap();
             conn.execute_batch("SAVEPOINT numbered_reference").unwrap();
             let native = Uuid::new_v4().to_string();
             conn.execute(
