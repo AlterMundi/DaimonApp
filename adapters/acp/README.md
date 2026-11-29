@@ -284,3 +284,12 @@ not expose an input marker. Gateway should distinguish admission from model
 incorporation and reconcile a lost acknowledgment before retrying. This
 probe made no subscription calls and exercised the native extension
 directly.
+
+In a second probe, sending the same `clientRequestId` twice on the active
+connection returned `mode: duplicate` on the second request. The following
+provider request contained one copy of the correction. Loading the session
+in a new CLI process used no provider request and replayed one
+`user_message_chunk` with the correction. That history event carried
+neither the request ID nor the native turn ID from the steer receipt.
+The adapter still needs an exact correlation method before it can reconcile
+a lost acknowledgment from reloaded history.
