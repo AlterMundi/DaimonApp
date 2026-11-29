@@ -241,17 +241,22 @@ text turns. Its signed read-only MCP catalog includes `daimon_status`.
 Optional private profile fields `sharedSkillsDirectory` and `sharedMemory`
 add `shared_skill` and `dmk_recall` using the same catalog as MiniMax.
 Qwen uses its explicit CLI MCP configuration and checks the native MCP
-inventory before the Gateway journal releases an original.
-Attachments, steering and native goals require their own receiving work.
-The [Qwen tool-boundary drain](https://github.com/QwenLM/qwen-code/blob/v0.28.7/docs/design/2026-10-08-send-mid-turn-messages-now.md)
-provides a native path for ordinary steering. The pinned 0.28.7 CLI pulled
-one queued correction after the tool returned in an isolated probe. Its
-next model request carried both the correction and the tool result, within
-the original ACP prompt. The correction appeared as a user message when
-the same session was loaded by a fresh process without any model call.
-The live update stream did not include that message in the probe. Gateway
-still needs to correlate the drain receipt with the retained original and
-verify incorporation.
+inventory before the Gateway journal releases an original. The CLI allowlist
+covers only the selected Matrix catalog. Every call still goes through its
+body verification and, for coordination, the controller's native receipt
+and exact turn authorization.
+The paired Qwen worker can use the native
+[tool-boundary drain](https://github.com/QwenLM/qwen-code/blob/v0.28.7/docs/design/2026-10-08-send-mid-turn-messages-now.md)
+for ordinary text corrections. It gives the original an exact Gateway ID
+before returning it at Qwen's next drain point. The worker records the
+correction as incorporated only if the selected session's native history
+emits its exact user message after the turn. Gateway associates that
+correction with the same native turn and publishes the verified input.
+A correction the worker never handed to Qwen can run next. An exposed
+correction with no matching history receipt stays uncertain and is not
+submitted again automatically. The pinned real CLI test exercises the
+tool boundary with a loopback provider and checks the readback without
+additional inference. Attachments and native goals remain separate.
 
 The Qwen and MiniMax topic workers negotiate targeted interruption with
 Gateway. The interrupt applies to the already selected native ACP session.

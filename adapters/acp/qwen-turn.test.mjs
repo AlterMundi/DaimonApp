@@ -79,7 +79,10 @@ test('Qwen preserves native context across processes and honors the journal', {
     };
     const mcpServers = boundedMcpServers({
       body: { beingRef: 'fixture', embodimentId: 'body', incarnationId: 'inc', manifestHash: 'hash' },
-      matrixStatusCommand: [process.execPath, '-e', 'process.exit(1)'],
+      matrixStatusCommand: [process.execPath, '-e', `console.log(${JSON.stringify(JSON.stringify({
+        schema: 'dm.runtime.status/v1', integrity: 'ok', being_ref: 'fixture', manifest_hash: 'hash',
+        local_origin: { embodiment_id: 'body', incarnation_id: 'inc' },
+      }))})`, '--'],
       sharedSkillsDirectory: home,
     });
     async function step(text, expected, authorize = true) {
@@ -121,12 +124,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.match(JSON.stringify(requests[1].messages), /Second ACP portability turn/);
     const steered = await runQwenTurn({
       binary, cwd, env, mcpServers, nativeSessionId: first.result.sessionId, model: 'fixture',
-      text: steerRoot, beforeSubmit: () => true,
-      selectPermission({ options }) {
-        if (options.some(option => option.name === 'Always Allow in project: shared_skill')) {
-          return options.find(option => option.kind === 'allow_once')?.optionId;
-        }
-      },
+      text: steerRoot, beforeSubmit: () => true, signal: AbortSignal.timeout(12_000),
       takeCorrections(remaining) {
         if (!remaining || correctionTaken || requests.length < 3) return [];
         correctionTaken = true;
@@ -140,7 +138,8 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.equal(requests.length, 4);
     assert.equal(requests[2].messages.some(message => JSON.stringify(message).includes(correction.id)), false);
     assert.equal(requests[3].messages.filter(message => JSON.stringify(message).includes(correction.id)).length, 1);
-    assert.equal(requests[3].messages.some(message => message.role === 'tool'), true);
+    assert.ok(requests[3].messages.some(message =>
+      message.role === 'tool' && JSON.stringify(message.content).includes('Synthetic skill tool receipt.')));
     const cancelled = await runQwenTurn({
       binary, cwd, env, mcpServers: [], nativeSessionId: first.result.sessionId, model: 'fixture',
       text: 'Interrupt this ACP turn.', interruptSignal: interrupt.signal, beforeSubmit: () => true,

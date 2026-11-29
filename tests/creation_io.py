@@ -405,9 +405,10 @@ if 'Continue this topic from Conversation.' in json.dumps(first):
     assert resume and resume == session
 def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
+steer_root = harness == 'qwen' and 'Open a Qwen tool boundary for corrections.' in first['text']
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
-         'targetedInterrupt':True,'longTurn':True})
+         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root else {})})
 decision = json.loads(sys.stdin.readline())
 assert decision['committed']
 assert decision['longTurn']
@@ -436,6 +437,19 @@ if 'Hold this input for targeted interrupt.' in first['text']:
     command = json.loads(sys.stdin.readline())
     assert command == {**correlation, 'type':'interrupt'}
     respond({'type':'outcome','outcome':{'phase':'interrupted','sessionId':session}})
+    sys.exit(0)
+if steer_root:
+    assert decision.get('steering')
+    respond({'type':'steer_ready'})
+    first_edit = json.loads(sys.stdin.readline())
+    second_edit = json.loads(sys.stdin.readline())
+    assert first_edit['type'] == second_edit['type'] == 'steer'
+    assert 'Apply the confirmed correction.' in first_edit['text'], first_edit
+    assert 'Preserve the uncertain correction.' in second_edit['text'], second_edit
+    respond({'type':'steer_result','ids':[first_edit['id']],'text':None})
+    respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
+        'text':'Confirmed Qwen correction final.',
+        'steerSubmitted':[first_edit['id'],second_edit['id']]}})
     sys.exit(0)
 if 'First explicit input after initialization.' in first['text']:
     time.sleep(float(sys.argv[1]))
@@ -593,6 +607,25 @@ timeout_seconds=5
                          (binding['conversation_id'],)) == [(1,)]
             assert len(j.instructions(8)) == 1
             print(f'PASS {label} one attributed request and exact native return')
+
+        if harness == 'qwen':
+            previously = len(j.instructions(77))
+            j.admit('Open a Qwen tool boundary for corrections.', topic=77)
+            j.wait(lambda: len(j.instructions(77)) == previously + 1 and j.instructions(77)[-1][1] == 'submitting')
+            j.admit('Apply the confirmed correction.', topic=77)
+            j.wait(lambda: len(j.instructions(77)) == previously + 2 and j.instructions(77)[-1][1] == 'steering')
+            j.admit('Preserve the uncertain correction.', topic=77)
+            j.wait(lambda: len(j.instructions(77)) == previously + 3
+                   and j.instructions(77)[-1][1] == 'uncertain')
+            root, confirmed, uncertain = j.instructions(77)[-3:]
+            assert [item[1] for item in (root, confirmed, uncertain)] == ['accepted','accepted','uncertain']
+            docs = [json.loads(item[2]) for item in (root, confirmed, uncertain)]
+            assert len({item['native_thread'] for item in docs}) == 1
+            assert len({item['local_turn'] for item in docs}) == 1
+            assert docs[0]['native_turn'] == docs[1]['native_turn'] == f'gateway:qwen:{root[0]}'
+            assert j.row("SELECT count(*) FROM interaction_results WHERE body='Confirmed Qwen correction final.'") == [(1,)]
+            assert not docs[0].get('native_claude_resume_fenced')
+            print('PASS Qwen same-turn correction receipt and no replay of an uncertain correction')
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before + (harness in ('qwen','minimax'))
         assert j.topic_calls == 1
