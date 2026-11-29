@@ -2065,6 +2065,13 @@ mod tests {
                     !pinned_portable_returns_ready_on(&conn, target.key, 100, local, &requests)
                         .unwrap()
                 );
+                conn.execute_batch("SAVEPOINT fixture_terminal").unwrap();
+                conn.execute(
+                    "UPDATE interaction_instructions SET phase='accepted',
+                     doc=json_set(doc,'$.native_input_accepted',json('true')) WHERE id=?1",
+                    [&delivered.id],
+                )
+                .unwrap();
                 conn.execute(
                     "UPDATE turns SET status='completed', native_thread_id=?2 WHERE id=?1",
                     params![local, native],
@@ -2078,7 +2085,7 @@ mod tests {
                     !pinned_portable_returns_ready_on(&conn, target.key, 100, -1, &requests)
                         .unwrap()
                 );
-                conn.execute("UPDATE turns SET status='running' WHERE id=?1", [local])
+                conn.execute_batch("ROLLBACK TO fixture_terminal; RELEASE fixture_terminal")
                     .unwrap();
             }
             let original_generation = helper_generation(Some("replacement"));
