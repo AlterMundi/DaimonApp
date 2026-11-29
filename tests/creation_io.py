@@ -412,6 +412,12 @@ assert decision['committed']
 if harness == 'antigravity':
     assert decision['observeAcceptance'] and decision['longTurn']
     respond({'type':'input_accepted','nativeSessionId':session})
+if 'Hold this input for targeted interrupt.' in first['text']:
+    assert decision['targetedInterrupt']
+    command = json.loads(sys.stdin.readline())
+    assert command == {**correlation, 'type':'interrupt'}
+    respond({'type':'outcome','outcome':{'phase':'interrupted','sessionId':session}})
+    sys.exit(0)
 time.sleep(float(sys.argv[1]))
 respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                                     'text':completion}})
@@ -509,6 +515,20 @@ timeout_seconds=5
         if harness == 'antigravity':
             assert final['native_input_accepted']
         assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
+
+        if harness in ('qwen', 'minimax'):
+            j.admit("Hold this input for targeted interrupt.", topic=77)
+            j.wait(lambda: len(j.instructions(77)) == 3 and j.instructions(77)[-1][1] == 'submitting')
+            j.admit('/interrupt', topic=77)
+            j.wait(lambda: j.instructions(77)[-1][1] == 'cancelled')
+            interrupted = json.loads(j.instructions(77)[-1][2])
+            assert interrupted['native_interrupt_confirmed']
+            assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
+            j.admit("Continue this topic from Conversation.", topic=77)
+            j.wait(lambda: len(j.instructions(77)) == 4 and j.instructions(77)[-1][1] == 'accepted')
+            assert j.row("SELECT count(DISTINCT native_thread_id) FROM turns WHERE session_id=?",
+                         (binding['conversation_id'],)) == [(1,)]
+            print(f'PASS {label} targeted interrupt and exact native resume')
 
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         assert j.topic_calls == 1

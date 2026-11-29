@@ -2560,7 +2560,11 @@ impl Store {
             && current.target_execution.as_ref().is_some_and(|binding| {
                 matches!(
                     binding.harness,
-                    Harness::Claude | Harness::Antigravity | Harness::Goose
+                    Harness::Claude
+                        | Harness::Antigravity
+                        | Harness::Goose
+                        | Harness::Qwen
+                        | Harness::MiniMax
                 )
             })
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()

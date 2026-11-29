@@ -502,7 +502,8 @@ pub(in crate::app) async fn execute_worker(
             if committed
                 && frame["targetedInterrupt"] == true
                 && ((engine == ForegroundEngine::Claude && steering.is_some())
-                    || acp_topic.is_some())
+                    || acp_topic.is_some()
+                    || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
             {
                 negotiated_interrupt.store(true, Ordering::Relaxed);
                 decision["targetedInterrupt"] = json!(true);
@@ -757,7 +758,8 @@ pub(in crate::app) async fn execute_worker(
                                 ForegroundEngine::Muse => false,
                                 ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
                                     acp_topic.is_some() && outcome.get("cancelled").is_none(),
-                                ForegroundEngine::Qwen | ForegroundEngine::MiniMax => false,
+                                ForegroundEngine::Qwen | ForegroundEngine::MiniMax =>
+                                    outcome.get("cancelled").is_none(),
                             },
                     Some("not_submitted") => true,
                     _ => false,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -30,6 +30,9 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
   const guidanceFile = join(home, 'guidance.md');
   const guidance = 'The receiving body identity is MINIMAX-QUALIFICATION.';
   const requests = [];
+  const heldText = 'Interrupt a MiniMax original while the provider is active.';
+  let markProviderEntered;
+  const providerEntered = new Promise(resolve => { markProviderEntered = resolve; });
   const server = createServer(async (request, response) => {
     const buffers = [];
     for await (const bytes of request) buffers.push(bytes);
@@ -40,6 +43,10 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
     }
     const payload = JSON.parse(Buffer.concat(buffers).toString());
     requests.push(payload);
+    if (JSON.stringify(payload.messages?.at(-1)?.content ?? null).includes(heldText)) {
+      markProviderEntered();
+      return;
+    }
     const completion = { id: 'fixture', created: 1, model: 'fixture', object: 'chat.completion.chunk' };
     const chunk = { ...completion, choices: [{
       index: 0, delta: { role: 'assistant', content: 'MiniMax qualification.' }, finish_reason: null,
@@ -96,6 +103,15 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
       return body.includes(guidance)
         && body.includes('First MiniMax original.') && body.includes('Second MiniMax original.');
     }));
+
+    const cancel = new AbortController();
+    const active = run({ text: heldText, nativeSessionId: first.sessionId, interruptSignal: cancel.signal });
+    const arrived = await Promise.race([
+      providerEntered.then(() => true), active.then(() => false),
+    ]);
+    cancel.abort();
+    assert.equal(arrived, true);
+    assert.deepEqual(await active, { phase: 'interrupted', sessionId: first.sessionId });
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -112,6 +128,7 @@ test('MiniMax worker verifies the signed body and the OAuth selection before ope
     const status = join(home, 'matrix.cjs');
     const binary = join(home, 'mcode');
     const selectionFile = join(home, 'provider.json');
+    const activePrompt = join(home, 'active-prompt');
     const profile = join(home, 'profile.json');
     const bodyGuidanceFile = join(home, 'guidance.md');
     const body = { beingRef: 'fixture', embodimentId: 'body', incarnationId: 'inc', manifestHash: 'hash' };
@@ -128,14 +145,26 @@ if (process.argv[2] === 'provider') {
   process.stdout.write(fs.readFileSync(${JSON.stringify(selectionFile)}));
 } else {
   const lines = require('node:readline').createInterface({input: process.stdin});
+  let active;
   lines.on('line', line => {
-    const {id, method} = JSON.parse(line);
+    const {id, method, params} = JSON.parse(line);
     let result;
     if (method === 'initialize') {
       result = {protocolVersion:1,agentCapabilities:{loadSession:true},
         agentInfo:{name:'minimax-code',version:'0.8.0'}};
     } else if (method === 'session/new') {
       result = {sessionId:'minimax-selected'};
+    } else if (method === 'session/prompt') {
+      if (params.sessionId !== 'minimax-selected') throw new Error('Unexpected prompt session');
+      active = id;
+      fs.writeFileSync(${JSON.stringify(activePrompt)}, 'active');
+      return;
+    } else if (method === 'session/cancel') {
+      if (params.sessionId !== 'minimax-selected' || active === undefined) {
+        throw new Error('Unexpected cancellation target');
+      }
+      console.log(JSON.stringify({jsonrpc:'2.0', id:active, result:{stopReason:'cancelled'}}));
+      return;
     } else {
       process.exitCode = 1;
       lines.close();
@@ -148,7 +177,7 @@ if (process.argv[2] === 'provider') {
     const signed = { binary, cwd, stateRoot: home, bodyGuidanceFile, body,
       matrixStatusCommand: [process.execPath, status] };
     const worker = fileURLToPath(new URL('./minimax-gateway-worker.mjs', import.meta.url));
-    async function prepare(config, kind) {
+    async function prepare(config, kind, interrupt = false) {
       await writeFile(profile, JSON.stringify(config), { mode: 0o600 });
       await writeFile(selectionFile, JSON.stringify({
         minimaxModelSource: 'token_plan', providers: [{ active: true, kind }],
@@ -166,11 +195,31 @@ if (process.argv[2] === 'provider') {
       if (preparation.done) return (await done)[0];
       assert.equal(preparation.value.nativeSessionId, 'minimax-selected');
       assert.equal(preparation.value.workspace, cwd);
+      assert.equal(preparation.value.targetedInterrupt, true);
       const { schema, inputId, sessionId } = start;
-      child.stdin.write(JSON.stringify({ schema, inputId, sessionId,
-        type: 'submission_decision', committed: false }) + '\n');
+      const correlation = { schema, inputId, sessionId };
+      child.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
+        committed: interrupt, ...(interrupt ? { targetedInterrupt: true } : {}) }) + '\n');
+      if (interrupt) {
+        // The peer supplies a native cancellation receipt only after the
+        // prompt RPC reached the matching session.
+        for (let remaining = 100; ; remaining--) {
+          try {
+            await access(activePrompt);
+            break;
+          } catch (error) {
+            if (error.code !== 'ENOENT' || remaining === 0) throw error;
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+        }
+        child.stdin.write(JSON.stringify({ ...correlation, type: 'interrupt' }) + '\n');
+      }
       const terminal = await pipe.next();
-      assert.equal(terminal.value.outcome.phase, 'not_submitted');
+      if (interrupt) {
+        assert.deepEqual(terminal.value.outcome, { phase: 'interrupted', sessionId: 'minimax-selected' });
+      } else {
+        assert.equal(terminal.value.outcome.phase, 'not_submitted');
+      }
       child.stdin.end();
       return (await done)[0];
     }
@@ -178,6 +227,7 @@ if (process.argv[2] === 'provider') {
     assert.equal(await prepare({ ...signed, body: { ...body, manifestHash: 'wrong' } }, 'minimax-oauth'), 1);
     assert.equal(await prepare(signed, 'minimax-api-key'), 1);
     assert.equal(await prepare(signed, 'minimax-oauth'), 0);
+    assert.equal(await prepare(signed, 'minimax-oauth', true), 0);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

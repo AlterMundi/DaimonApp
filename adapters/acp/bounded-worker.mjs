@@ -37,6 +37,7 @@ export async function readBodyGuidance(path) {
 export async function runBoundedWorker(schema, profile, runTurn) {
   const pipe = frames(process.stdin);
   const stop = new AbortController();
+  const interrupt = new AbortController();
   try {
     const input = (await pipe.next()).value;
     if (!closed(input, ['schema', 'type', 'inputId', 'sessionId', 'text', 'body', 'workspace', 'resume'])
@@ -51,15 +52,29 @@ export async function runBoundedWorker(schema, profile, runTurn) {
     async function beforeSubmit(nativeSessionId) {
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
+        targetedInterrupt: true,
       }, stop.signal);
       const decision = (await pipe.next()).value;
-      if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed'])
+      const targeted = decision?.targetedInterrupt === true;
+      const fields = ['schema', 'type', 'inputId', 'sessionId', 'committed'];
+      if (targeted) fields.push('targetedInterrupt');
+      if (!closed(decision, fields)
           || !Object.entries(correlation).every(([name, value]) => decision[name] === value)
           || decision.type !== 'submission_decision' || decision.committed !== true) return false;
-      void pipe.next().then(() => stop.abort(), () => stop.abort());
+      async function commands() {
+        for await (const command of pipe) {
+          if (!targeted || interrupt.signal.aborted
+              || !closed(command, ['schema', 'type', 'inputId', 'sessionId'])
+              || !Object.entries(correlation).every(([name, value]) => command[name] === value)
+              || command.type !== 'interrupt') break;
+          interrupt.abort();
+        }
+        stop.abort();
+      }
+      void commands().catch(() => stop.abort());
       return true;
     }
-    const outcome = await runTurn(input, stop.signal, beforeSubmit);
+    const outcome = await runTurn(input, stop.signal, beforeSubmit, interrupt.signal);
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);
   } finally {
     process.stdin.destroy();

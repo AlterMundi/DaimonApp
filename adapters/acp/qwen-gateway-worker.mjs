@@ -51,7 +51,7 @@ async function run(path) {
     throw new Error('Private Qwen state directory required');
   }
 
-  await runBoundedWorker(SCHEMA, profile, async (input, signal, beforeSubmit) => {
+  await runBoundedWorker(SCHEMA, profile, async (input, signal, beforeSubmit, interruptSignal) => {
     await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
     if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
     const document = await readBodyGuidance(profile.bodyGuidanceFile);
@@ -71,7 +71,7 @@ async function run(path) {
       OPENAI_MODEL: profile.model,
     };
     return runQwenTurn({
-      binary: profile.binary, cwd: profile.cwd, env, signal,
+      binary: profile.binary, cwd: profile.cwd, env, signal, interruptSignal,
       mcpServers: boundedMcpServers(profile), nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
       model: profile.model, text: input.text,
       instructions: '[Receiving body instructions from your signed Gateway profile]\n'
