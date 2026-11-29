@@ -323,6 +323,31 @@ test('standing identity is first in the system append on fresh and resumed turns
   }
 });
 
+test('identity-first mode preserves the native tool options and replaces the preset on resume', async () => {
+  let preset;
+  let custom;
+  const capture = standingIdentityFirst => runClaudeTurn(options({
+    input: { ...input, resume: true },
+    profile: { ...options().profile, fullAccess: true, hostTools: ['Bash', 'Read', 'Edit'],
+      standingIdentity: 'One exact identity.\n', standingIdentityFirst },
+    query({ options: nativeOptions }) {
+      if (standingIdentityFirst) custom = nativeOptions;
+      else preset = nativeOptions;
+      throw new Error('Stop after inspecting the configuration');
+    },
+  }));
+  await capture(false);
+  await capture(true);
+  assert.ok(custom.systemPrompt.startsWith('One exact identity.\n'));
+  assert.equal(custom.systemPrompt.split('One exact identity.').length, 2);
+  assert.match(custom.systemPrompt, /Use Glob and Grep/);
+  assert.equal(preset.systemPrompt.preset, 'claude_code');
+  assert.equal(custom.resume, input.sessionId);
+  for (const field of ['tools', 'allowedTools', 'mcpServers', 'permissionMode', 'settings']) {
+    assert.deepEqual(custom[field], preset[field], field);
+  }
+});
+
 test('shared DMK guidance distinguishes recall from the selected native writer', async () => {
   const writer = '/fixture tools/dmk';
   for (const sharedDmkWriter of [undefined, writer]) {

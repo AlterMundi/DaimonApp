@@ -143,7 +143,7 @@ pub(super) async fn run_selected(
             routed_human: false,
             routed_host_access: false,
             session_instructions: None,
-            standing_identity: standing_identity.as_deref(),
+            standing_identity: standing_identity.as_ref(),
             workspace: None,
             topic_id: None,
             selected_profile: None,

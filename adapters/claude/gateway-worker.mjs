@@ -561,6 +561,7 @@ async function main() {
       && typeof historySeed.assistant === 'string' && !!historySeed.assistant.trim();
     const attachments = first?.attachments;
     const standingIdentity = first?.standingIdentity;
+    const standingIdentityFirst = first?.standingIdentityFirst === true;
     const routedHuman = first?.routedHuman === true;
     const routedHostAccess = first?.routedHostAccess === true;
     const fullAccess = first?.humanOriginal === true || routedHostAccess;
@@ -577,12 +578,14 @@ async function main() {
       ...(attachments === undefined ? [] : ['attachments']),
       ...(sessionInstructions === undefined ? [] : ['sessionInstructions']),
       ...(standingIdentity === undefined ? [] : ['standingIdentity']),
+      ...(standingIdentityFirst ? ['standingIdentityFirst'] : []),
       ...(workspace === undefined ? [] : ['workspace']),
       ...(topicId === undefined ? [] : ['topicId']),
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
       ...(interruption === undefined ? [] : ['interruption']),
       ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
+      || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
         || Buffer.byteLength(standingIdentity) > 8 * 1024))
@@ -863,7 +866,7 @@ async function main() {
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
-        fullAccess, routedHuman, bodyGuidance: guidance, standingIdentity, sessionInstructions, outputDirectory,
+        fullAccess, routedHuman, bodyGuidance: guidance, standingIdentity, standingIdentityFirst, sessionInstructions, outputDirectory,
         persistSession: true,
         ...(profile.maxBudgetUsd === undefined ? {} : {
           maxBudgetUsd: profile.maxBudgetUsd,

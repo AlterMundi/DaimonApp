@@ -26,7 +26,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub routed_human: bool,
     pub routed_host_access: bool,
     pub session_instructions: Option<&'a str>,
-    pub standing_identity: Option<&'a str>,
+    pub standing_identity: Option<&'a crate::identity_prompt::StandingIdentity>,
     pub workspace: Option<&'a std::path::Path>,
     pub topic_id: Option<i64>,
     pub selected_profile: Option<&'a crate::interaction::EmptyTopicProfile>,
@@ -240,7 +240,10 @@ pub(in crate::app) async fn execute_worker(
             "sessionId":session,"text":text,"body":body});
         if engine == ForegroundEngine::Claude {
             if let Some(identity) = standing_identity {
-                start["standingIdentity"] = json!(identity);
+                start["standingIdentity"] = json!(identity.text);
+                if identity.identity_first {
+                    start["standingIdentityFirst"] = json!(true);
+                }
             }
             if !attachments.is_empty() {
                 anyhow::ensure!(
@@ -1066,7 +1069,7 @@ pub(super) async fn run_portable_turn(
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
-                standing_identity: standing_identity.as_deref(),
+                standing_identity: standing_identity.as_ref(),
                 workspace: None,
                 topic_id: None,
                 selected_profile: None,
@@ -1436,7 +1439,7 @@ pub(super) async fn run_routed_portable(
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
-                    standing_identity: standing_identity.as_deref(),
+                    standing_identity: standing_identity.as_ref(),
                     topic_id: (engine == ForegroundEngine::Claude && routed_host_access
                         && config.worker_command.last().is_some_and(|arg| arg == "--topic-models-v1"))
                         .then_some(session.id),
