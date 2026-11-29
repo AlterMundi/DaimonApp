@@ -57,6 +57,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     if (input.controller === true) bridge = await controllerBridge(correlation, process.stdout, stop);
     const nativeTools = new Map();
     let reportAcceptance = false;
+    let longTurn = false;
     async function onInputAccepted(nativeSessionId) {
       if (reportAcceptance) {
         await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
@@ -91,12 +92,14 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     async function beforeSubmit(nativeSessionId) {
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
-        targetedInterrupt: true, inputAcceptance: true, workAcceptance: true,
+        targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
       }, stop.signal);
       const decision = (await pipe.next()).value;
       const targeted = decision?.targetedInterrupt === true;
       const fields = ['schema', 'type', 'inputId', 'sessionId', 'committed'];
       if (targeted) fields.push('targetedInterrupt');
+      longTurn = decision?.longTurn === true;
+      if (longTurn) fields.push('longTurn');
       reportAcceptance = decision?.observeAcceptance === true;
       if (reportAcceptance) fields.push('observeAcceptance');
       if (reportAcceptance && decision?.requireWork === true) fields.push('requireWork');
@@ -126,6 +129,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     }
     const outcome = await runTurn(input, {
       signal: stop.signal, beforeSubmit, interruptSignal: interrupt.signal,
+      allowLongTurn: () => longTurn,
       mcpServers: boundedMcpServers(profile, bridge?.access), onInputAccepted, onToolUpdate,
     });
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);

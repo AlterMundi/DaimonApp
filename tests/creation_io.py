@@ -410,8 +410,9 @@ respond({'type':'prepare_submission','nativeSessionId':session,
          'targetedInterrupt':True,'longTurn':True})
 decision = json.loads(sys.stdin.readline())
 assert decision['committed']
+assert decision['longTurn']
 if harness == 'antigravity':
-    assert decision['observeAcceptance'] and decision['longTurn']
+    assert decision['observeAcceptance']
 if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
 if first['text'] == 'Coordinate one fixture task and retain the result.':
@@ -436,11 +437,13 @@ if 'Hold this input for targeted interrupt.' in first['text']:
     assert command == {**correlation, 'type':'interrupt'}
     respond({'type':'outcome','outcome':{'phase':'interrupted','sessionId':session}})
     sys.exit(0)
-time.sleep(float(sys.argv[1]))
+if 'First explicit input after initialization.' in first['text']:
+    time.sleep(float(sys.argv[1]))
 respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                                     'text':completion}})
 ''')
-                delay = 135 if os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1' else 0
+                delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
+                                os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
                 self.config.write_text(config + f"""
 [{section}]
 interaction_direct=true

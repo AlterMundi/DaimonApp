@@ -236,11 +236,12 @@ if (process.argv[2] === 'provider') {
       assert.equal(preparation.value.nativeSessionId, 'minimax-selected');
       assert.equal(preparation.value.workspace, cwd);
       assert.equal(preparation.value.targetedInterrupt, true);
+      assert.equal(preparation.value.longTurn, true);
       const { schema, inputId, sessionId } = start;
       const correlation = { schema, inputId, sessionId };
       child.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
         committed: interrupt || control, ...(interrupt ? { targetedInterrupt: true } : {}),
-        ...(control ? { observeAcceptance:true,requireWork:true } : {}) }) + '\n');
+        ...(control ? { observeAcceptance:true,requireWork:true,longTurn:true } : {}) }) + '\n');
       if (interrupt) {
         // The peer supplies a native cancellation receipt only after the
         // prompt RPC reached the matching session.

@@ -465,20 +465,20 @@ pub(in crate::app) async fn execute_worker(
                 prepared["workspace"] = json!(requested);
             }
             let committed = commit(prepared)?;
-            let allow_long_agy_turn = committed
-                && (agy.is_some() || engine == ForegroundEngine::Muse)
+            let allow_long_portable_turn = committed
+                && (agy.is_some() || bounded_acp || engine == ForegroundEngine::Muse)
                 && (human_original || routed_host_access)
                 && frame["longTurn"] == true;
             if committed {
                 native_session = Some(selected.to_owned());
                 committed_long_turn.store(
-                    allow_long_claude_turn || allow_long_agy_turn,
+                    allow_long_claude_turn || allow_long_portable_turn,
                     Ordering::Relaxed,
                 );
             }
             let mut decision = json!({"schema":schema,"type":"submission_decision",
                 "inputId":id,"sessionId":session,"committed":committed});
-            if allow_long_agy_turn {
+            if allow_long_portable_turn {
                 decision["longTurn"] = json!(true);
             }
             observe_acceptance = committed
