@@ -62,7 +62,10 @@ impl App {
         menu
     }
 
-    pub(super) async fn run_telegram_ingress(&self) -> Result<()> {
+    pub(super) async fn run_telegram_ingress(
+        &self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
         topic_publications::recover(self.shared.clone())?;
         release_ready_topics(self)?;
         let menu = self.telegram_menu();
@@ -72,7 +75,7 @@ impl App {
             &menu,
             self.shared.config.poll_timeout_seconds,
             &mut gateway,
-            shutdown_signal(self.shared.shutdown.clone()),
+            shutdown,
             |notice| {
                 let app = self.clone();
                 async move {
@@ -405,7 +408,10 @@ mod tests {
                     .set_session_codex_thread(entry, "retained-native")
                     .unwrap();
             }
-            let error = app.run_telegram_ingress().await.unwrap_err();
+            let error = app
+                .run_telegram_ingress(std::future::pending())
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("getUpdates conflict"));
             assert_eq!(
                 app.shared.store.last_update_id().unwrap(),

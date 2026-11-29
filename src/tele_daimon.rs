@@ -214,13 +214,19 @@ pub(crate) async fn poll<NoticeFuture: Future<Output = ()> + Send>(
     shutdown: impl Future<Output = ()>,
     notify: impl Fn(Lifecycle) -> NoticeFuture,
 ) -> Result<()> {
-    client
-        .set_my_commands(commands)
-        .await
-        .context("failed to register bot commands")?;
-    notify(Lifecycle::Started).await;
-    let mut offset = gateway.next_offset().await?;
     tokio::pin!(shutdown);
+    // Optional Telegram startup must not hold the Gateway writer open after
+    // the owner has requested shutdown. User admission still begins below.
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        started = async {
+            client.set_my_commands(commands).await.context("failed to register bot commands")?;
+            notify(Lifecycle::Started).await;
+            Ok::<_, anyhow::Error>(())
+        } => started?,
+    }
+    let mut offset = gateway.next_offset().await?;
 
     loop {
         offset = tokio::select! {
@@ -454,7 +460,7 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
             &menu,
             config.poll_timeout_seconds,
             &mut gateway,
-            crate::app::shutdown_signal(tokio_util::sync::CancellationToken::new()),
+            crate::app::shutdown_signal(),
             |_| async {},
         ) => result,
     }

@@ -166,8 +166,16 @@ async fn main() -> Result<()> {
         (false, path) => path.unwrap_or("telecodex.toml"),
     };
     let config = load_config(config_path.into())?;
-    let app = app::App::bootstrap(config).await?;
-    app.run().await
+    // Listen before bootstrap can own the journal, including while the
+    // optional adapter is identifying its bot.
+    let shutdown = app::shutdown_signal();
+    tokio::pin!(shutdown);
+    let app = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        app = app::App::bootstrap(config) => app?,
+    };
+    app.run(shutdown.as_mut()).await
 }
 
 fn init_logging(load_dotenv: bool) {

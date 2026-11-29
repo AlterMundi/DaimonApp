@@ -536,24 +536,32 @@ impl App {
         })
     }
 
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, os_shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+        let owner_shutdown = self.shared.shutdown.clone();
+        let shutdown = async move {
+            tokio::select! {
+                _ = os_shutdown => {}
+                _ = owner_shutdown.cancelled() => {}
+            }
+        };
+        tokio::pin!(shutdown);
         self.start_gateway().await?;
         let telegram = (self.shared.telegram.is_available()
             && !self.shared.config.telegram.external_polling)
             .then(|| self.clone());
         if let Some(adapter) = telegram {
-            if let Err(error) = adapter.run_telegram_ingress().await {
+            if let Err(error) = adapter.run_telegram_ingress(shutdown.as_mut()).await {
                 if self.shared.config.interaction.is_none() {
                     return Err(error);
                 }
                 tracing::error!(
                     "Telegram ingress stopped; DaimonGateway remains available: {error:#}"
                 );
-                shutdown_signal(self.shared.shutdown.clone()).await;
+                shutdown.await;
             }
         } else {
             tracing::info!("DaimonGateway running without embedded Telegram ingress");
-            shutdown_signal(self.shared.shutdown.clone()).await;
+            shutdown.await;
         }
         Ok(())
     }
@@ -3592,24 +3600,24 @@ fn is_text_only_steer_candidate(message: &Message, text: &str) -> bool {
     !text.is_empty() && message.is_text_only()
 }
 
-pub(crate) async fn shutdown_signal(shutdown: CancellationToken) {
+pub(crate) fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
         let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-            _ = shutdown.cancelled() => {}
+            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = shutdown.cancelled() => {}
-        }
+    async {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
