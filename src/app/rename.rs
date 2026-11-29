@@ -72,11 +72,15 @@ impl App {
         let key = SessionKey::new(message.chat.id, message.message_thread_id);
         self.ensure_session(key, user.tg_user_id)?;
         self.shared.store.set_explicit_session_title(key, title)?;
-        let native = match sync_native_title(&self.shared, key).await {
-            Ok(true) => "Codex renamed.",
-            Ok(false) => "Codex will receive this name when the session is first started.",
-            Err(_) => {
-                "Codex rename was not confirmed. Retry /rename with this name to reconcile it."
+        let native = if routing::portable_topic(&self.shared, key).is_some() {
+            "Gateway session name saved."
+        } else {
+            match sync_native_title(&self.shared, key).await {
+                Ok(true) => "Codex renamed.",
+                Ok(false) => "Codex will receive this name when the session is first started.",
+                Err(_) => {
+                    "Codex rename was not confirmed. Retry /rename with this name to reconcile it."
+                }
             }
         };
         let topic = if edit_topic && key.thread_id > 0 {

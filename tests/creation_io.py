@@ -225,7 +225,7 @@ def created_destination(binary,name="Gamma"):
         j.broadcast(native,'turn/completed',{'turn':{'id':j.runs[native],'status':'completed'}})
         j.wait(lambda:j.has('Gamma incorporated 17.',1))
         j.idle()
-        j.command('/new','Fresh Codex session armed',topic=77)
+        j.command('/new','The next message will start a fresh session',topic=77)
         assert j.row("SELECT value FROM bot_state WHERE key='session_title_owner:100:77'")==[(name,)]
         assert j.row('SELECT codex_thread_id,force_fresh_thread FROM sessions WHERE thread_id=77')==[(None,1)]
         j.stop();j.start()
