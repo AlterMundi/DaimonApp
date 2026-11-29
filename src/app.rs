@@ -32,7 +32,6 @@ mod dialogue;
 mod execution_status;
 mod foreground;
 mod forum;
-mod foundation_reading;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
@@ -3159,7 +3158,6 @@ impl App {
         if active
             .sender
             .send(CodexSteerRequest {
-                attributed_context: None,
                 tool_output: None,
                 observation: None,
                 images: attachments

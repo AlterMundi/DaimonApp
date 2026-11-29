@@ -1865,7 +1865,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     let sent = active
         .sender
         .send(CodexSteerRequest {
-            attributed_context: None,
             tool_output: None,
             observation: None,
             images: crate::visual::attachments(

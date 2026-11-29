@@ -1581,7 +1581,10 @@ the original logical caller. A report that explicitly covers and defers the
 dependency returns the advance once and leaves the request open. A completed
 report closes the request and returns the final result. An active caller can
 receive it through steer where supported. Otherwise it enters the same logical
-topic through the existing worker queue and capacity limit. The helper result is attributed evidence, not a
+topic through the existing worker queue and capacity limit. When the exact
+accepted helper turn has a retained final answer without completed coverage,
+Gateway can return that final answer once as `final_unconfirmed` evidence. It
+leaves the dependency open and preserves correction and binding checks. The helper result is attributed evidence, not a
 new human instruction. Original request and return references survive logical
 session renewal, while the original native executions stay in provenance.
 
@@ -1601,10 +1604,13 @@ they are not automatically replayed. Other known-unsent input recovery remains
 explicit. A paired Claude caller can use the same operation from its active
 native turn. The return follows the current scoped route into the same logical
 topic. For a paired Claude caller, the tool also returns `canonical_result`
-when a completed, current answer remains readable under the same owned topic
+when a current answer or progress observation remains readable under the same owned topic
 generation and the original native request had been admitted. The read can
 succeed after a quota cut prevented the old caller from receiving a return.
-It does not submit a new return, assert delivery, or mark deferred work complete.
+`dependency_status` distinguishes `completed`, `progress` and
+`final_unconfirmed`. A later collector failure can still expose already reserved
+evidence from the same binding. The read itself neither asserts delivery nor
+marks deferred work complete.
 A Claude turn opened by an attributed return can use this read with the same
 owned-topic and generation checks. It cannot reserve or dispatch another return.
 This adapter installs no polling or background model attention.

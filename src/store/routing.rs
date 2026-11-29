@@ -198,7 +198,11 @@ pub(super) fn result_on(
         }
     }
     let claim = claim.filter(|_| valid_claim);
-    if claim.is_none() && !allow_unreported {
+    if claim.is_none()
+        && !allow_unreported
+        && !super::session_requests::author_on(tx, &root.input_id)?
+            .is_some_and(|author| author["kind"] == "session_request")
+    {
         // Preserve the actual native item without pretending a legacy
         // answer addressed an instruction attached while it was running.
         return Ok(vec![]);
