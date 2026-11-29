@@ -397,6 +397,18 @@ pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction
     bound_turn_on(conn, instruction, false)
 }
 
+/// The original remains selectable after a failed answer only when its direct
+/// input receipt has already been verified independently by the owner path.
+pub(super) fn bound_accepted_original_turn_on(
+    conn: &Connection,
+    instruction: &Instruction,
+) -> Result<bool> {
+    Ok(
+        instruction.phase == crate::interaction::TransportPhase::Accepted
+            && bound_turn_on(conn, instruction, true)?,
+    )
+}
+
 fn bound_turn_on(
     conn: &Connection,
     instruction: &Instruction,

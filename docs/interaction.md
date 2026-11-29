@@ -50,11 +50,17 @@ recover it through the existing owner controls before submitting work.
 Creation and uncertain receipts retain the same recovery controls.
 
 The authenticated local owner can use `--control CONFIG creation empty JSON`
-with the same empty-profile request fields. This command accepts only an exact
-Telegram original already delivered through an accepted first-hop handoff to
-the current integrating conversation. It uses the same creation journal and
-current entry binding. It cannot import observer context or send the original
-to the new topic. Inspect retained status before recovering an uncertain call.
+with the same empty-profile request fields. With no source topic specified,
+the command requires an exact Telegram original delivered through an accepted
+first-hop handoff to the current integrating conversation. To select a directly
+incorporated Telegram original from an owned topic in the same forum, also
+supply its numeric `origin_topic`. Gateway verifies the original's native
+receipt, current binding and holds. A failed answer can still have a
+verified input receipt. The current integrating entry stays the
+owner of the new topic. Both paths use the same creation journal and reserve
+one creation per original. Neither can import observer context or send the
+original to the new topic. Use `--control CONFIG creation status-original UPDATE`
+to look up the exact intent before recovering an uncertain call.
 
 ## DaimonGateway and TeleDaimon boundary
 

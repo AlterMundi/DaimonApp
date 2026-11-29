@@ -175,7 +175,7 @@ pub(super) async fn create(
     args: Value,
     closed: &CancellationToken,
 ) -> Result<Value> {
-    create_selected(app, key, human, native, args, closed, false).await
+    create_selected(app, key, human, native, args, closed, CreationMode::Create).await
 }
 
 pub(super) async fn interview(
@@ -186,7 +186,22 @@ pub(super) async fn interview(
     args: Value,
     closed: &CancellationToken,
 ) -> Result<Value> {
-    create_selected(app, key, human, native, args, closed, true).await
+    create_selected(
+        app,
+        key,
+        human,
+        native,
+        args,
+        closed,
+        CreationMode::Interview,
+    )
+    .await
+}
+
+enum CreationMode {
+    Create,
+    Interview,
+    OwnerDirect(SessionKey),
 }
 
 async fn create_selected(
@@ -196,9 +211,14 @@ async fn create_selected(
     native: &str,
     args: Value,
     closed: &CancellationToken,
-    interview: bool,
+    mode: CreationMode,
 ) -> Result<Value> {
     let args: Create = serde_json::from_value(args)?;
+    let interview = matches!(mode, CreationMode::Interview);
+    let owner_origin = match mode {
+        CreationMode::OwnerDirect(origin) => Some(origin),
+        _ => None,
+    };
     if args.empty_profile.is_some() && (interview || !args.context_selectors.is_empty()) {
         return Err(PreflightRejection(
             "empty_profile_context",
@@ -229,14 +249,24 @@ async fn create_selected(
         return Err(PreflightRejection("destination_unavailable", "The title already selects a destination or destination capacity is full. Inspect candidates; do not create a duplicate.").into());
     }
     args.input_ref.validate()?;
-    let (original, message) = shared.store.interaction_creation_original(
-        key,
-        human,
-        native,
-        &args.input_ref,
-        &format!("telegram:{}", shared.bot_id),
-        !interview,
-    )?;
+    let channel = format!("telegram:{}", shared.bot_id);
+    let (original, message) = match owner_origin {
+        Some(origin) => shared.store.owner_empty_topic_direct_original(
+            key,
+            origin,
+            human,
+            &args.input_ref,
+            &channel,
+        )?,
+        None => shared.store.interaction_creation_original(
+            key,
+            human,
+            native,
+            &args.input_ref,
+            &channel,
+            !interview,
+        )?,
+    };
     if original.text.trim_start().starts_with('/')
         || message.as_ref().is_some_and(|message| {
             !(is_text_only_steer_candidate(message, &original.text)
@@ -295,6 +325,10 @@ async fn create_selected(
         context["limits"] = json!(
             "An independent interview from explicitly selected bounded historical evidence, not an exact native fork or the source's live state. Busy sources continue independently. Later corrections are not silently imported; select a new context explicitly. This does not publish content, transfer pending tasks/tools/goals or authorize source execution."
         );
+    }
+    if let Some(origin) = owner_origin {
+        context["owner_direct_origin"] = json!(origin);
+        context["owner_direct_channel"] = json!(channel);
     }
     if let Some(selection) = &args.empty_profile {
         context["empty_profile"] = serde_json::to_value(selection)?;
@@ -716,18 +750,48 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     let cfg = super::routing::profile(&app.shared)?;
     anyhow::ensure!(cfg.human_id == human, "Creation owner mismatch");
     if let Some(payload) = args.strip_prefix("empty ") {
-        let request: Value = serde_json::from_str(payload)?;
+        let mut request: Value = serde_json::from_str(payload)?;
+        let origin_topic = request
+            .as_object_mut()
+            .and_then(|fields| fields.remove("origin_topic"))
+            .map(serde_json::from_value::<i64>)
+            .transpose()?;
         let selected: Create = serde_json::from_value(request.clone())?;
         anyhow::ensure!(
             selected.empty_profile.is_some() && selected.context_selectors.is_empty(),
             "Owner creation requires a selected worker and no imported context"
         );
         let key = cfg.entry();
+        if let Some(topic) = origin_topic {
+            let origin = SessionKey::new(key.chat_id, Some(topic));
+            let native = app
+                .shared
+                .store
+                .owner_empty_topic_entry_native(key, human)?;
+            return create_selected(
+                app,
+                key,
+                human,
+                &native,
+                request,
+                &app.shared.shutdown,
+                CreationMode::OwnerDirect(origin),
+            )
+            .await;
+        }
         let native =
             app.shared
                 .store
                 .owner_empty_topic_relay_native(key, human, &selected.input_ref)?;
         return create(app, key, human, &native, request, &app.shared.shutdown).await;
+    }
+    if let ["status-original", update] = parts.as_slice() {
+        let reference = InputReference::Telegram(update.parse()?);
+        return Ok(app
+            .shared
+            .store
+            .interaction_find_creation_for_input(cfg.entry(), human, reference.clone())?
+            .unwrap_or_else(|| json!({"phase":"not_found","input_ref":reference})));
     }
     if let ["status-update", update] = parts.as_slice() {
         return app

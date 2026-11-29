@@ -457,14 +457,38 @@ timeout_seconds=5
         entry = j.access(1)
         j.cli(entry, 'create', {**args, 'empty_profile': {**selected, 'effort': 'high'}}, ok=False)
         j.cli(entry, 'create', {**args, 'context_selectors': ['Alpha']}, ok=False)
+        if harness == 'qwen':
+            # The failed answer leaves the independently accepted original.
+            import sqlite3
+            thread = 'native-topic-7'
+            j.broadcast(thread, 'turn/completed', {'turn': {'id': j.runs[thread], 'status': 'failed'}})
+            native_turn = 'SELECT turn_id FROM incoming_updates WHERE update_id=?'
+            j.wait(lambda: j.row(f'SELECT status FROM turns WHERE id=({native_turn})',
+                                 (original,)) == [('failed',)])
+            j.read('creation', 'empty', json.dumps(args), ok=False)
+            j.read('creation', 'empty', json.dumps({**args, 'origin_topic': 8}), ok=False)
+            j.cli(entry, 'create', {**args, 'origin_topic': 7}, ok=False)
+            with sqlite3.connect(j.root / 'state.sqlite') as db:
+                receipt, = db.execute('SELECT native_turn FROM native_input_receipts WHERE update_id=?',
+                                      (original,)).fetchone()
+                db.execute('UPDATE native_input_receipts SET native_turn=? WHERE update_id=?',
+                           ('unmatching-turn', original))
+            try:
+                j.read('creation', 'empty', json.dumps({**args, 'origin_topic': 7}), ok=False)
+                assert j.topic_calls == 0
+            finally:
+                with sqlite3.connect(j.root / 'state.sqlite') as db:
+                    db.execute('UPDATE native_input_receipts SET native_turn=? WHERE update_id=?',
+                               (receipt, original))
         assert j.topic_calls == 0
-        assert j.cli(entry, 'creation_status', {'input_ref': original})['phase'] == 'not_found'
+        assert j.read('creation', 'status-original', str(original))['result']['phase'] == 'not_found'
         before = sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc)
         if harness in ('qwen', 'minimax'):
             j.read('creation', 'empty', json.dumps({**args, 'empty_profile': None}), ok=False)
             j.read('creation', 'empty', json.dumps({**args, 'context_selectors': ['Alpha']}), ok=False)
             assert j.topic_calls == 0
-            created = j.read('creation', 'empty', json.dumps(args))['result']
+            owner_args = {**args, 'origin_topic': 7} if harness == 'qwen' else args
+            created = j.read('creation', 'empty', json.dumps(owner_args))['result']
         else:
             created = j.cli(entry, 'create', args)
         assert created['kind'] == 'created_empty_destination' and created['selector'] == 't77'
@@ -478,6 +502,7 @@ timeout_seconds=5
         assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
         status = j.cli(entry, 'creation_status', {'input_ref': original})
         assert status['phase'] == 'ready' and status['id'] == created['operation']['id']
+        assert j.read('creation', 'status-original', str(original))['result']['id'] == status['id']
         assert j.cli(entry, 'creation_resume', {'input_ref': original})['id'] == status['id']
         j.cli(entry, 'dispatch', {'input_ref': original,
               'destinations': [{'selector': 't77', 'relation': 'new', 'requests': []}]}, ok=False)

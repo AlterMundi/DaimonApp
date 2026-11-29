@@ -438,6 +438,27 @@ impl Store {
         id.map(|id| creation_on(&conn, &id, human)).transpose()
     }
 
+    pub(crate) fn owner_empty_topic_entry_native(
+        &self,
+        entry: SessionKey,
+        human: i64,
+    ) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        bound_creation_entry_on(&conn, entry, human)
+    }
+
+    pub(crate) fn owner_empty_topic_direct_original(
+        &self,
+        entry: SessionKey,
+        origin: SessionKey,
+        human: i64,
+        reference: &InputReference,
+        channel: &str,
+    ) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        direct_creation_original_on(&conn, entry, origin, human, reference, channel)
+    }
+
     pub(crate) fn owner_empty_topic_relay_native(
         &self,
         entry: SessionKey,
@@ -450,9 +471,7 @@ impl Store {
             &conn, human, entry, None, reference,
         )?
         .context("Empty topic requires an accepted first-hop human original")?;
-        let (_, native) = super::presentation::entry_on(&conn, human, entry)?;
-        anyhow::ensure!(!native.is_empty(), "Creation entry has no native binding");
-        Ok(native)
+        bound_creation_entry_on(&conn, entry, human)
     }
 
     pub(crate) fn interaction_creation_original(
@@ -496,13 +515,13 @@ impl Store {
         update.validate()?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (source, _, relay) = creation_original_on(
+        let (source, _, relay) = selected_creation_original_on(
             &tx,
             key,
             human,
             native,
             &update,
-            "",
+            context,
             context["purpose"] != "interview",
             false,
         )?;
@@ -1170,6 +1189,109 @@ fn creation_original_on(
     Ok((source, message, None))
 }
 
+fn bound_creation_entry_on(conn: &Connection, entry: SessionKey, human: i64) -> Result<String> {
+    let (_, native) = super::presentation::entry_on(conn, human, entry)?;
+    anyhow::ensure!(!native.is_empty(), "Creation entry has no native binding");
+    Ok(native)
+}
+
+/// A local owner selects a directly incorporated Telegram original from one
+/// owned source topic. The integrating entry still owns the new topic.
+fn direct_creation_original_on(
+    conn: &Connection,
+    entry: SessionKey,
+    origin: SessionKey,
+    human: i64,
+    reference: &InputReference,
+    channel: &str,
+) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
+    let update = reference
+        .update()
+        .context("A direct Telegram original is required")?;
+    anyhow::ensure!(
+        origin.chat_id == entry.chat_id
+            && origin.thread_id > 0
+            && channel.starts_with("telegram:")
+            && !channel.ends_with(":0")
+            && !super::stopping::fenced_on(conn, origin)?
+            && !super::stopping::fenced_on(conn, entry)?
+            && !super::maintenance_writer_held_on(conn, origin)?
+            && !super::maintenance_writer_held_on(conn, entry)?,
+        "Original topic is unavailable for owner creation"
+    );
+    let parent: String = conn
+        .query_row(
+            "SELECT i.id
+         FROM interaction_direct_parents direct
+         JOIN interaction_instructions i ON i.id=direct.instruction
+         JOIN interaction_sources x ON x.id=i.input_id
+         JOIN native_input_receipts n ON n.update_id=x.update_id
+           AND n.native_thread=json_extract(i.doc,'$.native_thread')
+           AND n.native_turn=json_extract(i.doc,'$.native_turn')
+         WHERE x.update_id=?1 AND x.human_id=?2 AND x.origin_chat=?3 AND x.origin_thread=?4
+           AND x.channel=?5 AND i.phase='accepted'
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+                          WHERE w.parent_instruction=i.id)",
+            params![update, human, origin.chat_id, origin.thread_id, channel],
+            |row| row.get(0),
+        )
+        .context("Direct original has no current accepted native receipt")?;
+    let original = super::session_requests::instruction_on(conn, &parent, human)?;
+    anyhow::ensure!(
+        original.target == origin
+            && super::session_requests::bound_accepted_original_turn_on(conn, &original)?,
+        "Original topic rebound after the retained input"
+    );
+    let native = bound_creation_entry_on(conn, origin, human)?;
+    let (source, message) =
+        super::dialogue::original_on(conn, origin, human, &native, reference, channel, false)?;
+    anyhow::ensure!(
+        message
+            .as_ref()
+            .and_then(|message| message.from.as_ref())
+            .is_some_and(|user| user.id == human && !user.is_bot),
+        "Actual human input required"
+    );
+    Ok((source, message))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selected_creation_original_on(
+    conn: &Connection,
+    entry: SessionKey,
+    human: i64,
+    native: &str,
+    reference: &InputReference,
+    context: &Value,
+    allow_relay: bool,
+    committed: bool,
+) -> Result<CreationOriginal> {
+    let Some(origin) = context.get("owner_direct_origin") else {
+        return creation_original_on(
+            conn,
+            entry,
+            human,
+            native,
+            reference,
+            "",
+            allow_relay,
+            committed,
+        );
+    };
+    anyhow::ensure!(
+        context["empty_profile"].is_object()
+            && bound_creation_entry_on(conn, entry, human)? == native,
+        "Owner creation needs an empty profile and its current integrating entry"
+    );
+    let origin = serde_json::from_value(origin.clone())?;
+    let channel = context["owner_direct_channel"]
+        .as_str()
+        .context("Missing direct source channel")?;
+    let (source, message) =
+        direct_creation_original_on(conn, entry, origin, human, reference, channel)?;
+    Ok((source, message, None))
+}
+
 fn eligible(conn: &Connection, operation: &Value) -> Result<()> {
     let d = &operation["intent"];
     if d["kind"] == "telegram_topic" {
@@ -1177,13 +1299,13 @@ fn eligible(conn: &Connection, operation: &Value) -> Result<()> {
     }
     let key: SessionKey = serde_json::from_value(d["entry"].clone())?;
     let reference: InputReference = serde_json::from_value(d["input_update"].clone())?;
-    let (original, _, relay) = creation_original_on(
+    let (original, _, relay) = selected_creation_original_on(
         conn,
         key,
         d["human"].as_i64().context("Missing human")?,
         d["entry_native"].as_str().context("Missing native")?,
         &reference,
-        "",
+        &d["context"],
         d["original_relay"].is_object(),
         true,
     )?;
