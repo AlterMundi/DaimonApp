@@ -2898,7 +2898,7 @@ mod tests {
                 ).unwrap();
             }
             conn.execute(
-                "INSERT INTO interaction_sources
+                "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
                  SELECT 'interrupted-source',human_id,channel,'interrupted',origin_chat,origin_thread,origin_message,doc,created_at
                  FROM interaction_sources WHERE id=?1",
                 [&input.input_id],
