@@ -163,7 +163,9 @@ pub(in crate::app) async fn execute_worker(
         ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
         ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
         ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
-        ForegroundEngine::Antigravity if turn.acp_topic.is_some() => "daimon-gateway.antigravity-turn/v2",
+        ForegroundEngine::Antigravity if turn.acp_topic.is_some() => {
+            "daimon-gateway.antigravity-turn/v2"
+        }
         ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
         ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
         ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
@@ -380,7 +382,8 @@ pub(in crate::app) async fn execute_worker(
                         .and_then(Value::as_str)
                         .context("ACP preparation omitted its native session")?;
                     anyhow::ensure!(
-                        bounded_acp_resume.or((engine == ForegroundEngine::Qwen).then_some(session))
+                        bounded_acp_resume
+                            .or((engine == ForegroundEngine::Qwen).then_some(session))
                             .is_none_or(|expected| expected == native),
                         "ACP preparation returned another native session"
                     );

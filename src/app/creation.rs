@@ -69,14 +69,10 @@ pub(super) fn empty_workspace(
             config.agy_cli
                 && profile["adapter"] == "agy"
                 && selected.model.as_deref().is_some_and(|model| {
-                    !model.trim().is_empty()
-                        && model.len() <= 128
-                        && profile["model"] == model
+                    !model.trim().is_empty() && model.len() <= 128 && profile["model"] == model
                 })
                 && selected.effort.as_deref().is_some_and(|effort| {
-                    !effort.trim().is_empty()
-                        && effort.len() <= 32
-                        && profile["effort"] == effort
+                    !effort.trim().is_empty() && effort.len() <= 32 && profile["effort"] == effort
                 })
         }
         ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
