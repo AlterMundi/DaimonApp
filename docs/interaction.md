@@ -1498,6 +1498,15 @@ The backend freezes an internal audience per canonical delivery. Such records
 remain available for dependency return/inspection, but are excluded from ordinary
 presentation reads, direct source reads and final transport reservation. Returning
 context does not publish a helper answer or request an unsolicited caller narration.
+In a Codex turn rooted in an authenticated local session request or return, the
+paired owner can steer the active topic until it has emitted a final answer.
+Gateway freezes the existing internal
+audience before offering the human original. Native acceptance retains the
+human receipt. Existing drafts, result text and the helper return keep their
+original audience. During a known refusal before submission, normal queue
+selection can still give the original its own turn. An uncertain submission
+never authorizes a repeated send.
+
 A current covered human input in the caller's actual execution can still produce
 one ordinary human-facing answer incorporating that evidence. A genuinely deferred
 logical human task can also complete once across physical turns when its cumulative

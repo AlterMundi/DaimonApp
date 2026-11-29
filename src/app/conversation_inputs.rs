@@ -1270,7 +1270,7 @@ async fn submit(app: App, input: ConversationInput) -> Result<()> {
     let Some(active) = slot.as_ref() else {
         return defer_and_enqueue(&app, &input, &worker, None, "steer_unavailable");
     };
-    if active.requires_human_turn(&app.shared.store)? {
+    if !active.human_steer_allowed(&app.shared.store, input.entry, input.human)? {
         return defer_and_enqueue(&app, &input, &worker, None, "private_turn");
     }
     if offer_older_inputs(&app, &worker, active, input.entry, input.human)? {
@@ -1312,7 +1312,7 @@ fn offer_older_inputs(
     entry: SessionKey,
     human: i64,
 ) -> Result<bool> {
-    if active.requires_human_turn(&app.shared.store)? {
+    if !active.human_steer_allowed(&app.shared.store, entry, human)? {
         return Ok(false);
     }
     let ready = active
@@ -1374,6 +1374,7 @@ fn steer(
     let human = input.human;
     let entry = input.entry;
     let local = active.turn_id;
+    let attributed_root = active.attributed_root;
     let retained_text = format!(
         "{}{}",
         input.rendered(),
@@ -1393,8 +1394,10 @@ fn steer(
                 Box::pin(async move {
                     super::tribu::validate_conversation(&shared, human, entry, &id).await?;
                     anyhow::ensure!(
-                        !shared.store.native_turn_private(local)?,
-                        "The human input requires its own turn"
+                        shared
+                            .store
+                            .human_steer_allowed(local, entry, human, attributed_root)?,
+                        "Human steering admission changed"
                     );
                     shared.store.conversation_input_validate(human, &id)
                 })

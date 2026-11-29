@@ -236,24 +236,21 @@ def private_draft_does_not_become_public(binary):
         j.allow_native_launch = True
         human_text = 'Please answer directly in this topic.'
         update = j.admit(human_text, topic=8)
-        j.wait(lambda: j.row("SELECT status FROM incoming_updates WHERE update_id=?", (update,))
-               == [('queued',)])
+        j.wait(lambda: any(packet.get('method') == 'turn/steer'
+                           and packet['params'].get('clientUserMessageId') == f'telegram:100:100:{update}'
+                           for packet in j.rpc))
+        j.wait(lambda: j.row('SELECT native_thread,native_turn FROM native_input_receipts WHERE update_id=?', (update,))
+               == [(thread, turn)])
         assert j.runs[thread] == turn
         j.answer(8, 'The authorized dependency result.')
         j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
         j.internal_delivery('The authorized dependency result.')
-        j.wait(lambda: j.runs[thread] != turn)
         human_packets = [packet for packet in j.rpc if packet.get('method') in ('turn/start', 'turn/steer')
                          and packet['params'].get('clientUserMessageId') == f'telegram:100:100:{update}']
-        assert [packet['method'] for packet in human_packets] == ['turn/start']
-        reply = 'A visible answer for the independent human original.'
-        j.broadcast(thread, 'item/completed', {'turnId': j.runs[thread], 'item': {
-            'id': 'direct-after-private', 'type': 'agentMessage', 'phase': 'final_answer', 'text': reply}})
-        j.broadcast(thread, 'turn/completed', {'turn': {'id': j.runs[thread], 'status': 'completed'}})
-        j.wait(lambda: j.has(reply, 8))
+        assert [packet['method'] for packet in human_packets] == ['turn/steer']
         assert not j.has('Private prefix.', 8)
-        assert sum(reply in message['text'] for message, _ in j.messages) == 1
-        print('PASS private draft stays private and a later human original gets a visible turn in the same topic')
+        assert not j.has('The authorized dependency result.', 8)
+        print('PASS human steering reaches the current private native turn without opening its audience')
     finally:
         j.close()
 

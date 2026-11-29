@@ -217,8 +217,8 @@ struct ActiveTurnSteerHandle {
 }
 
 impl ActiveTurnSteerHandle {
-    fn requires_human_turn(&self, store: &Store) -> Result<bool> {
-        Ok(self.attributed_root || store.native_turn_private(self.turn_id)?)
+    fn human_steer_allowed(&self, store: &Store, key: SessionKey, human: i64) -> Result<bool> {
+        store.human_steer_allowed(self.turn_id, key, human, self.attributed_root)
     }
 }
 
@@ -3116,7 +3116,7 @@ impl App {
         let Some(active) = active else {
             return Ok(false);
         };
-        if active.requires_human_turn(&self.shared.store)? {
+        if !active.human_steer_allowed(&self.shared.store, session_key, from_user_id)? {
             return Ok(false);
         }
         let admission_epoch = stopping::input_epoch(&self.shared, session_key)?;
@@ -3169,10 +3169,16 @@ impl App {
                 admission_check: Some({
                     let shared = self.shared.clone();
                     let local = active.turn_id;
+                    let attributed_root = active.attributed_root;
                     crate::codex::SteerInputAdmission::Sync(Arc::new(move || {
                         anyhow::ensure!(
-                            !shared.store.native_turn_private(local)?,
-                            "The human input requires its own turn"
+                            shared.store.human_steer_allowed(
+                                local,
+                                session_key,
+                                from_user_id,
+                                attributed_root
+                            )?,
+                            "Human steering admission changed"
                         );
                         shared
                             .store
