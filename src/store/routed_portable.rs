@@ -248,10 +248,10 @@ fn authorized_claude_arm_on(
     id: &str,
     human: i64,
     authorization: i64,
-) -> Result<(SessionKey, String, i64)> {
+) -> Result<(SessionKey, String, i64, String)> {
     conn.query_row(
         "SELECT s.chat_id,s.thread_id,json_extract(i.doc,'$.subscription_limit.window'),
-                json_extract(i.doc,'$.quota_recovery.arm.reset')
+                json_extract(i.doc,'$.quota_recovery.arm.reset'),json_extract(auth.payload_json,'$.message.text')
          FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
          JOIN incoming_updates auth ON auth.update_id=?3
          JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
@@ -262,13 +262,17 @@ fn authorized_claude_arm_on(
            AND json_extract(auth.payload_json,'$.direct_human_text')=1
            AND json_extract(auth.payload_json,'$.message.from.id')=?2
            AND json_extract(auth.payload_json,'$.message.chat.id')=s.chat_id
-           AND CAST(strftime('%s',auth.updated_at) AS INTEGER) BETWEEN ?4-3600 AND ?4",
+           AND length(trim(json_extract(auth.payload_json,'$.message.text')))>0
+           AND length(CAST(json_extract(auth.payload_json,'$.message.text') AS BLOB))<=4096
+           AND CAST(strftime('%s',auth.updated_at) AS INTEGER)
+               BETWEEN json_extract(i.doc,'$.quota_recovery.arm.reset') AND ?4",
         params![id, human, authorization, Utc::now().timestamp()],
         |row| {
             Ok((
                 SessionKey::new(row.get(0)?, Some(row.get(1)?)),
                 row.get(2)?,
                 row.get(3)?,
+                row.get(4)?,
             ))
         },
     )
@@ -284,7 +288,8 @@ impl Store {
         authorization: i64,
     ) -> Result<(SessionKey, String, i64)> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        authorized_claude_arm_on(&conn, id, human, authorization)
+        let (key, window, reset, _) = authorized_claude_arm_on(&conn, id, human, authorization)?;
+        Ok((key, window, reset))
     }
     pub(crate) fn claude_quota_arm_candidate(
         &self,
@@ -420,14 +425,17 @@ impl Store {
     ) -> Result<Option<Instruction>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(authorization) = authorization {
-            let (authorized, _, selected_reset) =
+        let current_direction = if let Some(authorization) = authorization {
+            let (authorized, _, selected_reset, text) =
                 authorized_claude_arm_on(&tx, id, cfg.human_id, authorization)?;
             anyhow::ensure!(
                 authorized == key && selected_reset == reset,
                 "Armed recovery changed"
             );
-        }
+            Some(text)
+        } else {
+            None
+        };
         let Some(prior) = super::interaction::instruction_on(&tx, id, cfg.human_id)? else {
             return Ok(None);
         };
@@ -481,7 +489,7 @@ impl Store {
         let explicit = explicit
             .map(|value| serde_json::from_str::<Value>(&value))
             .transpose()?;
-        let text = if let Some(arm) = &explicit {
+        let mut text = if let Some(arm) = &explicit {
             let pinned_turn = arm["pinned_turn"]
                 .as_i64()
                 .context("Missing completed Claude pin")?;
@@ -505,6 +513,12 @@ impl Store {
                 original.text
             )
         };
+        if let Some(direction) = current_direction {
+            text.push_str(
+                "\n\nCurrent paired human instruction, received after the quota reset:\n\n",
+            );
+            text.push_str(&direction);
+        }
         let source = SourceInput {
             channel: "local-quota-recovery".into(),
             event_id: Uuid::new_v5(
