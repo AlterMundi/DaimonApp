@@ -47,8 +47,11 @@ are supported. This initial route leaves session-to-session handoffs,
 mid-turn steering and Matrix messaging to their respective adapters.
 
 Run the local journey with the real Muse executable and a disposable echo
-account home. The native launcher script can use HOME to resolve its binary, so
-use the exact installed binary for this fixture.
+account home. The fixture checks a Telegram original and its native response
+through Conversation, then sends from Conversation to the same native session
+and verifies both Telegram publications. It also verifies that `/new` opens a
+separate native session only on the next input. The native launcher script can
+use HOME to resolve its binary, so use the exact installed binary for this fixture.
 
 ```sh
 python3 -B tests/muse_topic_io.py /path/to/telecodex /path/to/installed/muse-bin
