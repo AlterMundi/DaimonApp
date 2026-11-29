@@ -56,9 +56,15 @@ def qualify(binary):
         # it is not a real provider transcript or a claim of physical hearing.
         native_home=j.root/'history-fixture';sessions=native_home/'sessions';sessions.mkdir(parents=True)
         history=sessions/'worker.jsonl'
+        local,session,human,item=j.row('''SELECT t.id,t.session_id,t.from_user_id,m.item_id
+            FROM turns t JOIN interaction_native_messages m ON m.local_turn=t.id
+            JOIN native_collections n ON n.local_turn=t.id AND n.first_turn=m.native_turn
+            WHERE m.native_thread='native-topic-7' AND m.phase='final_answer' AND t.status='completed'
+            ORDER BY t.id DESC LIMIT 1''')[0]
         header={'type':'session_meta','payload':{'id':'native-topic-7'}}
         tool={'type':'response_item','payload':{'type':'function_call','name':'inspect','arguments':'{"fixture":true}'}}
-        result={'type':'response_item','payload':{'type':'message','role':'assistant','content':[{'type':'output_text','text':'Late worker answer'}]}}
+        result={'type':'response_item','payload':{'type':'message','role':'assistant','id':item,
+            'content':[{'type':'output_text','text':'Late worker answer'}]}}
         relay={'type':'response_item','payload':{'type':'message','role':'user',
             'content':[{'type':'input_text','text':first.replace(
                 '\nReturn your answer followed by <daimon-result>',
@@ -77,6 +83,18 @@ def qualify(binary):
         assert b.get(url+cursor)['items']==[]
         with history.open('a') as stream:stream.write('\n')
         assert b.get(url+cursor)['items'][0]['text']=='Late worker answer'
+        ordinary=b.get(url)
+        assert ordinary['reply_notes']==[]
+        anchor=ordinary['items'][-1]['result_revision']
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            db.execute('''INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                VALUES(?,?,?,'foundation','fixture-reading',?,'recovered_completed','')''',
+                (local,session,human,'**Foundation Monk**\n\nA late fixture reading.'))
+        refresh=b.get(url+'?revision='+ordinary['revision']+'&after='+str(ordinary['after']))
+        assert refresh['items']==[] and len(refresh['reply_notes'])==1, refresh
+        assert refresh['reply_notes'][0]=={'id':refresh['reply_notes'][0]['id'],'author':'foundation_monk',
+            'text':'A late fixture reading.','result_revision':anchor}
+        assert 'reply_notes' not in b.get(url+'?technical=true')
         print('PASS owned unregistered pin and exact latest-message reply: text + retained ASR voice start/steer the busy native worker without integrating work; selected technical-history HTTP waits for complete appended records; original receipts preserved; zero models.')
     finally:
         if b:b.client.close();b.provider.close()

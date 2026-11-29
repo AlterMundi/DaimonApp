@@ -1039,6 +1039,8 @@ body.conversation-mode #operations[data-conversation-overlay="true"] #incidents 
 .session-message-text { white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px;line-height:1.55;margin:0; }
 pre.session-message-text { font:14px/1.5 ui-monospace,monospace; }
 .session-message time { display:block;margin-top:6px;font-size:14px;color:var(--muted); }
+.session-reply-note { margin-block-start:.8rem;padding-inline-start:.8rem;border-inline-start:2px solid var(--line);overflow-wrap:anywhere; }
+.session-reply-note strong { color:var(--muted); }
 @media(max-width:700px){
  .session-workspace-toolbar { gap:4px; }
 }

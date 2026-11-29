@@ -531,9 +531,10 @@ class Provider:
         path=Path(row['rollout_path']).resolve()
         if not path.is_relative_to((self.native_home/'sessions').resolve()):
             raise ProviderUnavailable('Selected history is outside the native root')
-        from .session_view import read
+        from .session_view import foundation_reply_notes, read
         meta=path.stat()
         with closing(readonly(self.receiver['db_path'])) as db:
+            db.execute('BEGIN')
             def routed_original(instruction):
                 row=db.execute('''SELECT json_extract(src.doc,'$.text'),
                     CASE WHEN src.channel='conversation' THEN src.event_id END
@@ -545,6 +546,8 @@ class Provider:
                 return tuple(row) if row else None
             value=read(path,selected['codex_thread_id'],expected_file=(meta.st_dev,meta.st_ino),
                 routed_original=routed_original,**window)
+            if not value['technical'] and window.get('event') is None:
+                value['reply_notes']=foundation_reply_notes(db,selected['id'],self.human,selected['codex_thread_id'])
         self.assert_binding()
         current=next((r for r in self.bindings() if self.identity(r)==ident),None)
         if current is None or self.identity(current)!=self.identity(selected) or not self.authorized(self.human):
