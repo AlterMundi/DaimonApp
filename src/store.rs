@@ -72,6 +72,7 @@ pub(crate) use routed_portable::ClaudeQuotaArm;
 pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
 mod routing;
 mod session_requests;
+pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
 mod workflows;
 pub(crate) use workflows::{
     ReturnDispatch, WORKFLOW_CAPACITY_ERROR, rejection as workflow_rejection,
