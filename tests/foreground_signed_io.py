@@ -967,7 +967,7 @@ timeout_seconds=5
                 owner_graph = journey.read("coordination", "graph", json.dumps(selection))["result"]
                 self.assertEqual(worker_graph["edges"], owner_graph["edges"])
                 edge, = worker_graph["edges"]
-                self.assertEqual((edge["task"], edge["return_leg"]), ("working", "none"))
+                self.assertEqual((edge["state"], edge["return"]), ("TASK_STATE_WORKING", "none"))
                 self.assertNotIn(provider.handoff_text, json.dumps(edge))
                 self.assertEqual(journey.row("""SELECT t.status,json_extract(i.doc,'$.native_input_accepted')
                     FROM interaction_session_requests c JOIN interaction_instructions i ON i.id=c.target_instruction
@@ -998,7 +998,7 @@ timeout_seconds=5
                                  for packet in journey.worker_packets[caller_native]), 1)
             final_graph = journey.read("coordination", "graph", json.dumps(selection))["result"]
             edge, = final_graph["edges"]
-            self.assertEqual((edge["task"], edge["return_leg"]), ("completed", "delivered"))
+            self.assertEqual((edge["state"], edge["return"]), ("TASK_STATE_COMPLETED", "delivered"))
             journey.finish(beta, journey.workers[beta])
             if not entry:
                 journey.finish(journey.web_thread, journey.web_turn)

@@ -29,23 +29,26 @@ current receipt state at the time it is read.
 
 ## Evidence and recovery
 
-One edge is one retained request. `task` describes the destination lifecycle
-and `return_leg` describes delivery back to its caller. A completed task with
-return leg `none` has no exact canonical result. Gateway does not infer
-`input-required` or `auth-required` from undifferentiated errors. `incorporated`
-requires a retained coverage declaration for the
-exact return instruction in its accepted native turn. It is evidence of the
-declaration. A canonical result ID is evidence of a retained result, including
-results without completed coverage. Subscription exhaustion is classified as
-a provider failure when the matching turn retains a subscription-limit
-receipt. Other failed turns without a typed cause report a failure with reason `unknown`. Refusals
-before a request is recorded are outside this projection.
+One edge is one retained request. Gateway feeds observed transitions into the
+Daimon A2A reducer and reports its `state`, `delivery`, `return`, typed
+reasons and recommended `actions`. A completed destination with no retained
+outcome has `state: TASK_STATE_COMPLETED` and `return: none`. An advance can
+have both a receiving native receipt and a coverage declaration, while the
+terminal `return` remains `none`. The receipts identify an advance separately.
 
-Action entries name candidates from existing scoped controls; those controls
-must still validate current authorization, binding and effects. The graph
-does not grant authority. For example, a retained result without a return can
-be inspected by the original work-topic caller with `session_receive` where
-that controller supports it. A retained known-unsent edge can be considered
-for the local owner command `input handoff-recover`. An uncertain edge offers
-inspection only. Prompt text, response text and raw provider errors do not
-appear in the graph.
+When legacy receipts lack a definitive reason for a failed or refused
+request, `state` and `actions` are null and `projection_gap` identifies the
+missing evidence. The read does not supply a default reason to make the
+transition fit. Refusals before a request is retained are outside this
+projection. Incorporation records a coverage declaration from the accepted
+turn for the exact return instruction.
+
+Reducer actions describe possible lifecycle transitions. Before acting, the
+current scoped Gateway control independently checks authorization, binding and
+prior effects. Uncertain delivery can be inspected. Known-unsent delivery can
+be explicitly recovered after its cause is fixed. Prompt text, response text
+and raw provider errors stay outside the projection.
+
+For local qualification, place the `daimon-a2a` checkout beside this repository.
+The manifest uses its workspace crate as a path dependency. A standalone CI
+checkout needs a reproducible source for that dependency before integration.

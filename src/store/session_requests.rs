@@ -2661,10 +2661,10 @@ mod tests {
             .unwrap()
         };
         let args = json!({"request_id":call.id});
-        let edge = |expected| {
+        let edge = |expected: Option<&str>| {
             let page = query(&store, 100, Some(target.key), args.clone());
-            assert_eq!(page["edges"][0]["task"], expected);
-            assert_eq!(page["task_counts"][expected], 1);
+            assert_eq!(page["edges"][0]["state"], json!(expected));
+            assert_eq!(page["task_counts"][expected.unwrap_or("unknown")], 1);
             assert!(!page.to_string().contains("Content is outside"));
         };
         {
@@ -2675,7 +2675,22 @@ mod tests {
             )
             .unwrap();
         }
-        edge("rejected");
+        edge(None);
+        assert_eq!(
+            query(&store, 100, None, args.clone())["edges"][0]["projection_gap"],
+            "rejection_reason_unavailable"
+        );
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        let recoverable = query(&store, 100, None, args.clone());
+        assert_eq!(recoverable["edges"][0]["delivery"], "known_unsent");
+        assert_eq!(recoverable["edges"][0]["actions"][0], "recover_unsent");
         {
             let db = store.conn.lock().unwrap();
             db.execute(
@@ -2685,7 +2700,7 @@ mod tests {
             .unwrap();
         }
         let local = accept(&store, &target, &helper, "work");
-        edge("working");
+        edge(Some("TASK_STATE_WORKING"));
         store.record_turn_finished(local, "failed", None).unwrap();
         {
             let db = store.conn.lock().unwrap();
@@ -2697,13 +2712,13 @@ mod tests {
             db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit',json(?2),'$.native_input_accepted',json('true')) WHERE id=?1",
                 params![helper.id, json!({"window":"five_hour","resets_at":1000}).to_string()]).unwrap();
         }
-        edge("failed");
+        edge(Some("TASK_STATE_FAILED"));
         store
             .record_turn_finished(local, "completed", None)
             .unwrap();
-        edge("completed");
+        edge(Some("TASK_STATE_COMPLETED"));
         let completed = query(&store, 100, None, args.clone());
-        assert_eq!(completed["edges"][0]["return_leg"], "none");
+        assert_eq!(completed["edges"][0]["return"], "none");
 
         let (with_result, work, _) = send("returns");
         let delivery = result(&store, &target, &work);
@@ -2713,11 +2728,8 @@ mod tests {
             Some(caller.key),
             json!({"request_id":with_result.id}),
         );
-        assert_eq!(retained["edges"][0]["return_leg"], "retained");
-        assert_eq!(
-            retained["edges"][0]["available_actions"][0]["control"],
-            "session_receive"
-        );
+        assert_eq!(retained["edges"][0]["return"], "retained");
+        assert_eq!(retained["edges"][0]["actions"][0], "redeliver_outcome");
         let returned = store
             .interaction_session_return(&delivery.id, 100)
             .unwrap()
@@ -2725,7 +2737,7 @@ mod tests {
         accept(&store, &caller, &returned, "return");
         let args = json!({"request_id":with_result.id});
         let latest = query(&store, 100, None, args.clone());
-        assert_eq!(latest["edges"][0]["return_leg"], "delivered");
+        assert_eq!(latest["edges"][0]["return"], "delivered");
         assert_eq!(latest["nodes"].as_array().unwrap().len(), 2);
         assert_eq!(query(&store, 101, None, args.clone())["edges"], json!([]));
         assert_eq!(
@@ -2740,10 +2752,7 @@ mod tests {
         let after = query(&reopened, 100, None, args);
         // Restart marks unfinished native work failed but keeps the confirmed return
         // and result identity. The read follows both receipts independently.
-        assert_eq!(
-            after["edges"][0]["return_leg"],
-            latest["edges"][0]["return_leg"]
-        );
+        assert_eq!(after["edges"][0]["return"], latest["edges"][0]["return"]);
         assert_eq!(
             after["edges"][0]["receipts"]["canonical_result"],
             latest["edges"][0]["receipts"]["canonical_result"]
@@ -2752,7 +2761,7 @@ mod tests {
             after["edges"][0]["receipts"]["return_instruction"],
             latest["edges"][0]["receipts"]["return_instruction"]
         );
-        assert_eq!(after["edges"][0]["task"], "failed");
+        assert_eq!(after["edges"][0]["state"], "TASK_STATE_COMPLETED");
     }
 
     #[test]
@@ -2976,7 +2985,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(graph["edges"][0]["return_leg"], "delivered");
+        assert_eq!(graph["edges"][0]["return"], "none");
+        assert_eq!(graph["edges"][0]["receipts"]["disposition"], "progress");
         assert_eq!(
             graph["edges"][0]["receipts"]["return_instruction"],
             returned.id

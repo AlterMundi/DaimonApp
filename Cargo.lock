@@ -170,6 +170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-a2a"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1869,6 +1876,7 @@ dependencies = [
  "anyhow",
  "base64",
  "chrono",
+ "daimon-a2a",
  "dotenvy",
  "futures-util",
  "html-escape",

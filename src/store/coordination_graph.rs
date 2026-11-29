@@ -1,6 +1,7 @@
 //! Read-only projection of retained local coordination receipts.
 use super::*;
 use crate::interaction::{SubscriptionLimit, TransportPhase};
+use daimon_a2a::{Action, Coordination, Delivery, Event, FailureReason, Return, TaskState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,40 +16,14 @@ pub(crate) struct GraphQuery {
     request_id: Option<Uuid>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum TaskState {
-    Submitted,
-    Working,
-    InputRequired,
-    AuthRequired,
-    Completed,
-    Failed,
-    Canceled,
-    Rejected,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ReturnLeg {
-    None,
-    Retained,
-    Delivered,
-    Incorporated,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum FailureReason {
-    Quota,
-    Unknown,
-}
-
-#[derive(Serialize)]
-struct Action {
-    control: &'static str,
-    request_id: String,
+enum ProjectionGap {
+    MissingTransport,
+    FailureReasonUnavailable,
+    RejectionReasonUnavailable,
+    InconsistentDelivery,
+    InconsistentTransition,
 }
 
 #[derive(Serialize)]
@@ -63,10 +38,10 @@ struct Evidence {
     native_harness: Option<String>,
     native_status: Option<String>,
     native_input_confirmed: bool,
-    preparation_failure_recorded: bool,
     subscription_limit: Option<SubscriptionLimit>,
     canonical_result: Option<String>,
     result_deferred: bool,
+    completed_coverage: bool,
     blocking_requirement: Option<String>,
     return_instruction: Option<String>,
     return_native_confirmed: bool,
@@ -78,14 +53,18 @@ struct Edge {
     request_id: String,
     from: SessionKey,
     to: Option<SessionKey>,
-    task: TaskState,
-    failure_reason: Option<FailureReason>,
-    return_leg: ReturnLeg,
+    state: Option<TaskState>,
+    delivery: Delivery,
+    #[serde(rename = "return")]
+    terminal_return: Return,
+    failure: Option<FailureReason>,
+    rejection: Option<daimon_a2a::RejectionReason>,
+    projection_gap: Option<ProjectionGap>,
     admitted_at: Option<String>,
     started_at: Option<String>,
     finished_at: Option<String>,
     receipts: Receipts,
-    available_actions: Vec<Action>,
+    actions: Option<Vec<Action>>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +74,15 @@ struct Receipts {
     canonical_result: Option<String>,
     return_instruction: Option<String>,
     return_claim: Option<String>,
+    disposition: ReceiptDisposition,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReceiptDisposition {
+    Terminal,
+    Progress,
+    Unclassified,
 }
 
 #[derive(Serialize)]
@@ -103,65 +91,105 @@ pub(crate) struct GraphPage {
     observed_at: String,
     coverage: &'static str,
     counters_scope: &'static str,
-    task_counts: BTreeMap<TaskState, usize>,
-    return_counts: BTreeMap<ReturnLeg, usize>,
+    task_counts: BTreeMap<String, usize>,
+    return_counts: BTreeMap<String, usize>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     next_before: Option<i64>,
 }
 
 impl Evidence {
-    fn task_state(&self, request: &str) -> (TaskState, Option<FailureReason>) {
+    // This is a read-time interpretation of legacy receipts. Only the shared
+    // reducer advances the snapshot. No events or inferred reasons are stored.
+    fn fold(&self, request: &str, final_return: bool) -> (Coordination, Option<ProjectionGap>) {
         use TransportPhase as P;
-        let state = if request == "withdrawn" || self.transport == Some(P::Cancelled) {
-            TaskState::Canceled
-        } else {
-            match (self.transport, self.native_status.as_deref()) {
-                (Some(P::Uncertain), _) => TaskState::Unknown,
-                (_, Some("failed")) if self.subscription_limit.is_some() => {
-                    return (TaskState::Failed, Some(FailureReason::Quota));
-                }
-                (Some(P::Rejected), _) => TaskState::Rejected,
-                (_, Some("completed")) if self.result_deferred => TaskState::Working,
-                (_, Some("completed"))
-                    if self.native_input_confirmed || self.canonical_result.is_some() =>
-                {
-                    TaskState::Completed
-                }
-                (Some(P::RetainedUnsent), _) if self.preparation_failure_recorded => {
-                    return (TaskState::Failed, Some(FailureReason::Unknown));
-                }
-                (_, Some("failed")) => return (TaskState::Failed, Some(FailureReason::Unknown)),
-                (Some(P::Accepted), Some("running"))
-                    if self.blocking_requirement.as_deref() == Some("question") =>
-                {
-                    TaskState::InputRequired
-                }
-                (Some(P::Accepted), Some("running"))
-                    if self.blocking_requirement.as_deref() == Some("approval") =>
-                {
-                    TaskState::AuthRequired
-                }
-                (Some(P::Queued | P::RetainedUnsent), _) => TaskState::Submitted,
-                (Some(P::Submitting | P::Steering | P::Accepted), Some("running") | None) => {
-                    TaskState::Working
-                }
-                _ => TaskState::Unknown,
-            }
-        };
-        (state, None)
-    }
 
-    fn return_leg(&self) -> ReturnLeg {
-        if self.return_claim.is_some() && self.return_native_confirmed {
-            ReturnLeg::Incorporated
-        } else if self.return_native_confirmed {
-            ReturnLeg::Delivered
-        } else if self.canonical_result.is_some() {
-            ReturnLeg::Retained
-        } else {
-            ReturnLeg::None
-        }
+        let mut state = Coordination::admitted();
+        let mut replay = || -> std::result::Result<(), ProjectionGap> {
+            let mut apply = |event| {
+                state = state
+                    .apply(event)
+                    .map_err(|_| ProjectionGap::InconsistentTransition)?;
+                Ok(())
+            };
+
+            match self.transport {
+                Some(P::Uncertain | P::Submitting | P::Steering) => {
+                    apply(Event::DeliveryUncertain)?
+                }
+                Some(P::RetainedUnsent)
+                    if !self.native_input_confirmed && self.canonical_result.is_none() =>
+                {
+                    apply(Event::DeliveryKnownUnsent)?;
+                }
+                Some(P::RetainedUnsent) => return Err(ProjectionGap::InconsistentDelivery),
+                Some(P::Rejected) if self.subscription_limit.is_none() => {
+                    return Err(ProjectionGap::RejectionReasonUnavailable);
+                }
+                Some(_) => {}
+                None => return Err(ProjectionGap::MissingTransport),
+            }
+            let confirmed = self.native_input_confirmed || self.canonical_result.is_some();
+            if confirmed {
+                apply(Event::DeliveryConfirmed)?;
+            }
+            let canceled = request == "withdrawn" || self.transport == Some(P::Cancelled);
+            if canceled {
+                apply(Event::CancelRequested)?;
+                apply(Event::Canceled)?;
+                return Ok(());
+            }
+            if self.transport == Some(P::RetainedUnsent) {
+                return Ok(());
+            }
+            if confirmed
+                && (self.completed_coverage
+                    || matches!(self.native_status.as_deref(), Some("running" | "completed")))
+            {
+                apply(Event::Started)?;
+            }
+            if self.completed_coverage {
+                apply(Event::Completed)?;
+            } else {
+                match self.native_status.as_deref() {
+                    Some("running") if confirmed => match self.blocking_requirement.as_deref() {
+                        Some("question") => apply(Event::InputRequired)?,
+                        Some("approval") => apply(Event::AuthRequired)?,
+                        _ => {}
+                    },
+                    Some("failed") if self.subscription_limit.is_some() => {
+                        apply(Event::Failed(FailureReason::Quota))?
+                    }
+                    Some("failed") => return Err(ProjectionGap::FailureReasonUnavailable),
+                    Some("completed") if confirmed && !self.result_deferred => {
+                        apply(Event::Completed)?
+                    }
+                    Some("completed") if !confirmed => {
+                        return Err(ProjectionGap::InconsistentDelivery);
+                    }
+                    _ => {}
+                }
+            }
+            if self.completed_coverage && self.canonical_result.is_some() {
+                apply(Event::OutcomeRetained)?;
+                if final_return && self.return_native_confirmed {
+                    apply(Event::OutcomeDelivered)?;
+                    if self.return_claim.is_some() {
+                        apply(Event::OutcomeIncorporated)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let gap = replay().err();
+        (state, gap)
+    }
+}
+
+fn enum_name(value: impl Serialize) -> Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(name) => Ok(name),
+        _ => anyhow::bail!("Coordination status has no serialized name"),
     }
 }
 
@@ -206,7 +234,6 @@ impl Store {
                        OR coalesce(t.execution_harness='codex' AND i.phase='accepted'
                            AND json_type(i.doc,'$.native_turn')='text'
                            AND t.native_thread_id=json_extract(i.doc,'$.native_thread'),0),
-                   json_type(i.doc,'$.preparation_failure')='text',
                    json_extract(i.doc,'$.subscription_limit'),src.created_at,t.started_at,t.completed_at,
                    (SELECT r.id FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
                     WHERE d.request_id=i.id AND d.human_id=p.human_id
@@ -269,8 +296,8 @@ impl Store {
                     .get::<_, Option<String>>(index)?
                     .and_then(|value| value.as_str().try_into().ok()))
             };
-            let result: Option<String> = row.get(17)?;
-            let final_return: Option<String> = row.get(18)?;
+            let result: Option<String> = row.get(16)?;
+            let final_return: Option<String> = row.get(17)?;
             let progress = result
                 .as_deref()
                 .map(|result| super::session_requests::progress_event(&id, result));
@@ -291,68 +318,73 @@ impl Store {
                 )?,
                 None => false,
             };
+            let completed_coverage = match &result {
+                Some(result) => conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM interaction_deliveries d
+                     WHERE d.result_id=?1 AND d.request_id=?2 AND d.human_id=?3
+                       AND json_extract(d.doc,'$.current')=1 AND json_extract(d.doc,'$.completed')=1)",
+                    params![result, instruction, human], |row| row.get(0),
+                )?,
+                None => false,
+            };
             let evidence = Evidence {
                 instruction,
                 transport: phase(8)?,
                 native_harness: row.get(9)?,
                 native_status: row.get(10)?,
                 native_input_confirmed: row.get(11)?,
-                preparation_failure_recorded: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
                 subscription_limit: row
-                    .get::<_, Option<String>>(13)?
+                    .get::<_, Option<String>>(12)?
                     .and_then(|value| serde_json::from_str(&value).ok()),
                 result_deferred,
-                blocking_requirement: row.get(19)?,
+                completed_coverage,
+                blocking_requirement: row.get(18)?,
                 canonical_result: result,
                 return_instruction,
                 return_native_confirmed,
                 return_claim,
             };
-            let (task, failure_reason) = evidence.task_state(&row.get::<_, String>(6)?);
-            let return_leg = evidence.return_leg();
-            let action = if evidence.transport == Some(TransportPhase::RetainedUnsent)
-                && !evidence.native_input_confirmed
-                && topic.is_none()
-                && task != TaskState::Canceled
-            {
-                Some("input handoff-recover")
-            } else if return_leg == ReturnLeg::Retained
-                && topic == Some(from)
-                && evidence.return_instruction.is_none()
-                && task != TaskState::Canceled
-            {
-                Some("session_receive")
-            } else if matches!(task, TaskState::Rejected | TaskState::Unknown) {
-                Some(OPERATION)
+            let (coordination, projection_gap) =
+                evidence.fold(&row.get::<_, String>(6)?, final_return.is_some());
+            let state = projection_gap.is_none().then_some(coordination.state);
+            let actions = projection_gap.is_none().then(|| coordination.actions());
+            let key = state
+                .map(enum_name)
+                .transpose()?
+                .unwrap_or_else(|| "unknown".into());
+            *task_counts.entry(key).or_insert(0) += 1;
+            *return_counts
+                .entry(enum_name(coordination.ret)?)
+                .or_insert(0) += 1;
+            let disposition = if evidence.completed_coverage {
+                ReceiptDisposition::Terminal
+            } else if evidence.return_instruction.is_some() || evidence.result_deferred {
+                ReceiptDisposition::Progress
             } else {
-                None
+                ReceiptDisposition::Unclassified
             };
-            *task_counts.entry(task).or_insert(0) += 1;
-            *return_counts.entry(return_leg).or_insert(0) += 1;
             edges.push(Edge {
                 request_id: id.clone(),
                 from,
                 to,
-                task,
-                failure_reason,
-                return_leg,
-                admitted_at: row.get(14)?,
-                started_at: row.get(15)?,
-                finished_at: row.get(16)?,
+                state,
+                delivery: coordination.delivery,
+                terminal_return: coordination.ret,
+                failure: coordination.failure,
+                rejection: coordination.rejection,
+                projection_gap,
+                admitted_at: row.get(13)?,
+                started_at: row.get(14)?,
+                finished_at: row.get(15)?,
                 receipts: Receipts {
                     instruction: evidence.instruction,
                     native_harness: evidence.native_harness,
                     canonical_result: evidence.canonical_result,
                     return_instruction: evidence.return_instruction,
                     return_claim: evidence.return_claim,
+                    disposition,
                 },
-                available_actions: action
-                    .into_iter()
-                    .map(|control| Action {
-                        control,
-                        request_id: id.clone(),
-                    })
-                    .collect(),
+                actions,
             });
         }
         Ok(GraphPage {
