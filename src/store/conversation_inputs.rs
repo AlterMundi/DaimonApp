@@ -493,7 +493,7 @@ const DIRECT_PORTABLE_TELEGRAM_OUTCOME: &str = "(
       AND w.thread_id=x.origin_thread AND x.origin_message IS NOT NULL
       AND x.origin_thread=COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)
       AND x.origin_message=json_extract(i.payload_json,'$.message.message_id')
-      AND json_extract(r.doc,'$.target_execution.harness') IN ('claude','antigravity','goose')
+      AND json_extract(r.doc,'$.target_execution.harness') IN ('claude','antigravity','goose','muse')
       AND json_type(x.doc,'$.tribu_source') IS NOT 'object'
       AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
     LIMIT 1)";

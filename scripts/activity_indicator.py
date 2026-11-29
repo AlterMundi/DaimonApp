@@ -450,7 +450,7 @@ def status_report(status, rollout, children, now):
 def activity_topics(database, portable_supported):
     portable = """ OR EXISTS (
         SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running'
-          AND t.execution_harness IN ('claude','antigravity','goose')
+          AND t.execution_harness IN ('claude','antigravity','goose','muse')
           AND t.from_user_id=s.creator_user_id
     )""" if portable_supported else ''
     return database.execute(f"""SELECT s.chat_id,s.thread_id,s.codex_thread_id,s.creator_user_id,
@@ -474,11 +474,11 @@ def portable_activity(database, chat, topic, human, now):
           AND active.instance_id=(SELECT instance_id FROM app_instance_lock WHERE key='main')
           AND active.phase IN ('queued','submitting')
         WHERE s.chat_id=? AND s.thread_id=? AND s.creator_user_id=? AND t.from_user_id=?
-          AND t.execution_harness IN ('claude','antigravity','goose') AND t.status='running'
+          AND t.execution_harness IN ('claude','antigravity','goose','muse') AND t.status='running'
         ORDER BY t.id DESC LIMIT 1''', (chat, topic, human, human)).fetchone()
     if row is None:
         return None
-    engine = {'claude': 'Claude Code', 'antigravity': 'Antigravity', 'goose': 'Goose'}[row['execution_harness']]
+    engine = {'claude': 'Claude Code', 'antigravity': 'Antigravity', 'goose': 'Goose', 'muse': 'Muse Code'}[row['execution_harness']]
     started = timestamp(row['started_at'])
     elapsed = max(0, int(now-started)) if started is not None else 0
     duration = f'{elapsed // 60}m' if elapsed >= 60 else f'{elapsed}s'

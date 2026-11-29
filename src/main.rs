@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
                     ForegroundEngine::Goose,
                     interaction.goose_foreground.as_ref(),
                 ),
+                (ForegroundEngine::Muse, interaction.muse_foreground.as_ref()),
                 (
                     ForegroundEngine::Antigravity,
                     interaction.antigravity_foreground.as_ref(),

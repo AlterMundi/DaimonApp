@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""A configured Gateway-owned Muse topic completes and resumes through MSP.
+
+Uses isolated native Muse echo, synthetic body receipts, and no paid provider.
+"""
+import json
+from pathlib import Path
+import sys
+
+from antigravity_foreground_io import host_cli, BEING, BODY, MANIFEST
+from routing_io import Routing
+
+
+def verify(binary, muse):
+    journey = Routing(binary)
+    try:
+        journey.prepare()
+        journey.stop()
+        owner = journey.root / "muse-home"
+        owner.mkdir()
+        profile = journey.root / "muse-profile.json"
+        profile.touch(mode=0o600)
+        profile.write_text(json.dumps({
+            "binary": muse, "home": str(owner), "model": None, "provider": "echo",
+        }))
+        status = journey.root / "matrix-status.py"
+        fixture = journey.root / "matrix-status.json"
+        host_cli(status)
+        fixture.write_text(json.dumps({"being": BEING, "body": BODY, "manifest": MANIFEST}))
+        worker = Path(__file__).resolve().parents[1] / "adapters/muse/gateway-worker.mjs"
+        config = journey.config.read_text().replace('topic_id=7\n', 'topic_id=7\nharness="muse"\n')
+        journey.config.write_text(config + f"""
+[interaction.muse_foreground]
+interaction_direct=true
+worker_command={json.dumps(["/usr/bin/node", str(worker), "--profile", str(profile)])}
+[interaction.muse_foreground.transport]
+command={json.dumps(["/usr/bin/python3", str(status), str(fixture)])}
+source={{kind="body",being_ref="{BEING}",embodiment_id="{BODY}"}}
+timeout_seconds=5
+""")
+        journey.start()
+        for original in ("First MSP topic exchange.", "Second MSP topic exchange."):
+            journey.admit(original, topic=7)
+            journey.wait(lambda: journey.has(original, 7), seconds=15)
+        rows = journey.row("""
+            SELECT t.status,t.native_thread_id,json_extract(i.doc,'$.native_muse_command_id')
+            FROM turns t JOIN sessions s ON s.id=t.session_id
+            JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
+            WHERE s.thread_id=7 AND t.execution_harness='muse' ORDER BY t.id
+        """)
+        assert len(rows) == 2 and all(status == "completed" and session and command for status, session, command in rows), rows
+        assert rows[0][1] == rows[1][1] and rows[0][2] != rows[1][2], rows
+        print("PASS real Gateway topic, exact Muse native session resumed, distinct journaled MSP commands and replies")
+    finally:
+        journey.close()
+
+
+if __name__ == "__main__":
+    verify(str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).absolute()))

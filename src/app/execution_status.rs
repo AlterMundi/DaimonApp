@@ -274,6 +274,7 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
         ForegroundEngine::Claude,
         ForegroundEngine::Antigravity,
         ForegroundEngine::Goose,
+        ForegroundEngine::Muse,
     ] {
         if config
             .foreground(engine)
