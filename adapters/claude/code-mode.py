@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Launch native Claude Code Mode or measure it against ordinary tool calls."""
 import argparse
+import ctypes
 import errno
 import fcntl
 import json
@@ -159,6 +160,81 @@ def measure(binary, model, root, prompt, expected, code_mode):
             time.sleep(0.05)
         if evidence is not None:
             transcript.unlink(missing_ok=True)
+
+
+def run_gateway_terminal(profile, env, native, resume, packet, result, permit):
+    """Authorize submission only after the native Code Mode UI is ready."""
+    binary = profile["binary"]
+    command = [binary, "--resume" if resume else "--session-id", native, "--model", profile["model"],
+               "--setting-sources", "", "--strict-mcp-config",
+               "--tools", "REPL,Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
+               "--permission-mode", "dontAsk"]
+    if not sys.platform.startswith("linux"):
+        raise ValueError("Code Mode worker requires Linux parent-death cleanup")
+    parent_pid = os.getpid()
+    child, terminal = pty.fork()
+    if child == 0:
+        # forkpty creates a separate session outside Gateway's process group.
+        # Arm a kernel parent-death signal before entering the interactive CLI.
+        if ctypes.CDLL(None).prctl(1, signal.SIGHUP, 0, 0, 0) or os.getppid() != parent_pid:
+            os._exit(127)
+        os.chdir(profile["workspace"])
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        os.execve(binary, command, env)
+    exposed = False
+    confirmed = False
+    screen = ""
+    deadline = time.monotonic() + 45
+    try:
+        while time.monotonic() < deadline:
+            if select.select([terminal], [], [], .15)[0]:
+                try:
+                    chunk = os.read(terminal, 8192)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    break
+                screen = (screen + chunk.decode(errors="replace"))[-32768:]
+            if exposed:
+                evidence = result()
+                if evidence:
+                    return {"phase": "completed", "sessionId": native, **evidence}
+                continue
+            visible = re.sub(r"\s+", "", TERMINAL_CONTROL.sub("", screen))
+            if "Yes,Itrustthisfolder" in visible or "Startingwiththeordinarytools" in visible:
+                break
+            if not confirmed and "Yes,turnonCodeMode" in visible:
+                os.write(terminal, b"\x1b[B\r")
+                confirmed = True
+                screen = ""
+            elif "don'taskon" in visible and MODE_ON.replace(" ", "") in visible:
+                if not permit():
+                    return {"phase": "not_submitted", "reason": "gateway_submission_not_recorded"}
+                exposed = True
+                os.write(terminal, b"\x1b[200~" + packet.encode() + b"\x1b[201~")
+                time.sleep(.15)
+                os.write(terminal, b"\r")
+                deadline = time.monotonic() + 600
+    finally:
+        os.close(terminal)
+        try:
+            os.killpg(child, signal.SIGHUP)
+        except ProcessLookupError:
+            pass
+        shutdown = time.monotonic() + 2
+        while not os.waitpid(child, os.WNOHANG)[0]:
+            if time.monotonic() >= shutdown:
+                try:
+                    os.killpg(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(child, 0)
+                break
+            time.sleep(.05)
+    return ({"phase": "uncertain", "sessionId": native, "reason": "code_mode_native_result_unconfirmed"}
+            if exposed else {"phase": "not_submitted", "reason": "code_mode_native_not_ready"})
 
 
 def compare(binary, model, pairs):

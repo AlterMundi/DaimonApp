@@ -81,6 +81,25 @@ outside the native stream can return to Gateway's queue. A write or execution wi
 an unconfirmed outcome retains the original without replay. This path never
 requests an immediate interrupt.
 
+### Code Mode terminal adapter candidate
+
+`code-mode-worker.py` speaks the Claude Gateway JSONL worker protocol for
+one direct plain-text input on an explicitly selected topic. Its private
+profile fixes the topic, workspace, selected subscription and signed body.
+It waits for the native Code Mode readiness indicator, obtains Gateway's
+submission decision, and attributes the terminal response through the exact
+native user record and its descendants. Terminal screen contents are used
+only for readiness. The native JSONL supplies the actual answer and provider
+usage. A lost terminal or an unconfirmed answer after submission stays
+uncertain.
+
+The isolated test uses a synthetic terminal and covers fresh submission,
+journal refusal and resume, including an unrelated terminal record. Run it
+with `python3 -B adapters/claude/code-mode-worker-test.py`. The candidate
+requires a terminal-native resume scope and cannot take over a live SDK
+history. Chat steering, MCP, artifact directories and retained startup
+context still need their full Gateway receiving paths before a topic canary.
+
 ### Gateway worker
 
 Launch `gateway-worker.mjs --profile <owner profile>` once for a selected
