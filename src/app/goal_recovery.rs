@@ -1,5 +1,6 @@
 //! Shared model-free recovery. Its lifecycle belongs to the backend, not a UI.
 use super::*;
+use serde_json::{Value, json};
 
 pub(super) async fn run(app: App) {
     let settings = app.shared.config.goal_recovery.clone();
@@ -184,6 +185,68 @@ pub(super) async fn owner_arm_claude_quota(
         .claude_quota_arm(&cfg, &arm, &profile, reset)?;
     app.shared.goal_recovery_wakeup.notify_one();
     Ok(receipt)
+}
+
+pub(super) async fn owner_continue_claude_arm(
+    app: &App,
+    human: i64,
+    selected: &str,
+) -> Result<Value> {
+    use crate::interaction::ForegroundEngine;
+    let mut parts = selected.split_whitespace();
+    let id = parts.next().context("Armed Claude instruction required")?;
+    anyhow::ensure!(
+        Uuid::parse_str(id)?.to_string() == id,
+        "Exact instruction ID required"
+    );
+    let authorization = parts
+        .next()
+        .context("Paired authorization update required")?
+        .parse()?;
+    anyhow::ensure!(
+        parts.next().is_none(),
+        "Expected quota continue-armed INSTRUCTION AUTHORIZATION_UPDATE"
+    );
+    let cfg = app.shared.store.interaction_profile(
+        app.shared
+            .config
+            .interaction
+            .as_ref()
+            .context("Interaction disabled")?,
+    )?;
+    anyhow::ensure!(cfg.human_id == human, "Quota owner changed");
+    let (key, window, reset) = app
+        .shared
+        .store
+        .authorized_claude_arm(id, human, authorization)?;
+    let (_, worker) = cfg
+        .portable_route(key)
+        .filter(|(engine, _)| *engine == ForegroundEngine::Claude)
+        .context("Selected Claude worker unavailable")?;
+    let profile = super::execution_status::claude_quota_profile(&worker.worker_command)
+        .context("Selected subscription profile unavailable")?;
+    anyhow::ensure!(
+        super::execution_status::claude_reset_available(
+            &worker.worker_command,
+            key.thread_id,
+            &profile,
+            &window,
+            reset
+        )
+        .await,
+        "Selected Claude provider did not verify available allowance on the renewed window"
+    );
+    anyhow::ensure!(
+        !app.shared.shutdown.is_cancelled(),
+        "Gateway maintenance started"
+    );
+    let next = app
+        .shared
+        .store
+        .claim_claude_quota_with_authorization(&cfg, key, id, &profile, reset, Some(authorization))?
+        .context("Armed continuation is held, superseded, or its returns changed")?;
+    super::routing::dispatch(app, &next.id, human).await?;
+    Ok(json!({"instruction":next.id, "topic":key.thread_id, "admitted":true}))
 }
 
 async fn recover_claude_quota(app: &App) -> Result<()> {

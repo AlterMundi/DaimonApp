@@ -110,7 +110,8 @@ pub(super) fn quota_continuation_allowed_on(
     let Some(prior) = author["original_instruction"].as_str() else {
         return Ok(false);
     };
-    if newer_quota_original_on(conn, prior)? {
+    let exposed = input.phase == Phase::Submitting;
+    if !exposed && newer_quota_original_on(conn, prior)? {
         return Ok(false);
     }
     Ok(conn.query_row(
@@ -129,16 +130,17 @@ pub(super) fn quota_continuation_allowed_on(
                     AND pin.native_thread_id=?3 AND pin.execution_native_scope=?5
                     AND pin.execution_native_scope=cut.execution_native_scope)
               ELSE cut.native_thread_id=?3 END)
-           AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
+           AND (?6 OR NOT EXISTS(SELECT 1 FROM interaction_instructions newer
              JOIN interaction_sources original ON original.id=newer.input_id
              WHERE newer.session_id=prior.session_id AND newer.sequence>prior.sequence
-               AND (original.channel='conversation' OR original.channel LIKE 'telegram:%')))",
+               AND (original.channel='conversation' OR original.channel LIKE 'telegram:%'))))",
         params![
             author["original_instruction"].as_str(),
             input.target_session,
             author["pinned_native_session"].as_str(),
             input.id,
-            author["pinned_native_scope"].as_str()
+            author["pinned_native_scope"].as_str(),
+            exposed,
         ],
         |row| row.get(0),
     )?)
@@ -241,7 +243,54 @@ fn quota_arm_candidate_on(
     ))
 }
 
+fn authorized_claude_arm_on(
+    conn: &Connection,
+    id: &str,
+    human: i64,
+    authorization: i64,
+) -> Result<(SessionKey, String, i64, String)> {
+    conn.query_row(
+        "SELECT s.chat_id,s.thread_id,json_extract(i.doc,'$.subscription_limit.window'),
+                json_extract(i.doc,'$.quota_recovery.arm.reset'),json_extract(auth.payload_json,'$.message.text')
+         FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
+         JOIN incoming_updates auth ON auth.update_id=?3
+         JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+         WHERE i.id=?1 AND s.creator_user_id=?2 AND i.phase='rejected'
+           AND json_extract(i.doc,'$.quota_recovery.arm.type')='explicit_quota_arm_v1'
+           AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
+           AND ?3>json_extract(i.doc,'$.quota_recovery.arm.authorization_update')
+           AND json_extract(auth.payload_json,'$.direct_human_text')=1
+           AND json_extract(auth.payload_json,'$.message.from.id')=?2
+           AND json_extract(auth.payload_json,'$.message.chat.id')=s.chat_id
+           AND length(trim(json_extract(auth.payload_json,'$.message.text')))>0
+           AND length(CAST(json_extract(auth.payload_json,'$.message.text') AS BLOB))<=4096
+           AND CAST(strftime('%s',auth.updated_at) AS INTEGER)
+               BETWEEN json_extract(i.doc,'$.quota_recovery.arm.reset') AND ?4",
+        params![id, human, authorization, Utc::now().timestamp()],
+        |row| {
+            Ok((
+                SessionKey::new(row.get(0)?, Some(row.get(1)?)),
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )
+    .optional()?
+    .context("No unclaimed armed Claude resume with fresh paired authorization")
+}
+
 impl Store {
+    pub(crate) fn authorized_claude_arm(
+        &self,
+        id: &str,
+        human: i64,
+        authorization: i64,
+    ) -> Result<(SessionKey, String, i64)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (key, window, reset, _) = authorized_claude_arm_on(&conn, id, human, authorization)?;
+        Ok((key, window, reset))
+    }
     pub(crate) fn claude_quota_arm_candidate(
         &self,
         cfg: &crate::interaction::InteractionConfig,
@@ -362,8 +411,31 @@ impl Store {
         profile: &str,
         reset: i64,
     ) -> Result<Option<Instruction>> {
+        self.claim_claude_quota_with_authorization(cfg, key, id, profile, reset, None)
+    }
+
+    pub(crate) fn claim_claude_quota_with_authorization(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        key: SessionKey,
+        id: &str,
+        profile: &str,
+        reset: i64,
+        authorization: Option<i64>,
+    ) -> Result<Option<Instruction>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_direction = if let Some(authorization) = authorization {
+            let (authorized, _, selected_reset, text) =
+                authorized_claude_arm_on(&tx, id, cfg.human_id, authorization)?;
+            anyhow::ensure!(
+                authorized == key && selected_reset == reset,
+                "Armed recovery changed"
+            );
+            Some(text)
+        } else {
+            None
+        };
         let Some(prior) = super::interaction::instruction_on(&tx, id, cfg.human_id)? else {
             return Ok(None);
         };
@@ -392,16 +464,16 @@ impl Store {
              JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
              WHERE i.id=?1 AND i.phase IN ('rejected','uncertain') AND t.status='failed'
                AND t.execution_harness='claude' AND t.native_thread_id=?3 AND s.busy=0
-               AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
+               AND (?7 OR (coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
                    json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
+                   AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30))
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30
                AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5
                AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
                    JOIN interaction_sources x ON x.id=newer.input_id
                    WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
                      AND (x.channel='conversation' OR x.channel LIKE 'telegram:%')))",
-            params![id,prior.local_turn,native,profile,reset,Utc::now().timestamp()],|r|r.get::<_,bool>(0),
+            params![id,prior.local_turn,native,profile,reset,Utc::now().timestamp(),authorization.is_some()],|r|r.get::<_,bool>(0),
         )?;
         if !eligible || !(Utc::now().timestamp() - 86400..=Utc::now().timestamp()).contains(&reset)
         {
@@ -417,7 +489,7 @@ impl Store {
         let explicit = explicit
             .map(|value| serde_json::from_str::<Value>(&value))
             .transpose()?;
-        let text = if let Some(arm) = &explicit {
+        let mut text = if let Some(arm) = &explicit {
             let pinned_turn = arm["pinned_turn"]
                 .as_i64()
                 .context("Missing completed Claude pin")?;
@@ -433,7 +505,7 @@ impl Store {
             }
             let returns = returns.join(", ");
             format!(
-                "Claude capacity was verified after the interruption. Resume the plan already retained in this native session by reading these exact canonical local requests with session_receive: {returns}. Report which returns you incorporated. Preserve uncertain previous effects and do not repeat the interrupted input or any helper assignments."
+                "Claude capacity was verified after the interruption. Resume the plan already retained in this native session by reading these exact canonical local requests with session_receive: {returns}. Check the retained session_requests inventory for any other receipts you were waiting for. Report which returns you incorporated. Preserve uncertain previous effects and do not repeat the interrupted input or any helper assignments."
             )
         } else {
             format!(
@@ -441,6 +513,12 @@ impl Store {
                 original.text
             )
         };
+        if let Some(direction) = current_direction {
+            text.push_str(
+                "\n\nCurrent paired human instruction, received after the quota reset:\n\n",
+            );
+            text.push_str(&direction);
+        }
         let source = SourceInput {
             channel: "local-quota-recovery".into(),
             event_id: Uuid::new_v5(
@@ -464,6 +542,9 @@ impl Store {
             author["pinned_native_session"] = arm["pinned_native_session"].clone();
             author["pinned_native_scope"] = arm["pinned_native_scope"].clone();
             author["authorization_update"] = arm["authorization_update"].clone();
+        }
+        if let Some(authorization) = authorization {
+            author["revalidated_by_update"] = json!(authorization);
         }
         let (next, fresh) = super::interaction::admit_local_session_on(
             &tx,
@@ -1767,7 +1848,27 @@ impl Store {
                      AND (json_extract(i.doc,'$.native_claude_resume_fenced')=1
                           OR (exposed.status='failed' AND i.phase='uncertain'
                               AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT exposed.native_thread_id
-                                   OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)))
+                                   OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM prior recovered
+                                  JOIN interaction_instructions accepted
+                                    ON json_extract(accepted.doc,'$.local_turn')=recovered.id
+                                  JOIN interaction_session_authors owner ON owner.input_id=accepted.input_id
+                                  JOIN interaction_instructions arm
+                                    ON arm.id=json_extract(owner.doc,'$.original_instruction')
+                                  WHERE recovered.status='completed'
+                                    AND recovered.native_thread_id=exposed.native_thread_id
+                                    AND recovered.scope=exposed.scope
+                                    AND recovered.id>exposed.id
+                                    AND accepted.phase='accepted'
+                                    AND json_extract(accepted.doc,'$.native_input_accepted')=1
+                                    AND json_extract(owner.doc,'$.kind')='quota_recovery'
+                                    AND json_extract(owner.doc,'$.pinned_native_session')=exposed.native_thread_id
+                                    AND json_extract(owner.doc,'$.pinned_native_scope')=exposed.scope
+                                    AND json_extract(arm.doc,'$.quota_recovery.claim')=accepted.id
+                                    AND json_extract(arm.doc,'$.quota_recovery.arm.pinned_turn')<exposed.id
+                                    AND json_extract(arm.doc,'$.local_turn')>exposed.id
+                              )))
                ))
                AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
                    SELECT 1 FROM interaction_instructions i
@@ -3026,6 +3127,44 @@ mod tests {
             assert!(
                 store
                     .due_claude_quota_original(key, 100, "selected-profile")
+                    .unwrap()
+                    .is_none()
+            );
+            let renewal = Utc::now().timestamp() - 1;
+            let mut fresh = raw.clone();
+            fresh["message"]["message_thread_id"] = json!(1);
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(44,?1,'handled',?2,?3)",
+                params![fresh.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.arm',json(?2))
+                 WHERE id=?1",
+                params![input.id, json!({"type":"explicit_quota_arm_v1","authorization_update":43,
+                    "pinned_turn":pinned,"reset":renewal,"profile":"legacy"}).to_string()],
+            )
+            .unwrap();
+            drop(conn);
+            assert!(store.authorized_claude_arm(&input.id, 100, 43).is_err());
+            assert!(store.authorized_claude_arm(&input.id, 101, 44).is_err());
+            assert_eq!(
+                store.authorized_claude_arm(&input.id, 100, 44).unwrap(),
+                (key, "seven_day".into(), renewal),
+            );
+            // Revalidation never bypasses the frozen reset or admits a missing return.
+            assert!(
+                store
+                    .claim_claude_quota_with_authorization(
+                        &cfg,
+                        key,
+                        &input.id,
+                        "new-profile",
+                        renewal,
+                        Some(44),
+                    )
                     .unwrap()
                     .is_none()
             );
