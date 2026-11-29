@@ -41,6 +41,13 @@ The [empty-topic creation change](https://github.com/AlterMundi/DaimonApp/pull/1
 qualifies Qwen and MiniMax through the owning Gateway path with an isolated
 provider. Exercise both live paths and record receipts here as they land.
 
+The current Qwen and MiniMax profiles each have a signed read-only catalog
+with `daimon_status`, `shared_skill`, and `dmk_recall`. An authenticated
+operator probe used all three against each body, including the installed
+Gateway skill and the body's selected same-being DMK pools. These tool
+reads used no model. Model-facing discovery and use from each live topic
+remain to be confirmed.
+
 ## Harness-specific capabilities and native routes
 
 These additions complement the workflow coverage below. A documented native
