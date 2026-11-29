@@ -10,7 +10,6 @@ import { loadAcpSession, runAcpTurn, validateSessionId } from './turn.mjs';
 export async function runQwenTurn({
   binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions,
   beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections,
-  selectPermission,
 }) {
   const args = ['--acp', '--no-telemetry'];
   if (model) args.push('--bare', '--auth-type', 'openai', '--model', model);
@@ -87,11 +86,15 @@ export async function runQwenTurn({
         mode: 0o600, flag: 'wx',
       });
       args.push('--mcp-config', configuration, '--allowed-mcp-server-names', ...Object.keys(namedServers));
+      if (Object.hasOwn(namedServers, 'matrix')) {
+        args.push('--allowed-tools', ...['daimon_status', 'shared_skill', 'dmk_recall', 'interaction_controller']
+          .map(tool => `mcp__matrix__${tool}`));
+      }
       mcpServers = [];
     }
     const result = await runAcpTurn({
       binary, args, cwd, env, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn,
-      ...steering, selectPermission,
+      ...steering,
       unavailable: 'qwen_unavailable',
       openFailure: 'qwen_session_unconfirmed',
       allowLargeCommandList: true,
