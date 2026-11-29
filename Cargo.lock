@@ -172,6 +172,7 @@ dependencies = [
 [[package]]
 name = "daimon-a2a"
 version = "0.1.0"
+source = "git+https://github.com/AlterMundi/daimon-a2a?rev=9dd9249#9dd9249b08c5afdf8e1ab3843a242f939a197b83"
 dependencies = [
  "serde",
 ]
