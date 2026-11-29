@@ -17,7 +17,10 @@ maintenance, a changed binding, or a changed execution generation fence
 admission. When the turn completes before sending the reading, Gateway retains
 an attributed notice linked to that exact native turn. The existing owner
 `topics notices` feed reads it with or without Telegram projection. A selected
-Telegram projection can publish the same retained notice. Storage is limited to
+Telegram projection can publish the same retained notice. Conversation shows
+the 32 most recent eligible readings beneath their exact final replies in the
+selected Codex topic. A refresh can add a reading to a reply already on screen.
+Storage is limited to
 one notice per originating turn (4 KiB of reading plus its label), deleted with
 the original Gateway turn. The feed exposes only the current execution generation.
 If native steering is definitely refused near completion, the reading stays
