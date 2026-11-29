@@ -273,3 +273,14 @@ reaches the provider. Live signed topic delivery remains separate from the
 provider qualification. The CLI advertises steering, queue and goals through
 `minimax-code/extensions`. A method in this inventory does not establish
 insertion, replay or goal lifecycle semantics.
+
+The installed MiniMax Code 0.8.0 returned `mode: steered` and a turn ID
+from `mcode/session/steer` while its active ACP request was held at a
+loopback provider. After the provider resumed, one subsequent model request
+contained the original and the correction, and the same ACP prompt returned
+`end_turn`. An idle steer was rejected. The admission receipt arrived
+before the provider saw the correction, and the ACP updates in this run did
+not expose an input marker. Gateway should distinguish admission from model
+incorporation and reconcile a lost acknowledgment before retrying. This
+probe made no subscription calls and exercised the native extension
+directly.
