@@ -208,10 +208,12 @@ window.Conversation = (() => {
       if(!['provider','codex','gpt-live','gpt-live-native','conversation'].includes(voiceEngine.value)||voiceEngine.value==='codex'&&!codexEnabled||voiceEngine.value==='gpt-live'&&!publicLiveResponsesEnabled||voiceEngine.value==='gpt-live-native'&&!publicLiveNativeEnabled||voiceEngine.value==='conversation'&&!canonicalVoiceAvailable())return;
       voiceChoice=voiceEngine.value;selectVoiceEngine();
     });
-    // Reuse the same presence renderer in the fixed header, freeing conversation space.
+    const legacyAvatar=standalone&&document.documentElement?.dataset?.conversationLegacyAvatar==='true';
+    // Keep presence in the fixed header even when the legacy renderer is disabled.
     if(standalone){
       const presence=$("#conversation-companion"),identity=$("header .identity");
       if(presence && identity)identity.append(presence);
+      if(presence&&!legacyAvatar)presence.hidden=false;
       const build=$("#client-build"),name=$("#conversation-companion .companion-name");
       if(build && name)name.before(build);
       const compose = $("#conversation-compose"), playback = $("#conversation-audio-tools");
@@ -220,8 +222,8 @@ window.Conversation = (() => {
       compose.before(dock); dock.append(bar, playback, compose);
       bar.append($("#conversation-compose-notices"));
     }
-    const avatarWorkshop=standalone&&!readOnly?window.AvatarWorkshopUI?.mount({api,headers}):undefined;
-    const companion=standalone?window.ConversationCompanion?.mount({onArtisticRest:rest=>avatarWorkshop?.artisticRest(rest)}):undefined;
+    const avatarWorkshop=legacyAvatar&&!readOnly?window.AvatarWorkshopUI?.mount({api,headers}):undefined;
+    const companion=legacyAvatar?window.ConversationCompanion?.mount({onArtisticRest:rest=>avatarWorkshop?.artisticRest(rest)}):undefined;
     let headerSignal,headerSignalAt=-Infinity;
     const headerMotion=window.matchMedia?.('(prefers-reduced-motion: reduce)');
     try{if(standalone)headerSignal=window.ConversationVoiceMode?.signalSurface?.(document.querySelector('header'));}catch{/* Optional feedback cannot affect voice. */}

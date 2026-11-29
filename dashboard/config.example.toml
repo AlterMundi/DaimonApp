@@ -23,6 +23,7 @@ daimon_name = "Your daimon"
 # appearance_origin = "https://your-receiving-home"
 # Independent Interaction can select its authored design without changing Sessions.
 # conversation_appearance = "authored" # default: "inherit"
+# conversation_legacy_avatar = true # default: false; restores the deprecated ASCII portrait and Avatar Workshop
 # Optional: set only after BotFather confirms this named app on this same bot,
 # pointing to the origin + prefix above. Menu then uses its half-height link.
 # miniapp_short_name = "sessions"
