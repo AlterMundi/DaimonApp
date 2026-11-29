@@ -248,8 +248,19 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                 assert submission["native_session_scope"] == skill_refresh["scope"]
                 assert skill_refresh["previous_prompt"] in json.dumps(messages)
             if distinct_request or returned_dependency or recover_dependency or skill_refresh:
-                original = next(index for index, message in enumerate(messages)
-                                if self.server.original in json.dumps(message["content"]))
+                # A recovered result can already appear in a tool reply in
+                # the resumed history. Find this turn's own input text.
+                for original, message in enumerate(messages):
+                    if message["role"] != "user":
+                        continue
+                    content = message["content"]
+                    text = content if isinstance(content, str) else "\n".join(
+                        block["text"] for block in content if block["type"] == "text"
+                    )
+                    if self.server.original in text:
+                        break
+                else:
+                    raise AssertionError("This native request did not contain its original input")
                 messages = messages[original:]
             if artifact := getattr(self.server, "output_artifact", None):
                 fixture_id = "artifact_" + artifact["name"].removesuffix(".txt")
