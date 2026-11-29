@@ -1232,7 +1232,7 @@ pub(super) async fn run_routed_portable(
             )
         });
     let mut steering = (routed_host_access
-        && ((engine == ForegroundEngine::Claude && human_authored)
+        && ((engine == ForegroundEngine::Claude && (human_authored || quota_context.is_some()))
             || (acp_steering && (human_authored || attributed_steer_root))))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();

@@ -481,3 +481,17 @@ retained acceptance receipt. A forwarded or session-authored note alone gives
 no authority. The exact original is reserved once and a withdrawn handoff or
 changed binding prevents submission. Goal preparation remains metadata only.
 The owning conditional writer still checks the inspected native revision.
+## Revalidate an armed Claude continuation
+
+When a previously armed return is pinned to a legacy worker fingerprint, an
+owner can use `quota continue-armed INSTRUCTION AUTHORIZATION_UPDATE` on the
+local Gateway socket. Supply the exact unclaimed armed instruction and the
+paired human's fresh retained Telegram authorization. The command checks the
+selected subscription's renewed allowance and preserves the arm, its exact
+native session and scoped returns. The worker must prepare that exact session
+and scope before the prompt can be submitted. The operation claims only one
+continuation. It does not reexecute the interrupted original.
+
+The paired human can steer that continuation after Gateway journals the exact
+native writer. Corrections follow the ordinary native receipt rules. The
+continuation's private output keeps its original audience.

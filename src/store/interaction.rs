@@ -940,7 +940,7 @@ impl Store {
                 WHERE s.id=t.session_id AND s.chat_id=?2 AND s.thread_id=?3
                   AND s.creator_user_id=?4 AND u.allowed=1
              )
-             AND EXISTS (
+             AND (EXISTS (
                 SELECT 1 FROM interaction_instructions i
                 JOIN interaction_sources src ON src.id=i.input_id
                 JOIN interaction_session_authors author ON author.input_id=src.id
@@ -955,7 +955,20 @@ impl Store {
                     OR (json_extract(author.doc,'$.kind')='session_result'
                         AND req.caller_chat=?2 AND req.caller_topic=?3)
                   )
-             )",
+             ) OR EXISTS (
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                JOIN interaction_session_authors author ON author.input_id=src.id
+                JOIN interaction_instructions prior
+                  ON prior.id=json_extract(author.doc,'$.original_instruction') AND prior.session_id=i.session_id
+                WHERE t.execution_harness='claude' AND i.session_id=t.session_id
+                  AND i.phase='submitting' AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.channel='local-quota-recovery' AND src.human_id=?4
+                  AND json_extract(author.doc,'$.kind')='quota_recovery'
+                  AND json_extract(author.doc,'$.authorized_human')=?4
+                  AND json_extract(author.doc,'$.pinned_native_session')=t.native_thread_id
+                  AND json_extract(prior.doc,'$.quota_recovery.claim')=i.id
+             ))",
             params![local, key.chat_id, key.thread_id, human],
         )?;
         tx.commit()?;
