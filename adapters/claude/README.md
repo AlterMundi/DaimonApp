@@ -94,11 +94,47 @@ usage. A lost terminal or an unconfirmed answer after submission stays
 uncertain.
 
 The isolated test uses a synthetic terminal and covers fresh submission,
-journal refusal and resume, including an unrelated terminal record. Run it
+journal refusal and resume, including an unrelated terminal record. When
+Gateway requests acceptance evidence, the worker emits one receipt only
+after an assistant request appears below the exact retained native original.
+Run the test
 with `python3 -B adapters/claude/code-mode-worker-test.py`. The candidate
 requires a terminal-native resume scope and cannot take over a live SDK
 history. Chat steering, MCP, artifact directories and retained startup
 context still need their full Gateway receiving paths before a topic canary.
+
+### Claude as the integrating conversation
+
+Qualify Code Mode in a separate topic before changing the integrating
+conversation's connector. The Agent SDK integrating route currently exposes
+`capabilities`, `inputs`, `candidates`, `target_inputs`, `dispatch`,
+`conversation` and `conversation_part`. The last two read the attributed
+shared conversation feed. They do not independently qualify inspection of a
+selected worker's native history. Corrections use the original input and the
+receiving worker's steer or known-unsent queue contract.
+
+Compare the installed Code Mode connector against the existing integrating
+controller before selection. Use one synthetic paired original, one Codex
+worker, and one selected non-Codex worker. Keep native authentication,
+destination generation and visible receipts in the test. Cover:
+
+- General and selected-topic conversation search, quoted source readback,
+  complete canonical results, work history, and denied cross-owner reads.
+- Durable dispatch, topic creation, exact amendments, in-turn steer on
+  each capable worker, result delivery during and after a turn, and explicit
+  queued behavior on workers without steer.
+- Goal inspection and conditional create, edit, pause, resume and clear on
+  owned targets, with exact native revision, existing delegation, accounting,
+  and unsupported states. Include a Claude-owned and a Codex-owned goal.
+- Native questions and attributed answers, attachments and output artifacts,
+  pending routes, scoped interruption, and owner-selected Matrix and workflow
+  operations used by the current integrating conversation.
+- Lost acknowledgement, Gateway restart, provider quota refusal and recovery
+  on the same native session without duplicate work or duplicate output.
+
+Report capabilities separately for the integrating connector and the
+receiving adapter. Keep the existing general conversation on its selected
+route until the isolated pilot demonstrates the controls it actually uses.
 
 ### Gateway worker
 

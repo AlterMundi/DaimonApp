@@ -87,6 +87,7 @@ class Transcript:
         self.workspace = workspace
         self.packet = packet
         self.baseline = path.stat(follow_symlinks=False) if path.exists() else None
+        self.on_input = None
 
     def result(self):
         try:
@@ -126,6 +127,26 @@ class Transcript:
             raise ValueError("Native original appears more than once")
         if not roots:
             return None
+        if self.on_input:
+            # The transcript may contain unrelated assistants, including
+            # retained branches. Only work below this exact original counts.
+            for row in records.values():
+                if row["type"] != "assistant" or not row.get("requestId"):
+                    continue
+                seen = set()
+                cursor = row.get("parentUuid")
+                while cursor in records and cursor not in seen:
+                    if cursor == roots[0]:
+                        self.on_input()
+                        self.on_input = None
+                        break
+                    seen.add(cursor)
+                    ancestor = records[cursor]
+                    if ancestor["type"] == "user" and original_text(ancestor) is not None:
+                        break
+                    cursor = ancestor.get("parentUuid")
+                if self.on_input is None:
+                    break
         for final in reversed(finals):
             requests = {}
             repl = False
@@ -198,10 +219,14 @@ def main(path):
     journal = Transcript(transcript, native, workspace, packet)
 
     def permit():
-        send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope, workspace=workspace)
+        send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
+             workspace=workspace, inputAcceptance=True, workAcceptance=True)
         response = frame(12)
-        return (all(response.get(key) == val for key, val in coordinates.items())
-                and response.get("type") == "submission_decision" and response.get("committed") is True)
+        accepted = (all(response.get(key) == val for key, val in coordinates.items())
+                    and response.get("type") == "submission_decision" and response.get("committed") is True)
+        if accepted and response.get("observeAcceptance") is True:
+            journal.on_input = lambda: send(coordinates, "input_accepted", nativeSessionId=native)
+        return accepted
 
     outcome = launcher.run_gateway_terminal(profile, env, native, bool(prior), packet, journal.result, permit)
     send(coordinates, "outcome", outcome=outcome)
