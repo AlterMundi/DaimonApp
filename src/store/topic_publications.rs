@@ -516,6 +516,40 @@ pub(super) fn enqueue_on(
     Ok(())
 }
 
+fn private_steer_receipt_on(
+    conn: &Connection,
+    local: i64,
+    thread: &str,
+    turn: &str,
+    item: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+               SELECT 1 FROM interaction_native_messages m
+               JOIN turns t ON t.id=m.local_turn
+               JOIN sessions s ON s.id=t.session_id
+               JOIN interaction_instructions i ON i.session_id=t.session_id AND i.phase='accepted'
+               JOIN interaction_direct_parents direct ON direct.instruction=i.id
+               JOIN interaction_sources src ON src.id=i.input_id AND src.human_id=t.from_user_id
+               JOIN incoming_updates u ON u.update_id=src.update_id AND u.turn_id=t.id
+               JOIN native_input_receipts n ON n.update_id=u.update_id
+                 AND n.native_thread=m.native_thread AND n.native_turn=m.native_turn
+               JOIN bot_state captured ON captured.key='stop_input_epoch:'||u.update_id
+               LEFT JOIN bot_state current ON current.key='stop_admission_epoch:'||t.from_user_id
+               WHERE m.local_turn=?1 AND m.native_thread=?2 AND m.native_turn=?3 AND m.item_id=?4
+                 AND m.phase='final_answer' AND m.internal_handoff=1 AND t.execution_harness='codex'
+                 AND s.creator_user_id=t.from_user_id AND s.codex_thread_id=m.native_thread
+                 AND s.force_fresh_thread=0 AND captured.value=COALESCE(current.value,'initial')
+                 AND json_extract(i.doc,'$.local_turn')=t.id
+                 AND json_extract(i.doc,'$.native_thread')=m.native_thread
+                 AND json_extract(i.doc,'$.native_turn')=m.native_turn
+                 AND src.channel LIKE 'telegram:%'
+                 AND src.origin_chat=s.chat_id AND src.origin_thread=s.thread_id)",
+        params![local, thread, turn, item],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) fn native_on(
     conn: &Connection,
     local: i64,
@@ -534,7 +568,22 @@ pub(super) fn native_on(
         params![thread, turn, item],
         |row| row.get(0),
     )?;
-    if legacy || internal {
+    if legacy {
+        return Ok(());
+    }
+    if internal {
+        if private_steer_receipt_on(conn, local, thread, turn, item)? {
+            let reply = crate::interaction::private_steer_reply(text).unwrap_or(
+                "Your message reached the active turn. The turn ended without a separate reply to you.",
+            );
+            enqueue_on(
+                conn,
+                local,
+                "private_steer_reply",
+                &json!([thread, turn, item]).to_string(),
+                reply,
+            )?;
+        }
         return Ok(());
     }
     enqueue_on(
@@ -993,6 +1042,20 @@ impl Store {
             };
             let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
             if !portable_report_delivery_current(&tx, &delivery, &parent, human)? {
+                return Ok(false);
+            }
+        }
+        let private_reply: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT local_turn,source FROM topic_publications
+                 WHERE id=?1 AND kind='private_steer_reply'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((local, source)) = private_reply {
+            let [thread, turn, item]: [String; 3] = serde_json::from_str(&source)?;
+            if !private_steer_receipt_on(&tx, local, &thread, &turn, &item)? {
                 return Ok(false);
             }
         }
@@ -1563,6 +1626,93 @@ mod tests {
             .unwrap();
         s.topic_publication_finish(p.id).unwrap();
     }
+    #[test]
+    fn private_steer_reply_requires_exact_owner_receipt_and_keeps_the_work_private() {
+        for (has_receipt, has_reply, retired) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let s = store(file.path());
+            let (local, key) = execution(&s);
+            s.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE turns SET private_handoff=1 WHERE id=?", [local])
+                .unwrap();
+            if has_receipt {
+                let update = serde_json::from_value(json!({
+                    "update_id": 10, "direct_human_text": true,
+                    "message": {"message_id": 11, "message_thread_id": 7,
+                        "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+                        "chat": {"id": 100, "type": "private"}, "text": "How is it going?"}
+                }))
+                .unwrap();
+                s.admit_update(&update).unwrap();
+                s.begin_update(10).unwrap();
+                s.begin_update_steer(10, local).unwrap();
+                s.native_direct_input_receipt(
+                    key,
+                    100,
+                    local,
+                    "physical",
+                    "telegram:100:100:10",
+                    55,
+                )
+                .unwrap();
+                s.mark_update_steer_undetermined(10).unwrap();
+            }
+            let text = if has_reply {
+                "Private work\n<daimon-human-reply>\nPublic answer\n</daimon-human-reply>\n<daimon-result>{\"requests\":[],\"covered\":[]}</daimon-result>"
+            } else {
+                "Private work"
+            };
+            for _ in 0..2 {
+                s.record_native_message(
+                    local,
+                    "native",
+                    "physical",
+                    "final",
+                    Some("final_answer"),
+                    text,
+                )
+                .unwrap();
+            }
+            s.record_native_message(
+                local,
+                "native",
+                "other-physical",
+                "wrong-final",
+                Some("final_answer"),
+                text,
+            )
+            .unwrap();
+            assert!(s.topic_publication_claim(key, 101).unwrap().is_none());
+            let publication = s.topic_publication_claim(key, 100).unwrap();
+            if !has_receipt {
+                assert!(publication.is_none());
+                continue;
+            }
+            let publication = publication.unwrap();
+            assert_eq!(publication.kind, "private_steer_reply");
+            assert!(!publication.body.contains("Private work"));
+            assert_eq!(publication.body.contains("Public answer"), has_reply);
+            assert!(s.topic_publication_claim(key, 100).unwrap().is_none());
+            s.topic_publication_parts(publication.id, &[publication.body])
+                .unwrap();
+            if retired {
+                s.save_bot_state("stop_admission_epoch:100", "retired")
+                    .unwrap();
+            }
+            assert_eq!(
+                s.topic_publication_reserve(publication.id, 0).unwrap(),
+                !retired
+            );
+        }
+    }
+
     #[test]
     fn topic_publication_identity_order_parts_and_unknown_ack_survive_restart() {
         let file = tempfile::NamedTempFile::new().unwrap();

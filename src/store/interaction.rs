@@ -990,6 +990,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn turn_has_private_handoff(&self, local: i64) -> Result<bool> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE id=? AND private_handoff=1)",
+            [local],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Preserve one immutable canonical item before any text-only presentation.
     /// Exact repeated observations are harmless; conflicting reuse is an error.
     #[allow(clippy::too_many_arguments)]
