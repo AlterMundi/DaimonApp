@@ -134,6 +134,8 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                     "input_ref": self.server.current, "destinations": [destination],
                 }}
                 steps = [
+                    (CONTROLLER, {"operation": "goal_inspect", "arguments": {"selector": "Alpha"}},
+                     '"kind":"goal_inspection"'),
                     (CONTROLLER, {"operation": "inputs", "arguments": {}}, self.server.current),
                     (CONTROLLER, dispatch, '"new_admission":true'),
                     (CONTROLLER, dispatch, '"new_admission":false'),
@@ -402,11 +404,11 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                     payload = json.dumps(entry["content"], ensure_ascii=False) if isinstance(
                         entry["content"], (dict, list)) else entry["content"]
                     expected_result = steps[prior - 1][2]
-                    if getattr(self.server, "mixed", False) and prior in (2, 3):
+                    if getattr(self.server, "mixed", False):
                         if isinstance(entry["content"], list):
                             payload = "".join(item.get("text", "") for item in entry["content"])
-                        assert expected_result in payload
-                        if prior == 2:
+                        assert expected_result in payload, (steps[prior - 1][1], payload)
+                        if steps[prior - 1][1] == dispatch and expected_result == '"new_admission":true':
                             self.server.journey.wait(lambda: self.server.journey.instructions(7)
                                 and self.server.journey.instructions(7)[0][1] == "accepted")
                             self.server.journey.answer_worker(7, self.server.mixed_worker_reply)

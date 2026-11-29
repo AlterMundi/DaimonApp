@@ -3371,7 +3371,7 @@ timeout_seconds=5
             submit(request, fresh=True)
             self.assertIn(ANSWER, readback(request))
             if mixed:
-                self.assertEqual(provider.calls, [request["id"]] * 5)
+                self.assertEqual(provider.calls, [request["id"]] * 6)
                 self.assertEqual(len(journey.worker_packets["native-topic-7"]), 1)
                 instruction, phase, doc = journey.instructions(7)[0]
                 self.assertIn(phase, ("accepted", "completed"))

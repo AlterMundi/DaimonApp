@@ -205,6 +205,25 @@ and private history.
 
 ## Stack parity inventory
 
+### Integrating conversation across harnesses
+
+Caller support and target support are separate. The caller's adapter must
+deliver a controller invocation bound to its authenticated active turn.
+Gateway checks the scope, resolves the target and retains the operation's
+result. A read on an unsupported target reports that capability as unavailable.
+
+| Integrating caller | Evidence | Remaining work |
+| --- | --- | --- |
+| Codex | Incumbent controller and native App Server | Reference for shared qualification |
+| Claude Agent SDK | The mixed integrating-entry fixture uses Claude CLI 2.1.325 and a loopback provider to inspect a Codex target goal, route an original once and read the retained reply | Goal changes, full target history, workflow controls and recovery coverage remain open |
+| Claude Code Mode | Terminal submission and exact native result fixture in [#1188](https://github.com/AlterMundi/DaimonApp/pull/1188) | Scoped controller transport, steer and joined integrating-entry qualification |
+| Antigravity, Goose, Qwen, MiniMax, Muse | Worker evidence below | Run the integrating-entry suite per adapter. A worker return does not qualify the integrating caller |
+
+[App #1189](https://github.com/AlterMundi/DaimonApp/issues/1189) tracks the
+shared acceptance suite and native gaps. The integrating capability catalog
+reports operations admitted for the current caller. Native goal target support
+is evaluated independently.
+
 This table retains earlier per-operation qualification evidence. The current
 receiving section above records later deployment and topic state.
 

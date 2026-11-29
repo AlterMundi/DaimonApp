@@ -217,7 +217,17 @@ fn portable_operation(operation: &str) -> bool {
             | "dispatch"
             | "conversation"
             | "conversation_part"
+            | "goal_inspect"
     )
+}
+
+fn restrict_portable_capabilities(capabilities: &mut Value) {
+    capabilities["operations"]
+        .as_object_mut()
+        .expect("built controller operations")
+        .retain(|name, _| portable_operation(name));
+    capabilities["operations"]["candidates"]["arguments"]["mode"] =
+        json!("inventory, inspect or support");
 }
 
 fn validate_portable_read(
@@ -409,14 +419,12 @@ pub(super) fn tool_call(
                 super::interactions::task_capabilities(&mut capabilities);
                 capabilities["operations"]["companion_hint"]=super::presentation::companion_capability(&app)?;
                 super::matrix::capabilities(shared,&mut capabilities)?;
-                if request.harness != crate::execution::Harness::Codex {
-                    capabilities["operations"].as_object_mut().expect("built controller operations")
-                        .retain(|name,_| portable_operation(name));
-                    capabilities["operations"]["candidates"]["arguments"]["mode"]=json!("inventory, inspect or support");
-                }
                 capabilities["operations"]["coordination_inputs"]=json!({"arguments":{},"description":"Accepted direct originals and eligible attributed handoffs available to this execution. Use inputs for the original references accepted by dispatch."});
                 capabilities["operations"]["session_request"]=json!({"arguments":{"parent_instruction":"eligible instruction from coordination_inputs","request_id":"stable caller-chosen identifier","selector":"exact enrolled topic label or stable tID","text":"bounded coordination request with session authorship","report_to_topic":"true only for a visible handoff requested by the paired human, with a direct accepted original and a destination that supports it"},"description":"Coordinate within the current original human instruction's shared budget. An attributed handoff permits bounded onward consultation."});
                 capabilities["operations"]["session_requests"]=json!({"arguments":{"request_id":"one exact request","list":"true for recent requests"},"description":"Read local coordination receipts, including actual transport and turn status."});
+                if request.harness != crate::execution::Harness::Codex {
+                    restrict_portable_capabilities(&mut capabilities);
+                }
                 return Ok(capabilities);
             }
             if matches!(request.tool.as_str(),"interaction_matrix_request"|"interaction_matrix_status") {
@@ -524,7 +532,9 @@ pub(super) fn tool_call(
                 return super::goal_controls::tool(&app,key,human,&request,operation,request.arguments.clone(),&closed).await;
             }
             if request.tool=="interaction_goal_inspect" {
-                return super::goals::inspect(&app,human,request.arguments).await;
+                let inspected = super::goals::inspect(&app,human,request.arguments.clone()).await?;
+                validate_portable_read(shared,key,human,&request,&closed)?;
+                return Ok(inspected);
             }
             if request.tool=="interaction_questions" {
                 return super::conversation_requests::questions(&app,human,key,&request.native_session,request.arguments,&closed).await;
@@ -648,6 +658,27 @@ pub(super) async fn dispatch_original(
 #[cfg(test)]
 mod foreground_tests {
     use super::*;
+
+    #[test]
+    fn portable_entry_advertises_only_admitted_operations() {
+        let mut catalog = json!({"operations": {
+            "candidates": {"arguments": {"mode": "inventory, inspect, support or refresh"}},
+            "goal_inspect": {},
+            "goal_execute": {},
+            "coordination_inputs": {},
+            "session_request": {},
+            "session_requests": {},
+        }});
+        restrict_portable_capabilities(&mut catalog);
+        assert_eq!(
+            catalog["operations"],
+            json!({
+                "candidates": {"arguments": {"mode": "inventory, inspect or support"}},
+                "goal_inspect": {},
+            }),
+        );
+        assert!(portable_operation("goal_inspect"));
+    }
 
     #[test]
     fn bounded_registry_retains_exact_reference_and_explicit_omissions() {
