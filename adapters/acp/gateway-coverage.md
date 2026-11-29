@@ -217,6 +217,31 @@ Owning work and qualification procedures are in
 The minimum Rust candidate recorded in Matrix #497 is Goose. The historical
 DaimonCraft design has separate evidence requirements.
 
+### Current ITACA receiving evidence
+
+- The selected Gateway has distinct Antigravity, Muse Code, Qwen Code and
+  MiniMax Code topics. Qwen and MiniMax were opened empty with their native
+  profiles selected before inference. Both signed worker profiles expose
+  the receiving status, shared skill and DMK readers. The Qwen worker still
+  needs its Singapore Token Plan credential. MiniMax's isolated Global
+  Token Plan OAuth profile is selected. Neither new topic has an observed
+  live reply yet.
+- Antigravity CLI 1.5.19 and the selected Google account completed the
+  joined two-surface fixture with Gateway's ordinary projection settings.
+  The Telegram original produced a full Conversation presentation item.
+  The owner-socket Conversation continuation recovered a synthetic marker
+  from the same native session and returned its result to Telegram. The
+  fixture kept its receiving surfaces, topic and workspace isolated. The
+  earlier live uncertain originals were preserved.
+- Qwen and MiniMax tool-boundary and native correction tests passed on the
+  pinned binaries against isolated providers. Gateway fixtures confirmed
+  same-turn attribution, uncertain retention and ordinary next-turn
+  delivery for a correction proven unsent. These changes are candidates
+  for deployment and live topic acceptance.
+- The signed Muse Code topic is bound to its native worker. The selected
+  automatic worker still cannot attest the Contributor subscription.
+  Keep the original unsent and continue only through the selected payer.
+
 ### Earlier receiving evidence
 
 Antigravity has a live ITACA topic. Qwen Code and MiniMax Code have verified provider turns. Their Gateway routes share the same native-session and exposure journal and passed isolated checks. Verify signed receiving admission and real topic delivery with the selected Singapore and Global Token Plan accounts before inviting live use. Create one named
