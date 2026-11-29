@@ -1,9 +1,11 @@
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 
 import { validSharedMemory } from './shared-memory.mjs';
+import { controllerBridge, controllerCallKey } from './controller-bridge.mjs';
 
 export const BODY = ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'];
 
@@ -16,9 +18,9 @@ export function validBoundedProfileTools(profile, requiredFields) {
     && (profile.sharedMemory === undefined || validSharedMemory(profile.sharedMemory));
 }
 
-export function boundedMcpServers(profile) {
+export function boundedMcpServers(profile, controller) {
   const { body, matrixStatusCommand, sharedSkillsDirectory, sharedMemory } = profile;
-  const binding = { body, matrixStatusCommand, sharedSkillsDirectory, sharedMemory };
+  const binding = { body, matrixStatusCommand, sharedSkillsDirectory, sharedMemory, controller };
   return [{
     name: 'matrix',
     command: process.execPath,
@@ -34,13 +36,16 @@ export async function readBodyGuidance(path) {
   return guidance;
 }
 
-export async function runBoundedWorker(schema, profile, runTurn) {
+export async function runBoundedWorker(schema, profile, controllerTitle, runTurn) {
   const pipe = frames(process.stdin);
   const stop = new AbortController();
   const interrupt = new AbortController();
+  let bridge;
   try {
     const input = (await pipe.next()).value;
-    if (!closed(input, ['schema', 'type', 'inputId', 'sessionId', 'text', 'body', 'workspace', 'resume'])
+    const fields = ['schema', 'type', 'inputId', 'sessionId', 'text', 'body', 'workspace', 'resume'];
+    if (input?.controller === true) fields.push('controller');
+    if (!closed(input, fields)
         || input.schema !== schema || input.type !== 'start'
         || !UUID.test(input.inputId) || !UUID.test(input.sessionId)
         || input.workspace !== profile.cwd
@@ -49,34 +54,87 @@ export async function runBoundedWorker(schema, profile, runTurn) {
       throw new Error('Invalid ACP foreground start');
     }
     const correlation = { schema, inputId: input.inputId, sessionId: input.sessionId };
+    if (input.controller === true) bridge = await controllerBridge(correlation, process.stdout, stop);
+    const nativeTools = new Map();
+    let reportAcceptance = false;
+    let longTurn = false;
+    async function onInputAccepted(nativeSessionId) {
+      if (reportAcceptance) {
+        await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
+      }
+    }
+    async function onToolUpdate(update, acceptInput) {
+      if (!bridge || !reportAcceptance || typeof update.toolCallId !== 'string') return;
+      if (update.sessionUpdate === 'tool_call' && update.title === controllerTitle && nativeTools.size < 16
+          && !nativeTools.has(update.toolCallId)) {
+        nativeTools.set(update.toolCallId, null);
+      }
+      if (update.status !== 'in_progress' || nativeTools.get(update.toolCallId) !== null) return;
+      const key = controllerCallKey(update.rawInput);
+      if (!key) return;
+      await acceptInput();
+      nativeTools.set(update.toolCallId, key);
+    }
+    async function claim(key) {
+      // The native MCP request and its ACP update arrive on different pipes.
+      // Allow a short wait for the exact native receipt without granting calls
+      // based on a model-supplied title or an unconfirmed pipe request.
+      for (let attempts = 0; key && !interrupt.signal.aborted && attempts < 50; attempts++) {
+        for (const [toolId, received] of nativeTools) {
+          if (received !== key) continue;
+          nativeTools.set(toolId, false);
+          return true;
+        }
+        await delay(10, undefined, { signal: stop.signal });
+      }
+      return false;
+    }
     async function beforeSubmit(nativeSessionId) {
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
-        targetedInterrupt: true,
+        targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
       }, stop.signal);
       const decision = (await pipe.next()).value;
       const targeted = decision?.targetedInterrupt === true;
       const fields = ['schema', 'type', 'inputId', 'sessionId', 'committed'];
       if (targeted) fields.push('targetedInterrupt');
+      longTurn = decision?.longTurn === true;
+      if (longTurn) fields.push('longTurn');
+      reportAcceptance = decision?.observeAcceptance === true;
+      if (reportAcceptance) fields.push('observeAcceptance');
+      if (reportAcceptance && decision?.requireWork === true) fields.push('requireWork');
       if (!closed(decision, fields)
           || !Object.entries(correlation).every(([name, value]) => decision[name] === value)
           || decision.type !== 'submission_decision' || decision.committed !== true) return false;
-      async function commands() {
+      async function* commands() {
         for await (const command of pipe) {
-          if (!targeted || interrupt.signal.aborted
-              || !closed(command, ['schema', 'type', 'inputId', 'sessionId'])
-              || !Object.entries(correlation).every(([name, value]) => command[name] === value)
-              || command.type !== 'interrupt') break;
-          interrupt.abort();
+          if (targeted && !interrupt.signal.aborted
+              && closed(command, ['schema', 'type', 'inputId', 'sessionId'])
+              && Object.entries(correlation).every(([name, value]) => command[name] === value)
+              && command.type === 'interrupt') {
+            interrupt.abort();
+            bridge?.interrupt();
+            continue;
+          }
+          yield command;
         }
-        stop.abort();
       }
-      void commands().catch(() => stop.abort());
+      const pending = commands();
+      if (bridge && reportAcceptance) {
+        void bridge.serve(pending, nativeSessionId, claim).catch(() => stop.abort());
+      } else {
+        void pending.next().then(() => stop.abort(), () => stop.abort());
+      }
       return true;
     }
-    const outcome = await runTurn(input, stop.signal, beforeSubmit, interrupt.signal);
+    const outcome = await runTurn(input, {
+      signal: stop.signal, beforeSubmit, interruptSignal: interrupt.signal,
+      allowLongTurn: () => longTurn,
+      mcpServers: boundedMcpServers(profile, bridge?.access), onInputAccepted, onToolUpdate,
+    });
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);
   } finally {
     process.stdin.destroy();
+    await bridge?.close();
   }
 }

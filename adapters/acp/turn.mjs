@@ -31,7 +31,7 @@ export async function loadAcpSession(request, initialized, { cwd, mcpServers, se
 export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
-  onInputAccepted, interruptSignal, allowLongTurn,
+  onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -176,6 +176,9 @@ export async function runAcpTurn({
       ],
     }, async ({ sessionId, update } = {}) => {
       if (sessionId !== nativeSessionId) throw new Error('ACP update came from another session');
+      if (!interruptSent && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
+        await onToolUpdate?.(update, acceptInput);
+      }
       if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
       const chunk = update.content.text;
       if (typeof chunk !== 'string') throw new Error('Invalid response text');

@@ -685,8 +685,10 @@ pub(super) fn paired_result_parent_on(conn: &Connection, child: &Instruction) ->
     if parent.target != child.target
         || !parent.target_execution.as_ref().is_some_and(|selection| {
             use crate::execution::Harness;
-            matches!(selection.harness, Harness::Claude | Harness::Antigravity)
-                && child.target_execution.as_ref() == Some(selection)
+            matches!(
+                selection.harness,
+                Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            ) && child.target_execution.as_ref() == Some(selection)
         })
     {
         return Ok(false);
@@ -1093,11 +1095,18 @@ impl Store {
             |r| r.get(0),
         )?;
         let original: SourceInput = serde_json::from_str(&raw)?;
-        if route.is_some_and(|(_, _, agy_cli)| agy_cli) {
+        if route.is_some_and(|(engine, _, agy_cli)| {
+            agy_cli
+                || matches!(
+                    engine,
+                    crate::interaction::ForegroundEngine::Qwen
+                        | crate::interaction::ForegroundEngine::MiniMax
+                )
+        }) {
             let root_source = super::routing::source_on(&tx, &root.id, human)?;
             anyhow::ensure!(
                 paired_original_on(&tx, &root, &root_source)?,
-                "Antigravity handoffs require a paired human original"
+                "The selected ACP handoff requires a paired human original"
             );
         }
         if report_to_topic {
