@@ -56,7 +56,7 @@ def read(child):
 
 
 def send(child, value):
-    child.stdin.write(json.dumps(value) + "\n")
+    child.stdin.write((json.dumps(value) + "\n").encode())
     child.stdin.flush()
 
 
@@ -77,16 +77,21 @@ class Worker(unittest.TestCase):
             native = None
             for allowed in (True, False, True):
                 with subprocess.Popen(["/usr/bin/python3", "-B", str(WORKER), "--profile", str(profile)],
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
                     coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
                     send(child, dict(**coordinates, type="start", freshNativeSessionId=str(uuid4()),
                                      text="Fixture only\nSecond line", humanOriginal=True,
                                      body=body, workspace=root, topicId="17", resume=prior))
                     prepare = read(child)
                     self.assertEqual(prepare["type"], "prepare_submission")
+                    self.assertIs(prepare["workAcceptance"], True)
                     native = native or prepare["nativeSessionId"]
                     self.assertEqual(prepare["nativeSessionId"], native)
-                    send(child, dict(**coordinates, type="submission_decision", committed=allowed))
+                    send(child, dict(**coordinates, type="submission_decision", committed=allowed,
+                                     observeAcceptance=True, requireWork=True))
+                    if allowed:
+                        self.assertEqual(read(child), dict(**coordinates, type="input_accepted",
+                                                          nativeSessionId=native))
                     outcome = read(child)["outcome"]
                     self.assertEqual(outcome["phase"], "completed" if allowed else "not_submitted")
                     if allowed:
