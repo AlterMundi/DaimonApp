@@ -26,6 +26,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub routed_human: bool,
     pub routed_host_access: bool,
     pub session_instructions: Option<&'a str>,
+    pub standing_identity: Option<&'a str>,
     pub workspace: Option<&'a std::path::Path>,
     pub topic_id: Option<i64>,
     pub selected_profile: Option<&'a crate::interaction::EmptyTopicProfile>,
@@ -181,6 +182,7 @@ pub(in crate::app) async fn execute_worker(
         routed_human,
         routed_host_access,
         session_instructions,
+        standing_identity,
         workspace,
         topic_id,
         selected_profile,
@@ -237,6 +239,9 @@ pub(in crate::app) async fn execute_worker(
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
         if engine == ForegroundEngine::Claude {
+            if let Some(identity) = standing_identity {
+                start["standingIdentity"] = json!(identity);
+            }
             if !attachments.is_empty() {
                 anyhow::ensure!(
                     (human_original || routed_host_access) && !native_goal_command,
@@ -1039,6 +1044,13 @@ pub(super) async fn run_portable_turn(
     let outcome = async {
         let (_, body) = observed?;
         let resume = store.prior_portable_session(input, local, &body)?;
+        let standing_identity = match &app.shared.config.identity_prompt {
+            Some(identity) => match store.get_session(request.session_key)? {
+                Some(session) => identity.for_claude(Some(session.id), &body)?,
+                None => None,
+            },
+            None => None,
+        };
         execute_worker(
             &config.worker_command,
             engine,
@@ -1054,6 +1066,7 @@ pub(super) async fn run_portable_turn(
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
+                standing_identity: standing_identity.as_deref(),
                 workspace: None,
                 topic_id: None,
                 selected_profile: None,
@@ -1385,6 +1398,12 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
+        let standing_identity = match &app.shared.config.identity_prompt {
+            Some(identity) if engine == ForegroundEngine::Claude => {
+                identity.for_claude(Some(session.id), &body)?
+            }
+            _ => None,
+        };
         let mut missing_resume: Option<(String, Value)> = None;
         loop {
             let mut exposed = false;
@@ -1417,6 +1436,7 @@ pub(super) async fn run_routed_portable(
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
+                    standing_identity: standing_identity.as_deref(),
                     topic_id: (engine == ForegroundEngine::Claude && routed_host_access
                         && config.worker_command.last().is_some_and(|arg| arg == "--topic-models-v1"))
                         .then_some(session.id),

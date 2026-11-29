@@ -298,6 +298,31 @@ test('unavailable Matrix refuses before spawning Claude', async () => {
   assert.deepEqual(result, { phase: 'not_submitted', reason: 'matrix_identity_unverified' });
 });
 
+test('standing identity is first in the system append on fresh and resumed turns', async () => {
+  const standingIdentity = 'Signed owner fixture.\n';
+  for (const resume of [false, true]) {
+    for (const fullAccess of [false, true]) {
+      const bodyGuidance = 'Orientation.\n\n## Essence floor\n\nOld floor.\n\n## Work\nPreserve.\n';
+      let systemPrompt;
+      await runClaudeTurn(options({
+        input: { ...input, resume },
+        profile: { ...options().profile, standingIdentity, bodyGuidance, fullAccess },
+        query({ options: nativeOptions }) {
+          systemPrompt = nativeOptions.systemPrompt;
+          throw new Error('Stop after inspecting the prompt');
+        },
+      }));
+      assert.equal(systemPrompt?.preset, 'claude_code');
+      const { append } = systemPrompt;
+      assert.ok(append.startsWith(standingIdentity));
+      assert.equal(append.split(standingIdentity).length, 2);
+      assert.doesNotMatch(append, /Old floor/);
+      assert.equal(append.includes('Orientation.'), fullAccess);
+      assert.equal(append.includes('## Work\nPreserve.'), fullAccess);
+    }
+  }
+});
+
 test('shared DMK guidance distinguishes recall from the selected native writer', async () => {
   const writer = '/fixture tools/dmk';
   for (const sharedDmkWriter of [undefined, writer]) {
