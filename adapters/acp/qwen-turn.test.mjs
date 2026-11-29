@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { boundedMcpServers } from './bounded-worker.mjs';
 import { runQwenTurn } from './qwen-turn.mjs';
 
 const binary = process.env.QWEN_TEST_ACP_BINARY;
@@ -58,10 +59,15 @@ test('Qwen preserves native context across processes and honors the journal', {
       OPENAI_MODEL: 'fixture',
       QWEN_CODE_SYSTEM_SETTINGS_PATH: settings, QWEN_CODE_SYSTEM_DEFAULTS_PATH: settings,
     };
+    const mcpServers = boundedMcpServers({
+      body: { beingRef: 'fixture', embodimentId: 'body', incarnationId: 'inc', manifestHash: 'hash' },
+      matrixStatusCommand: [process.execPath, '-e', 'process.exit(1)'],
+      sharedSkillsDirectory: home,
+    });
     async function step(text, expected, authorize = true) {
       let submissions = 0;
       const result = await runQwenTurn({
-        binary, cwd, env, mcpServers: [], nativeSessionId: expected, freshSessionId: randomUUID(),
+        binary, cwd, env, mcpServers, nativeSessionId: expected, freshSessionId: randomUUID(),
         model: 'fixture', text, instructions: guidance,
         beforeSubmit(id) {
           submissions++;
@@ -87,6 +93,11 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.equal(second.result.phase, 'completed', JSON.stringify(second.result));
     assert.equal(second.result.sessionId, first.result.sessionId);
     assert.equal(requests.length, 2);
+    for (const request of requests) {
+      const names = (request.tools ?? []).map(tool => tool.function?.name);
+      assert.ok(names.some(name => name?.endsWith('daimon_status')), JSON.stringify(names));
+      assert.ok(names.some(name => name?.endsWith('shared_skill')), JSON.stringify(names));
+    }
     assert.ok(JSON.stringify(requests[1].messages.at(-1).content).includes(guidance));
     assert.match(JSON.stringify(requests[1].messages), /First ACP portability turn/);
     assert.match(JSON.stringify(requests[1].messages), /Second ACP portability turn/);

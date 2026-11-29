@@ -234,8 +234,12 @@ generation and signed incarnation. It checks the workspace and records the
 ACP session before releasing the original. For a new conversation it supplies
 the exact fresh UUID and requires Qwen to return it. A failed load leaves the original
 unsubmitted and preserves the selected binding. The worker covers bounded
-text turns. Attachments, steering, native goals and a signed tool catalog
-require their own receiving work before a general migration.
+text turns. Its signed read-only MCP catalog includes `daimon_status`.
+Optional private profile fields `sharedSkillsDirectory` and `sharedMemory`
+add `shared_skill` and `dmk_recall` using the same catalog as MiniMax.
+Qwen uses its explicit CLI MCP configuration and checks the native MCP
+inventory before the Gateway journal releases an original.
+Attachments, steering and native goals require their own receiving work.
 
 ## MiniMax Code
 
