@@ -1854,6 +1854,8 @@ impl Store {
         add_column_if_missing(&conn, "turns", "execution_native_scope", "TEXT")?;
         add_column_if_missing(&conn, "turns", "execution_body", "TEXT")?;
         add_column_if_missing(&conn, "turns", "execution_generation", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "resident_attempt", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "resident_output_cursor", "INTEGER")?;
         add_column_if_missing(&conn, "turns", "native_session_usage", "TEXT")?;
         add_column_if_missing(&conn, "original_ingress_order", "captured_at", "TEXT")?;
         add_column_if_missing(&conn, "incoming_updates", "topic_creation_id", "TEXT")?;

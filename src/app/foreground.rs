@@ -1,4 +1,7 @@
 //! Native worker protocol shared by the Gateway's foreground entrypoints.
+#[cfg(target_os = "linux")]
+mod resident;
+
 use super::AppShared;
 use crate::store::{ClaudeContinuation, valid_claude_scope};
 use crate::{
@@ -45,6 +48,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub steering: Option<&'a mut WorkerSteering<'s>>,
     pub acceptance: Option<WorkerAcceptance<'a>>,
     pub(super) progress: Option<WorkerProgress>,
+    pub(super) resident: Option<&'a crate::interaction::ResidentWorkerConfig>,
 }
 
 pub(in crate::app) struct WorkerAcceptance<'a> {
@@ -205,25 +209,44 @@ pub(in crate::app) async fn execute_worker(
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
-    async fn send(input: &mut tokio::process::ChildStdin, value: Value) -> Result<()> {
-        let mut raw = serde_json::to_vec(&value)?;
-        raw.push(b'\n');
-        input.write_all(&raw).await?;
-        Ok(())
+    enum Input {
+        Pipe(tokio::process::ChildStdin),
+        #[cfg(target_os = "linux")]
+        Resident(resident::ResidentInput),
     }
-    async fn receive(
-        output: &mut (impl AsyncBufReadExt + Unpin),
-        schema: &str,
-        id: &str,
-        session: &str,
-    ) -> Result<Value> {
-        let mut frame = Vec::new();
-        let length = output.take(528_385).read_until(b'\n', &mut frame).await?;
-        anyhow::ensure!(
-            length > 0 && frame.last() == Some(&b'\n'),
-            "Unconfirmed native worker frame"
-        );
-        let decoded: Value = serde_json::from_slice(&frame)?;
+    enum Output {
+        Pipe(BufReader<tokio::process::ChildStdout>),
+        #[cfg(target_os = "linux")]
+        Resident(resident::ResidentOutput),
+    }
+
+    async fn send(input: &mut Input, value: Value) -> Result<()> {
+        match input {
+            Input::Pipe(input) => {
+                let mut raw = serde_json::to_vec(&value)?;
+                raw.push(b'\n');
+                input.write_all(&raw).await?;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Input::Resident(input) => input.send(value).await,
+        }
+    }
+
+    async fn receive(output: &mut Output, schema: &str, id: &str, session: &str) -> Result<Value> {
+        let decoded: Value = match output {
+            Output::Pipe(output) => {
+                let mut frame = Vec::new();
+                let length = output.take(528_385).read_until(b'\n', &mut frame).await?;
+                anyhow::ensure!(
+                    length > 0 && frame.last() == Some(&b'\n'),
+                    "Unconfirmed native worker frame"
+                );
+                serde_json::from_slice(&frame)?
+            }
+            #[cfg(target_os = "linux")]
+            Output::Resident(output) => output.receive().await?,
+        };
         anyhow::ensure!(
             decoded["schema"] == schema
                 && decoded["inputId"] == id
@@ -232,6 +255,7 @@ pub(in crate::app) async fn execute_worker(
         );
         Ok(decoded)
     }
+
     let schema = match engine {
         ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
         ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
@@ -273,6 +297,7 @@ pub(in crate::app) async fn execute_worker(
         mut steering,
         acceptance,
         mut progress,
+        resident,
     } = turn;
     let agy = acp_topic
         .as_ref()
@@ -282,17 +307,42 @@ pub(in crate::app) async fn execute_worker(
         "Native worker cancelled before preparation"
     );
     let fresh_native = uuid::Uuid::new_v4().to_string();
-    let mut child_command = Command::new(&command[0]);
-    child_command
-        .args(&command[1..])
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    child_command.as_std_mut().process_group(0);
-    let mut child = child_command.spawn().context("native worker unavailable")?;
-    let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+    let (mut input, mut output, mut local_process) = if let Some(config) = resident {
+        #[cfg(target_os = "linux")]
+        {
+            let (input, output) = resident::launch(config, command, session).await?;
+            (Input::Resident(input), Output::Resident(output), None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+            anyhow::bail!("Resident foreground transport requires Linux user systemd");
+        }
+    } else {
+        let mut child_command = Command::new(&command[0]);
+        child_command
+            .args(&command[1..])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        child_command.as_std_mut().process_group(0);
+        let mut child = child_command.spawn().context("native worker unavailable")?;
+        let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+        let input = child.stdin.take().context("Missing native worker input")?;
+        let output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .context("Missing native worker output")?,
+        );
+        (
+            Input::Pipe(input),
+            Output::Pipe(output),
+            Some((child, group)),
+        )
+    };
     let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
@@ -302,13 +352,6 @@ pub(in crate::app) async fn execute_worker(
     let negotiated_interrupt = AtomicBool::new(false);
     let deadline = tokio::time::sleep(Duration::from_secs(130));
     let exchange = async {
-        let mut input = child.stdin.take().context("Missing native worker input")?;
-        let mut output = BufReader::new(
-            child
-                .stdout
-                .take()
-                .context("Missing native worker output")?,
-        );
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
         if engine == ForegroundEngine::Claude {
@@ -502,6 +545,11 @@ pub(in crate::app) async fn execute_worker(
                 }
             };
             let mut prepared = json!({"native_session_id":selected});
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(output) = &output {
+                prepared["residentAttempt"] = json!(session);
+                prepared["residentOutputCursor"] = json!(output.cursor());
+            }
             if engine == ForegroundEngine::Muse {
                 let id = frame["commandId"]
                     .as_str()
@@ -879,15 +927,31 @@ pub(in crate::app) async fn execute_worker(
                 },
             "Unconfirmed native worker outcome"
         );
-        anyhow::ensure!(
-            child.wait().await?.success(),
-            "native worker exited without a verified outcome"
-        );
+        match &mut output {
+            Output::Pipe(_) => {
+                let (child, _) = local_process
+                    .as_mut()
+                    .context("Missing owned worker process")?;
+                anyhow::ensure!(
+                    child.wait().await?.success(),
+                    "native worker exited without a verified outcome"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            Output::Resident(output) => output.finish().await?,
+        }
         let mut outcome = outcome;
         if let Some(object) = outcome.as_object_mut() {
             object.remove("resumeUnavailableBody");
             object.remove("contextUnavailable");
             object.remove("steerResults");
+            object.remove("residentAttempt");
+            object.remove("residentOutputCursor");
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(output) = &output {
+                object.insert("residentAttempt".into(), json!(session));
+                object.insert("residentOutputCursor".into(), json!(output.cursor()));
+            }
         }
         if negotiated_steering {
             let adapter = steering
@@ -932,8 +996,18 @@ pub(in crate::app) async fn execute_worker(
         result = exchange => result,
     };
     drop(lease);
-    drop(group);
-    let _ = child.wait().await;
+    #[cfg(target_os = "linux")]
+    if !shutdown.is_cancelled()
+        && result.is_err()
+        && let Input::Resident(input) = &input
+        && input.abort().await.is_err()
+    {
+        tracing::warn!("Resident worker abort remains unconfirmed");
+    }
+    if let Some((mut child, group)) = local_process {
+        drop(group);
+        let _ = child.wait().await;
+    }
     result
 }
 
@@ -1178,6 +1252,7 @@ pub(super) async fn run_portable_turn(
                 steering: None,
                 acceptance: None,
                 progress: None,
+                resident: None,
                 controller: (cfg.entry() == request.session_key && cfg.human_id == input.human)
                     .then_some(WorkerController {
                         app,
@@ -1555,6 +1630,7 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
+                    resident: config.resident_worker.as_ref(),
                     progress: (engine == ForegroundEngine::Claude
                         && direct_original && routed_host_access && !native_goal_command
                         && input.target.chat_id > 0

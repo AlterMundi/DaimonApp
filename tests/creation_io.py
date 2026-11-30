@@ -386,6 +386,8 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
         resume_prompt += ' Reply with the marker you were asked to remember. Use no tools.'
     from warm_controller_io import Warm
 
+    resident = harness == 'claude' and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
+
     class EmptyCreation(Warm):
         routed_source_topics = (1, 7, 8, 77)
         topic_calls = 0
@@ -466,6 +468,7 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         assert first['progressStream'] and decision['progressStream']
         respond({'type':'native_progress','progress':{'kind':'draft',
                  'text':'Claude is still working. <daimon-result>internal'}})
+        (Path(first['workspace']) / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
@@ -571,6 +574,19 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                     }))
                     profile.chmod(0o600)
                 command += ['--profile', str(profile)]
+                resident_config = ''
+                if resident:
+                    for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
+                        self.extra_env = {**getattr(self, 'extra_env', {}), key: os.environ[key]}
+                    state = self.root / 'resident'
+                    state.mkdir(mode=0o700)
+                    broker = pathlib.Path(__file__).resolve().parents[1] / 'scripts/resident_worker.py'
+                    resident_config = f"""
+[{section}.resident_worker]
+systemd_run="/usr/bin/systemd-run"
+broker_command=["/usr/bin/python3","-B",{json.dumps(str(broker))}]
+state_root={json.dumps(str(state))}
+"""
                 self.config.write_text(config + f"""
 [{section}]
 interaction_direct=true
@@ -580,7 +596,7 @@ worker_command={json.dumps(command)}
 command=["/usr/bin/python3",{json.dumps(str(worker))}]
 source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
 timeout_seconds=5
-""")
+""" + resident_config)
             return super().start()
 
         def created_topic(self, payload):
@@ -695,6 +711,22 @@ timeout_seconds=5
                          (binding['conversation_id'],)) == [('completed', 'claude')]
             assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
             assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+            if resident:
+                import sqlite3
+                native_group = (j.root / 'native-cgroup').read_text()
+                gateway_group = pathlib.Path(f'/proc/{j.process.pid}/cgroup').read_text()
+                assert 'daimon-worker-' in native_group and native_group != gateway_group
+                [journal] = (j.root / 'resident').glob('*/journal.sqlite')
+                [(attempt, cursor)] = j.row(
+                    "SELECT resident_attempt,resident_output_cursor FROM turns WHERE session_id=?",
+                    (binding['conversation_id'],),
+                )
+                assert uuid.UUID(attempt).hex == journal.parent.name
+                with sqlite3.connect(journal) as db:
+                    assert db.execute("SELECT max(seq) FROM output").fetchone() == (cursor,)
+                    assert db.execute("SELECT status,code FROM terminal").fetchall() == [('exited', 0)]
+                    assert db.execute("SELECT count(*) FROM input WHERE status='written'").fetchone() == (2,)
+                print('PASS Gateway launched the exact Claude attempt outside its cgroup and collected the retained result')
             print('PASS Claude Code creates empty, then a later original shows a live draft before one final')
             return
         if not live_provider:

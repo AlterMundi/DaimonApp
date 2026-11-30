@@ -65,8 +65,25 @@ RESIDENT_WORKER_TEST_SYSTEMD=1 python3 -B tests/resident_worker_io.py
    affected turns, connections that remained available, and any unconfirmed
    native or projection outcomes.
 
-The resident transport is a qualification component. Gateway must consume it
-and pass the full release exercise before this procedure is used in production.
+The routed foreground executor can launch the existing adapter in a transient user
+service outside Gateway's cgroup and collect its JSONL over the resident socket.
+This route is for isolated qualification. Configure a private mode-0700 state
+root, an absolute `systemd-run` executable and the fixed broker command under
+the foreground profile's `resident_worker` section. Keep the test root and its
+journals until the exact outcome is inspected, then remove the disposable root.
+The service has an independent lifetime bound. Collector shutdown detaches.
+An explicit failure while collecting can abort only its own attempt.
+
+The canonical turn records the exact resident attempt and output cursor alongside
+its submission and terminal settlement. The live qualification still needs
+rebinding the active attempt, checkpointing the remaining control receipts, and
+restoring the same collector at Gateway startup. Production must continue using the existing
+route until the real Gateway restart and rollback exercise passes.
+
+The synthetic Claude fixture enables the route with
+`RESIDENT_WORKER_TEST_SYSTEMD=1`. It proves a separate cgroup, a retained input
+and decision, and one canonical final. The separate systemd broker fixture
+exercises reconnect after collector restart.
 
 ## Warm-session latency
 

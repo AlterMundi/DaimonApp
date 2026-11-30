@@ -2321,11 +2321,21 @@ impl Store {
                 return Ok(false);
             }
         }
-        let changed = tx.execute("UPDATE turns SET native_thread_id=?1,execution_native_scope=?2,execution_body=?3
+        let resident_attempt = prepared["residentAttempt"].as_str();
+        let resident_cursor = prepared["residentOutputCursor"].as_i64();
+        anyhow::ensure!(
+            resident_attempt.is_none() && resident_cursor.is_none()
+                || (resident_attempt.is_some_and(|id| Uuid::parse_str(id).is_ok())
+                    && resident_cursor == Some(1)),
+            "Invalid resident worker preparation receipt"
+        );
+        let changed = tx.execute("UPDATE turns SET native_thread_id=?1,execution_native_scope=?2,execution_body=?3,
+            resident_attempt=?7,resident_output_cursor=?8
             WHERE id=?4 AND status='running' AND execution_harness=?5 AND native_thread_id IS NULL
             AND execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
             AND (?6 IS NULL OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=turns.session_id AND s.cwd=?6))",
-            params![native,scope,body.to_string(),local,harness.name(),prepared["workspace"].as_str()])?;
+            params![native,scope,body.to_string(),local,harness.name(),prepared["workspace"].as_str(),
+                resident_attempt,resident_cursor])?;
         if changed != 1 {
             return Ok(false);
         }
@@ -2866,6 +2876,21 @@ impl Store {
         }
         if current.phase == Phase::Submitting {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
+        }
+        if current.phase == Phase::Submitting
+            && let Some(attempt) = outcome["residentAttempt"].as_str()
+        {
+            let cursor = outcome["residentOutputCursor"]
+                .as_i64()
+                .context("Resident worker outcome omitted its output position")?;
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE turns SET resident_output_cursor=?3
+                 WHERE id=?1 AND resident_attempt=?2 AND resident_output_cursor<?3",
+                    params![local, attempt, cursor],
+                )? == 1,
+                "Resident outcome does not match the committed turn attempt"
+            );
         }
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),

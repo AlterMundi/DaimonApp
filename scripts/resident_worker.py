@@ -170,6 +170,15 @@ class ResidentWorker:
                         result = await self.submit(request.get("seq"), request.get("frame"))
                     elif operation == "output":
                         result = self.read(request.get("after"))
+                    elif operation == "abort":
+                        # An explicit attempt-local abort is separate from a
+                        # collector disconnect or a replacement.
+                        if not self.finished.is_set():
+                            self.failure = "explicit_abort"
+                            self.terminate(signal.SIGKILL)
+                        await self.finished.wait()
+                        result = {"aborted": True}
+                        exit_after_reply = True
                     elif (operation == "release" and self.finished.is_set()
                           and type(request.get("after")) is int and request["after"] == self.last_cursor()):
                         result = {"released": True}

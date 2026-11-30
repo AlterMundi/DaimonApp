@@ -162,6 +162,7 @@ pub(super) async fn run_selected(
             steering: None,
             acceptance: None,
             progress: None,
+            resident: None,
         },
         |prepared| {
             // Order the exposure commit and the operator interruption together.
