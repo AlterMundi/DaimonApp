@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["antigravity","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
+    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["antigravity","claude","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +46,7 @@ pub(super) fn empty_workspace(
     let unavailable = || {
         PreflightRejection(
             "empty_profile_unavailable",
-            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Qwen and MiniMax use their configured worker defaults.",
+            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Claude requires the paired subscription worker. Claude, Qwen and MiniMax use their configured worker defaults.",
         )
     };
     let engine = ForegroundEngine::for_harness(selected.harness).ok_or_else(unavailable)?;
@@ -74,6 +74,13 @@ pub(super) fn empty_workspace(
                 && selected.effort.as_deref().is_some_and(|effort| {
                     !effort.trim().is_empty() && effort.len() <= 32 && profile["effort"] == effort
                 })
+        }
+        ForegroundEngine::Claude => {
+            selected.model.is_none()
+                && selected.effort.is_none()
+                && profile["subscriptionEmail"]
+                    .as_str()
+                    .is_some_and(|email| !email.is_empty())
         }
         ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
             selected.model.is_none() && selected.effort.is_none()

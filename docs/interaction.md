@@ -32,14 +32,23 @@ intent. A reserved intent binds its exact relay and rechecks it before
 submission and enrollment. If a topic outcome is uncertain, inspect the
 existing intent and keep the existing recovery rules.
 
+A later human title is a separate original. Verify that choice at its source
+before setting `name` on the existing creation request. The intent retains
+`input_ref` as its creation authority and records `name` as the caller's
+selection. It does not link a second original or treat `reason` as human text.
+Use the same creation reference when inspecting an attempt.
+
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-worker/v2`, submit
+When `create.empty_profile` advertises `owner-selected-worker/v3`, submit
 the exact human original, title and reason, an empty `context_selectors`
 list, and an `empty_profile` selecting an installed direct worker.
 For Antigravity, include the exact configured `model` and `effort`. For
-Qwen and MiniMax, specify only `harness`. Their owner-installed profiles
-select the account and model. The older `owner-selected-antigravity/v1`
+Claude, Qwen and MiniMax, specify only `harness`. Their owner-installed
+profiles select the account and model. Claude requires a direct worker with
+a paired subscription profile. The older `owner-selected-worker/v2` does
+not support Claude. Upgrade Gateway and its Claude worker together before
+using the new selection. The older `owner-selected-antigravity/v1`
 capability supports only the explicit Antigravity selection.
 
 Gateway verifies the workspace and enrolls the binding before releasing
