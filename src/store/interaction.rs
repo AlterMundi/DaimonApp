@@ -110,7 +110,10 @@ pub(super) fn admit_local_session_on(
     anyhow::ensure!(
         matches!(
             source.channel.as_str(),
-            "local-session" | "local-session-result" | "local-quota-recovery"
+            "local-session"
+                | "local-session-result"
+                | "local-quota-recovery"
+                | "local-goal-continuation"
         ) && source.update_id.is_none()
             && source.tribu_source.is_none()
             && source.transcription.is_none()

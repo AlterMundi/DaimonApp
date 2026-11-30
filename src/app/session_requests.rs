@@ -37,7 +37,7 @@ struct GoalArgs {
 
 fn goal_capability() -> Value {
     json!({"description":"Set, inspect, pause, resume or clear the native goal of this topic or any owned Claude or Codex topic, also from a result turn. A goal keeps the target working until its condition holds. Claude targets run the command as a fresh turn after the current one; Codex targets update the native thread goal.",
-        "arguments":{"action":"set | status | pause | resume | clear","parent_instruction":"an input of this turn (a result turn may use its own)",
+        "arguments":{"action":"set | status | pause | resume | clear | complete (complete: Gateway-run goals, from the working topic)","parent_instruction":"an input of this turn (a result turn may use its own)",
         "request_id":"stable caller-chosen identifier","selector":"optional stable_selector; default this topic",
         "condition":"set only: the goal condition or objective, up to 4000 characters","hold":"optional, as in session_request (Claude targets)",
         "report_to_topic":"optional true to show the goal command in the target topic (Claude targets)"}})
@@ -168,8 +168,7 @@ pub(super) fn tool_call(
                 match super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine) {
                     None => return super::goals::session_control(&app, target, human, &goal.action, condition).await,
                     Some(crate::interaction::ForegroundEngine::Claude) => {}
-                    Some(_) => return Ok(json!({"kind":"goal_rejected","admitted":false,"target":target,
-                        "reason":"This topic's harness has no goal support in Gateway yet."})),
+                    Some(_) => return super::goals::gateway_control(&app, &cfg, target, human, &goal.parent_instruction, &goal.action, condition).await,
                 }
                 // Claude has no native pause: Gateway keeps the last condition it set
                 // so pause is clear and resume is set again with the same condition.

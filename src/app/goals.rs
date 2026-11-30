@@ -1043,3 +1043,83 @@ pub(super) async fn session_control(
         _ => bail!("Use set with an objective, or status, pause, resume or clear without one"),
     }
 }
+
+/// Goal control for portable topics whose harness has no native goal loop.
+pub(super) async fn gateway_control(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+    parent: &str,
+    action: &str,
+    objective: Option<&str>,
+) -> Result<serde_json::Value> {
+    let store = &app.shared.store;
+    let goal = match (action, objective) {
+        ("status", None) => store.gateway_goal(key, human)?,
+        ("set", Some(objective)) => Some(store.gateway_goal_set(key, human, objective, parent)?),
+        ("pause", None) => store.gateway_goal_status(key, human, "paused", None)?,
+        ("resume", None) => store.gateway_goal_status(key, human, "active", None)?,
+        ("complete", None) => store.gateway_goal_status(key, human, "complete", None)?,
+        ("clear", None) => store.gateway_goal_status(key, human, "cleared", None)?,
+        _ => bail!(
+            "Use set with an objective, or status, pause, resume, complete or clear without one"
+        ),
+    };
+    // Start work now when the topic is idle; otherwise the current turn's end continues it.
+    let idle = !app
+        .shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .contains_key(&key);
+    let started = if matches!(action, "set" | "resume") && idle {
+        store
+            .claim_gateway_goal_continuation(cfg, key, parent)?
+            .map(|next| next.id)
+    } else {
+        None
+    };
+    if started.is_some() {
+        app.shared.goal_recovery_wakeup.notify_one();
+    }
+    Ok(
+        json!({"kind":"goal","harness":"gateway","target":key,"goal":goal,"started_instruction":started,
+        "detail":"Gateway continues this goal after each completed turn until it is complete, paused or cleared."}),
+    )
+}
+
+/// After a completed portable turn, admit the next round of an active Gateway goal.
+pub(super) fn continue_gateway_goal(
+    app: &App,
+    input: &crate::interaction::Instruction,
+    outcome: &serde_json::Value,
+) {
+    if outcome["phase"] != "completed" {
+        return;
+    }
+    let Ok(cfg) = super::routing::profile(&app.shared) else {
+        return;
+    };
+    match app
+        .shared
+        .store
+        .claim_gateway_goal_continuation(&cfg, input.target, &input.id)
+    {
+        Ok(Some(_)) => app.shared.goal_recovery_wakeup.notify_one(),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "Gateway goal continuation not admitted"),
+    }
+}
+
+/// Hand admitted Gateway goal continuations to their writers. Runs in the
+/// shared recovery loop, outside any worker's own turn.
+pub(super) async fn dispatch_gateway_goals(app: &App) -> Result<()> {
+    for (instruction, human) in app.shared.store.gateway_goals_pending()? {
+        app.shared.store.gateway_goal_dispatched(&instruction)?;
+        if let Err(error) = super::routing::dispatch(app, &instruction, human).await {
+            tracing::warn!(%error, "Gateway goal continuation dispatch unconfirmed; not replayed");
+        }
+    }
+    Ok(())
+}

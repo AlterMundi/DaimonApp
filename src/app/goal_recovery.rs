@@ -55,6 +55,9 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Local holds remain pending");
         }
+        if super::goals::dispatch_gateway_goals(&app).await.is_err() {
+            tracing::warn!("Gateway goal continuations remain pending");
+        }
         if claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }

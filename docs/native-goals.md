@@ -69,3 +69,16 @@ clients. See [the implementation checkpoint and client contract](goal-service.md
 The first slice retains attributable native failure evidence only; it does not
 yet enable delegated execution or automatic recovery, and does not resume any
 existing goal or replace the currently implemented confirmation policy.
+
+## Gateway-run goals for other harnesses
+
+Qwen, MiniMax, Muse, Antigravity and other portable harnesses have no native
+goal loop. For their topics the same `goal` operation stores a Gateway goal
+(`gateway_goals`): set starts one attributed continuation at once when the topic
+is idle, and after every completed turn Gateway admits the next round in the
+same topic (`local-goal-continuation`, author `goal_continuation`) until the
+session calls `goal` with `complete`, someone pauses or clears it, or a Stop or
+maintenance hold applies. Rounds answer visibly in their topic. A failed turn
+does not continue by itself; resume restarts the rounds. Continuations are new
+attributed work and never replay an earlier input. The shared recovery loop
+dispatches them, outside any worker's own turn.

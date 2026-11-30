@@ -380,6 +380,9 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
     if author["kind"] == "workflow_step" {
         return super::workflows::input_allowed_on(conn, &author, &i);
     }
+    if author["kind"] == "goal_continuation" {
+        return super::gateway_goals::continuation_allowed_on(conn, &i, &author);
+    }
     let call = author["local_request"]
         .as_str()
         .context("Missing local request provenance")?;
@@ -666,6 +669,9 @@ pub(super) fn controller_parent_eligible_on(
     };
     if author["kind"] == "session_result" {
         return paired_result_parent_on(conn, parent);
+    }
+    if author["kind"] == "goal_continuation" {
+        return super::gateway_goals::continuation_allowed_on(conn, parent, &author);
     }
     if author["kind"] == "quota_recovery" {
         // Permit retained-result reads without making a recovery a coordination root.
