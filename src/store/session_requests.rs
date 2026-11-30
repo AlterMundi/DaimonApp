@@ -1072,7 +1072,7 @@ impl Store {
         report_to_topic: bool,
         hold: Option<HoldSpec>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
-        if caller == target
+        if (caller == target && !crate::interaction::native_claude_goal(text))
             || text.trim().is_empty()
             || text.len() > 16000
             || client.is_empty()
