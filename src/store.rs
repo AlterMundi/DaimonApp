@@ -69,6 +69,7 @@ pub(crate) use matrix::publication::{
 };
 pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
+pub(crate) mod model_activation;
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
 pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
@@ -1383,9 +1384,11 @@ impl Store {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<()> {
+        let model_explicit = model.is_some();
         let (model, effort) = (model.map(str::to_owned), effort.map(str::to_owned));
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let previous: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: Option<(Option<String>, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT selection_harness, selection_model, selection_effort FROM sessions
                  WHERE chat_id=?1 AND thread_id=?2",
@@ -1403,8 +1406,15 @@ impl Store {
         let same = previous_harness.as_deref() == Some(harness);
         let model = model.or(same.then_some(previous_model).flatten());
         let effort = effort.or(same.then_some(previous_effort).flatten());
+        if harness == "claude" && model_explicit {
+            tx.execute(
+                "DELETE FROM claude_model_activations WHERE session_id=(
+                SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2)",
+                params![key.chat_id, key.thread_id],
+            )?;
+        }
         let selected = model.is_some() || effort.is_some();
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET selection_harness=?3, selection_model=?4, selection_effort=?5, updated_at=?6
              WHERE chat_id=?1 AND thread_id=?2",
             params![
@@ -1416,6 +1426,7 @@ impl Store {
                 now_string()
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1426,23 +1437,32 @@ impl Store {
         harness: &str,
         model: bool,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let column = if model {
             "selection_model"
         } else {
             "selection_effort"
         };
-        conn.execute(
+        tx.execute(
             &format!(
                 "UPDATE sessions SET {column}=NULL, updated_at=?4 WHERE chat_id=?1 AND thread_id=?2 AND selection_harness=?3"
             ),
             params![key.chat_id, key.thread_id, harness, now_string()],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET selection_harness=NULL WHERE chat_id=?1 AND thread_id=?2
              AND selection_model IS NULL AND selection_effort IS NULL",
             params![key.chat_id, key.thread_id],
         )?;
+        if harness == "claude" && model {
+            tx.execute(
+                "DELETE FROM claude_model_activations WHERE session_id=(
+                SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2)",
+                params![key.chat_id, key.thread_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1977,6 +1997,13 @@ impl Store {
         add_column_if_missing(&conn, "turns", "execution_generation", "TEXT")?;
         add_column_if_missing(&conn, "turns", "native_session_usage", "TEXT")?;
         add_column_if_missing(&conn, "turns", "native_model", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "model_activation", "TEXT")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS claude_model_activations(
+            session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            generation TEXT NOT NULL,id TEXT NOT NULL UNIQUE,model TEXT NOT NULL,
+            remaining INTEGER NOT NULL CHECK(remaining>=0))",
+        )?;
         add_column_if_missing(&conn, "sessions", "selection_harness", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "selection_model", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "selection_effort", "TEXT")?;
