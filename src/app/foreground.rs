@@ -89,6 +89,7 @@ impl WorkerProgress {
         let debounce = std::time::Duration::from_millis(shared.config.edit_debounce_ms)
             .max(crate::telegram::outbound_interval_for_chat(key.chat_id));
         let task = tokio::spawn(async move {
+            let mut delivered = false;
             while updates.changed().await.is_ok() {
                 let text = updates.borrow_and_update().clone();
                 // A streamed footer may not yet be valid JSON. Withhold it
@@ -110,10 +111,15 @@ impl WorkerProgress {
                         html_escape::encode_safe(text).into_owned(),
                     ))
                     .await;
-                if result.is_err() {
+                if !matches!(result, Ok(true)) {
                     // A rejected or unconfirmed preview must never delay or
                     // replace the canonical native reply.
+                    tracing::warn!(local_turn, "Telegram did not confirm the Claude draft");
                     break;
+                }
+                if !delivered {
+                    tracing::info!(local_turn, "Telegram accepted the Claude draft");
+                    delivered = true;
                 }
                 tokio::time::sleep(debounce).await;
             }
@@ -126,6 +132,12 @@ impl WorkerProgress {
     }
 
     fn receive(&mut self, progress: &Value) {
+        if matches!(progress["kind"].as_str(), Some("tool" | "subagent")) {
+            if self.text.is_empty() && self.drafts.borrow().is_empty() {
+                self.drafts.send_replace("Working…".to_owned());
+            }
+            return;
+        }
         if progress["kind"] != "draft" {
             return;
         }
@@ -1169,6 +1181,11 @@ fn submitted_worker_outcome_matches(
                         outcome["workObserved"].is_boolean()
                             && outcome["terminalObserved"].is_boolean()
                     }
+                    ForegroundEngine::Qwen => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true)
+                    }
                     ForegroundEngine::Muse => {
                         outcome["terminalObserved"] == true
                             && !outcome["nativeTurn"]
@@ -2021,6 +2038,14 @@ pub(super) async fn run_routed_portable(
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Routed worker cancelled")),
             result = super::matrix::authenticate_foreground_body(&config.transport,&source) => result,
         }?;
+        // Only the dedicated, paired controller operation can produce a
+        // session-authored native goal command.
+        let session_goal = engine == ForegroundEngine::Claude
+            && routed_host_access
+            && !transcribed_original
+            && request.attachments.is_empty()
+            && author.as_ref().is_some_and(|a| a["kind"] == "session_request" && a["claude_goal"] == true)
+            && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && human_authored
@@ -2033,10 +2058,12 @@ pub(super) async fn run_routed_portable(
         anyhow::ensure!(
             !crate::interaction::native_claude_goal(&request.prompt)
                 || direct_original
-                || conversation_goal,
+                || conversation_goal
+                || session_goal,
             "Direct Conversation goal no longer matches its retained selection"
         );
-        let native_goal_command = owned_goal && (direct_original || conversation_goal);
+        let native_goal_command =
+            (owned_goal && (direct_original || conversation_goal)) || session_goal;
         // A new status or clear command can address a goal that is still
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
@@ -2197,7 +2224,11 @@ pub(super) async fn run_routed_portable(
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
                     require_recovery_context: missing_resume.is_some(),
-                    text: hold_prompt.as_deref().unwrap_or(&request.prompt),
+                    text: if session_goal {
+                        input.text.trim_end()
+                    } else {
+                        hold_prompt.as_deref().unwrap_or(&request.prompt)
+                    },
                     attachments: &request.attachments,
                     body: body.clone(),
                     cancel: &cancel,

@@ -33,7 +33,7 @@ export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
   onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn, onPromptRequest, afterPrompt,
-  startPromptRequests, preserveMessageBoundaries = false,
+  startPromptRequests, preserveMessageBoundaries = false, promptQuota,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -57,6 +57,8 @@ export async function runAcpTurn({
   let exposed = false;
   let inputAccepted = false;
   let rejectedTool = false;
+  let workObserved = false;
+  let subscriptionLimit;
   async function acceptInput() {
     if (!interruptSent && !inputAccepted && onInputAccepted) {
       await onInputAccepted(nativeSessionId);
@@ -152,6 +154,9 @@ export async function runAcpTurn({
           continue;
         }
         if (value.id !== id || !('result' in value) || 'error' in value) {
+          if (method === 'session/prompt' && value.id === id && !('result' in value)) {
+            subscriptionLimit = promptQuota?.(value.error);
+          }
           throw new Error('ACP response unconfirmed');
         }
         return value.result;
@@ -199,6 +204,7 @@ export async function runAcpTurn({
     }, async ({ sessionId, update } = {}) => {
       if (sessionId !== nativeSessionId) throw new Error('ACP update came from another session');
       if (!interruptSent && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
+        workObserved = true;
         await onToolUpdate?.(update, acceptInput);
       }
       if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
@@ -209,7 +215,10 @@ export async function runAcpTurn({
         && nextId && nextId !== messageId ? '\n\n' : '';
       answerBytes += Buffer.byteLength(chunk) + separator.length;
       if (answerBytes > MAX_REPLY_BYTES) throw new Error('ACP response exceeds bound');
-      if (chunk.trim()) await acceptInput();
+      if (chunk.trim()) {
+        workObserved = true;
+        await acceptInput();
+      }
       answer += separator + chunk;
       messageId = nextId;
     }, () => {
@@ -248,6 +257,10 @@ export async function runAcpTurn({
     }
     return { phase: 'completed', sessionId: nativeSessionId, text: answer, ...evidence };
   } catch {
+    if (subscriptionLimit && !interruptSent && !stop.aborted) {
+      return { phase: 'subscription_limited', sessionId: nativeSessionId, terminalObserved: true,
+        ...(workObserved ? { workObserved } : {}), limit: subscriptionLimit };
+    }
     return exposed
       ? { phase: 'uncertain',
         reason: rejectedTool && !interruptSent && !stop.aborted ? 'native_tool_declined_without_reply' : reason,

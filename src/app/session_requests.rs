@@ -24,6 +24,23 @@ struct SendArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GoalArgs {
+    action: String,
+    parent_instruction: String,
+    request_id: String,
+    selector: Option<String>,
+    condition: Option<String>,
+}
+
+fn goal_capability() -> Value {
+    json!({"description":"Set or inspect a native goal in an owned Claude topic. The command runs as a fresh turn. A result turn can only address the current topic. Clearing a goal remains a paired-human action.",
+        "arguments":{"action":"set | status","parent_instruction":"current instruction from inputs (a paired result turn may use its own)",
+        "request_id":"stable caller-chosen identifier","selector":"optional owned Claude selector; default this topic",
+        "condition":"set only: the goal condition, up to 4000 characters"}})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CancelHold {
     request_id: String,
     original_instruction: String,
@@ -125,17 +142,43 @@ pub(super) fn tool_call(
                             && i.native_turn.as_deref() == Some(&request.native_turn)
                     }).collect())
             };
-            let args:Envelope=serde_json::from_value(request.arguments.clone())?;
+            let mut args:Envelope=serde_json::from_value(request.arguments.clone())?;
+            // Claude goals: a thin, explicit form over session_request that sends the
+            // native /goal command to the selected topic (own topic by default).
+            let goal_call = portable_local.is_some() && args.operation=="goal";
+            if goal_call {
+                anyhow::ensure!(request.harness == crate::execution::Harness::Claude,
+                    "This goal operation requires the current Claude topic");
+                let Ok(goal)=serde_json::from_value::<GoalArgs>(args.arguments.clone()) else {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"Supply action (set|status), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
+                };
+                let text=match (goal.action.as_str(),goal.condition.as_deref().map(str::trim)) {
+                    ("set",Some(c)) if !c.is_empty()
+                        && !crate::interaction::native_claude_goal_control(&format!("/goal {c}"))
+                        && !["pause","resume"].iter().any(|op| c.eq_ignore_ascii_case(op)) => format!("/goal {c}"),
+                    ("status",None) => "/goal".to_owned(),
+                    _ => return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"Set needs a goal condition, not a command. Status takes no condition. Clearing requires the paired-human goal control."})),
+                };
+                if !crate::interaction::native_claude_goal(&text) {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,"reason":"Condition exceeds 4000 characters."}));
+                }
+                let send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
+                    "selector":goal.selector.unwrap_or_else(|| format!("t{}",key.thread_id)),"text":text});
+                args=Envelope{operation:"session_request".into(),arguments:send};
+            }
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
                     .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
-            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
+            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "goal" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
                 bail!("Operation is unavailable for this work session");
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
                     let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
                     if request.harness==crate::execution::Harness::Claude {
+                        operations["goal"]=goal_capability();
                         operations["session_receive"]=json!({"read_only":true,"arguments":{
                             "request_id":"exact retained local request id with recorded result evidence",
                             "include_requests":"optional true to include the recent inventory",
@@ -159,6 +202,9 @@ pub(super) fn tool_call(
                    "policy":"Use the current human instruction or its first attributed handoff to coordinate onward within the same request budget. Inspect admission and continue; do not replay uncertain effects."});
                 if request.harness != crate::execution::Harness::Claude {
                     catalog["operations"].as_object_mut().expect("operations object").remove("topic_history");
+                }
+                if request.harness == crate::execution::Harness::Claude {
+                    catalog["operations"]["goal"]=goal_capability();
                 }
                 return Ok(catalog);
             }
@@ -283,13 +329,13 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"The selected original has no accepted receipt in this native turn. Read coordination_inputs and select the current original."}));
                     }
-                    if attributed_return {
+                    if attributed_return && !goal_call {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"An attributed result is context. Starting a new local request requires a current human original or an eligible first handoff."}));
                     }
                     let (call,i,fresh)=app.shared.store.interaction_session_request_scoped(
                         key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
-                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold)?;
+                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?;
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
