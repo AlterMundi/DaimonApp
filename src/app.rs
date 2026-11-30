@@ -631,6 +631,13 @@ impl App {
         });
         let heartbeat_app = self.clone();
         let heartbeat_loop = tokio::spawn(async move {
+            // Reattach retained Codex output as soon as the new Gateway owns
+            // the store. The periodic maintenance loop remains its fallback.
+            crate::backend::Maintenance::recover(
+                &heartbeat_app,
+                crate::backend::Recovery::NativeOutput,
+            )
+            .await;
             heartbeat_app.run_instance_heartbeat_loop().await;
         });
         *self
