@@ -29,7 +29,10 @@ pub(super) async fn telegram_command(
     {
         bail!("Paired Conversation input controls require the local owner socket");
     }
-    if args.starts_with("quota ") || args.starts_with("coordination graph") {
+    if args.starts_with("quota ")
+        || args.starts_with("coordination graph")
+        || args.starts_with("hold ")
+    {
         bail!("This owner control requires the local owner socket");
     }
     if args.starts_with("creation empty ") {
@@ -52,6 +55,9 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if let Some(selected) = args.strip_prefix("hold ") {
+        return super::session_requests::owner_hold(app, human, selected).await;
+    }
     if args == "coordination graph" || args.starts_with("coordination graph ") {
         let cfg = routing::profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");

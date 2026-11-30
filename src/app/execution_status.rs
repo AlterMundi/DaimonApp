@@ -29,6 +29,18 @@ pub(super) struct PortableRuntime {
 }
 
 impl PortableRuntime {
+    pub(super) fn fresh_capacity(&self) -> bool {
+        let now = Utc::now().timestamp();
+        ["session", "weekly"].into_iter().all(|window| {
+            self.status[format!("{window}_available_percent")]
+                .as_f64()
+                .is_some_and(|n| n > 0.0)
+                && self.status[format!("{window}_resets_at")]
+                    .as_i64()
+                    .is_some_and(|t| t > now)
+        })
+    }
+
     pub(super) fn for_topic(&self, topic_id: Option<i64>) -> Value {
         let mut status = self.status.clone();
         if let Some((_, model, effort)) = self
@@ -91,6 +103,55 @@ async fn observe_claude(
         observed.clone(),
     ));
     observed
+}
+
+#[derive(Default)]
+pub(super) struct MuseCapacityCache {
+    observed: Option<([u8; 32], Instant, Option<i64>)>,
+}
+
+impl MuseCapacityCache {
+    pub(super) async fn available(&mut self, command: &[String]) -> bool {
+        let Some(index) = command.windows(2).position(|args| {
+            args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute()
+        }) else {
+            return false;
+        };
+        let Some(bytes) = profile_bytes(&command[index + 1]) else {
+            return false;
+        };
+        let key = fingerprint(command, &bytes);
+        if let Some((cached, observed, until)) = self.observed
+            && cached == key
+            && observed.elapsed() < Duration::from_secs(60)
+        {
+            return until.is_some_and(|stamp| stamp > Utc::now().timestamp_millis());
+        }
+        let mut probe = tokio::process::Command::new(&command[0]);
+        probe
+            .args(&command[1..index])
+            .args(["--observe-capacity", &command[index + 1]])
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let observation = tokio::time::timeout(Duration::from_secs(10), probe.output()).await;
+        let until = match observation {
+            Ok(Ok(output))
+                if output.status.success()
+                    && output.stdout.len() <= 256
+                    && profile_bytes(&command[index + 1])
+                        .is_some_and(|bytes| fingerprint(command, &bytes) == key) =>
+            {
+                serde_json::from_slice::<Value>(&output.stdout)
+                    .ok()
+                    .and_then(|value| value["availableUntilMs"].as_i64())
+            }
+            _ => None,
+        };
+        self.observed = Some((key, Instant::now(), until));
+        until.is_some_and(|stamp| stamp > Utc::now().timestamp_millis())
+    }
 }
 
 async fn sample_claude_runtime(

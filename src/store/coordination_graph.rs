@@ -1,5 +1,6 @@
 //! Read-only projection of retained local coordination receipts.
 use super::*;
+use crate::interaction::session_hold::{HoldPhase, HoldReceipt};
 use crate::interaction::{SubscriptionLimit, TransportPhase};
 use daimon_a2a::{Action, Coordination, Delivery, Event, FailureReason, Return, TaskState};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,7 @@ struct Evidence {
     native_status: Option<String>,
     native_input_confirmed: bool,
     subscription_limit: Option<SubscriptionLimit>,
+    hold: Option<HoldReceipt>,
     canonical_result: Option<String>,
     result_deferred: bool,
     completed_coverage: bool,
@@ -59,6 +61,8 @@ struct Edge {
     terminal_return: Return,
     failure: Option<FailureReason>,
     rejection: Option<daimon_a2a::RejectionReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hold: Option<HoldReceipt>,
     projection_gap: Option<ProjectionGap>,
     admitted_at: Option<String>,
     started_at: Option<String>,
@@ -71,6 +75,8 @@ struct Edge {
 struct Receipts {
     instruction: String,
     native_harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription_limit: Option<SubscriptionLimit>,
     canonical_result: Option<String>,
     return_instruction: Option<String>,
     return_claim: Option<String>,
@@ -113,6 +119,31 @@ impl Evidence {
                 Ok(())
             };
 
+            if let Some(hold) = &self.hold {
+                apply(Event::Held)?;
+                match hold.phase {
+                    HoldPhase::Held => return Ok(()),
+                    HoldPhase::Released => apply(Event::HoldReleased)?,
+                    HoldPhase::Expired | HoldPhase::Canceled => {
+                        if hold.phase == HoldPhase::Expired {
+                            apply(Event::HoldExpired)?;
+                        } else {
+                            apply(Event::CancelRequested)?;
+                            apply(Event::Canceled)?;
+                        }
+                        if hold.result_id.is_some() {
+                            apply(Event::OutcomeRetained)?;
+                            if final_return && self.return_native_confirmed {
+                                apply(Event::OutcomeDelivered)?;
+                                if self.return_claim.is_some() {
+                                    apply(Event::OutcomeIncorporated)?;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             match self.transport {
                 Some(P::Uncertain | P::Submitting | P::Steering) => {
                     apply(Event::DeliveryUncertain)?
@@ -203,6 +234,17 @@ impl Store {
         topic: Option<SessionKey>,
         query: GraphQuery,
     ) -> Result<GraphPage> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::coordination_graph_on(&conn, human, chat, topic, query)
+    }
+
+    fn coordination_graph_on(
+        conn: &Connection,
+        human: i64,
+        chat: i64,
+        topic: Option<SessionKey>,
+        query: GraphQuery,
+    ) -> Result<GraphPage> {
         let limit = query.limit.unwrap_or(16);
         anyhow::ensure!(
             (1..=MAX_PAGE).contains(&limit)
@@ -211,7 +253,6 @@ impl Store {
                 && topic.is_none_or(|key| key.chat_id == chat),
             "Invalid coordination graph selection"
         );
-        let conn = self.conn.lock().expect("store mutex poisoned");
         let mut select = conn.prepare(
             "WITH page AS (
                 SELECT c.rowid AS cursor, c.*, caller.session_title AS caller_title,
@@ -234,7 +275,10 @@ impl Store {
                        OR coalesce(t.execution_harness='codex' AND i.phase='accepted'
                            AND json_type(i.doc,'$.native_turn')='text'
                            AND t.native_thread_id=json_extract(i.doc,'$.native_thread'),0),
-                   json_extract(i.doc,'$.subscription_limit'),src.created_at,t.started_at,t.completed_at,
+                   json_extract(i.doc,'$.subscription_limit'),src.created_at,t.started_at,
+                   coalesce(t.completed_at,
+                       CASE WHEN json_extract(p.doc,'$.hold.phase') IN ('expired','canceled')
+                       THEN json_extract(p.doc,'$.hold.settled_at') END),
                    (SELECT r.id FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
                     WHERE d.request_id=i.id AND d.human_id=p.human_id
                       AND r.local_turn=t.id AND r.native_thread=json_extract(i.doc,'$.native_thread')
@@ -247,7 +291,8 @@ impl Store {
                       AND json_extract(h.payload_json,'$.blocking')=1
                       AND json_extract(h.payload_json,'$.source.turnId')=json_extract(i.doc,'$.native_turn')
                       AND json_extract(h.payload_json,'$.source.kind') IN ('question','approval')
-                    ORDER BY h.rowid DESC LIMIT 1)
+                    ORDER BY h.rowid DESC LIMIT 1),
+                   json_extract(p.doc,'$.hold')
             FROM page p
             LEFT JOIN interaction_instructions i ON i.id=p.target_instruction AND p.receiver_topic IS NOT NULL
             LEFT JOIN interaction_sources src ON src.id=i.input_id AND src.human_id=p.human_id
@@ -302,7 +347,7 @@ impl Store {
                 .as_deref()
                 .map(|result| super::session_requests::progress_event(&id, result));
             let (return_instruction, return_native_confirmed, return_claim) = return_receipt(
-                &conn,
+                conn,
                 human,
                 from,
                 final_return.as_deref(),
@@ -323,7 +368,8 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM interaction_deliveries d
                      WHERE d.result_id=?1 AND d.request_id=?2 AND d.human_id=?3
                        AND json_extract(d.doc,'$.current')=1 AND json_extract(d.doc,'$.completed')=1)",
-                    params![result, instruction, human], |row| row.get(0),
+                    params![result, instruction, human],
+                    |row| row.get(0),
                 )?,
                 None => false,
             };
@@ -339,6 +385,10 @@ impl Store {
                 result_deferred,
                 completed_coverage,
                 blocking_requirement: row.get(18)?,
+                hold: row
+                    .get::<_, Option<String>>(19)?
+                    .map(|doc| serde_json::from_str(&doc))
+                    .transpose()?,
                 canonical_result: result,
                 return_instruction,
                 return_native_confirmed,
@@ -356,7 +406,8 @@ impl Store {
             *return_counts
                 .entry(enum_name(coordination.ret)?)
                 .or_insert(0) += 1;
-            let disposition = if evidence.completed_coverage {
+            let hold_result = evidence.hold.as_ref().and_then(|hold| hold.result_id);
+            let disposition = if evidence.completed_coverage || hold_result.is_some() {
                 ReceiptDisposition::Terminal
             } else if evidence.return_instruction.is_some() || evidence.result_deferred {
                 ReceiptDisposition::Progress
@@ -372,6 +423,7 @@ impl Store {
                 terminal_return: coordination.ret,
                 failure: coordination.failure,
                 rejection: coordination.rejection,
+                hold: evidence.hold,
                 projection_gap,
                 admitted_at: row.get(13)?,
                 started_at: row.get(14)?,
@@ -379,7 +431,10 @@ impl Store {
                 receipts: Receipts {
                     instruction: evidence.instruction,
                     native_harness: evidence.native_harness,
-                    canonical_result: evidence.canonical_result,
+                    subscription_limit: evidence.subscription_limit,
+                    canonical_result: evidence
+                        .canonical_result
+                        .or_else(|| hold_result.map(|id| id.to_string())),
                     return_instruction: evidence.return_instruction,
                     return_claim: evidence.return_claim,
                     disposition,
@@ -399,6 +454,29 @@ impl Store {
             next_before,
         })
     }
+}
+
+pub(super) fn dependency_state_on(
+    conn: &Connection,
+    owner: i64,
+    caller: SessionKey,
+    id: Uuid,
+) -> Result<Option<TaskState>> {
+    let page = Store::coordination_graph_on(
+        conn,
+        owner,
+        caller.chat_id,
+        Some(caller),
+        GraphQuery {
+            request_id: Some(id),
+            ..Default::default()
+        },
+    )?;
+    Ok(page
+        .edges
+        .first()
+        .filter(|edge| edge.from == caller)
+        .and_then(|edge| edge.state))
 }
 
 /// Join either the reserved final instruction or the retained progress event
