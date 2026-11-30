@@ -65,3 +65,50 @@ RESIDENT_WORKER_TEST_SYSTEMD=1 python3 -B tests/resident_worker_io.py
 
 The resident transport is a qualification component. Gateway must consume it
 and pass the full release exercise before this procedure is used in production.
+
+## Warm-session latency
+
+Reattaching to an already active attempt and reusing an idle native session
+across distinct turns are separate operations. Implement and qualify
+reattachment first. Then reuse an idle session only when owner, workspace,
+profile, credential lane and requested native identity still match. Retire
+stale workers on idle or when their first new turn cannot be proven unsent.
+Evict idle workers before approaching the owning service's memory or task
+limits. Keep protocol deadlines for handshakes and acknowledgements separate
+from deliberate native thinking time. Tune idle expiry and memory limits from
+observed warm working sets. Do not include provider keys or prompt text in
+timing events.
+
+Record these timestamps for each original and native attempt:
+
+| Event | Source |
+| --- | --- |
+| Original received | Gateway admission, before waiting for a worker |
+| Worker started or reused | Resident service, with process generation and cold/warm classification |
+| Workspace, configuration and MCP ready | Adapter readback for each stage it can separately attest |
+| Selected account verified | Existing adapter credential or account confirmation; use unknown for opaque startup |
+| Prompt submitted | Adapter at the existing native write boundary |
+| First assistant text delta | Native stream, excluding tools, status and heartbeat; use unknown when the stream cannot expose it |
+| First text projected and completed | Gateway or TeleDaimon receipt, and native terminal outcome |
+
+Use monotonic durations within each process and an attributed operation ID
+across the boundary. Record preparation spans separately when MCP and account
+checks run concurrently. Compare paired cold and warm runs of the same
+bounded task, version, model and credential lane. Report counts, median and
+p95 per boundary; surface missing events and never infer model latency from
+the final answer.
+
+| Harness | Resident path and specific qualification |
+| --- | --- |
+| Codex | Reuse the shared App Server. Observe root deltas, steer or interrupt the exact physical turn, and reconnect without a second start. |
+| Claude SDK | Retain the query and streaming input where the installed SDK supports successive turns. Keep MCP sessions and task updates alive. Verify original attribution and the accounting of child calls. |
+| Claude Code Mode | Own the PTY from the resident service. Persist correlated output and capture acknowledged interactive input. Reconnecting a viewer must not send keystrokes automatically. Use assistant output as the observable boundary unless structured token events are available. |
+| Antigravity | Keep the ACP session and MCP catalog attached. Verify prompt, permission handling, in-turn cancellation and any available native steering separately. |
+| Muse | Keep the native MSP host with its subscription lane and durable session. Subscribe or reconcile by session, turn and command IDs. Verify streamed output, steer and cancellation on the installed MSP version. |
+| Qwen | Keep the ACP session and the existing signed catalog. Verify the native correction readback on the same prompt; recognize closed prompts and preserve the exact retained session for the next turn. |
+| MiniMax | Keep its ACP session and profile. Exercise the existing steer extension and exact cancellation against the live turn, and verify late results from the retained native session. |
+
+The opt-in synthetic worker fixture can print local process/socket timings
+with `RESIDENT_WORKER_TEST_TIMINGS=1`. Those timings describe the transport
+and collector restart only. They include no provider, MCP discovery or
+subscription handshake.

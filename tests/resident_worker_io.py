@@ -46,11 +46,13 @@ def wait_for(probe):
 
 
 def collector(state, evidence):
+    connecting = time.perf_counter_ns()
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(10)
         connection.connect(str(state / "worker.sock"))
         wire = connection.makefile("rwb")
         assert json.loads(wire.readline()) == {"attached": True}
+        attach_ns = time.perf_counter_ns() - connecting
 
         def send(command):
             wire.write(json.dumps(command).encode() + b"\n")
@@ -88,7 +90,7 @@ def collector(state, evidence):
         assert request(frame("steer", 2, id="different")) == {"error": "invalid_operation"}
         steer = next_event(cursor)
         assert steer["frame"] == {**BINDING, "type": "steer_accepted", "id": "same-correction"}
-        (evidence / "reattached").touch()
+        (evidence / "reattached").write_text(str(attach_ns))
         wait_for((evidence / "continue").exists)
         assert request(frame("fixture_continue", 3)) == {"status": "written"}
         final = next_event(steer["cursor"])
@@ -125,9 +127,11 @@ class ResidentWorkerTest(unittest.TestCase):
                     ["systemctl", "--user", "show", unit, f"--property={key}", "--value"],
                     text=True, timeout=5).strip()
 
+            starting = time.perf_counter_ns()
             launch(broker, sys.executable, "-B", BROKER, "--state", state,
                    "--", sys.executable, "-B", native)
             wait_for((state / "worker.sock").is_socket)
+            cold_ns = time.perf_counter_ns() - starting
             resident_pid = service_value(broker, "MainPID")
             launch(client, sys.executable, "-B", Path(__file__).resolve(), "collector", state, root)
             wait_for((root / "first-cursor").exists)
@@ -139,8 +143,11 @@ class ResidentWorkerTest(unittest.TestCase):
             wait_for(lambda: journal("SELECT seq FROM input WHERE seq=2 AND status='written'"))
             self.assertNotEqual(service_value(broker, "ControlGroup"), service_value(client, "ControlGroup"))
             self.assertEqual(service_value(broker, "MainPID"), resident_pid)
+            replacing = time.perf_counter_ns()
             subprocess.run(["systemctl", "--user", "restart", client], check=True, timeout=8)
-            wait_for((root / "reattached").exists)
+            reattached = root / "reattached"
+            warm_ns = wait_for(lambda: int(reattached.read_text() or "0") if reattached.exists() else 0)
+            restart_ns = time.perf_counter_ns() - replacing
             self.assertEqual(service_value(broker, "MainPID"), resident_pid)
             (root / "continue").touch()
             wait_for((root / "final.json").exists)
@@ -149,6 +156,10 @@ class ResidentWorkerTest(unittest.TestCase):
                              [(1, "written"), (2, "written"), (3, "written")])
             self.assertEqual(len(journal("SELECT seq FROM output")), 3)
             self.assertEqual(journal("SELECT status,code FROM terminal"), [("exited", 0)])
+            if os.environ.get("RESIDENT_WORKER_TEST_TIMINGS") == "1":
+                print(json.dumps({"synthetic_process_start_ms": cold_ns / 1e6,
+                                  "warm_socket_attach_ms": warm_ns / 1e6,
+                                  "collector_restart_ms": restart_ns / 1e6}))
 
 
 if __name__ == "__main__":
