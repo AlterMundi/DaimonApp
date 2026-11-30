@@ -349,6 +349,13 @@ The tested path therefore has no qualified in-turn receipt. Compare the
 specific provider and adapter versions at a tool boundary and after reconnect
 before advertising steer on this route.
 
+On the Gateway path, a correction for an active Antigravity turn queues
+under the same topic. A Gateway integration fixture holds the native final,
+submits the correction through Conversation while the Telegram turn is active,
+and verifies that no second native turn starts until the final is released.
+The worker then resumes the exact native session, acknowledges the correction
+once, and produces a separate result in that topic.
+
 The real agy test reads an installed fixture skill, searches DMK and reads
 the selected original. The staged ITACA binding separately verifies the
 installed catalog and the existing owner-selected DMK pool through the signed
