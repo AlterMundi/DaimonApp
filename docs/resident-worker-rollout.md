@@ -263,6 +263,13 @@ and one Telegram final without another provider request. Readiness can be
 retried during owner socket replacement. Telegram admissions retain their
 existing offset and receipt checks.
 
+After replacement, verify that the current writer adopted each running
+instruction. A surviving service PID only establishes worker continuity.
+For an already committed attempt, the collector checks the receiving topic,
+owner, generation, stop state and journal position. New tool operations still
+check the current source authority. The canonical result retains its original
+audience and delivery checks.
+
 Set `FOREGROUND_TEST_RESIDENT_ROLLBACK` to a second compatible binary to
 run a live predecessor → successor → predecessor sequence before releasing the
 final event. The fixture checks that the same Claude turn and projection
@@ -285,5 +292,5 @@ sending a different final-answer marker while that tool is running, and
 checking that the correction changes the answer in the same turn. Inspect
 both original and correction receipts and ensure the native turn ID is shared.
 A visibly queued correction that only takes effect on the next turn fails
-this check. Use the rolling-update qualification above before a production
-binary change.
+this check. Use the rolling-update qualification above when verifying a
+production change for continuity.
