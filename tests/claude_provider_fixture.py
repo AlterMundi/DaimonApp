@@ -446,6 +446,8 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                 if reason == "end_turn" and not draft.is_set():
                     def before_finish():
                         assert draft.wait(12), "Telegram did not observe the native text delta"
+                        if release := getattr(self.server, "resident_release_final", None):
+                            assert release.wait(20), "Gateway did not return before the final delta"
             self.send_fixture_message(
                 data, f"{fixture_id}_{prior}", block, delta, reason, before_finish=before_finish,
             )

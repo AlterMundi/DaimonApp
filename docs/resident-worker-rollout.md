@@ -216,6 +216,15 @@ provider and an independent TeleDaimon process. Set
 fixture. The provider withholds the final SSE event until the Telegram endpoint
 observes the draft on the selected running turn.
 
+Set `FOREGROUND_TEST_TELEGRAM_TOPIC=1 FOREGROUND_TEST_TELEGRAM_RESIDENT=1`
+in the signed foreground fixture with the installed Claude CLI and SDK.
+The loopback provider holds its final SSE event after publishing the draft.
+The fixture restarts Gateway, checks the same resident service PID, native
+session and TeleDaimon projection socket, then verifies one canonical result
+and one Telegram final without another provider request. Readiness can be
+retried during owner socket replacement. Telegram admissions retain their
+existing offset and receipt checks.
+
 Use the existing joined Claude Telegram steer fixture as the native reference.
 It delays a bounded shell tool, submits both a Telegram original and a
 Conversation original while Claude is working, and verifies their receipts on
