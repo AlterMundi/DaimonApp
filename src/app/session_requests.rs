@@ -547,7 +547,9 @@ impl HoldCapacityCache {
                     return Ok(false);
                 };
                 Ok(matches!(
-                    self.minimax.observe(&worker.worker_command).await,
+                    self.minimax
+                        .observe_with_timeout(&worker.worker_command, Duration::from_secs(17))
+                        .await,
                     super::execution_status::SubscriptionCapacity::AvailableUntil(_)
                 ))
             }

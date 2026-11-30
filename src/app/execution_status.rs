@@ -127,6 +127,25 @@ impl SubscriptionCapacityCache {
         command: &[String],
         reset_ms: i64,
     ) -> SubscriptionCapacity {
+        self.observe_after_with_timeout(command, reset_ms, Duration::from_secs(10))
+            .await
+    }
+
+    pub(super) async fn observe_with_timeout(
+        &mut self,
+        command: &[String],
+        timeout: Duration,
+    ) -> SubscriptionCapacity {
+        self.observe_after_with_timeout(command, i64::MIN, timeout)
+            .await
+    }
+
+    async fn observe_after_with_timeout(
+        &mut self,
+        command: &[String],
+        reset_ms: i64,
+        timeout: Duration,
+    ) -> SubscriptionCapacity {
         let Some((index, key)) = capacity_profile_key(command) else {
             return SubscriptionCapacity::Unknown;
         };
@@ -154,7 +173,7 @@ impl SubscriptionCapacityCache {
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let observation = tokio::time::timeout(Duration::from_secs(10), probe.output()).await;
+        let observation = tokio::time::timeout(timeout, probe.output()).await;
         let capacity = match observation {
             Ok(Ok(output))
                 if output.status.success()

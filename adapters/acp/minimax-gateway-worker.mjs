@@ -58,7 +58,8 @@ async function run(flag, path) {
     LANG: 'C.UTF-8',
   };
   if (flag === '--observe-capacity') {
-    const signal = AbortSignal.timeout(8_000);
+    // Signature, selected account, and fresh ACP quota are sequential reads.
+    const signal = AbortSignal.timeout(15_000);
     await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
     await requireSelectedAccount(profile, env, signal);
     const observation = await observeMiniMaxCapacity({ ...profile, env, signal });
