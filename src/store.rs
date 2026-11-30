@@ -1667,6 +1667,9 @@ impl Store {
                 self.instance_id
             ],
         )?;
+        if status == "completed" {
+            native_recovery::settle_attached_original_on(conn, turn_id, &now)?;
+        }
         Ok(())
     }
 

@@ -141,6 +141,16 @@ Antigravity uses its [documented custom Gemini endpoint](https://antigravity.goo
 These fixtures use synthetic credentials and do not test production allowance
 or authenticate against provider accounts.
 
+Run `python3 -B tests/resident_codex_io.py PATH_TO_GATEWAY PATH_TO_CODEX`
+for the separately supervised Codex App Server. The loopback Responses
+provider holds a real native turn while Gateway restarts. The owner
+`attach-active` command subscribes to the exact physical writer, then the
+fixture verifies one provider request, one displayed final and settlement of
+the original Telegram receipt. The independent Activity observer keeps its
+PID and publishes a fresh connected reading after replacement. This tests the
+owner attachment command. A production cutover must enumerate and attach
+each retained Codex writer through the same control.
+
 ## Keep owner ingress present during selection
 
 The owner service can inherit one systemd descriptor named `daimon-owner`.
