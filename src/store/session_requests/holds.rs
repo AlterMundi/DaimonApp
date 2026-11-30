@@ -368,25 +368,17 @@ fn conditions_ready(
             HoldCondition::Time { not_before } if now < *not_before => return Ok(false),
             HoldCondition::Time { .. } => {}
             HoldCondition::Dependency { after_request } => {
-                let matches = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM interaction_session_requests r
-                       JOIN interaction_instructions i ON i.id=r.target_instruction
-                       LEFT JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
-                       WHERE r.id=?1 AND r.human_id=?2 AND r.caller_chat=?3 AND r.caller_topic=?4
-                         AND (t.status='completed' OR (?5 AND (
-                           r.phase='withdrawn' OR i.phase IN ('rejected','cancelled')
-                           OR json_extract(r.doc,'$.hold.phase') IN ('expired','canceled')
-                         ))))",
-                    params![
-                        after_request.request_id.to_string(),
-                        hold.human,
-                        hold.caller.chat_id,
-                        hold.caller.thread_id,
-                        after_request.outcome == AfterOutcome::Any
-                    ],
-                    |row| row.get::<_, bool>(0),
+                use daimon_a2a::TaskState;
+                let state = super::super::coordination_graph::dependency_state_on(
+                    conn,
+                    hold.human,
+                    hold.caller,
+                    after_request.request_id,
                 )?;
-                if !matches {
+                let ready = state == Some(TaskState::Completed)
+                    || (after_request.outcome == AfterOutcome::Any
+                        && state.is_some_and(TaskState::is_terminal));
+                if !ready {
                     return Ok(false);
                 }
             }
