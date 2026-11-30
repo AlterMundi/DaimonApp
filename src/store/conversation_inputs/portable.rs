@@ -363,6 +363,7 @@ impl Store {
         local: i64,
         body: &Value,
         prepared: &Value,
+        activation: Option<(&crate::store::model_activation::ModelLaunch, bool)>,
     ) -> Result<bool> {
         let session = prepared["native_session_id"]
             .as_str()
@@ -386,6 +387,17 @@ impl Store {
              AND execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)",
             params![session,scope,body.to_string(),local])?;
         if changed != 1 {
+            return Ok(false);
+        }
+        if let Some((expected, charge)) = activation
+            && !super::super::model_activation::reserve_on(
+                &tx,
+                current.session,
+                local,
+                expected,
+                charge,
+            )?
+        {
             return Ok(false);
         }
         tx.execute(
@@ -429,6 +441,9 @@ impl Store {
             ("queued", None) => ("failed", "claude_rejected"),
             _ => bail!("Portable turn is already settled or unexposed"),
         };
+        if current.phase == "sending" && (refused || outcome["phase"] == "not_submitted") {
+            super::super::model_activation::refund_on(&tx, local)?;
+        }
         let visible = reply.map(crate::interaction::visible_answer);
         if current.phase == "sending" {
             super::super::retain_claude_session_usage_on(&tx, local, outcome)?;
