@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { lstat, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { observeMatrixBody, readDmkObservation, validObservationCommand } from '../owner-observation.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
@@ -21,6 +23,8 @@ const MEMORY = 'dmk_read_selected';
 const SKILL = 'shared_skill';
 const RECALL = 'dmk_recall';
 const BINDING = ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'];
+const exec = promisify(execFile);
+const antigravityCapacity = fileURLToPath(new URL('./antigravity-capacity.py', import.meta.url));
 
 function validMemory(value) {
   return closed(value, ['command', 'inputId', 'pool', 'recordUid', 'revision', 'bodyRef'])
@@ -186,7 +190,7 @@ async function gooseEnvironment(profile) {
   };
 }
 
-async function main(path) {
+async function main(path, readCapacity = false) {
   const stop = new AbortController();
   const deadline = setTimeout(() => stop.abort(), 125_000);
   stop.signal.addEventListener('abort', () => process.stdin.destroy(), { once: true });
@@ -224,6 +228,17 @@ async function main(path) {
           || !Number.isInteger(profile.providerPort) || profile.providerPort < 1 || profile.providerPort > 65535))
         || typeof profile.model !== 'string' || !profile.model || profile.model.length > 128) {
       throw new Error('Invalid ACP owner profile');
+    }
+    if (readCapacity) {
+      if (!agy) throw new Error('This worker has no account capacity reader');
+      const signal = AbortSignal.timeout(9_000);
+      await observe(profile, signal);
+      const { stdout } = await exec('/usr/bin/python3', [
+        '-B', antigravityCapacity, profile.binary, profile.cwd, profile.model, profile.effort,
+      ], { env: { HOME: profile.home, PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+        signal, maxBuffer: 1024 });
+      process.stdout.write(stdout);
+      return;
     }
     const first = (await pipe.next()).value;
     const topic = agy || Object.hasOwn(first ?? {}, 'workspace');
@@ -413,6 +428,7 @@ async function main(path) {
 try {
   const [flag, path, ...rest] = process.argv.slice(2);
   if (flag === '--profile' && path && !rest.length) await main(path);
+  else if (flag === '--observe-capacity' && path && !rest.length) await main(path, true);
   else if (flag === '--matrix-mcp' && !path) await serveMcp(JSON.parse(process.env.DAIMON_OBSERVATION));
   else throw new Error('Explicit worker mode required');
 } catch {

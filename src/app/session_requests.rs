@@ -337,7 +337,7 @@ pub(super) fn tool_call(
                     if args.hold.is_none()
                         && let Some((crate::interaction::ForegroundEngine::Muse, worker)) =
                             cfg.portable_route(targets[0])
-                        && let super::execution_status::MuseCapacity::ExhaustedUntil(until) =
+                        && let super::execution_status::SubscriptionCapacity::ExhaustedUntil(until) =
                             app.shared.muse_capacity_cache.lock().await.observe(&worker.worker_command).await
                     {
                         muse_exhausted_until = Some(until);
@@ -418,6 +418,7 @@ pub(super) fn next_hold_deadline(
 #[derive(Default)]
 pub(super) struct HoldCapacityCache {
     codex: Option<(std::time::Instant, Option<i64>)>,
+    antigravity: super::execution_status::SubscriptionCapacityCache,
 }
 
 impl HoldCapacityCache {
@@ -468,7 +469,7 @@ impl HoldCapacityCache {
                     .await;
                 return Ok(matches!(
                     capacity,
-                    super::execution_status::MuseCapacity::AvailableUntil(_)
+                    super::execution_status::SubscriptionCapacity::AvailableUntil(_)
                 ) && super::execution_status::muse_quota_profile(command).as_deref()
                     == Some(quota.profile.as_str()));
             }
@@ -535,7 +536,18 @@ impl HoldCapacityCache {
                         .await
                         .observe(&worker.worker_command)
                         .await,
-                    super::execution_status::MuseCapacity::AvailableUntil(_)
+                    super::execution_status::SubscriptionCapacity::AvailableUntil(_)
+                ))
+            }
+            Some(Harness::Antigravity) => {
+                let Some((crate::interaction::ForegroundEngine::Antigravity, worker)) =
+                    config.portable_route(input.target)
+                else {
+                    return Ok(false);
+                };
+                Ok(matches!(
+                    self.antigravity.observe(&worker.worker_command).await,
+                    super::execution_status::SubscriptionCapacity::AvailableUntil(_)
                 ))
             }
             Some(Harness::Claude) => {

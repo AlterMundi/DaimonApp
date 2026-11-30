@@ -1587,8 +1587,12 @@ Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
 `after_request` selects a retained request of the same caller. Its default is
 `completed`; choose `any` for a confirmed terminal outcome. Missing or stale
 capacity keeps the request held until expiry. Capacity can be observed on the
-shared Codex server, the selected Claude subscription, and Muse subscriptions
-that report fresh usage. Gateway holds a new attributed Muse request before
+shared Codex server and the selected Claude or Muse subscription. A qualified
+Antigravity 1.5.20 Gemini route reads the
+selected model's five-hour and weekly quota from the native status line after
+observing the native quota panel load. The read does not start a conversation.
+Unsupported models, missing windows, cached panel redraws, and native refresh
+failures leave capacity unknown. Gateway holds a new attributed Muse request before
 opening a native turn when the selected subscription explicitly reports an
 exhausted window. It retains the same request ID and waits for its reset and
 fresh positive capacity. Missing, stale or invalid usage leaves ordinary
