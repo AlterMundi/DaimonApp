@@ -1740,7 +1740,11 @@ impl Store {
         .collect()
     }
 
-    pub(crate) fn adopt_resident_recovery(&self, selected: &ResidentRecovery) -> Result<bool> {
+    pub(crate) fn adopt_resident_recovery(
+        &self,
+        selected: &ResidentRecovery,
+        steers: &[String],
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let input = &selected.instruction;
@@ -1763,6 +1767,24 @@ impl Store {
                 input.native_thread
             ],
         )?;
+        if adopted == 1 {
+            for id in steers {
+                let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
+                    .context("Resident correction is not retained")?;
+                anyhow::ensure!(
+                    matches!(steer.phase, Phase::Steering | Phase::Accepted)
+                        && steer.local_turn == input.local_turn
+                        && steer.target_execution == input.target_execution
+                        && steer.native_thread == input.native_thread
+                        && steer.admission_epoch == input.admission_epoch,
+                    "Resident correction changed its owner, turn or execution binding"
+                );
+                tx.execute(
+                    "UPDATE interaction_instructions SET instance_id=?2 WHERE id=?1",
+                    params![id, self.instance_id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(adopted == 1)
     }
@@ -2574,6 +2596,7 @@ impl Store {
         local: i64,
         ids: &[&str],
         projection_entry: Option<SessionKey>,
+        recovering: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2596,12 +2619,18 @@ impl Store {
             let next = super::interaction::instruction_on(&tx, id, root.human_id)?
                 .context("Claude steer input missing")?;
             anyhow::ensure!(
-                next.phase == Phase::Steering
+                (next.phase == Phase::Steering
+                    || (recovering
+                        && next.phase == Phase::Accepted
+                        && next.native_turn.as_deref() == Some(anchor.as_str())))
                     && next.local_turn == Some(local)
                     && next.native_thread == active.native_thread
                     && next.target_execution == active.target_execution,
                 "Claude incorporation does not match the retained input"
             );
+            if next.phase == Phase::Accepted {
+                continue; // The previous collector committed this exact receipt.
+            }
             let incorporated = super::interaction::transport_on(
                 &tx,
                 id,

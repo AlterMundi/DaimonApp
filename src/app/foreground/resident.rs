@@ -204,6 +204,16 @@ pub(super) async fn launch(
     attach_new(socket, attempt.to_string()).await
 }
 
+pub(super) struct ReattachedWorker {
+    pub input: ResidentInput,
+    pub output: ResidentOutput,
+    pub replied_call: u64,
+    pub controller: bool,
+    pub steer_ids: Vec<String>,
+    pub steering: bool,
+    pub progress_after: u64,
+}
+
 /// Claim only the retained process and verify the owner had released the
 /// original. No input frame is sent by this collector.
 pub(super) async fn reattach_committed(
@@ -212,7 +222,7 @@ pub(super) async fn reattach_committed(
     attempt: &str,
     schema: &str,
     cursor: u64,
-) -> Result<(ResidentInput, ResidentOutput, u64, bool)> {
+) -> Result<ReattachedWorker> {
     let id = uuid::Uuid::parse_str(attempt)?;
     let socket = config
         .state_root
@@ -220,59 +230,97 @@ pub(super) async fn reattach_committed(
         .join("worker.sock");
     let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
     let mut stream = connect(&socket, &binding, cursor).await?;
-    let (seq, last_call, controller) = tokio::time::timeout(ATTACH_TIMEOUT, async {
-        let start = exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
-        ensure!(
-            start["seq"] == 1
-                && start["status"] == "written"
-                && start["receipt"]["type"] == "start",
-            "Resident native start is unconfirmed"
-        );
-        let controller = start["receipt"]["controller"] == true;
-        let decision =
-            exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
-        ensure!(
-            decision["seq"] == 2
-                && decision["status"] == "written"
-                && decision["receipt"]["type"] == "submission_decision"
-                && decision["receipt"]["committed"] == true,
-            "Resident original release was not confirmed"
-        );
-        let mut seq = 2;
-        let mut last_call = 0;
-        loop {
-            let receipt = exchange(
-                &mut stream,
-                json!({"operation":"input_receipt","after":seq}),
-            )
-            .await?;
-            if receipt["pending"] == true {
-                break;
-            }
+    let (seq, last_call, controller, steering, steer_ids, progress_after) =
+        tokio::time::timeout(ATTACH_TIMEOUT, async {
+            let start =
+                exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
             ensure!(
-                receipt["seq"].as_u64() == Some(seq + 1)
-                    && receipt["status"] == "written"
-                    && receipt["receipt"]["type"] == "controller_reply"
-                    && receipt["receipt"]["callId"].as_u64() == Some(last_call + 1)
-                    && controller,
-                "Resident input requires independent reconciliation"
+                start["seq"] == 1
+                    && start["status"] == "written"
+                    && start["receipt"]["type"] == "start",
+                "Resident native start is unconfirmed"
             );
-            seq += 1;
-            last_call += 1;
-        }
-        Ok::<_, anyhow::Error>((seq, last_call, controller))
-    })
-    .await??;
+            let controller = start["receipt"]["controller"] == true;
+            let decision =
+                exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
+            ensure!(
+                decision["seq"] == 2
+                    && decision["status"] == "written"
+                    && decision["receipt"]["type"] == "submission_decision"
+                    && decision["receipt"]["committed"] == true,
+                "Resident original release was not confirmed"
+            );
+            let progress_after =
+                exchange(&mut stream, json!({"operation":"status"})).await?["lastOutput"]
+                    .as_u64()
+                    .context("Resident worker did not report its output position")?;
+            let mut seq = 2;
+            let mut last_call = 0;
+            let steering = decision["receipt"]["steering"] == true;
+            let mut steer_ids = Vec::new();
+            loop {
+                let receipt = exchange(
+                    &mut stream,
+                    json!({"operation":"input_receipt","after":seq}),
+                )
+                .await?;
+                if receipt["pending"] == true {
+                    break;
+                }
+                ensure!(
+                    receipt["seq"].as_u64() == Some(seq + 1) && receipt["status"] == "written",
+                    "Resident input requires independent reconciliation"
+                );
+                let frame = &receipt["receipt"];
+                match frame["type"].as_str() {
+                    Some("controller_reply")
+                        if controller && frame["callId"].as_u64() == Some(last_call + 1) =>
+                    {
+                        last_call += 1
+                    }
+                    Some("steer") if steering && steer_ids.len() < super::MAX_WORKER_STEERS => {
+                        let id = frame["id"]
+                            .as_str()
+                            .context("Resident steer has no retained ID")?;
+                        ensure!(
+                            !steer_ids.iter().any(|prior| prior == id),
+                            "Resident steer ID was repeated"
+                        );
+                        steer_ids.push(id.to_owned());
+                    }
+                    _ => anyhow::bail!("Resident input requires independent reconciliation"),
+                }
+                seq += 1;
+            }
+            Ok::<_, anyhow::Error>((
+                seq,
+                last_call,
+                controller,
+                steering,
+                steer_ids,
+                progress_after,
+            ))
+        })
+        .await??;
     let broker = collect(stream, socket, binding, attempt.to_owned());
-    Ok((
-        ResidentInput {
+    // Rebuild correction results from immutable output, regardless of which
+    // acknowledgements the departing collector had already applied.
+    let read_from = if steer_ids.is_empty() { cursor } else { 1 };
+    Ok(ReattachedWorker {
+        input: ResidentInput {
             broker: broker.clone(),
             seq: seq + 1,
         },
-        ResidentOutput { broker, cursor },
-        last_call,
+        output: ResidentOutput {
+            broker,
+            cursor: read_from,
+        },
+        replied_call: last_call,
         controller,
-    ))
+        steer_ids,
+        steering,
+        progress_after,
+    })
 }
 
 pub(super) async fn release_settled(

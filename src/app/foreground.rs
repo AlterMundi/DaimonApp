@@ -825,6 +825,7 @@ pub(in crate::app) async fn execute_worker(
                         .interaction
                         .as_ref()
                         .map(|config| config.entry()),
+                    false,
                 )?;
                 super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
                 frame = Value::Null;
@@ -1110,60 +1111,13 @@ impl WorkerSteering<'_> {
     }
 
     fn validate_outcome(&self, outcome: &Value, results: &[Value]) -> Result<()> {
-        if outcome.get("cancelled").is_none()
-            && outcome["phase"] != "interrupted"
-            && self.sent.is_empty()
-            && results.is_empty()
-            && outcome["steerSubmitted"].is_null()
-        {
-            return Ok(());
-        }
-        let submitted = outcome["steerSubmitted"]
-            .as_array()
-            .context("Native correction accounting missing")?;
-        let mut submitted_ids = std::collections::HashSet::new();
-        for id in submitted {
-            let id = id.as_str().context("Invalid native correction ID")?;
-            anyhow::ensure!(
-                self.sent.iter().any(|(sent, _)| sent == id) && submitted_ids.insert(id),
-                "Unknown or duplicate native correction"
-            );
-        }
-        if self.active.harness == Harness::Claude
-            && (outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted")
-        {
-            let cancelled = outcome["cancelled"]
-                .as_array()
-                .context("Claude interrupt receipt missing")?;
-            let cancelled_ids = cancelled
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<std::collections::HashSet<_>>();
-            anyhow::ensure!(
-                cancelled.len() == cancelled_ids.len()
-                    && cancelled_ids == submitted_ids
-                    && results.is_empty(),
-                "Claude interrupt receipt differs from the submitted corrections"
-            );
-        }
-        let mut covered = std::collections::HashSet::new();
-        for (index, result) in results.iter().enumerate() {
-            anyhow::ensure!(
-                outcome["phase"] == "completed" && (!result["text"].is_null() || index == 0),
-                "Native correction result has no matching root outcome"
-            );
-            for id in result["ids"]
-                .as_array()
-                .context("Native correction result is missing IDs")?
-            {
-                let id = id.as_str().context("Invalid native correction result ID")?;
-                anyhow::ensure!(
-                    submitted_ids.contains(id) && covered.insert(id),
-                    "Native correction result included an unsubmitted or duplicate ID"
-                );
-            }
-        }
-        Ok(())
+        validate_steer_outcome(
+            self.active.harness,
+            self.sent.len(),
+            |id| self.sent.iter().any(|(sent, _)| sent == id),
+            outcome,
+            results,
+        )
     }
 
     fn resolve(mut self, outcome: &Value) -> Result<()> {
@@ -1201,6 +1155,69 @@ impl WorkerSteering<'_> {
         }
         Ok(())
     }
+}
+
+fn validate_steer_outcome(
+    harness: Harness,
+    sent_count: usize,
+    sent: impl Fn(&str) -> bool,
+    outcome: &Value,
+    results: &[Value],
+) -> Result<()> {
+    if outcome.get("cancelled").is_none()
+        && outcome["phase"] != "interrupted"
+        && sent_count == 0
+        && results.is_empty()
+        && outcome["steerSubmitted"].is_null()
+    {
+        return Ok(());
+    }
+    let submitted = outcome["steerSubmitted"]
+        .as_array()
+        .context("Native correction accounting missing")?;
+    let mut submitted_ids = std::collections::HashSet::new();
+    for id in submitted {
+        let id = id.as_str().context("Invalid native correction ID")?;
+        anyhow::ensure!(
+            sent(id) && submitted_ids.insert(id),
+            "Unknown or duplicate native correction"
+        );
+    }
+    if harness == Harness::Claude
+        && (outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted")
+    {
+        let cancelled = outcome["cancelled"]
+            .as_array()
+            .context("Claude interrupt receipt missing")?;
+        let cancelled_ids = cancelled
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        anyhow::ensure!(
+            cancelled.len() == cancelled_ids.len()
+                && cancelled_ids == submitted_ids
+                && results.is_empty(),
+            "Claude interrupt receipt differs from the submitted corrections"
+        );
+    }
+    let mut covered = std::collections::HashSet::new();
+    for (index, result) in results.iter().enumerate() {
+        anyhow::ensure!(
+            outcome["phase"] == "completed" && (!result["text"].is_null() || index == 0),
+            "Native correction result has no matching root outcome"
+        );
+        for id in result["ids"]
+            .as_array()
+            .context("Native correction result is missing IDs")?
+        {
+            let id = id.as_str().context("Invalid native correction result ID")?;
+            anyhow::ensure!(
+                submitted_ids.contains(id) && covered.insert(id),
+                "Native correction result included an unsubmitted or duplicate ID"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -1408,7 +1425,15 @@ pub(super) async fn recover_resident_turn(
         .native_thread
         .as_deref()
         .context("Resident result missing its native thread")?;
-    let (mut wire_input, mut output, mut replied_call, controller) = resident::reattach_committed(
+    let resident::ReattachedWorker {
+        input: mut wire_input,
+        mut output,
+        mut replied_call,
+        controller,
+        steer_ids,
+        steering,
+        progress_after,
+    } = resident::reattach_committed(
         config,
         &input.id,
         &selected.attempt,
@@ -1417,7 +1442,7 @@ pub(super) async fn recover_resident_turn(
     )
     .await?;
     anyhow::ensure!(
-        store.adopt_resident_recovery(&selected)?,
+        store.adopt_resident_recovery(&selected, &steer_ids)?,
         "Resident owner, target or retained cursor changed"
     );
     let human_authored = store
@@ -1431,6 +1456,7 @@ pub(super) async fn recover_resident_turn(
         && app.shared.config.telegram.enabled
         && app.shared.config.telegram.use_message_drafts)
         .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
+    let mut steer_results = Vec::new();
     let outcome = loop {
         let frame = tokio::select! {
             _ = app.shared.shutdown.cancelled() => return Ok(()),
@@ -1458,12 +1484,43 @@ pub(super) async fn recover_resident_turn(
                     super::topic_publications::wake(app.shared.clone(), input.target);
                 }
             }
-            Some("native_progress") => {
+            Some("native_progress") if output.cursor() > progress_after => {
                 if let Some(progress) = progress.as_mut() {
                     progress.receive(&frame["progress"]);
                 }
             }
-            Some("steer_ready") => {}
+            Some("steer_ready" | "native_progress") => {}
+            Some("steer_accepted") if steering && engine == ForegroundEngine::Claude => {
+                let ids = frame["ids"]
+                    .as_array()
+                    .filter(|ids| {
+                        !ids.is_empty()
+                            && ids.len() <= MAX_WORKER_STEERS
+                            && frame.as_object().is_some_and(|object| object.len() == 5)
+                    })
+                    .context("Recovered native correction receipt is invalid")?;
+                let mut accepted = Vec::with_capacity(ids.len());
+                for value in ids {
+                    let id = value
+                        .as_str()
+                        .context("Recovered correction has no identifier")?;
+                    anyhow::ensure!(
+                        steer_ids.iter().any(|sent| sent == id) && !accepted.contains(&id),
+                        "Recovered correction receipt has an unknown or repeated ID"
+                    );
+                    accepted.push(id);
+                }
+                store.acknowledge_claude_steer(input, local, &accepted, Some(cfg.entry()), true)?;
+                super::topic_publications::wake(app.shared.clone(), input.target);
+            }
+            Some("steer_result") if steering => {
+                anyhow::ensure!(steer_results.len() < MAX_WORKER_STEERS
+                    && frame.as_object().is_some_and(|object| object.len() == 6)
+                    && frame["ids"].as_array().is_some_and(|ids| !ids.is_empty() && ids.len() <= MAX_WORKER_STEERS)
+                    && (frame["text"].is_null() || frame["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)),
+                    "Recovered correction result is invalid");
+                steer_results.push(json!({"ids":frame["ids"], "text":frame["text"]}));
+            }
             Some("controller_call") if controller => {
                 let call = frame["callId"]
                     .as_u64()
@@ -1539,10 +1596,6 @@ pub(super) async fn recover_resident_turn(
                             .and_then(Value::as_str)
                             .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)
                         && outcome.get("cancelled").is_none()
-                        && outcome
-                            .get("steerSubmitted")
-                            .and_then(Value::as_array)
-                            .is_none_or(Vec::is_empty)
                         && (engine != ForegroundEngine::Muse
                             || outcome
                                 .get("commandId")
@@ -1560,7 +1613,18 @@ pub(super) async fn recover_resident_turn(
                 outcome.insert("residentAttempt".into(), json!(selected.attempt));
                 outcome.insert("residentSchema".into(), json!(schema));
                 outcome.insert("residentOutputCursor".into(), json!(output.cursor()));
-                break Value::Object(outcome);
+                let mut outcome = Value::Object(outcome);
+                validate_steer_outcome(
+                    engine.harness(),
+                    steer_ids.len(),
+                    |id| steer_ids.iter().any(|sent| sent == id),
+                    &outcome,
+                    &steer_results,
+                )?;
+                if steering {
+                    outcome["steerResults"] = json!(steer_results);
+                }
+                break outcome;
             }
             _ => anyhow::bail!("Resident callback or steer needs further reconciliation"),
         }

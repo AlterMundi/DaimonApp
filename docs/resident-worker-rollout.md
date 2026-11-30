@@ -83,10 +83,12 @@ receiver reserves the session worker for recovery of the original resident attem
 It checks the retained owner, native body, topic generation, broker binding and
 written submission decision before reading from the committed cursor. It starts no
 new upstream process. The collector journals controller calls before dispatch
-and saves the bounded reply before writing it to the worker. A successor skips replies the worker
-already received, sends a saved reply when its wire input is confirmed absent,
-and reports an unconfirmed effect without invoking the call again. Unsupported
-correction or terminal receipts retain the single-writer boundary.
+and saves the bounded reply before writing it to the worker. A successor skips
+replies already received, sends a saved reply when its wire input is confirmed
+absent, and reports an unconfirmed effect without invoking the call again. It
+also restores already-written corrections and reconciles their acknowledgement
+and final coverage without sending them again. Unsupported terminal receipts
+retain the single-writer boundary.
 
 The disposable Claude creation fixture can restart the actual Gateway while the
 synthetic native adapter remains in flight. Enable
@@ -94,10 +96,14 @@ synthetic native adapter remains in flight. Enable
 The fixture verifies the same worker process, one native attempt, one canonical
 result and one Telegram reply. It checks a controller reply on either side of
 the restart. Set `RESIDENT_WORKER_TEST_REPLAY_REPLY=1` to hold the first reply
-between canonical storage and native delivery. The separate socket-loss case
-verifies the broker stays reachable until canonical settlement.
+between canonical storage and native delivery. Set
+`RESIDENT_WORKER_TEST_STEER=1` to submit a correction before the restart and
+receive its native acknowledgement and final coverage afterwards. Add
+`RESIDENT_WORKER_TEST_STEER_ACK_BEFORE=1` to verify recovery of an already-applied
+acknowledgement. The separate socket-loss case verifies that the broker stays
+reachable until canonical settlement.
 
-Startup coverage still requires steering reconciliation,
+Startup coverage still requires accepting new steering after reattachment,
 artifact and error settlement, and the six-harness restart and rollback exercise
 with the receiving adapters. Production must continue using the existing route
 until this passes.
