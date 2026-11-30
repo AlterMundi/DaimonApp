@@ -105,27 +105,38 @@ async fn observe_claude(
     observed
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MuseCapacity {
+    AvailableUntil(i64),
+    ExhaustedUntil(i64),
+    Unknown,
+}
+
 #[derive(Default)]
 pub(super) struct MuseCapacityCache {
-    observed: Option<([u8; 32], Instant, Option<i64>)>,
+    observed: Option<([u8; 32], Instant, MuseCapacity)>,
 }
 
 impl MuseCapacityCache {
-    pub(super) async fn available(&mut self, command: &[String]) -> bool {
+    pub(super) async fn observe(&mut self, command: &[String]) -> MuseCapacity {
         let Some(index) = command.windows(2).position(|args| {
             args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute()
         }) else {
-            return false;
+            return MuseCapacity::Unknown;
         };
         let Some(bytes) = profile_bytes(&command[index + 1]) else {
-            return false;
+            return MuseCapacity::Unknown;
         };
         let key = fingerprint(command, &bytes);
-        if let Some((cached, observed, until)) = self.observed
+        if let Some((cached, observed, capacity)) = self.observed
             && cached == key
             && observed.elapsed() < Duration::from_secs(60)
         {
-            return until.is_some_and(|stamp| stamp > Utc::now().timestamp_millis());
+            match capacity {
+                MuseCapacity::AvailableUntil(until) | MuseCapacity::ExhaustedUntil(until)
+                    if until <= Utc::now().timestamp_millis() => {}
+                _ => return capacity,
+            }
         }
         let mut probe = tokio::process::Command::new(&command[0]);
         probe
@@ -136,21 +147,36 @@ impl MuseCapacityCache {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         let observation = tokio::time::timeout(Duration::from_secs(10), probe.output()).await;
-        let until = match observation {
+        let capacity = match observation {
             Ok(Ok(output))
                 if output.status.success()
                     && output.stdout.len() <= 256
                     && profile_bytes(&command[index + 1])
                         .is_some_and(|bytes| fingerprint(command, &bytes) == key) =>
             {
-                serde_json::from_slice::<Value>(&output.stdout)
-                    .ok()
-                    .and_then(|value| value["availableUntilMs"].as_i64())
+                serde_json::from_slice::<Value>(&output.stdout).map_or(
+                    MuseCapacity::Unknown,
+                    |value| {
+                        let now = Utc::now().timestamp_millis();
+                        match (
+                            value["availableUntilMs"].as_i64(),
+                            value["exhaustedUntilMs"].as_i64(),
+                        ) {
+                            (Some(until), None) if until > now => {
+                                MuseCapacity::AvailableUntil(until)
+                            }
+                            (None, Some(until)) if until > now => {
+                                MuseCapacity::ExhaustedUntil(until)
+                            }
+                            _ => MuseCapacity::Unknown,
+                        }
+                    },
+                )
             }
-            _ => None,
+            _ => MuseCapacity::Unknown,
         };
-        self.observed = Some((key, Instant::now(), until));
-        until.is_some_and(|stamp| stamp > Utc::now().timestamp_millis())
+        self.observed = Some((key, Instant::now(), capacity));
+        capacity
     }
 }
 

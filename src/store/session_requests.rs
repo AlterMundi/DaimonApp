@@ -1073,7 +1073,7 @@ impl Store {
     ) -> Result<(SessionRequest, Instruction, bool)> {
         self.interaction_session_request_scoped(
             caller, human, native, turn, parent, client, target, text, closed, None, None, false,
-            None, false,
+            None, false, None,
         )
     }
 
@@ -1094,6 +1094,7 @@ impl Store {
         report_to_topic: bool,
         hold: Option<HoldSpec>,
         claude_goal: bool,
+        muse_exhausted_until: Option<i64>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         if (caller == target && !claude_goal)
             || text.trim().is_empty()
@@ -1314,8 +1315,32 @@ impl Store {
             ));
         }
         save_epoch(&tx, &mut i, epoch)?;
+        let now = Utc::now();
+        let automatic = hold.is_none()
+            && route
+                .is_some_and(|(engine, _, _)| engine == crate::interaction::ForegroundEngine::Muse)
+            && muse_exhausted_until.is_some_and(|until| until > now.timestamp_millis());
+        let hold = hold.or_else(|| {
+            if !automatic {
+                return None;
+            }
+            use crate::interaction::session_hold::{HoldCapacity, HoldStart};
+            let expires_at = now + chrono::TimeDelta::days(7);
+            let mut all = vec![HoldCondition::Capacity {
+                capacity: HoldCapacity::Target,
+            }];
+            if let Some(not_before) = muse_exhausted_until
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .filter(|reset| *reset < expires_at)
+            {
+                all.push(HoldCondition::Time { not_before });
+            }
+            Some(HoldSpec {
+                start: HoldStart::All { all },
+                expires_at,
+            })
+        });
         let hold = if let Some(spec) = hold {
-            let now = Utc::now();
             spec.validate(now)?;
             for condition in spec.conditions() {
                 match condition {
@@ -1342,7 +1367,7 @@ impl Store {
                 cancellation_original: None,
                 result_id: None,
                 quota: None,
-                automatic: false,
+                automatic,
             })
         } else {
             None
@@ -1919,6 +1944,7 @@ mod tests {
                 false,
                 Some(hold),
                 false,
+                None,
             )
             .unwrap();
         assert!(fresh);
@@ -2025,6 +2051,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    None,
                 )
                 .unwrap()
         };
@@ -2261,6 +2288,7 @@ mod tests {
                 report_to_topic,
                 None,
                 false,
+                None,
             )
         };
         let oversized = "任".repeat(
@@ -2505,6 +2533,7 @@ mod tests {
             false,
             None,
             false,
+            None,
         );
         assert_eq!(onward.is_ok(), paired);
         if !later && !recover_onward && update.is_none() && !cooldown {
@@ -2524,6 +2553,7 @@ mod tests {
                     false,
                     None,
                     operation,
+                    None,
                 )
             };
             assert!(own_goal("/goal", false).is_err());

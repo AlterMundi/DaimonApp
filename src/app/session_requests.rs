@@ -333,9 +333,18 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"An attributed result is context. Starting a new local request requires a current human original or an eligible first handoff."}));
                     }
+                    let mut muse_exhausted_until = None;
+                    if args.hold.is_none()
+                        && let Some((crate::interaction::ForegroundEngine::Muse, worker)) =
+                            cfg.portable_route(targets[0])
+                        && let super::execution_status::MuseCapacity::ExhaustedUntil(until) =
+                            app.shared.muse_capacity_cache.lock().await.observe(&worker.worker_command).await
+                    {
+                        muse_exhausted_until = Some(until);
+                    }
                     let (call,i,fresh)=app.shared.store.interaction_session_request_scoped(
                         key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
-                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?;
+                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call,muse_exhausted_until)?;
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
@@ -409,7 +418,6 @@ pub(super) fn next_hold_deadline(
 #[derive(Default)]
 pub(super) struct HoldCapacityCache {
     codex: Option<(std::time::Instant, Option<i64>)>,
-    muse: super::execution_status::MuseCapacityCache,
 }
 
 impl HoldCapacityCache {
@@ -489,7 +497,15 @@ impl HoldCapacityCache {
                 else {
                     return Ok(false);
                 };
-                Ok(self.muse.available(&worker.worker_command).await)
+                Ok(matches!(
+                    app.shared
+                        .muse_capacity_cache
+                        .lock()
+                        .await
+                        .observe(&worker.worker_command)
+                        .await,
+                    super::execution_status::MuseCapacity::AvailableUntil(_)
+                ))
             }
             Some(Harness::Claude) => {
                 let runtime = super::execution_status::portable_runtime(

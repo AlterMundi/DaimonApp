@@ -92,7 +92,11 @@ export async function observeMuseCapacity(profile, signal = AbortSignal.timeout(
     const windows = [usage.window, usage.weekly];
     if (!windows.every(window => Number.isSafeInteger(window?.resetsAtMs)
         && window.resetsAtMs > now && Number.isInteger(window?.usedPercent)
-        && window.usedPercent >= 0 && window.usedPercent < 100)) return null;
+        && window.usedPercent >= 0 && window.usedPercent <= 100)) return null;
+    const exhausted = windows.filter(window => window.usedPercent === 100);
+    if (exhausted.length) {
+      return { exhaustedUntilMs: Math.max(...exhausted.map(window => window.resetsAtMs)) };
+    }
     return { availableUntilMs: Math.min(...windows.map(window => window.resetsAtMs)) };
   } finally {
     await host.close();
