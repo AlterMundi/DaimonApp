@@ -30,14 +30,13 @@ struct GoalArgs {
     request_id: String,
     selector: Option<String>,
     condition: Option<String>,
-    hold: Option<Value>,
 }
 
 fn goal_capability() -> Value {
-    json!({"description":"Set, inspect or clear the native Claude goal of this topic or another owned Claude topic. A goal keeps the target working until its condition holds. The command runs as a fresh turn in the target, after any current turn there.",
-        "arguments":{"action":"set | status | clear","parent_instruction":"current instruction from inputs (a result turn may use its own)",
-        "request_id":"stable caller-chosen identifier","selector":"optional stable_selector; default this topic",
-        "condition":"set only: the goal condition, up to 4000 characters","hold":"optional, as in session_request"}})
+    json!({"description":"Set or inspect a native goal in an owned Claude topic. The command runs as a fresh turn. A result turn can only address the current topic. Clearing a goal remains a paired-human action.",
+        "arguments":{"action":"set | status","parent_instruction":"current instruction from inputs (a paired result turn may use its own)",
+        "request_id":"stable caller-chosen identifier","selector":"optional owned Claude selector; default this topic",
+        "condition":"set only: the goal condition, up to 4000 characters"}})
 }
 
 #[derive(Deserialize)]
@@ -148,23 +147,25 @@ pub(super) fn tool_call(
             // native /goal command to the selected topic (own topic by default).
             let goal_call = portable_local.is_some() && args.operation=="goal";
             if goal_call {
+                anyhow::ensure!(request.harness == crate::execution::Harness::Claude,
+                    "This goal operation requires the current Claude topic");
                 let Ok(goal)=serde_json::from_value::<GoalArgs>(args.arguments.clone()) else {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
-                        "reason":"Supply action (set|status|clear), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
+                        "reason":"Supply action (set|status), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
                 };
                 let text=match (goal.action.as_str(),goal.condition.as_deref().map(str::trim)) {
-                    ("set",Some(c)) if !c.is_empty() => format!("/goal {c}"),
+                    ("set",Some(c)) if !c.is_empty()
+                        && !crate::interaction::native_claude_goal_control(&format!("/goal {c}"))
+                        && !["pause","resume"].iter().any(|op| c.eq_ignore_ascii_case(op)) => format!("/goal {c}"),
                     ("status",None) => "/goal".to_owned(),
-                    ("clear",None) => "/goal clear".to_owned(),
                     _ => return Ok(json!({"kind":"goal_rejected","admitted":false,
-                        "reason":"set needs a non-empty condition (max 4000 characters); status and clear take none. Claude has no native pause: clear, then set again to resume."})),
+                        "reason":"Set needs a goal condition, not a command. Status takes no condition. Clearing requires the paired-human goal control."})),
                 };
                 if !crate::interaction::native_claude_goal(&text) {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,"reason":"Condition exceeds 4000 characters."}));
                 }
-                let mut send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
+                let send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
                     "selector":goal.selector.unwrap_or_else(|| format!("t{}",key.thread_id)),"text":text});
-                if let Some(hold)=goal.hold { send["hold"]=hold; }
                 args=Envelope{operation:"session_request".into(),arguments:send};
             }
             let attributed_return = portable_local.is_some()
@@ -175,8 +176,9 @@ pub(super) fn tool_call(
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
-                    let mut operations=json!({"capabilities":{}, "inputs":{}, "goal":goal_capability(), "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
+                    let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
                     if request.harness==crate::execution::Harness::Claude {
+                        operations["goal"]=goal_capability();
                         operations["session_receive"]=json!({"read_only":true,"arguments":{
                             "request_id":"exact retained local request id with recorded result evidence",
                             "include_requests":"optional true to include the recent inventory",
@@ -201,7 +203,9 @@ pub(super) fn tool_call(
                 if request.harness != crate::execution::Harness::Claude {
                     catalog["operations"].as_object_mut().expect("operations object").remove("topic_history");
                 }
-                catalog["operations"]["goal"]=goal_capability();
+                if request.harness == crate::execution::Harness::Claude {
+                    catalog["operations"]["goal"]=goal_capability();
+                }
                 return Ok(catalog);
             }
             match args.operation.as_str() {
@@ -331,7 +335,7 @@ pub(super) fn tool_call(
                     }
                     let (call,i,fresh)=app.shared.store.interaction_session_request_scoped(
                         key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
-                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold)?;
+                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?;
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }

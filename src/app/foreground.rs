@@ -2030,13 +2030,13 @@ pub(super) async fn run_routed_portable(
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Routed worker cancelled")),
             result = super::matrix::authenticate_foreground_body(&config.transport,&source) => result,
         }?;
-        // A session request in the paired human's chain may set, inspect or
-        // clear a Claude goal in any owned topic, including its own.
+        // Only the dedicated, paired controller operation can produce a
+        // session-authored native goal command.
         let session_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && !transcribed_original
             && request.attachments.is_empty()
-            && author.as_ref().is_some_and(|a| a["kind"] == "session_request")
+            && author.as_ref().is_some_and(|a| a["kind"] == "session_request" && a["claude_goal"] == true)
             && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
             && routed_host_access
@@ -2120,7 +2120,7 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
-        let human_original = direct_original || conversation_goal || session_goal;
+        let human_original = direct_original || conversation_goal;
         let hold_prompt = if human_authored && !native_goal_command {
             super::session_requests::hold_runtime_context(store,input.human_id,input.target)?
                 .and_then(|context| {
