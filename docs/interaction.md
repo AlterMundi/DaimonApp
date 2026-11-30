@@ -1587,10 +1587,8 @@ Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
 `after_request` selects a retained request of the same caller. Its default is
 `completed`; choose `any` for a confirmed terminal outcome. Missing or stale
 capacity keeps the request held until expiry. Capacity can be observed on the
-shared Codex server, the selected Claude or Muse subscription, and a MiniMax
-Token Plan package that provides the native account-quota RPC. Gateway reads
-MiniMax capacity before opening any native session. Older MiniMax packages
-leave capacity unknown. A qualified Antigravity 1.5.20 Gemini route reads the
+shared Codex server and the selected Claude or Muse subscription. A qualified
+Antigravity 1.5.20 Gemini route reads the
 selected model's five-hour and weekly quota from the native status line after
 observing the native quota panel load. The read does not start a conversation.
 Unsupported models, missing windows, cached panel redraws, and native refresh

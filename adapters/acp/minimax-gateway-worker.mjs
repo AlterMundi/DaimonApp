@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { observeMatrixBody, validObservationCommand } from '../owner-observation.mjs';
 import { closed, privateBytes } from '../worker-pipes.mjs';
 import { BODY, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
-import { observeMiniMaxCapacity, runMiniMaxTurn } from './minimax-turn.mjs';
+import { runMiniMaxTurn } from './minimax-turn.mjs';
 
 const SCHEMA = 'daimon-gateway.minimax-turn/v1';
 const exec = promisify(execFile);
@@ -23,7 +23,7 @@ async function requireSelectedAccount(profile, env, signal) {
   }
 }
 
-async function run(flag, path) {
+async function run(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
   const hostTools = Object.hasOwn(profile ?? {}, 'hostToolDirectory') ? ['hostToolDirectory'] : [];
   if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'bodyGuidanceFile',
@@ -51,22 +51,14 @@ async function run(flag, path) {
       throw new Error('MiniMax host tool directory must be owner-managed');
     }
   }
-  const env = {
-    HOME: profile.stateRoot,
-    MINIMAX_DATA_DIR: join(profile.stateRoot, '.minimax'),
-    PATH: [dirname(process.execPath), '/usr/bin', '/bin', ...hostTools.map(() => hostToolDirectory)].join(':'),
-    LANG: 'C.UTF-8',
-  };
-  if (flag === '--observe-capacity') {
-    const signal = AbortSignal.timeout(8_000);
-    await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
-    await requireSelectedAccount(profile, env, signal);
-    const observation = await observeMiniMaxCapacity({ ...profile, env, signal });
-    process.stdout.write(JSON.stringify(observation) + '\n');
-    return;
-  }
   await runBoundedWorker(SCHEMA, profile, 'mcp__matrix__interaction_controller', async (input, native) => {
     const { signal } = native;
+    const env = {
+      HOME: profile.stateRoot,
+      MINIMAX_DATA_DIR: join(profile.stateRoot, '.minimax'),
+      PATH: [dirname(process.execPath), '/usr/bin', '/bin', ...hostTools.map(() => hostToolDirectory)].join(':'),
+      LANG: 'C.UTF-8',
+    };
     await readBodyGuidance(profile.bodyGuidanceFile);
     await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
     await requireSelectedAccount(profile, env, signal);
@@ -80,10 +72,8 @@ async function run(flag, path) {
 
 try {
   const [flag, profile, ...extra] = process.argv.slice(2);
-  if (!['--profile', '--observe-capacity'].includes(flag) || !profile || extra.length) {
-    throw new Error('MiniMax owner profile required');
-  }
-  await run(flag, profile);
+  if (flag !== '--profile' || !profile || extra.length) throw new Error('MiniMax owner profile required');
+  await run(profile);
 } catch {
   process.exitCode = 1;
 }

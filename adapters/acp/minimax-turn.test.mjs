@@ -13,7 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { frames } from '../worker-pipes.mjs';
 import { boundedMcpServers } from './bounded-worker.mjs';
-import { observeMiniMaxCapacity, runMiniMaxTurn } from './minimax-turn.mjs';
+import { runMiniMaxTurn } from './minimax-turn.mjs';
 
 const binary = process.env.MINIMAX_TEST_ACP_BINARY;
 
@@ -21,57 +21,6 @@ const matrixBinding = (home) => ({
   body: { beingRef: 'fixture', embodimentId: 'body', incarnationId: 'inc', manifestHash: 'hash' },
   matrixStatusCommand: [process.execPath, '-e', 'process.exit(1)'],
   sharedSkillsDirectory: home,
-});
-
-test('MiniMax observes quota through account RPC only', { timeout: 15_000 }, async () => {
-  const home = await mkdtemp(join(tmpdir(), 'minimax-capacity-'));
-  try {
-    const fixture = join(home, 'quota-fixture');
-    await writeFile(fixture, `#!${process.execPath}
-const assert = require('node:assert/strict');
-const readline = require('node:readline');
-assert.deepEqual(process.argv.slice(2), ['acp']);
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const request = JSON.parse(line);
-  const {jsonrpc, id, method, params} = request;
-  assert.equal(jsonrpc, '2.0');
-  if (id === 1) {
-    assert.equal(method, 'initialize');
-    console.log(JSON.stringify({jsonrpc, id, result:{
-      protocolVersion:1, agentInfo:{name:'minimax-code',version:'0.8.0'}
-    }}));
-  } else {
-    assert.equal(id, 2);
-    assert.equal(method, 'mcode/account/quota/read');
-    assert.deepEqual(params, {});
-    const response = JSON.parse(process.env.QUOTA_FIXTURE);
-    console.log(JSON.stringify({jsonrpc,id,...response}));
-  }
-});
-`, { mode: 0o700 });
-    const reset = Date.now() + 180_000;
-    const schema = 'mcode.token-plan-quota/v1';
-    const fiveHour = { remainingPercent: 20, resetAtMs: reset, unlimited: false };
-    const weekly = { remainingPercent: 30, unlimited: false };
-    const observe = response => observeMiniMaxCapacity({
-      binary: fixture, cwd: home, env: { QUOTA_FIXTURE: JSON.stringify(response) },
-    });
-    const positive = await observe({ result: { schema, fiveHour, weekly } });
-    assert.ok(positive?.availableUntilMs > Date.now());
-    assert.ok(positive.availableUntilMs < reset);
-    assert.deepEqual(await observe({ result: {
-      schema, fiveHour: { ...fiveHour, remainingPercent: 0 }, weekly,
-    } }), { exhaustedUntilMs: reset });
-    for (const result of [
-      { schema },
-      { schema, fiveHour: { ...fiveHour, resetAtMs: 1 }, weekly },
-      { schema, fiveHour, weekly: { ...weekly, remainingPercent: 0 } },
-      { schema, fiveHour, weekly: { ...weekly, remainingPercent: '100' } },
-    ]) assert.equal(await observe({ result }), null);
-    assert.equal(await observe({ error: { code: -32601, message: 'Method not found' } }), null);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
 });
 
 test('MiniMax Code loads its own exact session and waits for the Gateway journal', {
@@ -202,7 +151,7 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
 });
 
 test('MiniMax worker verifies the signed body and the OAuth selection before opening ACP', {
-  timeout: 12_000,
+  timeout: 6_000,
 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'minimax-gateway-'));
   try {
@@ -241,10 +190,6 @@ if (process.argv[2] === 'provider') {
     if (method === 'initialize') {
       result = {protocolVersion:1,agentCapabilities:{loadSession:true},
         agentInfo:{name:'minimax-code',version:'0.8.0'}};
-    } else if (method === 'mcode/account/quota/read') {
-      if (Object.keys(params).length || process.argv.length !== 3) process.exit(1);
-      const window = {remainingPercent:50,unlimited:false};
-      result = {schema:'mcode.token-plan-quota/v1',fiveHour:window,weekly:window};
     } else if (method === 'session/new') {
       tool = params.mcpServers[0];
       result = {sessionId:'minimax-selected'};
@@ -316,13 +261,6 @@ if (process.argv[2] === 'provider') {
     const signed = { binary, cwd, stateRoot: home, bodyGuidanceFile, body, hostToolDirectory,
       matrixStatusCommand: [process.execPath, status] };
     const worker = fileURLToPath(new URL('./minimax-gateway-worker.mjs', import.meta.url));
-    await writeFile(profile, JSON.stringify(signed), { mode: 0o600 });
-    await writeFile(selectionFile, JSON.stringify({
-      minimaxModelSource: 'token_plan', providers: [{ active: true, kind: 'minimax-oauth' }],
-    }));
-    const observation = await promisify(execFile)(process.execPath, [worker, '--observe-capacity', profile]);
-    assert.ok(JSON.parse(observation.stdout).availableUntilMs > Date.now());
-    await assert.rejects(access(activePrompt), { code: 'ENOENT' });
     async function prepare(config, kind, mode) {
       const interrupt = mode === 'interrupt';
       const refused = mode === 'late-correction';
