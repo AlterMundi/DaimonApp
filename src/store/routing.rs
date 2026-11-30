@@ -166,6 +166,10 @@ pub(super) fn result_on(
         Some(author) if author["kind"] == "quota_recovery" => {
             super::routed_portable::quota_continuation_allowed_on(tx, &root, &author)?
         }
+        // Gateway goal rounds answer in their own topic, like the human's work.
+        Some(author) if author["kind"] == "goal_continuation" => {
+            super::gateway_goals::continuation_allowed_on(tx, &root, &author)?
+        }
         _ => false,
     };
     let (body, claim) = worker_result(text);

@@ -30,6 +30,7 @@ mod goal_alerts;
 mod goal_controls;
 mod scoped_maintenance;
 pub(crate) use scoped_maintenance::MaintenancePlan;
+mod gateway_goals;
 mod goal_delegations;
 mod goal_recovery;
 mod goal_retries;
@@ -366,6 +367,7 @@ impl Store {
         store.init_matrix_publications()?;
         store.init_goal_delegations()?;
         store.init_goal_retries()?;
+        store.init_gateway_goals()?;
         store.init_goal_controls()?;
         store.reconcile_goal_retries()?;
         store.init_goal_recovery()?;
