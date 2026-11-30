@@ -82,12 +82,13 @@ if mode == 'exhausted':
     windows['gemini-5h'] = {**window, 'remaining_fraction': 0}
 if mode == 'missing window':
     del windows['gemini-weekly']
-status(windows)
+if mode != 'cached only':
+    status(windows)
 import time
 time.sleep(0.4)
 `, { mode: 0o700 });
     for (const [mode, key] of [['available', 'availableUntilMs'], ['exhausted', 'exhaustedUntilMs'],
-      ['missing window', null], ['unknown menu', null]]) {
+      ['missing window', null], ['unknown menu', null], ['cached only', null]]) {
       await writeFile(scenario, mode);
       const { stdout } = await exec(process.execPath, [worker, '--observe-capacity', profile], { env: {} });
       const result = JSON.parse(stdout);
