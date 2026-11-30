@@ -19,7 +19,7 @@ const MAX_TEXT = 16 * 1024;
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
-  timeoutMs = 90_000,
+  timeoutMs = 90_000, unrestricted = provider === 'meta',
 }) {
   if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
     || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
@@ -38,7 +38,8 @@ export async function runMuseTurn({
     stop.throwIfAborted();
     const args = ['serve', '--provider', provider, '--disable-request-user-input'];
     if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
-    else args.push('--disable-write', '--disable-shell');
+    if (unrestricted) args.push('--disable-sandbox', '--trust-workspace');
+    else if (provider === 'echo') args.push('--disable-write', '--disable-shell');
     child = spawn(binary, args, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
     child.on('error', () => {});
     child.stdin.on('error', () => {});
@@ -95,12 +96,24 @@ export async function runMuseTurn({
     const parameters = { commandId: museCommandId(), recoveryMode: 'off' };
     const opened = nativeSessionId
       ? await request('session/resume', { ...parameters, sessionId: nativeSessionId, excludeItems: true })
-      : await request('session/start', { ...parameters, workspaceRoot: cwd, approvalMode: 'denyUnmatched' });
+      : await request('session/start', { ...parameters, workspaceRoot: cwd,
+        approvalMode: unrestricted ? 'allowAll' : 'denyUnmatched' });
     if (!UUID.test(opened.session?.sessionId ?? '') || opened.session.workspaceRoot !== cwd
         || opened.session.status !== 'idle' || (nativeSessionId && opened.session.sessionId !== nativeSessionId)) {
       throw new Error('MSP session does not match the selected idle workspace');
     }
     selected = opened.session.sessionId;
+    if (unrestricted && opened.session.approvalMode?.mode !== 'allowAll') {
+      reason = 'muse_native_approval_unconfirmed';
+      const changeId = museCommandId();
+      const approval = await request('session/setApprovalMode', {
+        sessionId: selected, commandId: changeId, mode: 'allowAll',
+      });
+      if (approval.commandId !== changeId || approval.status !== 'accepted'
+          || approval.effectiveMode?.mode !== 'allowAll') {
+        return { phase: 'not_submitted', reason };
+      }
+    }
     reason = 'gateway_submission_not_recorded';
     if (await beforeSubmit({ sessionId: selected, commandId }) !== true) {
       return { phase: 'not_submitted', reason };

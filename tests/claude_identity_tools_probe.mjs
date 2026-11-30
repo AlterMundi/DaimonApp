@@ -9,10 +9,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [sdkPath, binary] = process.argv.slice(2);
+const [sdkPath, binary, mode] = process.argv.slice(2);
+const nativeCatalog = mode === '--native-catalog';
 assert(sdkPath && binary, 'Pass the selected SDK module and Claude Code executable');
 const { query, createSdkMcpServer, tool } = await import(pathToFileURL(sdkPath));
-const cwd = await mkdtemp(join(tmpdir(), 'claude-identity-tools-'));
+const root = await mkdtemp(join(tmpdir(), 'claude-identity-tools-'));
+const cwd = join(root, 'workspace');
+await mkdir(cwd);
+const outsideFile = join(root, 'outside.txt');
+const childPrompt = 'CLD_FIXTURE_CHILD_84';
+const childMarker = 'Synthetic child returned.';
+let childCalls = 0;
+let providerCalls = 0;
+let childFinished;
+const childProviderReturned = new Promise(resolve => { childFinished = resolve; });
+let usage;
 const session = randomUUID();
 const steer = randomUUID();
 const standing = 'Fixture daimon identity.';
@@ -41,6 +52,11 @@ const steps = [
   ['ToolSearch', { query: 'select:mcp__fixture__read' }],
   ['mcp__fixture__read', {}, 'Fixture MCP marker.'],
 ];
+if (nativeCatalog) {
+  steps.push(['Write', { file_path: outsideFile, content: 'Fixture outside marker.' }]);
+  steps.push(['Agent', { description: 'Fixture child', prompt: childPrompt,
+    subagent_type: 'general-purpose' }, 'Async agent launched successfully']);
+}
 let firstRequest;
 const providerStarted = new Promise(resolve => { firstRequest = resolve; });
 let verified = 0;
@@ -54,11 +70,18 @@ const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
+    providerCalls++;
+    const isChild = nativeCatalog
+      && JSON.stringify(body.messages.at(-1)?.content ?? '').includes(childPrompt)
+      && !JSON.stringify(body.messages).includes('toolu_fixture_0');
+    if (isChild) childCalls++;
     const prompt = body.system.map(block => block.text)
       .filter(text => !text.startsWith('x-anthropic-billing-header:'));
     const index = prompt.findIndex(text => text.startsWith(standing));
-    assert(index >= 0 && prompt.join(' ').match(/Fixture daimon identity\./g).length === 1);
-    prefix ??= prompt.slice(0, index).length;
+    if (!isChild) {
+      assert(index >= 0 && prompt.join(' ').match(/Fixture daimon identity\./g).length === 1);
+      prefix ??= prompt.slice(0, index).length;
+    }
     const resultBlocks = body.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
       .filter(item => item.type === 'tool_result' && /^toolu_fixture_\d+$/.test(item.tool_use_id));
     for (const item of resultBlocks) {
@@ -68,16 +91,16 @@ const server = createServer(async (req, res) => {
     }
     verified = Math.max(verified, resultBlocks.length);
     steerSeen ||= JSON.stringify(body.messages).includes(extra);
-    const step = steps[resultBlocks.length];
+    const step = isChild ? undefined : steps[resultBlocks.length];
     if (resultBlocks.length === 0) firstRequest();
     const name = step?.[0];
-    if (name) assert(body.tools.some(value => value.name === name), name + ' missing from provider catalog');
+    if (name) assert(body.tools.some(value => value.name === name), name + ' missing from provider catalog: ' + body.tools.map(tool => tool.name).join(', '));
     const block = step
       ? { type: 'tool_use', id: 'toolu_fixture_' + resultBlocks.length, name, input: {} }
       : { type: 'text', text: '' };
     const delta = step
       ? { type: 'input_json_delta', partial_json: JSON.stringify(step[1]) }
-      : { type: 'text_delta', text: 'Fixture tools completed.' };
+      : { type: 'text_delta', text: isChild ? childMarker : 'Fixture tools completed.' };
     const events = [
       ['message_start', { message: { id: 'msg_fixture_' + resultBlocks.length, type: 'message', role: 'assistant',
         model: body.model, content: [], stop_reason: null, stop_sequence: null,
@@ -89,8 +112,10 @@ const server = createServer(async (req, res) => {
         usage: { output_tokens: 1 } }],
       ['message_stop', {}],
     ];
+    if (nativeCatalog && !isChild && !step) await childProviderReturned;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.end(events.map(([type, data]) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`).join(''));
+    if (isChild) childFinished();
   } catch (error) {
     failure ??= error;
     res.writeHead(400).end();
@@ -112,7 +137,9 @@ try {
   const native = query({ prompt: input(), options: { abortController, cwd,
     pathToClaudeCodeExecutable: binary, sessionId: session, maxTurns: 16, persistSession: false,
     includePartialMessages: true, model: 'claude-sonnet-4-5', settingSources: [],
-    strictMcpConfig: true, tools: toolNames, allowedTools: [...toolNames, 'mcp__fixture__read'],
+    strictMcpConfig: true,
+    tools: nativeCatalog ? { type: 'preset', preset: 'claude_code' } : toolNames,
+    allowedTools: nativeCatalog ? ['mcp__fixture__read', 'Glob', 'Grep'] : [...toolNames, 'mcp__fixture__read'],
     mcpServers: { fixture: { ...mcp, alwaysLoad: false } }, plugins: [{ type: 'local', path: plugin }],
     permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true,
     systemPrompt: standing + '\n\nUse the tools in the selected workspace.',
@@ -127,6 +154,7 @@ try {
       if (event.type === 'result') {
         if (failure) throw failure;
         assert.equal(event.subtype, 'success');
+        if (event.parent_tool_use_id == null) usage = event.modelUsage;
       }
     }
   } finally {
@@ -138,10 +166,15 @@ try {
   assert.equal(await readFile(probeFile, 'utf8'), 'Fixture edited marker.\n');
   assert.equal(await readFile(join(cwd, 'written.txt'), 'utf8'), 'Fixture written marker.');
   assert(steerSeen && acceptedSteer);
+  if (nativeCatalog) {
+    assert.equal(await readFile(outsideFile, 'utf8'), 'Fixture outside marker.');
+    assert.equal(childCalls, 1);
+    assert.equal(Object.values(usage ?? {}).reduce((sum, row) => sum + row.outputTokens, 0), providerCalls);
+  }
   console.log(JSON.stringify({ version: execFileSync(binary, ['--version'], { encoding: 'utf8' }).split(' ')[0],
-    tested: steps.map(step => step[0]), steerSeen, acceptedSteer, sdkPrefixBlocks: prefix }));
+    tested: steps.map(step => step[0]), childCalls, providerCalls, usage, steerSeen, acceptedSteer, sdkPrefixBlocks: prefix }));
 } finally {
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  await rm(cwd, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true });
 }
