@@ -23,7 +23,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   let capture,intersection,pageFailure,continuousHooks,continuousMode,continuousSession,nativeHooks,nativeSession;const continuousCalls=[],microphoneConfigs=[];const replyTexts=new Map(),partReads=[],replyHolds=new Map();
   function element() {
     return {
-      children: [], dataset: {}, handlers: {}, classList: {toggle() {}},
+      children: [], dataset: {}, handlers: {}, classList: {toggle() {}, contains() {return false;}},
       textContent: "", value:"", paused: true,
       setAttribute(name, value) { this[name] = value; },
       removeAttribute(name) { delete this[name]; },

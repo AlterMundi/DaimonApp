@@ -4,6 +4,22 @@ use crate::interaction::{InputReference, Instruction, RequestRelation, SourceInp
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(crate) const MAX_LOCAL_SESSION_DEPENDENCIES: i64 = 16;
+
+#[derive(Debug)]
+pub(crate) struct SessionDependencyLimit;
+
+impl std::fmt::Display for SessionDependencyLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The original reached its limit of {MAX_LOCAL_SESSION_DEPENDENCIES} local dependencies"
+        )
+    }
+}
+
+impl std::error::Error for SessionDependencyLimit {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRequest {
     pub id: String,
@@ -20,7 +36,7 @@ pub struct SessionRequest {
     pub phase: String,
 }
 
-fn progress_event(request: &str, result: &str) -> String {
+pub(super) fn progress_event(request: &str, result: &str) -> String {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
         format!("local-progress:{request}:{result}").as_bytes(),
@@ -970,7 +986,7 @@ impl Store {
     }
 
     /// The caller's accepted human instruction is the causal grant. One level,
-    /// at most four dependencies per original instruction, and no self-addressing.
+    /// bounded dependencies per original instruction, and no self-addressing.
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     pub fn interaction_session_request(
@@ -1161,8 +1177,8 @@ impl Store {
             [&root.id],
             |r| r.get(0),
         )?;
-        if existing.is_none() && count >= 4 {
-            return Err(anyhow!("Human parent dependency budget exhausted"));
+        if existing.is_none() && count >= MAX_LOCAL_SESSION_DEPENDENCIES {
+            return Err(SessionDependencyLimit.into());
         }
         let (mut i, fresh) = super::interaction::admit_local_session_on(
             &tx,
@@ -1287,6 +1303,26 @@ impl Store {
         session_input_allowed_on(&conn, id, human)
     }
 
+    pub(crate) fn retained_portable_preparation_failure(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .expect("store mutex poisoned")
+            .query_row(
+                "SELECT json_extract(i.doc,'$.preparation_failure') FROM interaction_instructions i
+             JOIN interaction_sources src ON src.id=i.input_id
+             WHERE i.id=?1 AND src.human_id=?2 AND i.phase='retained_unsent'",
+                params![id, human],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Requeue an admitted, known-unsent handoff without changing its source,
     /// destination, dependency budget or original admission generation.
     pub(crate) fn interaction_session_recover_unsent(
@@ -1312,6 +1348,33 @@ impl Store {
         }
 
         let parent = instruction_on(&tx, &call.parent_instruction, human)?;
+        let never_submitted = match helper.local_turn {
+            None => true,
+            Some(_)
+                if helper.native_thread.is_some() || helper.native_muse_command_id.is_some() =>
+            {
+                false
+            }
+            Some(local) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                  JOIN bot_state root ON root.key='execution_root:'||t.id
+                  WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3
+                    AND t.status='failed' AND t.completed_at IS NOT NULL
+                    AND t.execution_harness=?4 AND t.native_thread_id IS NULL
+                    AND t.execution_native_scope IS NULL AND json_extract(root.value,'$')=?5)",
+                params![
+                    local,
+                    helper.target_session,
+                    human,
+                    helper
+                        .target_execution
+                        .as_ref()
+                        .map(|target| target.harness.name()),
+                    helper.id
+                ],
+                |row| row.get(0),
+            )?,
+        };
         let viable: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns t
                 JOIN sessions s ON s.id=t.session_id
@@ -1342,11 +1405,13 @@ impl Store {
                 && super::interaction::target_execution_allowed_on(&tx, &helper)?
                 && coordination_root_on(&tx, human, &parent)?.is_some()
                 && session_input_allowed_on(&tx, &helper.id, human)?
-                && helper.local_turn.is_none()
+                && never_submitted
+                && !helper.native_input_accepted
                 && helper.native_turn.is_none(),
             "The original local handoff is no longer eligible for recovery"
         );
         helper.phase = Phase::Queued;
+        helper.local_turn = None;
         tx.execute(
             "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3 WHERE id=?1",
             params![helper.id, serde_json::to_string(&helper)?, self.instance_id],
@@ -1844,7 +1909,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (_, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
+        let (call, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
         let authorship = store
             .interaction_author(&delivered.id, 100)
             .unwrap()
@@ -1892,6 +1957,35 @@ mod tests {
                 )
                 .unwrap()
         };
+        if paired && !recover_onward {
+            let (failed, _) = begin(&delivered);
+            store
+                .finish_routed_portable(
+                    &delivered,
+                    failed,
+                    &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .retained_portable_preparation_failure(&delivered.id, 100)
+                    .unwrap()
+                    .as_deref(),
+                Some("gateway_submission_not_recorded")
+            );
+            let (retry, requeued) = store
+                .interaction_session_recover_unsent(100, &call.id)
+                .unwrap();
+            assert!(requeued);
+            assert_eq!(retry.id, delivered.id);
+            assert!(retry.local_turn.is_none());
+            assert_eq!(
+                store.turn_status(failed).unwrap().as_deref(),
+                Some("failed")
+            );
+        }
         let (local, host_access) = begin(&delivered);
         assert_eq!(host_access, paired);
         let native = Uuid::now_v7().to_string();
@@ -2507,6 +2601,167 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let graph = |store: &Store| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(
+                        100,
+                        100,
+                        Some(target.key),
+                        serde_json::from_value(json!({"request_id":call.id})).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let before = graph(&store);
+        assert_eq!(before["edges"][0]["request_id"], call.id);
+        assert!(before["edges"][0]["receipts"]["canonical_result"].is_string());
+        assert_eq!(before["edges"][0]["receipts"]["native_harness"], "claude");
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let after = graph(&reopened);
+        assert_eq!(
+            after["edges"][0]["receipts"]["canonical_result"],
+            before["edges"][0]["receipts"]["canonical_result"]
+        );
+    }
+
+    #[test]
+    fn coordination_graph_reads_retained_stages_and_scope_across_restart() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let target = setup(&store, 8);
+        let other = setup(&store, 9);
+        let p = parent(&store, &caller);
+        let send = |key| {
+            store
+                .interaction_session_request(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &p.id,
+                    key,
+                    target.key,
+                    "Content is outside the projection",
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        let (call, helper, _) = send("first");
+        let query = |store: &Store, human, topic, args| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(human, 100, topic, serde_json::from_value(args).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let args = json!({"request_id":call.id});
+        let edge = |expected: Option<&str>| {
+            let page = query(&store, 100, Some(target.key), args.clone());
+            assert_eq!(page["edges"][0]["state"], json!(expected));
+            assert_eq!(page["task_counts"][expected.unwrap_or("unknown")], 1);
+            assert!(!page.to_string().contains("Content is outside"));
+        };
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        edge(None);
+        assert_eq!(
+            query(&store, 100, None, args.clone())["edges"][0]["projection_gap"],
+            "rejection_reason_unavailable"
+        );
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        let recoverable = query(&store, 100, None, args.clone());
+        assert_eq!(recoverable["edges"][0]["delivery"], "known_unsent");
+        assert_eq!(recoverable["edges"][0]["actions"][0], "recover_unsent");
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        let local = accept(&store, &target, &helper, "work");
+        edge(Some("TASK_STATE_WORKING"));
+        store.record_turn_finished(local, "failed", None).unwrap();
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+            db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit',json(?2),'$.native_input_accepted',json('true')) WHERE id=?1",
+                params![helper.id, json!({"window":"five_hour","resets_at":1000}).to_string()]).unwrap();
+        }
+        edge(Some("TASK_STATE_FAILED"));
+        store
+            .record_turn_finished(local, "completed", None)
+            .unwrap();
+        edge(Some("TASK_STATE_COMPLETED"));
+        let completed = query(&store, 100, None, args.clone());
+        assert_eq!(completed["edges"][0]["return"], "none");
+
+        let (with_result, work, _) = send("returns");
+        let delivery = result(&store, &target, &work);
+        let retained = query(
+            &store,
+            100,
+            Some(caller.key),
+            json!({"request_id":with_result.id}),
+        );
+        assert_eq!(retained["edges"][0]["return"], "retained");
+        assert_eq!(retained["edges"][0]["actions"][0], "redeliver_outcome");
+        let returned = store
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        accept(&store, &caller, &returned, "return");
+        let args = json!({"request_id":with_result.id});
+        let latest = query(&store, 100, None, args.clone());
+        assert_eq!(latest["edges"][0]["return"], "delivered");
+        assert_eq!(latest["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(query(&store, 101, None, args.clone())["edges"], json!([]));
+        assert_eq!(
+            query(&store, 100, Some(other.key), args.clone())["edges"],
+            json!([])
+        );
+        let page = query(&store, 100, None, json!({"limit":1}));
+        let previous = query(&store, 100, None, json!({"before":page["next_before"]}));
+        assert_eq!(previous["edges"][0]["request_id"], call.id);
+        drop(store);
+        let reopened = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let after = query(&reopened, 100, None, args);
+        // Restart marks unfinished native work failed but keeps the confirmed return
+        // and result identity. The read follows both receipts independently.
+        assert_eq!(after["edges"][0]["return"], latest["edges"][0]["return"]);
+        assert_eq!(
+            after["edges"][0]["receipts"]["canonical_result"],
+            latest["edges"][0]["receipts"]["canonical_result"]
+        );
+        assert_eq!(
+            after["edges"][0]["receipts"]["return_instruction"],
+            latest["edges"][0]["receipts"]["return_instruction"]
+        );
+        assert_eq!(after["edges"][0]["state"], "TASK_STATE_COMPLETED");
     }
 
     #[test]
@@ -2632,8 +2887,8 @@ mod tests {
             s.interaction_author(&second.id, 100).unwrap().unwrap()["parent_instruction"],
             first.id
         );
-        for client in ["third", "fourth"] {
-            assert!(send(&b, "first-turn", &first, client, c.key).is_ok());
+        for n in 2..MAX_LOCAL_SESSION_DEPENDENCIES {
+            assert!(send(&b, "first-turn", &first, &format!("onward-{n}"), c.key).is_ok());
         }
         assert!(send(&a, "parent-turn", &p, "exhausted", c.key).is_err());
 
@@ -2718,6 +2973,24 @@ mod tests {
             .unwrap();
         assert_eq!(author["local_request"], request.id);
         assert_eq!(author["result_status"], "final_unconfirmed");
+        accept(&store, &caller, &returned, "progress-return");
+        let graph = serde_json::to_value(
+            store
+                .coordination_graph(
+                    100,
+                    100,
+                    Some(caller.key),
+                    serde_json::from_value(json!({"request_id":request.id})).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(graph["edges"][0]["return"], "none");
+        assert_eq!(graph["edges"][0]["receipts"]["disposition"], "progress");
+        assert_eq!(
+            graph["edges"][0]["receipts"]["return_instruction"],
+            returned.id
+        );
         assert!(
             store
                 .interaction_session_input_allowed(&returned.id, 100)
@@ -2843,10 +3116,14 @@ mod tests {
             )
             .is_err()
         );
-        for client in ["second", "third", "fourth"] {
-            send(client, "Another selected dependency").unwrap();
+        for n in 1..MAX_LOCAL_SESSION_DEPENDENCIES {
+            send(&format!("dependency-{n}"), "Another selected dependency").unwrap();
         }
-        assert!(send("fifth", "No unbounded fanout").is_err());
+        assert!(
+            send("exhausted", "No unbounded fanout")
+                .unwrap_err()
+                .is::<SessionDependencyLimit>()
+        );
         let d = result(&s, &b, &i);
         assert!(
             s.interaction_session_request(

@@ -1489,3 +1489,20 @@ html body.conversation-surface #feedback:empty {display:none;}
 #conversation-settings .conversation-tools { justify-content:space-between; }
 #conversation-settings-title { margin:0; }
 .pending-panel :is(#conversation-request-cards,#conversation-task-cards,#internal-request-cards,#internal-task-cards) { display:none; }
+
+/* Holodeck's Mic opens the existing composer in the same mounted conversation. */
+html body.conversation-surface[data-holodeck-composer] :is(#conversation-timeline,#conversation-attention,#conversation-audio-tools,#conversation-compose-bar .session-workspace-toolbar) {
+  display:none!important;
+}
+html body.conversation-surface[data-holodeck-composer] #conversation {overflow:auto;}
+html body.conversation-surface[data-holodeck-composer] #conversation-compose {
+  margin:0; flex:none; min-height:min(100%,10rem);
+}
+html body.conversation-surface[data-holodeck-composer] #conversation-message {
+  min-height:4.5rem; font-size:16px;
+}
+html body.conversation-surface[data-holodeck-composer] #conversation-compose-notices {
+  position:relative; inset:auto; margin:0 0 4px;
+}
+html body.conversation-surface #conversation-voice .conversation-tools {flex-wrap:wrap;}
+html body.conversation-surface #conversation-voice .conversation-tools button {min-height:44px;}

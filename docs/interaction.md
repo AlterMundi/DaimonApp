@@ -32,14 +32,23 @@ intent. A reserved intent binds its exact relay and rechecks it before
 submission and enrollment. If a topic outcome is uncertain, inspect the
 existing intent and keep the existing recovery rules.
 
+A later human title is a separate original. Verify that choice at its source
+before setting `name` on the existing creation request. The intent retains
+`input_ref` as its creation authority and records `name` as the caller's
+selection. It does not link a second original or treat `reason` as human text.
+Use the same creation reference when inspecting an attempt.
+
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-worker/v2`, submit
+When `create.empty_profile` advertises `owner-selected-worker/v3`, submit
 the exact human original, title and reason, an empty `context_selectors`
 list, and an `empty_profile` selecting an installed direct worker.
 For Antigravity, include the exact configured `model` and `effort`. For
-Qwen and MiniMax, specify only `harness`. Their owner-installed profiles
-select the account and model. The older `owner-selected-antigravity/v1`
+Claude, Qwen and MiniMax, specify only `harness`. Their owner-installed
+profiles select the account and model. Claude requires a direct worker with
+a paired subscription profile. The older `owner-selected-worker/v2` does
+not support Claude. Upgrade Gateway and its Claude worker together before
+using the new selection. The older `owner-selected-antigravity/v1`
 capability supports only the explicit Antigravity selection.
 
 Gateway verifies the workspace and enrolls the binding before releasing
@@ -71,6 +80,33 @@ session identity, submission outcome and controls they actually support.
 Matrix authenticates bodies and records their authorized communication.
 Gateway selects the execution adapter for new work. Existing work keeps its
 recorded harness and native session.
+
+### Select a new adapter package for future turns
+
+A portable worker whose wire contract is unchanged can be updated independently
+of the Gateway executable. Install `scripts/selected_worker.py` at an owner-managed
+stable location and configure the engine's existing `worker_command` as:
+
+```text
+PYTHON SELECTED_WORKER SELECTOR INTERPRETER RELATIVE_ENTRY [WORKER_ARGS...]
+```
+
+Use absolute paths for the launcher, selector and interpreter. Prepare a complete
+package in a sibling version directory of the selector. Keep that directory
+immutable while selected or in use. Pin both the command and any matching
+preflight to that selector. After checking the candidate against the serving
+Gateway's worker protocol and profile, replace the selector symlink by atomic
+rename in its parent directory. Future worker processes use the new package.
+An existing worker has already resolved its entry to the previous package and
+keeps that version, including its relative imports and files. Roll back by
+reselecting the previous package. Retain it until its last worker exits.
+
+This first configuration change uses the existing Gateway release procedure.
+The launcher is an adapter-package selector. Replacing the Gateway executable
+with portable workers active still requires independent worker supervision
+and receipt reattachment ([#1199](https://github.com/AlterMundi/DaimonApp/issues/1199)).
+
+### TeleDaimon runtime
 
 TeleDaimon owns the Telegram Bot API, polling offsets, Telegram-specific
 media, topic bindings and outbound delivery receipts. It should exchange
@@ -915,6 +951,10 @@ explicit answer controls preserve that distinction.
 
 ## Read-only session observation
 
+Use the [coordination graph](coordination-graph.md) for bounded, attributed
+local dependency state across conversations. The existing session cards below
+continue to provide per-topic and native activity detail.
+
 `/interaction` cards now read a bounded, owner-scoped SQLite snapshot containing
 its admitted-input sequence, latest return reservation, recorded local execution,
 last retained canonical native item, pending questions/tasks and known presentation
@@ -1486,7 +1526,7 @@ generation and target remain valid. An uncertain handoff is inspection-only.
 A helper can coordinate with one further topic through `session_request` using
 the active attributed instruction as its parent. Our general conversation uses
 `coordination_inputs` to discover that parent. This preserves session authorship,
-uses the same four-request budget as the original human instruction, and
+uses the same bounded dependency budget as the original human instruction, and
 returns the result through each originating session. Looping back to the root,
 further chains and public topic reports are excluded from this continuation.
 

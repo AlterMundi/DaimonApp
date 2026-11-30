@@ -20,6 +20,8 @@ pub use conversation_routing::{
 };
 mod conversation_requests;
 pub use conversation_requests::ConversationRequest;
+mod coordination_graph;
+pub(crate) use coordination_graph::OPERATION as COORDINATION_GRAPH;
 mod creation;
 pub(crate) use creation::TelegramUpdateAdmission;
 mod dialogue;
@@ -72,6 +74,7 @@ pub(crate) use routed_portable::ClaudeQuotaArm;
 pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
 mod routing;
 mod session_requests;
+pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
 mod workflows;
 pub(crate) use workflows::{
     ReturnDispatch, WORKFLOW_CAPACITY_ERROR, rejection as workflow_rejection,

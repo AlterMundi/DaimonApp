@@ -24,13 +24,13 @@ receiving binary and private worker profile with `gateway-worker.mjs --profile`
 and use `--check-profile` for package preflight. The profile identifies the
 absolute executable, its selected home, the provider and model. A Meta
 profile selects `muse-wonder-1.0-contributor` using the current subscription.
-Check the effective subscription with `muse usage --json` using the same
-binary, home and environment as the worker. A visible Contributor model
-or an MSP credential-lane label alone does not verify the subscription.
-The Meta worker checks the allowance before opening a native session or
-registering the original for submission. Missing evidence leaves the
-original retained. An explicit echo profile with its own home is used for
-isolated tests.
+The worker checks `account/read` in its native MSP host, with the Contributor
+model already selected, before opening a session. It requires the account
+login and rejects the stored and environment API-key lanes. Meta decides
+whether the selected model is available to that account. The optional
+`muse usage --json` read can explain allowance and resets when Meta returns
+them. A missing usage snapshot does not by itself prevent submission.
+Isolated tests use an explicit echo profile with its own home.
 
 The normal routed Gateway owner authenticates the configured Matrix body
 before the worker opens a session. MSP resumes only the native session retained

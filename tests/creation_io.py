@@ -368,8 +368,8 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False):
 
 
 def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=None, real_minimax=None):
-    label = {'antigravity': 'Antigravity', 'qwen': 'Qwen Code', 'minimax': 'MiniMax Code'}[harness]
-    title = {'antigravity': 'Empty Neon', 'qwen': 'Qwen', 'minimax': 'MiniMax'}[harness]
+    label = {'antigravity': 'Antigravity', 'qwen': 'Qwen Code', 'minimax': 'MiniMax Code', 'claude': 'Claude Code'}[harness]
+    title = {'antigravity': 'Empty Neon', 'qwen': 'Qwen', 'minimax': 'MiniMax', 'claude': 'Empty Claude'}[harness]
     section = f'interaction.{harness}_foreground'
     completion = f'{label} completed the fixture.'
     continuation = completion
@@ -394,8 +394,20 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
             config = self.config.read_text()
             if self.routed and f'[{section}]' not in config:
                 profile = self.root / 'empty-profile.json'
-                profile.write_text(json.dumps({'adapter': 'agy', 'model': 'gemini-4-neon',
-                                               'effort': 'medium', 'cwd': str(self.root)}))
+                selected_profile = {'adapter': 'agy', 'model': 'gemini-4-neon',
+                                    'effort': 'medium', 'cwd': str(self.root)}
+                if harness == 'claude':
+                    selected_profile = {
+                        'sdk': str(self.root / 'sdk'), 'binary': '/bin/false',
+                        'cwd': str(self.root), 'home': str(self.root), 'cliVersion': '2.1.325',
+                        'model': 'opus', 'effort': 'medium', 'subscriptionEmail': 'fixture@example.test',
+                        'matrixStatusCommand': ['/bin/false'],
+                        'body': {'beingRef': 'dm:being:v1:' + 'a' * 43,
+                                 'embodimentId': 'synthetic-agy', 'incarnationId': 'fixture-incarnation',
+                                 'manifestHash': 'a' * 64},
+                    }
+                profile.write_text(json.dumps(selected_profile))
+                profile.chmod(0o600)
                 worker = self.root / 'paired-portable-worker.py'
                 worker.write_text('''
 import json
@@ -415,7 +427,11 @@ harness, completion = sys.argv[2:4]
 resume_key = 'resumeNativeSessionId' if harness == 'antigravity' else 'resume'
 resume = first.get(resume_key)
 session = resume or first['sessionId']
-if harness != 'qwen':
+if harness == 'claude':
+    assert first['subscriptionRequired'] is True
+    assert resume is None and 'historySeed' not in first
+    session = first['freshNativeSessionId']
+elif harness != 'qwen':
     session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
 if 'Continue this topic from Conversation.' in json.dumps(first):
     assert resume and resume == session
@@ -424,10 +440,12 @@ def respond(frame):
 steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for corrections.' in first['text']
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
-         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root else {})})
+         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root else {}),
+         **({'sessionScope': 'b'*64} if harness == 'claude' else {})})
 decision = json.loads(sys.stdin.readline())
 assert decision['committed']
-assert decision['longTurn']
+if harness != 'claude':
+    assert decision['longTurn']
 if harness == 'antigravity':
     assert decision['observeAcceptance']
 if decision.get('observeAcceptance'):
@@ -489,6 +507,17 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                 delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
                                 os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
                 command = ['/usr/bin/python3', str(worker), str(delay), harness, completion]
+                if harness == 'qwen':
+                    releases = self.root / 'worker-releases'
+                    release = releases / 'original'
+                    release.mkdir(parents=True, mode=0o700)
+                    worker_entry = release / worker.name
+                    worker_entry.write_bytes(worker.read_bytes())
+                    selector = releases / 'selected'
+                    selector.symlink_to(release.name)
+                    launcher = pathlib.Path(__file__).resolve().parents[1] / 'scripts/selected_worker.py'
+                    command = ['/usr/bin/python3', str(launcher), str(selector),
+                               '/usr/bin/python3', worker.name, str(delay), harness, completion]
                 projection = '[interaction]\ntelegram_projection=true\n'
                 if harness == 'antigravity':
                     projection += 'telegram_entry_projection=true\n'
@@ -603,10 +632,20 @@ timeout_seconds=5
                 with sqlite3.connect(j.root / 'state.sqlite') as db:
                     db.execute('UPDATE native_input_receipts SET native_turn=? WHERE update_id=?',
                                (receipt, original))
+        if harness == 'claude':
+            profile_path = j.root / 'empty-profile.json'
+            paired_profile = profile_path.read_text()
+            unpaired_profile = json.loads(paired_profile)
+            del unpaired_profile['subscriptionEmail']
+            profile_path.write_text(json.dumps(unpaired_profile))
+            try:
+                j.cli(entry, 'create', args, ok=False)
+            finally:
+                profile_path.write_text(paired_profile)
         assert j.topic_calls == 0
         assert j.read('creation', 'status-original', str(original))['result']['phase'] == 'not_found'
         before = sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc)
-        if harness in ('qwen', 'minimax'):
+        if harness in ('claude', 'qwen', 'minimax'):
             j.read('creation', 'empty', json.dumps({**args, 'empty_profile': None}), ok=False)
             j.read('creation', 'empty', json.dumps({**args, 'context_selectors': ['Alpha']}), ok=False)
             assert j.topic_calls == 0
@@ -631,6 +670,17 @@ timeout_seconds=5
               'destinations': [{'selector': 't77', 'relation': 'new', 'requests': []}]}, ok=False)
         assert j.instructions(77) == []
         assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
+        if harness == 'claude':
+            assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
+            assert j.topic_calls == 1
+            assert j.admit(first_prompt, topic=77)
+            j.wait(lambda: j.has(completion, 77))
+            assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
+                         (binding['conversation_id'],)) == [('completed', 'claude')]
+            assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
+            assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+            print('PASS Claude Code creates empty, then only a later original reaches the paired worker')
+            return
         if not live_provider:
             first_prompt += ' Hold the final for Telegram ingress projection.'
         first_update = j.admit(first_prompt, topic=77)
@@ -809,7 +859,7 @@ if __name__=='__main__':
     first_hop_creation(binary)
     first_hop_creation(binary, unknown=True)
     first_hop_creation(binary, withdrawn=True)
-    for harness in ("antigravity", "qwen", "minimax"):
+    for harness in ("antigravity", "claude", "qwen", "minimax"):
         empty_profile_creation(binary, harness)
     if agy := os.environ.get("AGY_TEST_AUTHENTICATED_BINARY"):
         empty_profile_creation(binary, real_antigravity=agy)
