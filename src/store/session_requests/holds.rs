@@ -92,6 +92,16 @@ impl Store {
         Ok(request)
     }
 
+    pub(crate) fn is_released_hold_instruction(&self, human: i64, id: &str) -> Result<bool> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_session_requests
+             WHERE human_id=?1 AND target_instruction=?2 AND phase='requested'
+               AND json_extract(doc,'$.hold.phase')='released')",
+            params![human, id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// A crash can occur after committing release and before posting the first
     /// queue entry. Only a previous instance's exact unsubmitted instruction
     /// with no native coordinate is selectable here.
