@@ -600,8 +600,14 @@ pub(super) async fn run_due_holds(
                 && capacity
                     .available(app, &config, &selected.target_instruction, human, quota)
                     .await?;
-            let instruction =
-                store.release_session_hold(human, &selected.id, Utc::now(), false, available)?;
+            let instruction = store.release_session_hold(
+                human,
+                &selected.id,
+                Utc::now(),
+                false,
+                available,
+                Some(&selected.target_instruction),
+            )?;
             processed += usize::from(instruction.is_some());
             instruction
         };
@@ -622,7 +628,7 @@ pub(super) async fn owner_hold(app: &App, human: i64, raw: &str) -> Result<Value
         ["show", id] => Ok(json!({"request": store.session_hold(human,id)?})),
         ["release", id] => {
             let released =
-                store.release_session_hold(human, id, chrono::Utc::now(), true, false)?;
+                store.release_session_hold(human, id, chrono::Utc::now(), true, false, None)?;
             if let Some(instruction) = released.as_ref() {
                 super::routing::dispatch(app, &instruction.id, human).await?;
             }

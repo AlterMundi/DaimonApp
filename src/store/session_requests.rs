@@ -1956,7 +1956,7 @@ mod tests {
         );
         assert!(
             admitted
-                .release_session_hold(100, &request.id, now, false, false)
+                .release_session_hold(100, &request.id, now, false, false, Some(&child.id))
                 .unwrap()
                 .is_none()
         );
@@ -1985,7 +1985,7 @@ mod tests {
             let compete = || {
                 barrier.wait();
                 reopened
-                    .release_session_hold(100, &request.id, start, false, false)
+                    .release_session_hold(100, &request.id, start, false, false, Some(&child.id))
                     .unwrap()
             };
             let first = scope.spawn(compete);
@@ -2009,6 +2009,35 @@ mod tests {
                 .unwrap()
                 .phase,
             P::Queued
+        );
+
+        // Release committed, but dispatch never ran. Reopen the actual
+        // SQLite store as the next writer without fabricating a native turn.
+        drop(reopened);
+        let successor =
+            Store::open_with_external_bot(file.path(), &[100], &defaults, None, true).unwrap();
+        assert_eq!(
+            successor.released_session_holds_to_queue(100, 8).unwrap(),
+            vec![request.id.clone()]
+        );
+        let (recovered, newly_queued) = successor
+            .interaction_session_recover_unsent(100, &request.id)
+            .unwrap();
+        assert!(newly_queued);
+        assert_eq!(recovered.id, child.id);
+        assert_eq!(recovered.phase, P::Queued);
+        assert!(recovered.local_turn.is_none());
+        assert!(
+            successor
+                .released_session_holds_to_queue(100, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !successor
+                .interaction_session_recover_unsent(100, &request.id)
+                .unwrap()
+                .1
         );
     }
 
@@ -2190,7 +2219,7 @@ mod tests {
         let boundary = chrono::DateTime::from_timestamp(reset, 0).unwrap();
         assert!(
             store
-                .release_session_hold(100, &call.id, boundary, false, false)
+                .release_session_hold(100, &call.id, boundary, false, false, Some(&same.id))
                 .unwrap()
                 .is_none()
         );
@@ -2201,13 +2230,29 @@ mod tests {
                     &call.id,
                     boundary - chrono::TimeDelta::seconds(1),
                     false,
-                    true
+                    true,
+                    Some(&same.id),
                 )
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            store
+                .release_session_hold(100, &call.id, boundary, false, true, Some(&original.id))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .session_hold(100, &call.id)
+                .unwrap()
+                .hold
+                .unwrap()
+                .phase,
+            HoldPhase::Held
+        );
         let released = store
-            .release_session_hold(100, &call.id, boundary, false, true)
+            .release_session_hold(100, &call.id, boundary, false, true, Some(&same.id))
             .unwrap()
             .unwrap();
         assert_eq!(released.id, same.id);

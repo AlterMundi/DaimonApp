@@ -136,6 +136,7 @@ impl Store {
         now: DateTime<Utc>,
         owner_release: bool,
         observed_capacity: bool,
+        expected_instruction: Option<&str>,
     ) -> Result<Option<Instruction>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -151,6 +152,11 @@ impl Store {
             .optional()?;
         let Some(raw) = selected else { return Ok(None) };
         let mut request: SessionRequest = serde_json::from_str(&raw)?;
+        // Account observations run outside this transaction. The same request
+        // may now refer to a successor after a confirmed quota refusal.
+        if expected_instruction.is_some_and(|expected| expected != request.target_instruction) {
+            return Ok(None);
+        }
         let hold = request.hold.as_mut().context("Missing selected hold")?;
         if hold.spec.expires_at <= now
             || hold
