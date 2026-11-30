@@ -104,7 +104,8 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
                         {
                             return Ok(false);
                         }
-                        if (!enabled(shared, key, human)
+                        if (publication.kind != "private_steer_reply"
+                            && !enabled(shared, key, human)
                             && (!publication.direct
                                 || shared
                                     .store
@@ -127,6 +128,11 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
                         Some(message_id),
                         false,
                     )?;
+                }
+                Delivery::Unsent if publication.kind == "private_steer_reply" => {
+                    // The lease restores ready parts if a maintenance hold
+                    // arrives between the claim and the transport reservation.
+                    return Ok(());
                 }
                 Delivery::Unsent => break,
                 Delivery::CoolingDown(_) => {

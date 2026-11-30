@@ -193,7 +193,7 @@ def general_continues_handoff(binary):
 def private_draft_does_not_become_public(binary, *, separate_reply=False):
     j = Sessions(binary, control=True)
     try:
-        j.prepare(telegram_projection=True)
+        j.prepare(telegram_projection=not separate_reply)
         j.admit('#Alpha Consult Beta and return one answer.', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         original = j.instructions(7)[0][0]

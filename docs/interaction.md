@@ -1565,11 +1565,13 @@ never authorizes a repeated send.
 
 For a direct Telegram message with an exact accepted steer receipt, the private
 Codex turn can supply a separate human-facing final reply to the same Telegram
-topic. Gateway retains it through the normal topic publication queue and
-rechecks the source receipt and owner before sending. If the turn provides no
-separate reply, Telegram receives a short notice explaining that the message
-reached the turn. The private transcript and sibling returns retain their
-original audience. No callback resubmits the original.
+topic. Gateway retains it through the normal topic publication queue whether or
+not optional Telegram projection is enabled. If the turn provides no separate
+reply, Telegram receives a short notice explaining that the message reached the
+turn. Publication checks the source receipt, owner, generation and admission
+epoch. An active maintenance hold leaves the publication pending. The private
+transcript and sibling returns keep their original audience. No callback
+resubmits the original.
 
 A current covered human input in the caller's actual execution can still produce
 one ordinary human-facing answer incorporating that evidence. A genuinely deferred

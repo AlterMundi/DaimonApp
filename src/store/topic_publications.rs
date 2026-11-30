@@ -528,6 +528,8 @@ fn private_steer_receipt_on(
                SELECT 1 FROM interaction_native_messages m
                JOIN turns t ON t.id=m.local_turn
                JOIN sessions s ON s.id=t.session_id
+               JOIN conversation_entry_generations g ON g.session_id=s.id
+                  AND g.generation=t.execution_generation
                JOIN interaction_instructions i ON i.session_id=t.session_id AND i.phase='accepted'
                JOIN interaction_direct_parents direct ON direct.instruction=i.id
                JOIN interaction_sources src ON src.id=i.input_id AND src.human_id=t.from_user_id
@@ -544,7 +546,9 @@ fn private_steer_receipt_on(
                  AND json_extract(i.doc,'$.native_thread')=m.native_thread
                  AND json_extract(i.doc,'$.native_turn')=m.native_turn
                  AND src.channel LIKE 'telegram:%'
-                 AND src.origin_chat=s.chat_id AND src.origin_thread=s.thread_id)",
+                 AND src.origin_chat=s.chat_id AND src.origin_thread=s.thread_id
+                 AND src.origin_message IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=src.id))",
         params![local, thread, turn, item],
         |r| r.get(0),
     )?)
@@ -576,12 +580,12 @@ pub(super) fn native_on(
             let reply = crate::interaction::private_steer_reply(text).unwrap_or(
                 "Your message reached the active turn. The turn ended without a separate reply to you.",
             );
-            enqueue_on(
-                conn,
-                local,
-                "private_steer_reply",
-                &json!([thread, turn, item]).to_string(),
-                reply,
+            conn.execute(
+                "INSERT OR IGNORE INTO topic_publications
+                   (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                 SELECT id,session_id,from_user_id,'private_steer_reply',?2,?3,'ready',''
+                 FROM turns WHERE id=?1",
+                params![local, json!([thread, turn, item]).to_string(), reply],
             )?;
         }
         return Ok(());
@@ -933,6 +937,16 @@ impl Store {
                 tx.commit()?;
                 return Ok(None);
             };
+            let private_reply = kind == "private_steer_reply";
+            let valid = if valid && private_reply {
+                let [thread, turn, item]: [String; 3] = serde_json::from_str(&source)?;
+                if super::maintenance_writer_held_on(&tx, key)? {
+                    return Ok(None);
+                }
+                private_steer_receipt_on(&tx, local_turn, &thread, &turn, &item)?
+            } else {
+                valid
+            };
             tx.execute(
                 "UPDATE topic_publications SET phase=?2,instance_id=?3 WHERE id=?1",
                 params![
@@ -946,7 +960,7 @@ impl Store {
                 return Ok(Some(TopicPublication {
                     id,
                     local_turn,
-                    direct,
+                    direct: direct || private_reply,
                     target: key,
                     body,
                     kind,
@@ -1055,7 +1069,15 @@ impl Store {
             .optional()?;
         if let Some((local, source)) = private_reply {
             let [thread, turn, item]: [String; 3] = serde_json::from_str(&source)?;
-            if !private_steer_receipt_on(&tx, local, &thread, &turn, &item)? {
+            let key = tx.query_row(
+                "SELECT s.chat_id,s.thread_id FROM topic_publications p
+                 JOIN sessions s ON s.id=p.session_id WHERE p.id=?1",
+                [id],
+                |row| Ok(SessionKey::new(row.get(0)?, Some(row.get(1)?))),
+            )?;
+            if super::maintenance_writer_held_on(&tx, key)?
+                || !private_steer_receipt_on(&tx, local, &thread, &turn, &item)?
+            {
                 return Ok(false);
             }
         }
@@ -1637,11 +1659,20 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             let s = store(file.path());
             let (local, key) = execution(&s);
-            s.conn
-                .lock()
-                .unwrap()
-                .execute("UPDATE turns SET private_handoff=1 WHERE id=?", [local])
+            {
+                let conn = s.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE turns SET private_handoff=1,execution_generation=(
+                       SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+                     WHERE id=?",
+                    [local],
+                ).unwrap();
+                conn.execute(
+                    "DELETE FROM topic_projection_turns WHERE local_turn=?1",
+                    [local],
+                )
                 .unwrap();
+            }
             if has_receipt {
                 let update = serde_json::from_value(json!({
                     "update_id": 10, "direct_human_text": true,
@@ -1710,6 +1741,22 @@ mod tests {
                 s.topic_publication_reserve(publication.id, 0).unwrap(),
                 !retired
             );
+            if retired {
+                s.topic_publication_release(publication.id).unwrap();
+                assert!(s.topic_publication_claim(key, 100).unwrap().is_none());
+                assert_eq!(
+                    s.conn
+                        .lock()
+                        .unwrap()
+                        .query_row(
+                            "SELECT phase FROM topic_publications WHERE id=?1",
+                            [publication.id],
+                            |row| row.get::<_, String>(0)
+                        )
+                        .unwrap(),
+                    "retired"
+                );
+            }
         }
     }
 
