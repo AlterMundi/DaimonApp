@@ -2429,6 +2429,8 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 controller: None,
                 steering: None,
                 acceptance: None,
+                progress: None,
+                resident: None,
             },
             |_| Ok(false),
         )
