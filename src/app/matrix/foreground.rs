@@ -146,6 +146,7 @@ pub(super) async fn run_selected(
             standing_identity: standing_identity.as_ref(),
             workspace: None,
             topic_id: None,
+            selection: None,
             selected_profile: None,
             output_directory: None,
             history_seed: None,

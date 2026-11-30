@@ -2866,6 +2866,7 @@ impl Store {
         }
         if current.phase == Phase::Submitting {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            super::retain_native_model_on(&tx, local, outcome)?;
         }
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),

@@ -41,6 +41,8 @@ mod interactions;
 mod io;
 mod matrix;
 mod merging;
+mod model_selection;
+pub(crate) use model_selection::valid_model_label;
 #[cfg(unix)]
 mod native_account;
 mod native_recovery;
@@ -834,6 +836,21 @@ impl App {
                             .await?;
                         return Ok(());
                     }
+                    if matches!(command.as_str(), "/model" | "/effort" | "/think") {
+                        let value = (!args.trim().is_empty()).then(|| args.trim().to_owned());
+                        if command == "/model" {
+                            self.portable_model_command(
+                                &message, topic_key, from.id, engine, profile, value,
+                            )
+                            .await?;
+                        } else {
+                            self.portable_effort_command(
+                                &message, topic_key, from.id, engine, profile, value,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
                     if engine == crate::interaction::ForegroundEngine::Claude && command == "/topic"
                     {
                         self.handle_new_topic(
@@ -1620,11 +1637,26 @@ impl App {
                                 execution_status::portable_runtime(&self.shared, profile, engine)
                                     .await
                                     .for_topic(Some(session.id));
-                            if let Some(model) = runtime["model"].as_str() {
-                                text.push_str(&format!("\nModel: {model}"));
-                                if let Some(effort) = runtime["effort"].as_str() {
+                            let next = model_selection::next_turn(
+                                &self.shared,
+                                session_key,
+                                session.id,
+                                engine,
+                            )
+                            .await?;
+                            if let Some(model) = next.model.as_deref() {
+                                text.push_str(&format!("\nNext turn: {model}"));
+                                if let Some(effort) = next.effort.as_deref() {
                                     text.push_str(&format!(" · {effort}"));
                                 }
+                                if next.model_selected || next.effort_selected {
+                                    text.push_str(" (selected in this topic)");
+                                }
+                            }
+                            if let Some(observed) =
+                                self.shared.store.last_native_model(session.id)?
+                            {
+                                text.push_str(&format!("\nLast reply came from: {observed}"));
                             }
                             if let Some(weekly) = runtime["weekly_available_percent"].as_f64() {
                                 text.push_str(&format!("\n{weekly:.0}% weekly left"));
