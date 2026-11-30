@@ -539,7 +539,11 @@ impl App {
         })
     }
 
-    pub async fn run(self, os_shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+    pub async fn run(
+        self,
+        os_shutdown: impl std::future::Future<Output = ()>,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
         let owner_shutdown = self.shared.shutdown.clone();
         let shutdown = async move {
             tokio::select! {
@@ -548,7 +552,11 @@ impl App {
             }
         };
         tokio::pin!(shutdown);
-        self.start_gateway().await?;
+        self.start_gateway(
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let telegram = (self.shared.telegram.is_available()
             && !self.shared.config.telegram.external_polling)
             .then(|| self.clone());
@@ -569,7 +577,10 @@ impl App {
         Ok(())
     }
 
-    async fn start_gateway(&self) -> Result<()> {
+    async fn start_gateway(
+        &self,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
         if self
             .shared
@@ -589,7 +600,12 @@ impl App {
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
-        stopping::start_control_socket(self.clone()).await?;
+        stopping::start_control_socket(
+            self.clone(),
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let maintenance_app = self.clone();
         tokio::spawn(async move {
             if scoped_maintenance::recover(maintenance_app, maintenance_pending)

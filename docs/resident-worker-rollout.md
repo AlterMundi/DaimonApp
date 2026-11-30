@@ -122,6 +122,28 @@ Startup coverage still requires the six-harness restart and rollback exercise
 with the receiving adapters. Production must continue using the existing route
 until this passes.
 
+## Keep owner ingress present during selection
+
+The owner service can inherit one systemd descriptor named `daimon-owner`.
+Use the configured owner socket path in `ListenStream`, an owner-only parent
+directory, `SocketMode=0600` and `FileDescriptorName=daimon-owner`. Keep that
+socket unit active while restarting only the service. The service retains the
+existing peer and command checks. TeleDaimon continues to hold its own
+projection socket and offset. A request queued in the listener can be accepted
+by the successor. An in-progress call whose reply was lost still requires
+receipt-based recovery.
+
+Both selected binaries must support this listener before qualifying an
+in-place rollback. A predecessor that binds its own path needs the earlier
+listener arrangement. Keep Activity outside the Gateway service lifecycle
+and verify its PID and output during qualification.
+
+Run `python3 -B tests/resident_owner_socket_io.py PATH_TO_GATEWAY` with a user
+systemd manager. The disposable services prove the owner socket inode survives
+a real restart, an owner request queues while Gateway is absent, and the same
+TeleDaimon process and projection socket handle a Telegram update that arrived
+during the replacement.
+
 ## Warm-session latency
 
 Reattaching to an already active attempt and reusing an idle native session
