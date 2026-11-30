@@ -225,12 +225,21 @@ def dependent_hold_and_cancellation(binary):
         assert returned['status'] == 'hold_canceled'
         assert returned['return_instruction'] == chosen['return_instruction']
         assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (canceled_input,)) == [('cancelled',)]
-        j.answer(8, 'Prerequisite completed with exact native evidence.')
+        prior_turn = j.runs['native-topic-8']
+        j.answer(8, 'Prerequisite completed with exact native evidence.', finish=False)
+        j.wait(lambda: j.read('hold', 'show', blocked)['result']['request']['hold']['phase'] == 'released')
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)) == [('queued',)]
+        assert all(item.get('params', {}).get('clientUserMessageId') != blocked_input
+                   for item in j.rpc if item.get('method') == 'turn/steer')
+        j.broadcast('native-topic-8', 'turn/completed', {'turn': {'id': prior_turn, 'status': 'completed'}})
         j.wait(lambda: j.row(
             'SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)
         ) == [('accepted',)], seconds=85)
         assert j.read('hold', 'show', blocked)['result']['request']['hold']['phase'] == 'released'
         assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (canceled_input,)) == [('cancelled',)]
+        assert j.runs['native-topic-8'] != prior_turn
+        assert any(item.get('params', {}).get('clientUserMessageId') == blocked_input
+                   for item in j.rpc if item.get('method') == 'turn/start')
         print('PASS dependency waits for task completion and an exact cancellation returns once')
     finally:
         j.close()
