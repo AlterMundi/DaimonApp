@@ -81,6 +81,33 @@ Matrix authenticates bodies and records their authorized communication.
 Gateway selects the execution adapter for new work. Existing work keeps its
 recorded harness and native session.
 
+### Select a new adapter package for future turns
+
+A portable worker whose wire contract is unchanged can be updated independently
+of the Gateway executable. Install `scripts/selected_worker.py` at an owner-managed
+stable location and configure the engine's existing `worker_command` as:
+
+```text
+PYTHON SELECTED_WORKER SELECTOR INTERPRETER RELATIVE_ENTRY [WORKER_ARGS...]
+```
+
+Use absolute paths for the launcher, selector and interpreter. Prepare a complete
+package in a sibling version directory of the selector. Keep that directory
+immutable while selected or in use. Pin both the command and any matching
+preflight to that selector. After checking the candidate against the serving
+Gateway's worker protocol and profile, replace the selector symlink by atomic
+rename in its parent directory. Future worker processes use the new package.
+An existing worker has already resolved its entry to the previous package and
+keeps that version, including its relative imports and files. Roll back by
+reselecting the previous package. Retain it until its last worker exits.
+
+This first configuration change uses the existing Gateway release procedure.
+The launcher is an adapter-package selector. Replacing the Gateway executable
+with portable workers active still requires independent worker supervision
+and receipt reattachment ([#1199](https://github.com/AlterMundi/DaimonApp/issues/1199)).
+
+### TeleDaimon runtime
+
 TeleDaimon owns the Telegram Bot API, polling offsets, Telegram-specific
 media, topic bindings and outbound delivery receipts. It should exchange
 originals and authorized projections with DaimonGateway through the existing
