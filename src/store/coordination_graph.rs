@@ -234,6 +234,17 @@ impl Store {
         topic: Option<SessionKey>,
         query: GraphQuery,
     ) -> Result<GraphPage> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::coordination_graph_on(&conn, human, chat, topic, query)
+    }
+
+    fn coordination_graph_on(
+        conn: &Connection,
+        human: i64,
+        chat: i64,
+        topic: Option<SessionKey>,
+        query: GraphQuery,
+    ) -> Result<GraphPage> {
         let limit = query.limit.unwrap_or(16);
         anyhow::ensure!(
             (1..=MAX_PAGE).contains(&limit)
@@ -242,7 +253,6 @@ impl Store {
                 && topic.is_none_or(|key| key.chat_id == chat),
             "Invalid coordination graph selection"
         );
-        let conn = self.conn.lock().expect("store mutex poisoned");
         let mut select = conn.prepare(
             "WITH page AS (
                 SELECT c.rowid AS cursor, c.*, caller.session_title AS caller_title,
@@ -337,7 +347,7 @@ impl Store {
                 .as_deref()
                 .map(|result| super::session_requests::progress_event(&id, result));
             let (return_instruction, return_native_confirmed, return_claim) = return_receipt(
-                &conn,
+                conn,
                 human,
                 from,
                 final_return.as_deref(),
@@ -358,7 +368,8 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM interaction_deliveries d
                      WHERE d.result_id=?1 AND d.request_id=?2 AND d.human_id=?3
                        AND json_extract(d.doc,'$.current')=1 AND json_extract(d.doc,'$.completed')=1)",
-                    params![result, instruction, human], |row| row.get(0),
+                    params![result, instruction, human],
+                    |row| row.get(0),
                 )?,
                 None => false,
             };
@@ -443,6 +454,29 @@ impl Store {
             next_before,
         })
     }
+}
+
+pub(super) fn dependency_state_on(
+    conn: &Connection,
+    owner: i64,
+    caller: SessionKey,
+    id: Uuid,
+) -> Result<Option<TaskState>> {
+    let page = Store::coordination_graph_on(
+        conn,
+        owner,
+        caller.chat_id,
+        Some(caller),
+        GraphQuery {
+            request_id: Some(id),
+            ..Default::default()
+        },
+    )?;
+    Ok(page
+        .edges
+        .first()
+        .filter(|edge| edge.from == caller)
+        .and_then(|edge| edge.state))
 }
 
 /// Join either the reserved final instruction or the retained progress event
