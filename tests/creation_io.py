@@ -489,6 +489,17 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                 delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
                                 os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
                 command = ['/usr/bin/python3', str(worker), str(delay), harness, completion]
+                if harness == 'qwen':
+                    releases = self.root / 'worker-releases'
+                    release = releases / 'original'
+                    release.mkdir(parents=True, mode=0o700)
+                    worker_entry = release / worker.name
+                    worker_entry.write_bytes(worker.read_bytes())
+                    selector = releases / 'selected'
+                    selector.symlink_to(release.name)
+                    launcher = pathlib.Path(__file__).resolve().parents[1] / 'scripts/selected_worker.py'
+                    command = ['/usr/bin/python3', str(launcher), str(selector),
+                               '/usr/bin/python3', worker.name, str(delay), harness, completion]
                 projection = '[interaction]\ntelegram_projection=true\n'
                 if harness == 'antigravity':
                     projection += 'telegram_entry_projection=true\n'
