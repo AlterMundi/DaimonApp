@@ -104,14 +104,6 @@ impl ResidentOutput {
             value["terminal"]["status"] == "exited" && value["terminal"]["code"] == 0,
             "Resident worker exited without a verified outcome"
         );
-        let release = self
-            .broker
-            .request(json!({"operation":"release","after":self.cursor}))
-            .await?;
-        ensure!(
-            release["released"] == true,
-            "Resident worker release was not confirmed"
-        );
         Ok(())
     }
 }
@@ -209,14 +201,52 @@ pub(super) async fn launch(
             .success(),
         "Resident worker service launch was not confirmed"
     );
-    attach_new(socket).await
+    attach_new(socket, attempt.to_string()).await
 }
 
-async fn attach_new(socket: PathBuf) -> Result<(ResidentInput, ResidentOutput)> {
-    let mut stream = tokio::time::timeout(ATTACH_TIMEOUT, async {
+pub(super) async fn release_settled(
+    config: &ResidentWorkerConfig,
+    input_id: &str,
+    outcome: &Value,
+) -> Result<()> {
+    let Some(attempt) = outcome["residentAttempt"].as_str() else {
+        return Ok(());
+    };
+    let id = uuid::Uuid::parse_str(attempt)?;
+    let cursor = outcome["residentOutputCursor"]
+        .as_u64()
+        .context("Resident result had no output cursor")?;
+    let schema = outcome["residentSchema"]
+        .as_str()
+        .context("Resident result had no protocol schema")?;
+    let socket = config
+        .state_root
+        .join(id.simple().to_string())
+        .join("worker.sock");
+    let binding = json!({"schema":schema,"inputId":input_id,"sessionId":attempt});
+    let mut stream = connect(&socket, &binding, cursor).await?;
+    let release = tokio::time::timeout(
+        ATTACH_TIMEOUT,
+        exchange(&mut stream, json!({"operation":"release","after":cursor})),
+    )
+    .await??;
+    ensure!(
+        release["released"] == true,
+        "Resident worker release was not confirmed"
+    );
+    Ok(())
+}
+
+/// Attempt selection is checked before collecting any journal frames.
+async fn connect(
+    socket: &std::path::Path,
+    binding: &Value,
+    cursor: u64,
+) -> Result<BufReader<UnixStream>> {
+    tokio::time::timeout(ATTACH_TIMEOUT, async {
         loop {
-            match UnixStream::connect(&socket).await {
-                Ok(stream) => return Ok::<_, std::io::Error>(BufReader::new(stream)),
+            let stream = match UnixStream::connect(socket).await {
+                Ok(stream) => stream,
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -224,38 +254,75 @@ async fn attach_new(socket: PathBuf) -> Result<(ResidentInput, ResidentOutput)> 
                     ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
+            };
+            let mut stream = BufReader::new(stream);
+            if read(&mut stream).await?["attached"] != true {
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
             }
+            let status = exchange(&mut stream, json!({"operation":"status"})).await?;
+            ensure!(
+                status["protocol"] == PROTOCOL
+                    && status["binding"] == *binding
+                    && status["lastOutput"]
+                        .as_u64()
+                        .is_some_and(|last| last >= cursor),
+                "Resident worker protocol, attempt binding or output position changed"
+            );
+            return Ok(stream);
         }
     })
     .await
-    .context("Resident worker did not become reachable")??;
-    tokio::time::timeout(ATTACH_TIMEOUT, async {
-        ensure!(
-            read(&mut stream).await?["attached"] == true,
-            "Resident worker already has a collector"
-        );
-        let status = exchange(&mut stream, json!({"operation":"status"})).await?;
-        ensure!(
-            status["protocol"] == PROTOCOL
-                && status["binding"].is_null()
-                && status["lastOutput"] == 0,
-            "Resident worker is incompatible or has an existing attempt"
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    .context("Resident worker collector lease did not become reachable")?
+}
+
+async fn attach_new(socket: PathBuf, attempt: String) -> Result<(ResidentInput, ResidentOutput)> {
+    let mut stream = connect(&socket, &Value::Null, 0).await?;
     let (requests, mut queue) = mpsc::channel::<Request>(2);
     tokio::spawn(async move {
+        let mut binding = Value::Null;
         while let Some((request, response)) = queue.recv().await {
             // This task owns the wire exchange even if a caller drops its
             // receive future while steering. A later request cannot read the
             // acknowledgement to a different operation.
-            let result = tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request))
-                .await
-                .context("Resident worker did not return a receipt")
-                .and_then(|value| value);
+            let initial =
+                (request["operation"] == "input" && request["seq"] == 1).then(|| &request["frame"]);
+            if let Some(frame) = initial {
+                binding = json!({"schema":frame["schema"],"inputId":frame["inputId"],"sessionId":attempt});
+            }
+            let result =
+                tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request.clone()))
+                    .await
+                    .context("Resident worker did not return a receipt")
+                    .and_then(|value| value);
+            let result = if result.is_err()
+                && request["operation"] == "output"
+                && !binding.is_null()
+                && let Some(cursor) = request["after"].as_u64()
+            {
+                // An output read never writes to the native worker. Reattach to
+                // its exact lease and repeat only that read, from the same cursor.
+                drop(stream);
+                match connect(&socket, &binding, cursor).await {
+                    Ok(fresh) => {
+                        stream = fresh;
+                        tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request))
+                            .await
+                            .context("Resident worker did not return a reattached receipt")
+                            .and_then(|value| value)
+                    }
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                        break;
+                    }
+                }
+            } else {
+                result
+            };
             let failed = result.is_err();
             let _ = response.send(result);
             if failed {

@@ -407,7 +407,20 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                         "SELECT json_extract(doc,'$.native_input_accepted') FROM interaction_instructions "
                         "WHERE json_extract(doc,'$.local_turn')=?", (payload['draft_id'],),
                     ) == [(1,)]
-                (self.root / 'release-telegram-ingress-fixture').touch()
+                release = self.root / 'release-telegram-ingress-fixture'
+                if resident:
+                    import sqlite3
+                    state = self.root / 'resident' / uuid.UUID(attempt).hex
+                    with sqlite3.connect(self.root / 'state.sqlite') as gateway_db:
+                        gateway_db.execute('BEGIN IMMEDIATE')
+                        release.touch()
+                        def terminal():
+                            with sqlite3.connect(state / 'journal.sqlite') as worker_db:
+                                return worker_db.execute('SELECT status,code FROM terminal').fetchall()
+                        self.wait(lambda: terminal() == [('exited', 0)], seconds=3)
+                        assert (state / 'worker.sock').is_socket(), 'Broker retired before canonical settlement'
+                else:
+                    release.touch()
             return True
 
         def start(self):
@@ -590,11 +603,28 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                         self.extra_env = {**getattr(self, 'extra_env', {}), key: os.environ[key]}
                     state = self.root / 'resident'
                     state.mkdir(mode=0o700)
-                    broker = pathlib.Path(__file__).resolve().parents[1] / 'scripts/resident_worker.py'
+                    broker_dir = pathlib.Path(__file__).resolve().parents[1] / 'scripts'
+                    fixture_broker = self.root / 'disconnect-broker.py'
+                    fixture_broker.write_text(f'''import sys
+from pathlib import Path
+sys.path.insert(0, {str(broker_dir)!r})
+import resident_worker
+
+class DisconnectOnce(resident_worker.ResidentWorker):
+    def read(self, cursor):
+        marker = Path({str(self.root / 'collector-disconnected')!r})
+        if cursor == 2 and not marker.exists():
+            marker.touch()
+            raise ConnectionResetError("synthetic collector connection loss")
+        return super().read(cursor)
+
+resident_worker.ResidentWorker = DisconnectOnce
+resident_worker.main()
+''')
                     resident_config = f"""
 [{section}.resident_worker]
 systemd_run="/usr/bin/systemd-run"
-broker_command=["/usr/bin/python3","-B",{json.dumps(str(broker))}]
+broker_command=["/usr/bin/python3","-B",{json.dumps(str(fixture_broker))}]
 state_root={json.dumps(str(state))}
 """
                 self.config.write_text(config + f"""
@@ -726,7 +756,9 @@ timeout_seconds=5
                 native_group = (j.root / 'native-cgroup').read_text()
                 gateway_group = pathlib.Path(f'/proc/{j.process.pid}/cgroup').read_text()
                 assert 'daimon-worker-' in native_group and native_group != gateway_group
+                assert (j.root / 'collector-disconnected').exists()
                 [journal] = (j.root / 'resident').glob('*/journal.sqlite')
+                j.wait(lambda: not (journal.parent / 'worker.sock').exists())
                 [(attempt, cursor)] = j.row(
                     "SELECT resident_attempt,resident_output_cursor FROM turns WHERE session_id=?",
                     (binding['conversation_id'],),
@@ -736,7 +768,7 @@ timeout_seconds=5
                     assert db.execute("SELECT max(seq) FROM output").fetchone() == (cursor,)
                     assert db.execute("SELECT status,code FROM terminal").fetchall() == [('exited', 0)]
                     assert db.execute("SELECT count(*) FROM input WHERE status='written'").fetchone() == (2,)
-                print('PASS Gateway launched the exact Claude attempt outside its cgroup and collected the retained result')
+                print('PASS Gateway reconnected to the same external Claude worker after a collector connection loss')
             print('PASS Claude Code creates empty, then a later original shows a live draft before one final')
             return
         if not live_provider:

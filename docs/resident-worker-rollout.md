@@ -23,8 +23,9 @@ disconnect without ending the native process or dropping its output.
   A broker restart must never use the same attempt to start a child.
 - Adapter output is stored before it becomes visible. A succeeding collector
   reads from its committed cursor and observes the terminal state after the
-  final output frame. An explicit release after terminal drainage retires the
-  service and keeps its journal for canonical reconciliation.
+  final output frame. An explicit release after canonical settlement retires
+  the service and keeps its journal for audit. If the collector exits before
+  settlement, the successor can still claim the broker socket.
 - The service owns its private state directory, bounded journal and native
   process group. This transport does not grant model or peer authority. The
   Gateway must still authenticate the original writer, record the native
@@ -84,8 +85,9 @@ route until the real Gateway restart and rollback exercise passes.
 
 The synthetic Claude fixture enables the route with
 `RESIDENT_WORKER_TEST_SYSTEMD=1`. It proves a separate cgroup, a retained input
-and decision, and one canonical final. The separate systemd broker fixture
-exercises reconnect after collector restart.
+and decision, reconnection to the same attempt after an injected socket loss,
+and one canonical final. The separate systemd broker fixture exercises
+reconnect after collector restart.
 
 ## Warm-session latency
 

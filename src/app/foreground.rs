@@ -955,9 +955,11 @@ pub(in crate::app) async fn execute_worker(
             object.remove("steerResults");
             object.remove("residentAttempt");
             object.remove("residentOutputCursor");
+            object.remove("residentSchema");
             #[cfg(target_os = "linux")]
             if let Output::Resident(output) = &output {
                 object.insert("residentAttempt".into(), json!(session));
+                object.insert("residentSchema".into(), json!(schema));
                 object.insert("residentOutputCursor".into(), json!(output.cursor()));
             }
         }
@@ -1452,6 +1454,8 @@ pub(super) async fn run_routed_portable(
             }
         });
 
+    #[cfg(target_os = "linux")]
+    let mut resident_retirements = Vec::new();
     let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
@@ -1695,6 +1699,16 @@ pub(super) async fn run_routed_portable(
                     Ok(exposed)
                 },
             ).await;
+            #[cfg(target_os = "linux")]
+            if let Ok(outcome) = &result
+                && let Some(attempt) = outcome["residentAttempt"].as_str()
+            {
+                resident_retirements.push(json!({
+                    "residentAttempt":attempt,
+                    "residentOutputCursor":outcome["residentOutputCursor"],
+                    "residentSchema":outcome["residentSchema"],
+                }));
+            }
             if !exposed && !cancel.is_cancelled()
                 && (quote_unavailable || result.as_ref().is_err_and(|error| {
                     error.is::<crate::store::ClaudeContextUnavailable>()
@@ -1814,5 +1828,19 @@ pub(super) async fn run_routed_portable(
     }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
+    // Keep the independent broker available through canonical settlement.
+    // If Gateway vanishes before that transaction, its successor still has
+    // the original socket and durable terminal frames to reconcile.
+    #[cfg(target_os = "linux")]
+    if let Some(config) = &config.resident_worker {
+        for receipt in resident_retirements {
+            if resident::release_settled(config, &input.id, &receipt)
+                .await
+                .is_err()
+            {
+                tracing::warn!("The settled resident worker still needs retirement");
+            }
+        }
+    }
     Ok(())
 }
