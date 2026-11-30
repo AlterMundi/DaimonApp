@@ -167,18 +167,27 @@ export async function runClaudeTurn({
   // Report only bounded display data attributable to the active original.
   const displayedTools = new Set();
   const displayedTasks = new Set();
+  const displayedMessages = new Set();
   let rootDraft = false;
+  let streamingMessage;
   let progressOriginal = false;
   let remainingProgress = 96;
-  async function publishProgress(event, rootReply) {
+  async function publishProgress(event, activeOriginal, attributedReply) {
     if (!onProgress || !remainingProgress) return;
     const native = event.event;
     let progress;
     if (event.type === 'stream_event' && event.parent_tool_use_id == null && !event.ambient) {
-      if (native?.type === 'message_start') rootDraft = rootReply;
-      if (native?.type === 'message_stop') rootDraft = false;
+      if (native?.type === 'message_start') {
+        rootDraft = activeOriginal;
+        streamingMessage = typeof native.message?.id === 'string' ? native.message.id : undefined;
+      }
+      if (native?.type === 'message_stop') {
+        rootDraft = false;
+        streamingMessage = undefined;
+      }
       if (rootDraft && native?.type === 'content_block_delta' && native.delta?.type === 'text_delta'
           && typeof native.delta.text === 'string' && native.delta.text.length > 0) {
+        if (streamingMessage) displayedMessages.add(streamingMessage);
         progress = { kind: 'draft', text: native.delta.text.slice(0, 512) };
       }
       const block = native?.content_block;
@@ -186,6 +195,20 @@ export async function runClaudeTurn({
           && typeof block.id === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(block.name ?? '')) {
         if (['Agent', 'Task'].includes(block.name)) displayedTools.add(block.id);
         progress = { kind: 'tool', name: block.name };
+      }
+    }
+    // Some native replies arrive as completed assistant messages between tool
+    // rounds. Require their own input receipt, and never append a message
+    // whose text the partial stream already exposed.
+    if (event.type === 'assistant' && attributedReply && !event.ambient
+        && typeof event.message?.id === 'string' && !displayedMessages.has(event.message.id)
+        && Array.isArray(event.message.content)) {
+      const text = event.message.content
+        .filter(block => block?.type === 'text' && typeof block.text === 'string')
+        .map(block => block.text.slice(0, 512)).join('').slice(0, 512);
+      if (text.trim()) {
+        displayedMessages.add(event.message.id);
+        progress = { kind: 'draft', text };
       }
     }
     if (event.type === 'system' && !event.ambient && typeof event.task_id === 'string') {
@@ -509,7 +532,7 @@ export async function runClaudeTurn({
           progressOriginal = rootReply || rootStatus;
           if (!progressOriginal) rootDraft = false;
         }
-        await publishProgress(event, progressOriginal);
+        await publishProgress(event, progressOriginal, rootReply);
       }
       if (!observedAcceptance && onInputAccepted && (rootReply || rootStatus)) {
         observedAcceptance = await onInputAccepted(rootReply) !== false;
