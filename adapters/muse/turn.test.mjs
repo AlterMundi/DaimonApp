@@ -62,6 +62,7 @@ if (!process.env.MUSE_TEST_USAGE) {
   assert.ok(process.argv.includes('--trust-workspace'));
 }
 const respond = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+let refused;
 readline.createInterface({input:process.stdin}).on('line', line => {
   const request = JSON.parse(line);
   switch (request.method) {
@@ -75,8 +76,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       assert.ok(mode && process.env.MUSE_TEST_ACCOUNT === 'accountLogin');
       const now = Date.now();
       const window = {resetsAtMs:now + 60_000, usedPercent:mode === 'exhausted' ? 100 : 6};
+      const weekly = {resetsAtMs:now + 120_000,
+        usedPercent:mode === 'exhausted' ? 100 : mode === 'invalid' ? 101 : 7};
       return respond(request.id, mode === 'missing' ? {} : {
-        usage:{observedAtMs:mode === 'stale' ? now - 300_000 : now, window, weekly:window}
+        usage:{observedAtMs:mode === 'stale' ? now - 300_000 : now, window, weekly}
       });
     }
     case 'session/start':
@@ -87,15 +90,42 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         workspaceRoot:process.cwd(),status:'idle',approvalMode:{mode:'allowAll'}}});
     case 'turn/start': {
       const turnId = request.params.commandId;
+      const work = process.env.MUSE_TEST_WORK;
+      const streamed = work === 'partial' || work === 'foreign-partial';
+      if (work && work !== 'usage' && work !== 'input-only') console.log(JSON.stringify({jsonrpc:'2.0',method:work==='draft' ? 'item/completed' : 'item/started',
+        params:{sessionId:request.params.sessionId,item:{
+          kind:work==='draft' || streamed ? 'agentMessage' : 'toolCall',
+          text:work==='draft' ? 'Intermediate answer' : undefined, itemId:'partial-item',
+          turnId:work==='foreign' || work==='foreign-partial' ? 'another-turn' : turnId,
+        }}}));
       respond(request.id, {commandId:turnId, turnId, status:'accepted', disposition:'started', startedNewTurn:true});
+      if (streamed) console.log(JSON.stringify({jsonrpc:'2.0',method:'item/delta',
+        params:{sessionId:request.params.sessionId,itemId:'partial-item',delta:'Partial answer'}}));
+      const readback = process.env.MUSE_TEST_READBACK;
       const message = process.env.MUSE_TEST_PROVIDER_MESSAGE;
       const error = message
         ? {kind:'modelError',requestDenied:true,message}
         : {kind:'modelError',requestDenied:true,quota:{limitKind:'tierLimit',resetsAtMs:1796049047100}};
+      if (readback) {
+        error.retryable = true;
+        refused = {turnId,terminal:'failed',error};
+      }
       console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{
         sessionId:request.params.sessionId,turnId,terminal:'failed',error,
+        ...(['usage','input-only'].includes(work) ? {usage:{inputTokens:12,outputTokens:work==='usage' ? 1 : 0}} : {}),
       }}));
       return;
+    }
+    case 'session/read': {
+      const mode = process.env.MUSE_TEST_READBACK;
+      const sessionId = request.params.sessionId;
+      const original = {kind:'userMessage',turnId:refused.turnId,commandId:refused.turnId};
+      const history = {mode:mode==='snapshot' ? 'snapshot' : 'inline',items:[original]};
+      if (mode === 'more-items') history.items.push({...original,kind:'toolCall'});
+      if (mode === 'foreign-original') original.commandId = 'another-command';
+      return respond(request.id, {
+        session:{sessionId,status:'idle',activeTurnId:null}, lastTurn:refused, history,
+      });
     }
     default: process.exit(42);
   }
@@ -113,13 +143,16 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         ? 'gateway_submission_not_recorded' : 'muse_subscription_credential_required'});
     }
     assert.deepEqual(allowed.map(row => row.sessionId), [sessionId]);
-    for (const usage of ['available', 'exhausted', 'missing', 'stale']) {
+    for (const usage of ['available', 'exhausted', 'invalid', 'missing', 'stale']) {
       const observed = await observeMuseCapacity({
         binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
         env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_USAGE:usage},
       });
-      if (usage === 'available') assert.ok(observed?.availableUntilMs > Date.now());
-      else assert.equal(observed, null);
+      if (usage === 'available') assert.deepEqual(Object.keys(observed), ['availableUntilMs']);
+      else if (usage === 'exhausted') {
+        assert.deepEqual(Object.keys(observed), ['exhaustedUntilMs']);
+        assert.ok(observed.exhaustedUntilMs > Date.now() + 60_000);
+      } else assert.equal(observed, null);
     }
     assert.equal(await observeMuseCapacity({
       binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
@@ -135,6 +168,32 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       phase:'subscription_limited', sessionId, commandId, nativeTurn:commandId, terminalObserved:true,
       limit:{window:'provider_tier',resets_at:1796049048},
     });
+    for (const [receipt, expected] of [
+      ['tool', true], ['draft', true], ['partial', true], ['usage', true],
+      ['foreign', undefined], ['foreign-partial', undefined], ['input-only', undefined],
+    ]) {
+      const evidence = await runMuseTurn({
+        binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+        env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_WORK:receipt},
+        commandId: museCommandId(), text:'Check the exact native work receipt',
+        timeoutMs:5000, beforeSubmit:() => true,
+      });
+      assert.equal(evidence.phase, 'subscription_limited');
+      assert.equal(evidence.workObserved, expected);
+    }
+    for (const [readback, expected] of [
+      ['original', false], ['more-items', undefined], ['snapshot', undefined],
+      ['foreign-original', undefined],
+    ]) {
+      const evidence = await runMuseTurn({
+        binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+        env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_READBACK:readback},
+        commandId: museCommandId(), text:'Check the durable readback after quota refusal',
+        timeoutMs:5000, beforeSubmit:() => true,
+      });
+      assert.equal(evidence.phase, 'subscription_limited');
+      assert.equal(evidence.workObserved, expected);
+    }
     for (const [message, limit] of [
       ['API error 429: Subscription quota exhausted. Your usage window resets at 2026-11-30T09:10:47Z.',
         {window:'provider_tier',resets_at:1796029847}],

@@ -212,7 +212,7 @@ impl Store {
     }
 }
 
-/// Retain a new attempt only after the native Claude result explicitly
+/// Retain a new attempt only after a qualified native result explicitly
 /// establishes a quota rejection before any work or steering. The original
 /// instruction keeps its own settled turn, acceptance evidence and quota.
 pub(in crate::store) fn rehold_quota_refusal_on(
@@ -224,9 +224,8 @@ pub(in crate::store) fn rehold_quota_refusal_on(
 ) -> Result<()> {
     use crate::interaction::session_hold::{HeldQuotaBoundary, HoldCapacity, HoldStart};
 
-    let (Some(mut author), Some(profile), Some(window), Some(reset), Some(binding)) = (
+    let (Some(mut author), Some(window), Some(reset), Some(binding)) = (
         author_on(tx, &original.input_id)?,
-        outcome["gatewayHandoffQuotaProfile"].as_str(),
         limit.window.as_deref(),
         limit
             .resets_at
@@ -235,20 +234,39 @@ pub(in crate::store) fn rehold_quota_refusal_on(
     ) else {
         return Ok(());
     };
+    use crate::execution::Harness;
+    use crate::interaction::ForegroundEngine;
+
     let now = Utc::now();
     if author["kind"] != "session_request"
-        || binding.harness != crate::execution::Harness::Claude
         || original.native_input_accepted
         || reset <= now
-        || !matches!(window, "five_hour" | "seven_day")
         || !crate::interaction::SubscriptionLimit::refused_before_work(outcome)
-        || outcome["quotaResumeBound"] != true
-        || !outcome["steerSubmitted"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
     {
         return Ok(());
     }
+    let (engine, profile) = match binding.harness {
+        Harness::Claude
+            if matches!(window, "five_hour" | "seven_day")
+                && outcome["quotaResumeBound"] == true
+                && outcome["steerSubmitted"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty) =>
+        {
+            (
+                ForegroundEngine::Claude,
+                outcome["gatewayHandoffQuotaProfile"].as_str(),
+            )
+        }
+        Harness::Muse if window == "provider_tier" => (
+            ForegroundEngine::Muse,
+            author["muse_quota_profile"].as_str(),
+        ),
+        _ => return Ok(()),
+    };
+    let Some(profile) = profile.map(str::to_owned) else {
+        return Ok(());
+    };
     let Some(id) = author["local_request"].as_str() else {
         return Ok(());
     };
@@ -288,21 +306,43 @@ pub(in crate::store) fn rehold_quota_refusal_on(
     let scope: Option<String> = tx
         .query_row(
             "SELECT execution_native_scope FROM turns
-         WHERE id=?1 AND session_id=?2 AND native_thread_id=?3 AND execution_harness='claude'",
-            params![original.local_turn, original.target_session, pinned_native],
+         WHERE id=?1 AND session_id=?2 AND native_thread_id=?3 AND execution_harness=?4",
+            params![
+                original.local_turn,
+                original.target_session,
+                pinned_native,
+                binding.harness.name()
+            ],
             |row| row.get(0),
         )
         .optional()?
         .flatten();
-    let Some(scope) = scope.filter(|scope| super::super::valid_claude_scope(scope)) else {
-        return Ok(());
+    let Some(scope) = scope else { return Ok(()) };
+    let valid_scope = match engine {
+        ForegroundEngine::Claude => super::super::valid_claude_scope(&scope),
+        ForegroundEngine::Muse => {
+            let cwd: String = tx.query_row(
+                "SELECT cwd FROM sessions WHERE id=?1",
+                [original.target_session],
+                |row| row.get(0),
+            )?;
+            scope == super::super::routed_portable::acp_scope(Harness::Muse, &cwd, None)?
+        }
+        _ => false,
     };
+    if !valid_scope {
+        return Ok(());
+    }
     let mut source = super::super::routing::source_on(tx, &original.id, request.human)?;
     source.event_id = Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
         format!("quota-hold:{id}:{}", original.id).as_bytes(),
     )
     .to_string();
+    author
+        .as_object_mut()
+        .context("Invalid retained author")?
+        .remove("muse_quota_profile");
     author["handoff_quota_pin"] = json!({
         "profile": profile, "pinned_native_session": pinned_native, "pinned_native_scope": scope,
         "previous_instruction": original.id,
@@ -313,7 +353,7 @@ pub(in crate::store) fn rehold_quota_refusal_on(
         original.target,
         original.relation.clone(),
         instance,
-        Some((crate::interaction::ForegroundEngine::Claude, body, false)),
+        Some((engine, body, false)),
         &request.epoch,
     )?;
     anyhow::ensure!(fresh, "Quota hold attempt already has an admission");
@@ -347,7 +387,7 @@ pub(in crate::store) fn rehold_quota_refusal_on(
     hold.settled_at = None;
     hold.quota = Some(HeldQuotaBoundary {
         predecessor: original.id.clone(),
-        profile: profile.to_owned(),
+        profile,
         window: window.to_owned(),
         reset,
     });

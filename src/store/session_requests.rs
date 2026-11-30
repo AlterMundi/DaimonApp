@@ -1073,7 +1073,7 @@ impl Store {
     ) -> Result<(SessionRequest, Instruction, bool)> {
         self.interaction_session_request_scoped(
             caller, human, native, turn, parent, client, target, text, closed, None, None, false,
-            None, false,
+            None, false, None,
         )
     }
 
@@ -1094,6 +1094,7 @@ impl Store {
         report_to_topic: bool,
         hold: Option<HoldSpec>,
         claude_goal: bool,
+        muse_exhausted_until: Option<i64>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         if (caller == target && !claude_goal)
             || text.trim().is_empty()
@@ -1314,8 +1315,32 @@ impl Store {
             ));
         }
         save_epoch(&tx, &mut i, epoch)?;
+        let now = Utc::now();
+        let automatic = hold.is_none()
+            && route
+                .is_some_and(|(engine, _, _)| engine == crate::interaction::ForegroundEngine::Muse)
+            && muse_exhausted_until.is_some_and(|until| until > now.timestamp_millis());
+        let hold = hold.or_else(|| {
+            if !automatic {
+                return None;
+            }
+            use crate::interaction::session_hold::{HoldCapacity, HoldStart};
+            let expires_at = now + chrono::TimeDelta::days(7);
+            let mut all = vec![HoldCondition::Capacity {
+                capacity: HoldCapacity::Target,
+            }];
+            if let Some(not_before) = muse_exhausted_until
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .filter(|reset| *reset < expires_at)
+            {
+                all.push(HoldCondition::Time { not_before });
+            }
+            Some(HoldSpec {
+                start: HoldStart::All { all },
+                expires_at,
+            })
+        });
         let hold = if let Some(spec) = hold {
-            let now = Utc::now();
             spec.validate(now)?;
             for condition in spec.conditions() {
                 match condition {
@@ -1342,7 +1367,7 @@ impl Store {
                 cancellation_original: None,
                 result_id: None,
                 quota: None,
-                automatic: false,
+                automatic,
             })
         } else {
             None
@@ -1919,6 +1944,7 @@ mod tests {
                 false,
                 Some(hold),
                 false,
+                None,
             )
             .unwrap();
         assert!(fresh);
@@ -1988,6 +2014,16 @@ mod tests {
 
     #[test]
     fn confirmed_claude_quota_hold_retains_the_failed_attempt_and_waits_for_capacity() {
+        check_quota_hold(crate::execution::Harness::Claude);
+    }
+
+    #[test]
+    fn confirmed_muse_quota_hold_retains_the_failed_attempt_and_waits_for_capacity() {
+        check_quota_hold(crate::execution::Harness::Muse);
+    }
+
+    fn check_quota_hold(harness: crate::execution::Harness) {
+        let muse = harness == crate::execution::Harness::Muse;
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
         let store = Store::open(file.path(), &[100], &defaults).unwrap();
@@ -1995,15 +2031,66 @@ mod tests {
         let target = store
             .ensure_session(SessionKey::new(100, Some(8)), 100, &defaults)
             .unwrap();
-        let parent = parent(&store, &caller);
+        let event = Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                caller.key,
+                &binding,
+                &event,
+                "Human task",
+                None,
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        let (parent, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: vec![],
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: None,
+                    },
+                    text: "Human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&parent.id, 100, "initial")
+            .unwrap();
+        accept(&store, &caller, &parent, "parent-turn");
+        let parent = store
+            .interaction_instruction(&parent.id, 100)
+            .unwrap()
+            .unwrap();
         {
             let conn = store.conn.lock().unwrap();
             super::super::execution::pin_codex_turn_on(&conn, parent.local_turn.unwrap()).unwrap();
         }
         let config: crate::interaction::InteractionConfig = serde_json::from_value(json!({
             "human_id":100,"chat_id":100,"topic_id":7,
-            "targets":[{"topic_id":8,"name":"Claude","harness":"claude"}],
-            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+            "targets":[{"topic_id":8,"name":"Portable","harness":harness.name()}],
+            (format!("{}_foreground", harness.name())):{"interaction_direct":true,"worker_command":["/fixture/claude"],
                 "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
                     "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
         }))
@@ -2025,6 +2112,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    None,
                 )
                 .unwrap()
         };
@@ -2041,25 +2129,34 @@ mod tests {
             override_search_mode: None,
         };
         let (local, _) = store.begin_routed_portable(&original, &request).unwrap();
+        let command = "018f7294-0000-7000-8000-0000000000aa";
+        let prepared = if muse {
+            json!({"native_session_id":native,"native_command_id":command,
+                "workspace":target.cwd,"adapter":"msp"})
+        } else {
+            json!({"native_session_id":native,"native_session_scope":"a".repeat(64)})
+        };
+        let exposure = crate::store::RoutedStartupEvidence {
+            muse_quota_profile: muse.then_some("selected-muse-profile"),
+            ..Default::default()
+        };
         assert!(
             store
-                .expose_routed_portable(
-                    &original,
-                    local,
-                    &body,
-                    &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
-                    false,
-                    Default::default(),
-                )
+                .expose_routed_portable(&original, local, &body, &prepared, muse, exposure,)
                 .unwrap()
         );
         let reset = Utc::now().timestamp() + 600;
-        let no_work = json!({
+        let mut no_work = json!({
             "phase":"subscription_limited", "sessionId":native, "terminalObserved":true,
             "workObserved":false, "quotaResumeBound":true, "steerSubmitted":[],
             "gatewayHandoffQuotaProfile":"selected-profile",
             "limit":{"window":"five_hour","resets_at":reset},
         });
+        if muse {
+            no_work["commandId"] = json!(command);
+            no_work["nativeTurn"] = json!("observed-native-turn");
+            no_work["limit"]["window"] = json!("provider_tier");
+        }
         assert!(
             store
                 .finish_routed_portable(&original, local, &no_work, None, None)
@@ -2077,7 +2174,16 @@ mod tests {
         assert_ne!(selected.target_instruction, original.id);
         let hold = selected.hold.unwrap();
         assert_eq!(hold.phase, HoldPhase::Held);
-        assert_eq!(hold.quota.unwrap().predecessor, original.id);
+        let quota = hold.quota.unwrap();
+        assert_eq!(quota.predecessor, original.id);
+        assert_eq!(
+            quota.profile,
+            if muse {
+                "selected-muse-profile"
+            } else {
+                "selected-profile"
+            }
+        );
         let (_, same, fresh) = send();
         assert!(!fresh);
         assert_eq!(same.id, selected.target_instruction);
@@ -2261,6 +2367,7 @@ mod tests {
                 report_to_topic,
                 None,
                 false,
+                None,
             )
         };
         let oversized = "任".repeat(
@@ -2505,6 +2612,7 @@ mod tests {
             false,
             None,
             false,
+            None,
         );
         assert_eq!(onward.is_ok(), paired);
         if !later && !recover_onward && update.is_none() && !cooldown {
@@ -2524,6 +2632,7 @@ mod tests {
                     false,
                     None,
                     operation,
+                    None,
                 )
             };
             assert!(own_goal("/goal", false).is_err());

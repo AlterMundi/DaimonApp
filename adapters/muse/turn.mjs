@@ -92,7 +92,11 @@ export async function observeMuseCapacity(profile, signal = AbortSignal.timeout(
     const windows = [usage.window, usage.weekly];
     if (!windows.every(window => Number.isSafeInteger(window?.resetsAtMs)
         && window.resetsAtMs > now && Number.isInteger(window?.usedPercent)
-        && window.usedPercent >= 0 && window.usedPercent < 100)) return null;
+        && window.usedPercent >= 0 && window.usedPercent <= 100)) return null;
+    const exhausted = windows.filter(window => window.usedPercent === 100);
+    if (exhausted.length) {
+      return { exhaustedUntilMs: Math.max(...exhausted.map(window => window.resetsAtMs)) };
+    }
     return { availableUntilMs: Math.min(...windows.map(window => window.resetsAtMs)) };
   } finally {
     await host.close();
@@ -126,6 +130,21 @@ function subscriptionLimit(terminal) {
     ...(Number.isFinite(millis) && new Date(millis).toISOString() === reset.replace('Z', '.000Z')
       ? { resets_at: Math.ceil(millis / 1000) } : {}),
   };
+}
+
+function confirmsOriginalOnly(snapshot, selected, nativeTurn, commandId, quota) {
+  const { session, lastTurn, history } = snapshot ?? {};
+  if (session?.sessionId !== selected || session.status !== 'idle' || session.activeTurnId !== null
+      || lastTurn?.turnId !== nativeTurn || lastTurn.error?.retryable !== true
+      || history?.mode !== 'inline' || history.checkpointBoundary || !Array.isArray(history.items)) {
+    return false;
+  }
+  const retainedQuota = subscriptionLimit(lastTurn);
+  if (!retainedQuota || retainedQuota.window !== quota.window || retainedQuota.resets_at !== quota.resets_at) {
+    return false;
+  }
+  const items = history.items.filter(item => item?.turnId === nativeTurn);
+  return items.length === 1 && items[0].kind === 'userMessage' && items[0].commandId === commandId;
 }
 
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
@@ -193,11 +212,34 @@ export async function runMuseTurn({
     let finalItem;
     let terminal;
     let nativeTurn;
+    const workTurns = new Set();
+    const streamedItems = new Map();
+    function observeWork(method, data) {
+      const { item } = data;
+      if (method === 'item/delta') {
+        const turn = streamedItems.get(data.itemId);
+        if (turn && typeof data.delta === 'string' && data.delta.length) workTurns.add(turn);
+        return;
+      }
+      if (!['item/started', 'item/updated', 'item/completed'].includes(method)
+          || typeof item?.turnId !== 'string'
+          || (nativeTurn ? item.turnId !== nativeTurn : workTurns.size >= 16)) return;
+      if (['toolCall', 'subagent', 'hookRun', 'userShell', 'webSearch', 'workflow'].includes(item.kind)) {
+        workTurns.add(item.turnId);
+      }
+      if (item.kind !== 'agentMessage' && item.kind !== 'reasoning') return;
+      if (typeof item.text === 'string' && item.text.trim()) workTurns.add(item.turnId);
+      if (typeof item.itemId === 'string' && streamedItems.size < 64) {
+        streamedItems.set(item.itemId, item.turnId);
+      }
+    }
     function event(packet) {
       const data = packet.params;
       if (data?.sessionId !== selected) return;
-      if (packet.method === 'item/completed' && data.item?.kind === 'agentMessage'
-          && data.item.messagePhase === 'finalAnswer') finalItem = data.item;
+      const { item } = data;
+      observeWork(packet.method, data);
+      if (packet.method === 'item/completed' && item?.kind === 'agentMessage'
+          && item.messagePhase === 'finalAnswer') finalItem = item;
       if (packet.method === 'turn/completed') terminal = data;
     }
     const accepted = await request('turn/start', {
@@ -211,10 +253,22 @@ export async function runMuseTurn({
     while (terminal?.turnId !== nativeTurn) event(await receive());
     const quota = subscriptionLimit(terminal);
     if (quota) {
+      const workObserved = workTurns.has(nativeTurn)
+        || (Number.isSafeInteger(terminal.timeToFirstTokenMs) && terminal.timeToFirstTokenMs >= 0)
+        || [terminal.usage?.outputTokens, terminal.usage?.reasoningTokens]
+          .some(tokens => Number.isSafeInteger(tokens) && tokens > 0);
+      let readback = workObserved ? true : undefined;
+      if (!workObserved && terminal.error?.retryable === true && quota.resets_at !== undefined) {
+        // The error settles the provider refusal. The exact durable session
+        // fold distinguishes an initial refusal from work before the 429.
+        const snapshot = await request('session/read', { sessionId: selected, excludeItems: false })
+          .catch(() => null);
+        if (confirmsOriginalOnly(snapshot, selected, nativeTurn, commandId, quota)) readback = false;
+      }
       return {
         phase: 'subscription_limited', sessionId: selected, commandId, nativeTurn,
         terminalObserved: true,
-        ...(finalItem?.turnId === nativeTurn ? { workObserved: true } : {}),
+        ...(readback === undefined ? {} : { workObserved: readback }),
         limit: quota,
       };
     }

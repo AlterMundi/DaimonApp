@@ -1588,9 +1588,13 @@ Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
 `completed`; choose `any` for a confirmed terminal outcome. Missing or stale
 capacity keeps the request held until expiry. Capacity can be observed on the
 shared Codex server, the selected Claude subscription, and Muse subscriptions
-that report fresh usage. A request without a capacity condition still works on
-a provider that omits usage. A verified Claude rejection before work can be
-held until the retained profile reports capacity after its recorded reset.
+that report fresh usage. Gateway holds a new attributed Muse request before
+opening a native turn when the selected subscription explicitly reports an
+exhausted window. It retains the same request ID and waits for its reset and
+fresh positive capacity. Missing, stale or invalid usage leaves ordinary
+admission available. A verified Claude or Muse rejection before work can be
+held until the retained profile reports fresh capacity after its recorded reset.
+Muse checks the exact native turn history even when usage is absent.
 Ambiguous submissions and interrupted or partially executed work require
 inspection. They are ineligible for automatic retry.
 
