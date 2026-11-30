@@ -586,6 +586,28 @@ impl App {
         tokio::spawn(async move {
             goal_recovery::run(recovery_app).await;
         });
+        let observer_app = self.clone();
+        tokio::spawn(async move {
+            // Model-free: fold retained receipts into the append-only coordination log,
+            // so changes made outside any turn (background cuts, restarts) are observed.
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = observer_app.shared.shutdown.cancelled() => return,
+                    _ = interval.tick() => {},
+                }
+                let app = observer_app.clone();
+                if tokio::task::spawn_blocking(move || app.shared.store.observe_coordination())
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .is_err()
+                {
+                    tracing::warn!("Coordination observation unavailable; receipts unchanged");
+                }
+            }
+        });
         let restart_app = self.clone();
         tokio::spawn(async move {
             if stopping::recover_restart(restart_app).await.is_err() {

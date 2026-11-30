@@ -327,6 +327,7 @@ impl Store {
         store.init_interaction_creation()?;
         store.init_routing()?;
         store.init_session_requests()?;
+        store.init_coordination_events()?;
         store.init_workflows()?;
         store.init_workflow_returns()?;
         store.init_delivery_audiences()?;
