@@ -820,7 +820,11 @@ pub(super) fn controller_parent_on(
         || parent.native_thread.as_deref() != Some(native)
         || !matches!(
             harness,
-            Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Claude
+                | Harness::Antigravity
+                | Harness::Qwen
+                | Harness::MiniMax
+                | Harness::Muse
         )
         || (harness != Harness::Claude
             && (!parent.native_input_accepted || !paired_host_access_on(conn, parent)?))
@@ -837,7 +841,8 @@ pub(super) fn controller_parent_on(
          WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3
            AND u.allowed=1 AND t.native_thread_id=?4 AND t.execution_harness=?7
            AND (?7='claude' OR (?7='antigravity' AND t.execution_native_scope LIKE 'agy-cli/%')
-                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%')))
+                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%'))
+                OR (?7='muse' AND t.execution_native_scope LIKE 'muse-msp/%'))
            AND t.execution_generation=g.generation AND t.status='running'
            AND i.id=?5 AND i.instance_id=?6 AND i.phase='submitting')",
         params![
@@ -1508,9 +1513,9 @@ fn acp_return_matches_on(
     anyhow::ensure!(
         matches!(
             harness,
-            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         ),
-        "The selected harness has no ACP return contract"
+        "The selected harness has no portable return contract"
     );
     let call = author["local_request"]
         .as_str()
@@ -2157,7 +2162,7 @@ impl Store {
         }
         if matches!(
             harness,
-            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         ) && let Some(author) = super::session_requests::author_on(&tx, &current.input_id)?
             && author["kind"] == "session_result"
             && !acp_return_matches_on(
@@ -2618,6 +2623,7 @@ impl Store {
                         | Harness::Goose
                         | Harness::Qwen
                         | Harness::MiniMax
+                        | Harness::Muse
                 )
             })
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
@@ -2746,6 +2752,24 @@ impl Store {
         }
         if current.phase == Phase::Submitting {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            if (reply.is_some() || outcome["phase"] == "interrupted")
+                && current.native_thread.as_deref() == outcome["sessionId"].as_str()
+                && current
+                    .target_execution
+                    .as_ref()
+                    .is_some_and(|binding| binding.harness == Harness::Muse)
+                && current.native_muse_command_id.is_some_and(|command| {
+                    outcome["commandId"].as_str() == Some(command.to_string().as_str())
+                })
+                && let Some(native_turn) = outcome["nativeTurn"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_muse_turn_id',?2) WHERE id=?1",
+                    params![input.id, native_turn.to_string()],
+                )?;
+            }
         }
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),

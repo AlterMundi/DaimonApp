@@ -687,7 +687,11 @@ pub(super) fn paired_result_parent_on(conn: &Connection, child: &Instruction) ->
             use crate::execution::Harness;
             matches!(
                 selection.harness,
-                Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+                Harness::Claude
+                    | Harness::Antigravity
+                    | Harness::Qwen
+                    | Harness::MiniMax
+                    | Harness::Muse
             ) && child.target_execution.as_ref() == Some(selection)
         })
     {

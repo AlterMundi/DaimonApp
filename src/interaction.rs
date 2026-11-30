@@ -264,8 +264,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Qwen | Self::MiniMax => Some(8192),
-            Self::Goose | Self::Muse | Self::Antigravity => None,
+            Self::Qwen | Self::MiniMax | Self::Muse => Some(8192),
+            Self::Goose | Self::Antigravity => None,
         }
     }
 }
@@ -1086,6 +1086,8 @@ pub struct Instruction {
     pub native_input_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) native_muse_command_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_muse_turn_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

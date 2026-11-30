@@ -252,6 +252,11 @@ DaimonCraft design has separate evidence requirements.
 - The signed Muse Code topic is bound to its native worker. The selected
   automatic worker still cannot attest the Contributor subscription.
   Keep the original unsent and continue only through the selected payer.
+  The local echo journey confirms native input receipts and exact session
+  resume. The Muse wire accepts a targeted interrupt and reports a cancelled
+  terminal event for the selected turn. These checks use no Meta inference.
+  A separate echo steer was acknowledged without an exact incorporation
+  receipt in live events or on resume. The topic still queues new input.
 
 ### Earlier receiving evidence
 
