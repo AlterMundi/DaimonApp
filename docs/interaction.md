@@ -475,6 +475,12 @@ currently assigned to Claude. The shared goal controller still needs a
 portable goal binding for inspection and delegated mutations from other
 conversations.
 
+Gateway reserves a reply to an accepted direct Telegram message from the same
+Claude exchange even if the worker declares coverage only for earlier work.
+Declared coverage and completion stay intact. An existing public delivery to
+that topic takes precedence, including its notice if a pending correction
+withholds the answer. Private attributed turns keep their own audience.
+
 The Goose and Antigravity proof profiles expose signed status and the
 owner-selected DMK read. Their observed adapters open a fresh native session
 for each admitted attempt. Gateway retains conversation and attempt history.
