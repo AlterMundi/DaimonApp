@@ -423,7 +423,7 @@ if sys.argv[-1] == '--body-status':
     sys.exit(0)
 if '--observe-models' in sys.argv:
     print(json.dumps([{'value':'opus', 'resolved':'claude-opus-5-5'},
-                      {'value':'fable', 'resolved':'claude-fable-5-2'}]))
+                      {'value':'claude-fable-5-2[1m]', 'resolved':'claude-fable-5-2'}]))
     sys.exit(0)
 if '--observe-runtime' in sys.argv:
     print('{}')
