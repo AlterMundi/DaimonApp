@@ -329,6 +329,9 @@ pub(in crate::app) async fn execute_worker(
                 engine.harness() == profile.harness,
                 "Topic worker selection changed"
             );
+            if engine == ForegroundEngine::Claude {
+                start["subscriptionRequired"] = json!(true);
+            }
             if agy.is_some() {
                 start["selectedProfile"] = json!({"model":profile.model,"effort":profile.effort});
             }
@@ -1187,7 +1190,10 @@ pub(super) async fn run_routed_portable(
         .context("Selected topic session changed")?;
     let selected_profile = store.empty_topic_profile(input.target, input.human_id)?;
     if let Some(profile) = selected_profile.as_ref()
-        && matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+        && matches!(
+            engine,
+            ForegroundEngine::Claude | ForegroundEngine::Qwen | ForegroundEngine::MiniMax
+        )
     {
         anyhow::ensure!(
             super::creation::empty_workspace(&cfg, profile)? == session.cwd,
