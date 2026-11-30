@@ -74,7 +74,7 @@ async function run(path) {
     return runQwenTurn({
       binary: profile.binary, cwd: profile.cwd, env, ...native,
       nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
-      model: profile.model, text: input.text,
+      model: profile.model, text: input.text, unrestricted: true,
       instructions: '[Receiving body instructions from your signed Gateway profile]\n'
         + document + '\nThe following content block is the current original.',
     });

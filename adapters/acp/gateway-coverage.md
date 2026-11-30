@@ -37,7 +37,7 @@ each establish different stages of readiness.
 | Antigravity | The designated topic uses native Antigravity through ACP. Live Telegram turns and an attributed delegation return used the same native session. A retained Conversation original and two Telegram originals each match an exact user step in that native session. Their Gateway outcomes remain unconfirmed. | Verify a fresh Conversation answer and its Telegram projection. The retained native user steps establish input receipt only. |
 | Muse Code | The signed body and native MSP topic completed direct turns. Gateway admitted its first live attributed request, which did not reach a native turn. The selected CLI subsequently reported `server_sent_no_usage` on the old preflight while the selected MSP process reported `accountLogin`. | Retry the exact retained request after the receiving fix and verify native admission and return. Visible reports, outbound coordination and steering remain separate capabilities. |
 | Goose | The native ACP worker passed local-provider resume, interruption and catalog fixtures. | Observe a signed production topic from both clients, then delegated work and its return. |
-| Qwen Code | The signed body is active. The Gateway Qwen worker and read-only catalog are deployed. The real Qwen CLI with a loopback provider passed exact native resume and tool inventory checks. The designated topic was created and verified in Telegram and Conversation before its first native turn. The worker’s Singapore Token Plan credential is pending. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) · [Catalog](https://github.com/AlterMundi/DaimonApp/pull/1167) | Verify a live Singapore Token Plan turn and the same history across both surfaces. |
+| Qwen Code | The signed body is active. The Gateway Qwen worker and read-only catalog are deployed. The real Qwen CLI with a loopback provider passed exact native resume and tool inventory checks. The designated topic was created and verified in Telegram and Conversation before its first native turn. The selected Singapore Token Plan credential returned the configured model in its catalog and completed native model requests. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) · [Catalog](https://github.com/AlterMundi/DaimonApp/pull/1167) | Verify Gateway's final turn receipt and the same history across both surfaces. A native model response followed by an unapproved local file read can terminate the tool batch before a final answer. |
 | MiniMax Code | The signed body and Gateway worker are available. A standalone Global Token Plan run completed. The designated topic was created and verified in Telegram and Conversation before its first native turn. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) | Verify the live OAuth route and the same history across both surfaces. The [native steer probe](README.md#minimax-code) qualifies admission and model uptake in isolation. Gateway steering and lost-ack recovery remain open. The [native goal probe](README.md#minimax-code) verifies controls, accounting fields and paused-state persistence without model calls. |
 
 The [empty-topic creation change](https://github.com/AlterMundi/DaimonApp/pull/1169)
@@ -45,6 +45,12 @@ qualifies Qwen and MiniMax through the owning Gateway path with an isolated
 provider. The [deployed retained-original path](https://github.com/AlterMundi/DaimonApp/pull/1172)
 created the two live topics from their distinct owner originals. Gateway
 verified one topic per backend with zero native turns at creation.
+
+The paired Qwen worker selects Qwen Code's native YOLO approval mode. The
+loopback fixture verifies a native read outside the topic workspace and a signed
+MCP call within the same turn, followed by an exact result and steer receipt.
+The signed body, selected provider, workspace binding and Gateway controller
+authorization still apply.
 
 MiniMax can include the owner-managed `hostToolDirectory` in the worker
 executable search path. The worker preserves its isolated token-plan account.
