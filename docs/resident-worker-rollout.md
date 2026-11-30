@@ -231,6 +231,11 @@ and one Telegram final without another provider request. Readiness can be
 retried during owner socket replacement. Telegram admissions retain their
 existing offset and receipt checks.
 
+Set `FOREGROUND_TEST_RESIDENT_ROLLBACK` to a second compatible binary to
+run a live predecessor → successor → predecessor sequence before releasing the
+final event. The fixture checks that the same Claude turn and projection
+socket survive both process replacements.
+
 Use the existing joined Claude Telegram steer fixture as the native reference.
 It delays a bounded shell tool, submits both a Telegram original and a
 Conversation original while Claude is working, and verifies their receipts on

@@ -2916,6 +2916,15 @@ state_root={json.dumps(str(state_root))}
             provider.original = "Reply to this isolated test while Gateway restarts."
             with journey.lock:
                 provider.human_original = str(journey.sequence + 1)
+            projection = journey.socket.with_name(journey.socket.name + ".projection")
+            journey.wait(projection.is_socket)
+            rollback = os.environ.get("FOREGROUND_TEST_RESIDENT_ROLLBACK")
+            successor = journey.binary
+            if rollback:
+                journey.stop()
+                journey.binary = str(Path(rollback).resolve())
+                journey.start()
+                journey.wait_control_socket(journey.socket)
             update = journey.admit(provider.original, topic=7)
             self.assertEqual(str(update), provider.human_original)
             try:
@@ -2936,19 +2945,21 @@ state_root={json.dumps(str(state_root))}
 
                 worker = worker_pid()
                 self.assertGreater(worker, 0)
-                projection = journey.socket.with_name(journey.socket.name + ".projection")
                 inode = projection.stat().st_ino
                 calls = list(provider.calls)
-                predecessor = journey.process.pid
-                journey.stop()
-                self.assertEqual(worker_pid(), worker)
-                self.assertIsNone(adapter.poll())
-                journey.start()
-                self.assertNotEqual(journey.process.pid, predecessor)
-                journey.wait_control_socket(journey.socket)
-                self.assertEqual(journey.row(active), [(local, native, attempt, "running")])
-                self.assertEqual(worker_pid(), worker)
-                self.assertEqual(projection.stat().st_ino, inode)
+                selections = [successor, str(Path(rollback).resolve())] if rollback else [successor]
+                for selected in selections:
+                    previous_pid = journey.process.pid
+                    journey.stop()
+                    self.assertEqual(worker_pid(), worker)
+                    self.assertIsNone(adapter.poll())
+                    journey.binary = selected
+                    journey.start()
+                    self.assertNotEqual(journey.process.pid, previous_pid)
+                    journey.wait_control_socket(journey.socket)
+                    self.assertEqual(journey.row(active), [(local, native, attempt, "running")])
+                    self.assertEqual(worker_pid(), worker)
+                    self.assertEqual(projection.stat().st_ino, inode)
             finally:
                 provider.resident_release_final.set()
             try:
@@ -2972,7 +2983,8 @@ state_root={json.dumps(str(state_root))}
             self.assertEqual(journey.row("SELECT count(*) FROM interaction_results WHERE local_turn=?", (local,)), [(1,)])
             self.assertEqual(sum(ANSWER in message["text"] for message, _ in journey.messages), 1)
             self.assertIsNone(adapter.poll())
-            print("PASS installed Claude and TeleDaimon retained one native turn and a live draft across restart")
+            print("PASS installed Claude and TeleDaimon retained one native turn and a live draft across "
+                  + ("upgrade and rollback" if rollback else "restart"))
 
         def _telegram_topic_exchange(self, journey, provider, return_attempts, profile):
             codex = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=7")
