@@ -1828,10 +1828,16 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .interaction_files(&i.id, i.human_id)?
                 .is_empty());
     // Inputs that need separate context preparation use the existing run queue.
-    // A physical turn change must not steer them as plain text.
+    // A released hold owns a separate turn and result, even if its destination
+    // is still closing the turn that satisfied the start condition.
     if needs_human_turn
         || (direct_portable_topic(&i) && source.transcription.is_some())
         || needs_fresh_worker_turn
+        || (source.channel == "local-session"
+            && app
+                .shared
+                .store
+                .is_released_hold_instruction(i.human_id, &i.id)?)
         || app
             .shared
             .store
