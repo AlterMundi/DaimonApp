@@ -665,3 +665,21 @@ accepts only models in that list. The completed outcome carries
 Gateway records per turn and shows in `/status` beside the next turn's
 model and effort. A worker without the argument never receives a
 selection, and `/model` then says the topic keeps its configured model.
+
+
+### Temporary Fable selection
+
+In a Claude topic that supports per-turn model selection, use
+`/model fable <turns>` to select the account's reported Fable model for a finite
+number of native turns. The topic's ordinary model and effort preferences
+remain in place underneath it. Model-free goal commands and same-turn steers
+do not use an additional turn. Gateway reserves one count at native submission,
+returns it for a definitive refusal before work, and keeps the count spent
+when submission could have occurred. A restart keeps the counter.
+
+After the last turn the ordinary profile applies automatically to the next
+turn. Use `/model return` to return sooner, or `/model keep` to cancel automatic
+return during that activation and save Fable as the standing model. An explicit
+ordinary model selection supersedes the activation. An explicit effort change
+keeps its effect after the return. These controls do not change the account or
+request a new native session. Existing profile selections are not migrated.

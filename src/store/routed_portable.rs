@@ -1626,6 +1626,7 @@ fn acp_return_matches_on(
 #[derive(Default)]
 pub(crate) struct RoutedStartupEvidence<'a> {
     pub history: Option<&'a Value>,
+    pub model_activation: Option<(&'a super::model_activation::ModelLaunch, bool)>,
     pub interruption: Option<&'a Value>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
 }
@@ -2337,6 +2338,17 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+        if let Some((expected, charge)) = evidence.model_activation
+            && !super::model_activation::reserve_on(
+                &tx,
+                current.target_session,
+                local,
+                expected,
+                charge,
+            )?
+        {
+            return Ok(false);
+        }
         if harness == Harness::Muse {
             let command_id = prepared["native_command_id"]
                 .as_str()
@@ -2748,6 +2760,9 @@ impl Store {
                 _ => Phase::Uncertain,
             };
             super::interaction::transport_on(&tx, &input.id, input.human_id, local, phase, None)?;
+            if phase == Phase::Rejected {
+                super::model_activation::refund_on(&tx, local)?;
+            }
             if phase == Phase::Uncertain
                 && outcome["phase"] == "uncertain"
                 && outcome["reason"] == "native_tool_declined_without_reply"

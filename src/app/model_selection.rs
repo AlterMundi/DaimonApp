@@ -48,22 +48,38 @@ pub(crate) fn harness_effort(level: &str, efforts: &[&str]) -> Option<String> {
 /// The selection the Gateway sends with the next turn, as `{model?, effort?}`.
 pub(crate) fn turn_selection(
     shared: &AppShared,
-    key: SessionKey,
     engine: ForegroundEngine,
     config: &ForegroundConfig,
-) -> Result<Option<Value>> {
+    session: i64,
+) -> Result<(
+    Option<Value>,
+    Option<crate::store::model_activation::ModelLaunch>,
+)> {
     if per_turn_efforts(engine, config).is_none() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    let (model, effort) = shared.store.harness_selection(key, engine.name())?;
+    let launch = shared.store.claude_model_launch(session)?;
+    let model = launch
+        .activation
+        .as_ref()
+        .filter(|a| a.remaining > 0)
+        .map(|a| a.model.as_str())
+        .or(launch.standing_model.as_deref());
     let mut selection = serde_json::Map::new();
     if let Some(model) = model.filter(|model| valid_model_label(model)) {
         selection.insert("model".into(), json!(model));
     }
-    if let Some(effort) = effort.filter(|effort| CLAUDE_EFFORTS.contains(&effort.as_str())) {
+    if let Some(effort) = launch
+        .effort
+        .as_deref()
+        .filter(|effort| CLAUDE_EFFORTS.contains(effort))
+    {
         selection.insert("effort".into(), json!(effort));
     }
-    Ok((!selection.is_empty()).then_some(Value::Object(selection)))
+    Ok((
+        (!selection.is_empty()).then_some(Value::Object(selection)),
+        Some(launch),
+    ))
 }
 
 pub(super) struct NextTurn {
@@ -71,6 +87,7 @@ pub(super) struct NextTurn {
     pub effort: Option<String>,
     pub model_selected: bool,
     pub effort_selected: bool,
+    pub temporary_remaining: Option<i64>,
 }
 
 /// The model and effort the next turn of this topic runs with.
@@ -87,10 +104,23 @@ pub(super) async fn next_turn(
             .for_topic(Some(session_id)),
         None => Value::Null,
     };
-    let (model, effort) = shared.store.harness_selection(key, engine.name())?;
+    let (model, effort, temporary_remaining) = if engine == ForegroundEngine::Claude {
+        let launch = shared.store.claude_model_launch(session_id)?;
+        let active = launch.activation.filter(|a| a.remaining > 0);
+        let remaining = active.as_ref().map(|a| a.remaining);
+        (
+            active.map(|a| a.model).or(launch.standing_model),
+            launch.effort,
+            remaining,
+        )
+    } else {
+        let (model, effort) = shared.store.harness_selection(key, engine.name())?;
+        (model, effort, None)
+    };
     Ok(NextTurn {
         model_selected: model.is_some(),
         effort_selected: effort.is_some(),
+        temporary_remaining,
         model: model.or_else(|| defaults["model"].as_str().map(str::to_owned)),
         effort: effort.or_else(|| defaults["effort"].as_str().map(str::to_owned)),
     })
@@ -104,13 +134,20 @@ pub(super) fn describe(next: &NextTurn) -> String {
             "harness default"
         }
     };
+    let remaining = next.temporary_remaining
+        .map(|n| format!(" Fable has {n} turns left. Use /model return to return early or /model keep to keep Fable."))
+        .unwrap_or_default();
     format!(
-        "Next turn: model `{}` ({}) · effort `{}` ({}).",
+        "Next turn: model `{}` ({}) · effort `{}` ({}).{remaining}",
         next.model.as_deref().unwrap_or("unknown"),
         source(next.model_selected),
         next.effort.as_deref().unwrap_or("unknown"),
         source(next.effort_selected),
     )
+}
+
+fn is_fable(value: &str) -> bool {
+    value.eq_ignore_ascii_case("fable") || value.starts_with("claude-fable-")
 }
 
 fn harness_label(engine: ForegroundEngine) -> &'static str {
@@ -133,6 +170,32 @@ fn unavailable(engine: ForegroundEngine) -> String {
 
 /// One catalog row: the accepted names (alias first) and the efforts it lists.
 type ModelRow = (Vec<String>, Vec<String>);
+fn fable_versions(names: &[String]) -> impl Iterator<Item = &str> {
+    names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("claude-fable-"))
+}
+
+fn fable_model<'a>(catalog: &'a [ModelRow], requested: &str) -> Option<&'a str> {
+    if !requested.eq_ignore_ascii_case("fable") {
+        return catalog
+            .iter()
+            .flat_map(|(names, _)| fable_versions(names))
+            .find(|id| *id == requested);
+    }
+    if let Some(id) = catalog
+        .iter()
+        .filter(|(names, _)| names.first().is_some_and(|name| name == "fable"))
+        .find_map(|(names, _)| fable_versions(names).next())
+    {
+        return Some(id);
+    }
+    let mut candidates = catalog.iter().flat_map(|(names, _)| fable_versions(names));
+    let first = candidates.next()?;
+    candidates.all(|id| id == first).then_some(first)
+}
+
 /// Expiry, worker command and rows of the last catalog read.
 type CatalogCache = (std::time::Instant, Vec<String>, Vec<ModelRow>);
 
@@ -218,15 +281,50 @@ impl App {
         if per_turn_efforts(engine, config).is_none() {
             return self.send_status(chat, thread, &unavailable(engine)).await;
         }
-        let catalog = claude_models(&config.worker_command).await;
+        let catalog = if matches!(model.as_deref().map(str::trim), Some("return" | "keep")) {
+            Vec::new()
+        } else {
+            claude_models(&config.worker_command).await
+        };
         let reply = match model.as_deref().map(str::trim) {
+            Some("return" | "keep") => {
+                let keep = model.as_deref().is_some_and(|v| v.trim() == "keep");
+                if !self
+                    .shared
+                    .store
+                    .end_claude_model_activation(session.id, keep)?
+                {
+                    "There is no temporary Fable activation to change.".to_owned()
+                } else if keep {
+                    "Automatic return cancelled. Fable stays selected for this topic.".to_owned()
+                } else {
+                    "The next turn uses the previous profile.".to_owned()
+                }
+            }
+            Some(value) if value.split_whitespace().next().is_some_and(is_fable) => {
+                let mut words = value.split_whitespace();
+                let requested = words.next().expect("Fable selector");
+                let count = words.next().and_then(|v| v.parse::<i64>().ok());
+                if let Some(count) = count.filter(|n| *n > 0 && words.next().is_none()) {
+                    if let Some(selected) = fable_model(&catalog, requested) {
+                        self.shared
+                            .store
+                            .activate_claude_model(session.id, selected, count)?;
+                        describe(&next_turn(&self.shared, key, session.id, engine).await?)
+                    } else {
+                        "This Claude account did not report the requested Fable model.".to_owned()
+                    }
+                } else {
+                    "Use /model fable <turns> with a positive turn count.".to_owned()
+                }
+            }
             None => {
                 let next = next_turn(&self.shared, key, session.id, engine).await?;
                 let mut text = describe(&next);
                 if catalog.is_empty() {
                     text.push_str("\n\nUse `/model <id>` with a Claude model id or alias, or `/model default`.");
                 } else {
-                    text.push_str("\n\nAvailable models:");
+                    text.push_str("\n\nAvailable models. For Fable, use /model fable <turns>.");
                     for (names, _) in &catalog {
                         text.push_str(&format!("\n• `{}`", names[0]));
                         if let Some(resolved) = names.get(1) {
@@ -234,14 +332,12 @@ impl App {
                         }
                     }
                 }
-                let mut rows: Vec<Vec<String>> = catalog
-                    .chunks(2)
-                    .map(|pair| {
-                        pair.iter()
-                            .map(|(names, _)| format!("/model {}", names[0]))
-                            .collect()
-                    })
-                    .collect();
+                let commands = catalog
+                    .iter()
+                    .filter(|(names, _)| !names.iter().any(|name| is_fable(name)))
+                    .map(|(names, _)| format!("/model {}", names[0]))
+                    .collect::<Vec<_>>();
+                let mut rows: Vec<Vec<String>> = commands.chunks(2).map(<[_]>::to_vec).collect();
                 rows.push(vec!["/model default".into()]);
                 return self
                     .send_command_help(
@@ -264,6 +360,13 @@ impl App {
                     harness_label(engine),
                     describe(&next)
                 )
+            }
+            Some(value)
+                if catalog.iter().any(|(names, _)| {
+                    names.iter().any(|n| n == value) && names.iter().any(|n| is_fable(n))
+                }) =>
+            {
+                "Use /model fable <turns> with a positive turn count.".to_owned()
             }
             Some(value) if !valid_model_label(value) => {
                 "That isn't a valid model id. Nothing was changed.".to_owned()

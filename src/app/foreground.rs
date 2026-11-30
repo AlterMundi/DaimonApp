@@ -1063,12 +1063,15 @@ pub(super) async fn run_portable_turn(
             },
             None => None,
         };
-        let portable_selection = super::model_selection::turn_selection(
-            &app.shared,
-            request.session_key,
-            engine,
-            config,
-        )?;
+        let (portable_selection, activation) =
+            super::model_selection::turn_selection(&app.shared, engine, config, input.session)?;
+        let model_activation = activation.as_ref().map(|snapshot| {
+            (
+                snapshot,
+                !(input.paired_actor
+                    && crate::interaction::native_claude_goal_control(&input.text)),
+            )
+        });
         execute_worker(
             &config.worker_command,
             engine,
@@ -1115,7 +1118,7 @@ pub(super) async fn run_portable_turn(
                 if cancel.is_cancelled() {
                     return Ok(false);
                 }
-                store.expose_portable_turn(input, local, &body, &prepared)
+                store.expose_portable_turn(input, local, &body, &prepared, model_activation)
             },
         )
         .await
@@ -1438,8 +1441,9 @@ pub(super) async fn run_routed_portable(
                     local_turn: local,
                     routed: true,
                 });
-            let turn_selection =
-                super::model_selection::turn_selection(&app.shared, input.target, engine, config)?;
+            let (turn_selection, activation) = super::model_selection::turn_selection(
+                &app.shared, engine, config, session.id)?;
+            let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
             let result = execute_worker(
@@ -1518,6 +1522,7 @@ pub(super) async fn run_routed_portable(
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
                         history: history_seed.as_ref(),
+                        model_activation,
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
                     };

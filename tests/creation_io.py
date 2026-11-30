@@ -421,6 +421,13 @@ if sys.argv[-1] == '--body-status':
         'being_ref':source['being_ref'],'manifest_hash':'a'*64,
         'local_origin':{'incarnation_id':'fixture-incarnation','embodiment_id':source['embodiment_id']}}))
     sys.exit(0)
+if '--observe-models' in sys.argv:
+    print(json.dumps([{'value':'opus', 'resolved':'claude-opus-5-5'},
+                      {'value':'fable', 'resolved':'claude-fable-5-2'}]))
+    sys.exit(0)
+if '--observe-runtime' in sys.argv:
+    print('{}')
+    sys.exit(0)
 first = json.loads(sys.stdin.readline())
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
 harness, completion = sys.argv[2:4]
@@ -429,8 +436,10 @@ resume = first.get(resume_key)
 session = resume or first['sessionId']
 if harness == 'claude':
     assert first['subscriptionRequired'] is True
-    assert resume is None and 'historySeed' not in first
-    session = first['freshNativeSessionId']
+    session = resume['sessionId'] if resume else first['freshNativeSessionId']
+    expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
+    assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
+    completion = f'Fixture ran {expected_model} for {first["text"]}'
 elif harness != 'qwen':
     session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
 if 'Continue this topic from Conversation.' in json.dumps(first):
@@ -556,6 +565,8 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                     }))
                     profile.chmod(0o600)
                 command += ['--profile', str(profile)]
+                if harness == 'claude':
+                    command += ['--session-selection-v1']
                 self.config.write_text(config + f"""
 [{section}]
 interaction_direct=true
@@ -673,13 +684,25 @@ timeout_seconds=5
         if harness == 'claude':
             assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
             assert j.topic_calls == 1
-            assert j.admit(first_prompt, topic=77)
-            j.wait(lambda: j.has(completion, 77))
-            assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
-                         (binding['conversation_id'],)) == [('completed', 'claude')]
+            j.admit('/model opus', topic=77)
+            j.wait(lambda: j.has('Model set for the next turns', 77))
+            j.admit('/effort medium', topic=77)
+            j.wait(lambda: j.has('Effort set for the next turns', 77))
+            j.admit('/model fable 2', topic=77)
+            j.wait(lambda: j.has('Fable has 2 turns left', 77))
+            assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
+            for text, model in (('Fable first', 'claude-fable-5-2'),
+                                ('Fable last', 'claude-fable-5-2'), ('Standing profile', 'opus')):
+                j.admit(text, topic=77)
+                j.wait(lambda: j.has(f'Fixture ran {model} for {text}', 77))
+            assert j.row(
+                "SELECT count(*),count(DISTINCT native_thread_id) FROM turns "
+                "WHERE session_id=? AND status='completed' AND execution_harness='claude'",
+                (binding['conversation_id'],),
+            ) == [(3, 1)]
             assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
             assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
-            print('PASS Claude Code creates empty, then only a later original reaches the paired worker')
+            print('PASS Claude Code creates empty and restores Opus medium after two Fable turns on one native thread')
             return
         if not live_provider:
             first_prompt += ' Hold the final for Telegram ingress projection.'
