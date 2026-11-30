@@ -2309,6 +2309,27 @@ mod tests {
         );
         drop(conn);
         assert!(fresh);
+        if paired && !later && !recover_onward && update.is_none() && !cooldown {
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET instance_id='predecessor-fixture' WHERE id=?1",
+                [&delivered.id],
+            ).unwrap();
+            store.init_interaction(true).unwrap();
+            assert_eq!(
+                store
+                    .interaction_instruction(&delivered.id, 100)
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                crate::interaction::TransportPhase::RetainedUnsent
+            );
+            let resumed = store.requeue_rollout_originals(100, 16).unwrap();
+            assert_eq!(resumed.len(), 1);
+            assert_eq!(resumed[0].id, delivered.id);
+            assert_eq!(resumed[0].target_execution, delivered.target_execution);
+            assert_eq!(resumed[0].admission_epoch, delivered.admission_epoch);
+            assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+        }
         assert_eq!(
             delivered.target_execution.as_ref().unwrap().harness,
             crate::execution::Harness::Claude

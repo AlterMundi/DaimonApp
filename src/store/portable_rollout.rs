@@ -72,6 +72,35 @@ pub(super) fn claimed_on(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Preserve the predecessor's queue classification before startup changes it to
+/// retained_unsent. A reservation or a native receipt excludes automatic recovery.
+pub(super) fn preserve_restart_queue_on(conn: &Connection, writer: &str) -> Result<()> {
+    let installed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='interaction_session_requests' AND type='table')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO bot_state(key,value)
+         SELECT ?1||i.id, i.instance_id FROM interaction_instructions i
+         JOIN interaction_session_requests r ON r.target_instruction=i.id
+         JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=r.human_id
+         WHERE i.instance_id<>?2 AND i.phase='queued' AND r.phase='requested'
+           AND s.channel='local-session' AND json_extract(r.doc,'$.hold') IS NULL
+           AND json_extract(i.doc,'$.target_execution.harness')<>'codex'
+           AND json_extract(i.doc,'$.local_turn') IS NULL
+           AND json_extract(i.doc,'$.native_thread') IS NULL
+           AND json_extract(i.doc,'$.native_turn') IS NULL
+           AND json_extract(i.doc,'$.native_muse_command_id') IS NULL
+           AND NOT coalesce(json_extract(i.doc,'$.native_input_accepted'), 0)",
+        params![DEFERRED, writer],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn portable_rollout_control(&self, verb: &str, id: Uuid) -> Result<Value> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -168,6 +197,23 @@ impl Store {
             let Some(mut input) = super::interaction::instruction_on(&tx, &id, human)? else {
                 continue;
             };
+            let caller: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT caller_chat,caller_topic FROM interaction_session_requests
+                     WHERE target_instruction=?1 AND human_id=?2",
+                    params![id, human],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((chat, topic)) = caller {
+                let caller = crate::models::SessionKey::new(chat, Some(topic));
+                if super::stopping::fenced_on(&tx, caller)?
+                    || super::maintenance_writer_held_on(&tx, caller)?
+                {
+                    claimed_on(&tx, &id)?;
+                    continue;
+                }
+            }
             if !super::routed_portable::current_on(&tx, &input, &self.instance_id)? {
                 // Keep the source retained for ordinary scoped recovery if
                 // the current admission conditions no longer allow it.
@@ -184,5 +230,152 @@ impl Store {
         }
         tx.commit()?;
         Ok(ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_preserves_only_existing_portable_queue_admissions() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE bot_state(key TEXT PRIMARY KEY,value TEXT);
+             CREATE TABLE interaction_instructions(id,input_id,instance_id,phase,doc);
+             CREATE TABLE interaction_session_requests(target_instruction,human_id,phase,doc);
+             CREATE TABLE interaction_sources(id,human_id,channel);",
+        )?;
+        for (id, writer, phase, channel, hold, local, accepted, harness) in [
+            (
+                "queue",
+                "old",
+                "queued",
+                "local-session",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
+                "waiting",
+                "old",
+                "queued",
+                "local-session",
+                true,
+                None,
+                false,
+                "muse",
+            ),
+            (
+                "reserved",
+                "old",
+                "queued",
+                "local-session",
+                false,
+                Some(7),
+                false,
+                "qwen",
+            ),
+            (
+                "accepted",
+                "old",
+                "queued",
+                "local-session",
+                false,
+                None,
+                true,
+                "minimax",
+            ),
+            (
+                "submitting",
+                "old",
+                "submitting",
+                "local-session",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
+                "historical",
+                "old",
+                "retained_unsent",
+                "local-session",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
+                "current",
+                "next",
+                "queued",
+                "local-session",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
+                "other-source",
+                "old",
+                "queued",
+                "local-session-result",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
+                "codex",
+                "old",
+                "queued",
+                "local-session",
+                false,
+                None,
+                false,
+                "codex",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO interaction_instructions VALUES (?1,?1,?2,?3,?4)",
+                params![
+                    id,
+                    writer,
+                    phase,
+                    json!({"target_execution":{"harness":harness},
+                        "local_turn":local,"native_input_accepted":accepted})
+                    .to_string()
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO interaction_sources VALUES (?1,100,?2)",
+                params![id, channel],
+            )?;
+            db.execute(
+                "INSERT INTO interaction_session_requests VALUES (?1,100,'requested',?2)",
+                params![
+                    id,
+                    if hold {
+                        r#"{"hold":{"phase":"held"}}"#
+                    } else {
+                        "{}"
+                    }
+                ],
+            )?;
+        }
+        preserve_restart_queue_on(&db, "next")?;
+        preserve_restart_queue_on(&db, "next")?;
+        let (count, key, writer): (i64, String, String) = db.query_row(
+            "SELECT count(*),min(key),min(value) FROM bot_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(
+            (count, key, writer),
+            (1, format!("{DEFERRED}queue"), "old".into())
+        );
+        Ok(())
     }
 }
