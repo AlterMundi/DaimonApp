@@ -2742,7 +2742,7 @@ impl Store {
         artifact_job: Option<&Value>,
     ) -> Result<Vec<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
             .context("Routed input missing")?;
         anyhow::ensure!(
@@ -2767,7 +2767,18 @@ impl Store {
             && current
                 .target_execution
                 .as_ref()
-                .is_some_and(|binding| binding.harness == Harness::Claude))
+                .is_some_and(|binding| match binding.harness {
+                    Harness::Claude => true,
+                    Harness::Muse => {
+                        let command = outcome["commandId"]
+                            .as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok());
+                        command.is_some()
+                            && command == current.native_muse_command_id
+                            && outcome["terminalObserved"] == true
+                    }
+                    _ => false,
+                }))
         .then(|| crate::interaction::SubscriptionLimit::from_worker(outcome))
         .flatten();
         let mut deliveries = Vec::new();
@@ -3001,6 +3012,25 @@ impl Store {
                     params![input.id, serde_json::to_string(&limit)?],
                 )?;
                 super::topic_publications::claude_quota_notice_on(&tx, &input.id, local, &limit)?;
+                if phase == Phase::Rejected {
+                    let scope = tx.savepoint()?;
+                    match super::session_requests::holds::rehold_quota_refusal_on(
+                        &scope,
+                        &self.instance_id,
+                        &current,
+                        outcome,
+                        &limit,
+                    ) {
+                        Ok(()) => scope.commit()?,
+                        Err(_) => {
+                            scope.finish()?;
+                            tracing::warn!(
+                                "Quota rejection retained; no automatic rehold was committed"
+                            );
+                        }
+                    }
+                }
+
                 if matches!(phase, Phase::Rejected | Phase::Uncertain)
                     && outcome["quotaResumeBound"] == true
                     && crate::interaction::SubscriptionLimit::refused_before_work(outcome)

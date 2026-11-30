@@ -1566,6 +1566,40 @@ uses the same bounded dependency budget as the original human instruction, and
 returns the result through each originating session. Looping back to the root,
 further chains and public topic reports are excluded from this continuation.
 
+### Hold a local request
+
+Add a `hold` to `session_request` when the human wants work to begin after a
+condition. `expires_at` is required and at most seven days from admission.
+The request ID, original human direction and selected topic remain pinned.
+Gateway evaluates these conditions without starting a model. Example `hold`
+objects, with the time and request ID supplied by the caller:
+
+```json
+{"start":{"not_before":"2026-12-01T13:30:00Z"},"expires_at":"2026-12-01T14:30:00Z"}
+{"start":{"after_request":{"request_id":"7b572dc3-2e95-4454-8051-46202542d711","outcome":"completed"}},"expires_at":"2026-12-01T14:30:00Z"}
+{"start":{"capacity":"target"},"expires_at":"2026-12-01T14:30:00Z"}
+```
+
+Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
+`after_request` selects a retained request of the same caller. Its default is
+`completed`; choose `any` for a confirmed terminal outcome. Missing or stale
+capacity keeps the request held until expiry. Capacity can be observed on the
+shared Codex server, the selected Claude subscription, and Muse subscriptions
+that report fresh usage. A request without a capacity condition still works on
+a provider that omits usage. A verified Claude rejection before work can be
+held until the retained profile reports capacity after its recorded reset.
+Ambiguous submissions and interrupted or partially executed work require
+inspection. They are ineligible for automatic retry.
+
+Use `session_holds` for active holds linked to the current topic and
+`session_requests` or `coordination_graph` for the retained outcome. An owner
+can run `daimon-gateway --control CONFIG hold list`, `hold show ID`,
+`hold cancel ID` or `hold release ID`. Cancellation and expiration return
+structured Gateway results to the original caller. When the current paired
+human's original directly contradicts a hold, use `session_request_cancel`
+with the exact request ID and original instruction from `coordination_inputs`,
+then tell the human what was canceled.
+
 Runtime context names the selected worker topic and instructs it to distinguish
 its task from integrator-only clauses in the unchanged human message. This is
 model guidance, not a retained per-destination task partition. Dispatch stores

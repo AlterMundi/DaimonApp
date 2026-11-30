@@ -10,7 +10,7 @@ repository = "https://github.com/AlterMundi/telecodex"
 description = "Telegram bridge for a local Codex CLI instance"
 
 [dependencies]
-daimon-a2a = { git = "https://github.com/AlterMundi/daimon-a2a", rev = "9dd9249" }
+daimon-a2a = { git = "https://github.com/AlterMundi/daimon-a2a", rev = "b4f8e81c5fb13d9e19bcef46280fde875c6cd508" }
 anyhow = "1.0.98"
 base64 = "0.22.1"
 chrono = { version = "0.4.42", features = ["clock", "serde"] }

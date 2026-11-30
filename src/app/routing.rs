@@ -2304,6 +2304,12 @@ pub(super) fn publish_results(
     deliveries: Vec<crate::interaction::Delivery>,
 ) {
     let shared = &app.shared;
+    if deliveries
+        .iter()
+        .any(|delivery| delivery.internal == Some(true))
+    {
+        shared.goal_recovery_wakeup.notify_one();
+    }
     for delivery in deliveries {
         if super::session_requests::returned(app.clone(), &delivery, human).is_err() {
             tracing::warn!("Local dependency return retained without confirmed admission");

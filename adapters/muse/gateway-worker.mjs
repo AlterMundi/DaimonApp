@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
-import { museCommandId, runMuseTurn } from './turn.mjs';
+import { museCommandId, observeMuseCapacity, runMuseTurn } from './turn.mjs';
 
 const schema = 'daimon-gateway.muse-turn/v1';
 
@@ -21,11 +21,18 @@ async function readProfile(path) {
 
 async function main() {
   const [mode, path, ...more] = process.argv.slice(2);
-  if (!path || more.length || !['--profile', '--check-profile'].includes(mode)) {
+  if (!path || more.length || !['--profile', '--check-profile', '--observe-capacity'].includes(mode)) {
     throw new Error('Explicit worker profile required');
   }
   const profile = await readProfile(path);
   if (mode === '--check-profile') return;
+  if (mode === '--observe-capacity') {
+    const observation = await observeMuseCapacity({
+      ...profile, cwd: profile.home, env: { HOME: profile.home, PATH: '/usr/bin:/bin' },
+    });
+    process.stdout.write(JSON.stringify(observation) + '\n');
+    return;
+  }
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), 16 * 60 * 1_000);
   const pipe = frames(process.stdin);
