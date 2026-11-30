@@ -44,6 +44,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub controller: Option<WorkerController<'a>>,
     pub steering: Option<&'a mut WorkerSteering<'s>>,
     pub acceptance: Option<WorkerAcceptance<'a>>,
+    pub(super) progress: Option<WorkerProgress>,
 }
 
 pub(in crate::app) struct WorkerAcceptance<'a> {
@@ -66,6 +67,77 @@ pub(in crate::app) struct WorkerSteering<'a> {
 }
 
 const MAX_WORKER_STEERS: usize = 8;
+
+pub(super) struct WorkerProgress {
+    drafts: tokio::sync::watch::Sender<String>,
+    task: tokio::task::JoinHandle<()>,
+    text: String,
+}
+
+impl WorkerProgress {
+    fn telegram(shared: &Arc<AppShared>, key: crate::models::SessionKey, local_turn: i64) -> Self {
+        let (drafts, mut updates) = tokio::sync::watch::channel(String::new());
+        let telegram = super::presentation::turn_telegram(shared, Some(local_turn));
+        let debounce = std::time::Duration::from_millis(shared.config.edit_debounce_ms)
+            .max(crate::telegram::outbound_interval_for_chat(key.chat_id));
+        let task = tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let text = updates.borrow_and_update().clone();
+                // A streamed footer may not yet be valid JSON. Withhold it
+                // from the first complete opening label and carry partial labels.
+                const FOOTER: &str = "<daimon-result>";
+                let text = text.split(FOOTER).next().unwrap_or_default();
+                let text = (1..FOOTER.len())
+                    .rev()
+                    .find_map(|length| text.strip_suffix(&FOOTER[..length]))
+                    .unwrap_or(text);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let result = telegram
+                    .send_message_draft(crate::telegram::SendMessageDraft::html(
+                        key.chat_id,
+                        Some(key.thread_id).filter(|thread| *thread != 0),
+                        local_turn,
+                        html_escape::encode_safe(text).into_owned(),
+                    ))
+                    .await;
+                if result.is_err() {
+                    // A rejected or unconfirmed preview must never delay or
+                    // replace the canonical native reply.
+                    break;
+                }
+                tokio::time::sleep(debounce).await;
+            }
+        });
+        Self {
+            drafts,
+            task,
+            text: String::new(),
+        }
+    }
+
+    fn receive(&mut self, progress: &Value) {
+        if progress["kind"] != "draft" {
+            return;
+        }
+        if let Some(delta) = progress["text"].as_str().filter(|text| text.len() <= 2048) {
+            // Bound the escaped Telegram payload and keep only one latest
+            // snapshot for a slow transport.
+            let remaining = 640_usize.saturating_sub(self.text.chars().count());
+            self.text.extend(delta.chars().take(remaining));
+            if remaining != 0 {
+                self.drafts.send_replace(self.text.clone());
+            }
+        }
+    }
+}
+
+impl Drop for WorkerProgress {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 pub(in crate::app) struct WorkerController<'a> {
     app: &'a super::App,
@@ -200,6 +272,7 @@ pub(in crate::app) async fn execute_worker(
         controller,
         mut steering,
         acceptance,
+        mut progress,
     } = turn;
     let agy = acp_topic
         .as_ref()
@@ -239,6 +312,9 @@ pub(in crate::app) async fn execute_worker(
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
         if engine == ForegroundEngine::Claude {
+            if progress.is_some() {
+                start["progressStream"] = json!(true);
+            }
             if let Some(identity) = standing_identity {
                 start["standingIdentity"] = json!(identity.text);
                 if identity.identity_first {
@@ -367,6 +443,7 @@ pub(in crate::app) async fn execute_worker(
         let mut native_session = None;
         let mut negotiated_steering = false;
         let mut observe_acceptance = false;
+        let mut negotiated_progress = false;
         let mut muse_command = None;
         if frame["type"] == "prepare_submission" {
             let observed = frame.get("nativeSessionId");
@@ -506,6 +583,10 @@ pub(in crate::app) async fn execute_worker(
                     decision["requireWork"] = json!(true);
                 }
             }
+            if committed && progress.is_some() && frame["progressStream"] == true {
+                negotiated_progress = true;
+                decision["progressStream"] = json!(true);
+            }
             if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
@@ -562,6 +643,13 @@ pub(in crate::app) async fn execute_worker(
                         }
                     }
                 }
+            }
+            if frame["type"] == "native_progress" && negotiated_progress {
+                if let Some(progress) = progress.as_mut() {
+                    progress.receive(&frame["progress"]);
+                }
+                frame = Value::Null;
+                continue;
             }
             if frame["type"] == "input_accepted" {
                 anyhow::ensure!(
@@ -1089,6 +1177,7 @@ pub(super) async fn run_portable_turn(
                 shutdown: &app.shared.shutdown,
                 steering: None,
                 acceptance: None,
+                progress: None,
                 controller: (cfg.entry() == request.session_key && cfg.human_id == input.human)
                     .then_some(WorkerController {
                         app,
@@ -1466,6 +1555,12 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
+                    progress: (engine == ForegroundEngine::Claude
+                        && direct_original && routed_host_access && !native_goal_command
+                        && input.target.chat_id > 0
+                        && app.shared.config.telegram.enabled
+                        && app.shared.config.telegram.use_message_drafts)
+                        .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
                     acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))

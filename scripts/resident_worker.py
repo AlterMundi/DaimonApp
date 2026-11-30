@@ -14,6 +14,7 @@ import struct
 
 # Match the existing foreground JSONL worker frame bound.
 FRAME_BYTES = 528_384
+PROTOCOL = "daimon.resident-worker/v1"
 
 
 def encode(document):
@@ -116,6 +117,20 @@ class ResidentWorker:
             self.db.execute("UPDATE input SET status='written' WHERE seq=?", (seq,))
         return {"status": "written"}
 
+    def inspect_input(self, seq):
+        if type(seq) is not int or seq < 1:
+            raise ValueError("invalid input sequence")
+        row = self.db.execute("SELECT status FROM input WHERE seq=?", (seq,)).fetchone()
+        return {"status": row[0] if row else "absent"}
+
+    def status(self):
+        return {
+            "protocol": PROTOCOL,
+            "binding": self.binding,
+            "lastOutput": self.last_cursor(),
+            "finished": self.finished.is_set(),
+        }
+
     def read(self, cursor):
         if type(cursor) is not int or cursor < 0 or cursor > self.last_cursor():
             raise ValueError("invalid output cursor")
@@ -147,7 +162,11 @@ class ResidentWorker:
                 try:
                     request = json.loads(raw)
                     operation = request.get("operation")
-                    if operation == "input":
+                    if operation == "status":
+                        result = self.status()
+                    elif operation == "input_status":
+                        result = self.inspect_input(request.get("seq"))
+                    elif operation == "input":
                         result = await self.submit(request.get("seq"), request.get("frame"))
                     elif operation == "output":
                         result = self.read(request.get("after"))

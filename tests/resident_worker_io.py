@@ -86,7 +86,12 @@ def collector(state, evidence):
 
         resumed = json.loads(first.read_text())
         cursor = resumed["cursor"]
-        assert request(correction) == {"status": "written"}
+        status = request({"operation": "status"})
+        assert status["protocol"] == "daimon.resident-worker/v1"
+        assert status["binding"] == BINDING and not status["finished"], status
+        assert status["lastOutput"] >= cursor, status
+        assert request({"operation": "input_status", "seq": 2}) == {"status": "written"}
+        assert request({"operation": "input_status", "seq": 3}) == {"status": "absent"}
         assert request(frame("steer", 2, id="different")) == {"error": "invalid_operation"}
         steer = next_event(cursor)
         assert steer["frame"] == {**BINDING, "type": "steer_accepted", "id": "same-correction"}

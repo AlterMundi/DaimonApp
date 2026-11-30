@@ -131,6 +131,8 @@ class Journey:
                         previous=next(m for m,_ in reversed(owner.messages) if m['message_id']==payload['message_id'])
                         result=dict(previous,text=html.unescape(payload['text']))
                         owner.messages.append((dict(result),payload))
+                elif method == 'sendMessageDraft' and hasattr(owner, 'observed_draft'):
+                    result = owner.observed_draft(payload)
                 elif method == 'sendMessage':
                     with owner.lock:
                         owner.message_id += 1

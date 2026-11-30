@@ -390,8 +390,19 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
         routed_source_topics = (1, 7, 8, 77)
         topic_calls = 0
 
+        def observed_draft(self, payload):
+            if payload.get('message_thread_id') == 77:
+                assert 'Claude is still working.' in payload['text'], payload
+                assert '<daimon-result>' not in payload['text'], payload
+                assert self.row("SELECT status FROM turns WHERE id=?", (payload['draft_id'],)) == [('running',)]
+                (self.root / 'release-telegram-ingress-fixture').touch()
+            return True
+
         def start(self):
             config = self.config.read_text()
+            if harness == 'claude' and 'use_message_drafts=' not in config:
+                config = config.replace('[telegram]\n', '[telegram]\nuse_message_drafts=true\n')
+                self.config.write_text(config)
             if self.routed and f'[{section}]' not in config:
                 profile = self.root / 'empty-profile.json'
                 selected_profile = {'adapter': 'agy', 'model': 'gemini-4-neon',
@@ -441,7 +452,7 @@ steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for correc
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
          'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root else {}),
-         **({'sessionScope': 'b'*64} if harness == 'claude' else {})})
+         **({'sessionScope': 'b'*64, 'progressStream': True} if harness == 'claude' else {})})
 decision = json.loads(sys.stdin.readline())
 assert decision['committed']
 if harness != 'claude':
@@ -451,6 +462,10 @@ if harness == 'antigravity':
 if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
 if 'Hold the final for Telegram ingress projection.' in first['text']:
+    if harness == 'claude':
+        assert first['progressStream'] and decision['progressStream']
+        respond({'type':'native_progress','progress':{'kind':'draft',
+                 'text':'Claude is still working. <daimon-result>internal'}})
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
@@ -673,13 +688,14 @@ timeout_seconds=5
         if harness == 'claude':
             assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
             assert j.topic_calls == 1
-            assert j.admit(first_prompt, topic=77)
+            assert j.admit(first_prompt + ' Hold the final for Telegram ingress projection.', topic=77)
+            j.wait((j.root / 'release-telegram-ingress-fixture').exists)
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
                          (binding['conversation_id'],)) == [('completed', 'claude')]
             assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
             assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
-            print('PASS Claude Code creates empty, then only a later original reaches the paired worker')
+            print('PASS Claude Code creates empty, then a later original shows a live draft before one final')
             return
         if not live_provider:
             first_prompt += ' Hold the final for Telegram ingress projection.'

@@ -16,7 +16,9 @@ disconnect without ending the native process or dropping its output.
 - An exact input sequence and its bytes are committed before the first pipe
   write. After a lost acknowledgement, reading the same sequence returns its
   receipt without writing again. A write with an uncertain outcome remains
-  uncertain. A broker restart must never use the same attempt to start a child.
+  uncertain. An attaching collector can inspect the version, exact attempt and
+  retained input status without submitting a frame. A broker restart must never
+  use the same attempt to start a child.
 - Adapter output is stored before it becomes visible. A succeeding collector
   reads from its committed cursor and observes the terminal state after the
   final output frame. An explicit release after terminal drainage retires the
@@ -121,10 +123,17 @@ paired-human steering authority on the original turn. The adapter offers
 acknowledged submission decision must select it before the adapter emits any
 `native_progress` frames. Progress carries bounded root draft text, tool names
 and correlated child start/terminal status. It does not carry tool arguments,
-child transcripts or paths. The Gateway collector needs to retain and project
-these events through its existing owner/topic checks and Telegram draft route,
-with coalescing and terminal replacement. A progress projection failing must
-leave native execution and steering intact.
+child transcripts or paths. The Gateway collector coalesces text into a
+bounded transient draft for paired direct Claude turns in private Telegram
+topics when `use_message_drafts=true`. It checks the existing turn audience
+before publication. Internal returns and non-Telegram originals cannot select
+this route. The canonical final answer uses the existing topic publication.
+A draft failure leaves native execution and steering intact. Tool and subagent
+status projection and durable recovery of live text still need qualification.
+
+The disposable Gateway creation fixture keeps the synthetic native worker
+open until the Telegram fixture observes the draft while the turn is running.
+It then releases the worker and verifies its canonical final.
 
 Use the existing joined Claude Telegram steer fixture as the native reference.
 It delays a bounded shell tool, submits both a Telegram original and a
