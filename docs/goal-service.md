@@ -48,6 +48,10 @@ The existing authenticated presentation result includes one compact
 `historical_failure_evidence` in `goal_inspect`, schema
 `telecodex.goal-failure-evidence/v1`: at most sixteen observations, an explicit
 `more` flag, bounded goal/error previews and full evidence retained privately.
+A terminal Codex `usageLimitExceeded` is reported as `subscription_quota`
+in historical evidence. This classification leaves automatic recovery eligibility
+unchanged. The native reset arrives in a separate account-scoped notification,
+so historical turn evidence carries no reset synthesized from that notification.
 Aggregate presentation never multiplies full objectives/provider details across
 targets. A separate `recovery` projection distinguishes retained authority,
 configured settings and current scheduler phase; historical failure evidence
