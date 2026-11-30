@@ -136,7 +136,11 @@ named its existing scope. A new profile can omit that field. Older
 inventory revisions outside the selected layout. The other scope inputs,
 including the body binding, memory and tools, continue to partition native
 history. Verify a resumed turn and the new installed skill before reporting
-receiving adoption.
+receiving adoption. Before an allowed shared skills update, read the active
+layout and record which revision currently names the native session. When
+the installed layout was never anchored, set the verified current layout and
+that exact revision before updating skill contents. Check that a genuinely
+different layout still changes scope.
 
 For paired topic inputs, Gateway can supply up to three completed exchanges
 from the current logical topic generation, with one exchange per native lineage.

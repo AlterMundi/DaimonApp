@@ -89,6 +89,7 @@ impl WorkerProgress {
         let debounce = std::time::Duration::from_millis(shared.config.edit_debounce_ms)
             .max(crate::telegram::outbound_interval_for_chat(key.chat_id));
         let task = tokio::spawn(async move {
+            let mut delivered = false;
             while updates.changed().await.is_ok() {
                 let text = updates.borrow_and_update().clone();
                 // A streamed footer may not yet be valid JSON. Withhold it
@@ -110,10 +111,15 @@ impl WorkerProgress {
                         html_escape::encode_safe(text).into_owned(),
                     ))
                     .await;
-                if result.is_err() {
+                if !matches!(result, Ok(true)) {
                     // A rejected or unconfirmed preview must never delay or
                     // replace the canonical native reply.
+                    tracing::warn!(local_turn, "Telegram did not confirm the Claude draft");
                     break;
+                }
+                if !delivered {
+                    tracing::info!(local_turn, "Telegram accepted the Claude draft");
+                    delivered = true;
                 }
                 tokio::time::sleep(debounce).await;
             }
@@ -126,6 +132,12 @@ impl WorkerProgress {
     }
 
     fn receive(&mut self, progress: &Value) {
+        if matches!(progress["kind"].as_str(), Some("tool" | "subagent")) {
+            if self.text.is_empty() && self.drafts.borrow().is_empty() {
+                self.drafts.send_replace("Working…".to_owned());
+            }
+            return;
+        }
         if progress["kind"] != "draft" {
             return;
         }
