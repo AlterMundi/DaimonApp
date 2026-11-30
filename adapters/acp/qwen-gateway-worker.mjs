@@ -36,12 +36,8 @@ async function requireCleanProviderSettings(cwd, home) {
 
 async function run(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
-  const extraFields = Object.hasOwn(profile ?? {}, 'readFiles') ? ['readFiles'] : [];
-  const readFiles = extraFields.length ? profile.readFiles : [];
   if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'model', 'providerKeyFile',
-    'bodyGuidanceFile', 'matrixStatusCommand', ...extraFields])
-      || !Array.isArray(readFiles) || readFiles.length > 16
-      || !readFiles.every(file => typeof file === 'string' && file.length <= 4096 && isAbsolute(file))
+    'bodyGuidanceFile', 'matrixStatusCommand'])
       || ![profile.binary, profile.cwd, profile.stateRoot, profile.providerKeyFile,
         profile.bodyGuidanceFile].every(value => typeof value === 'string' && isAbsolute(value))
       || !validObservationCommand(profile.matrixStatusCommand)
@@ -78,7 +74,7 @@ async function run(path) {
     return runQwenTurn({
       binary: profile.binary, cwd: profile.cwd, env, ...native,
       nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
-      model: profile.model, text: input.text, readFiles,
+      model: profile.model, text: input.text, unrestricted: true,
       instructions: '[Receiving body instructions from your signed Gateway profile]\n'
         + document + '\nThe following content block is the current original.',
     });

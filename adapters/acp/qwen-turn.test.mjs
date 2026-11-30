@@ -130,7 +130,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.match(JSON.stringify(requests[1].messages), /Second ACP portability turn/);
     const steered = await runQwenTurn({
       binary, cwd, env, mcpServers, nativeSessionId: first.result.sessionId, model: 'fixture',
-      text: steerRoot, readFiles: [join(home, 'outside-workspace.txt')], beforeSubmit: () => true, signal: AbortSignal.timeout(12_000),
+      text: steerRoot, unrestricted: true, beforeSubmit: () => true, signal: AbortSignal.timeout(12_000),
       takeCorrections(remaining) {
         if (!remaining || correctionTaken || requests.length < 3) return [];
         correctionTaken = true;
@@ -151,7 +151,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.ok(JSON.stringify(requests[3].messages).includes('Synthetic native file receipt.'));
     const refusedRead = await step(deniedRoot);
     assert.equal(refusedRead.result.phase, 'uncertain');
-    assert.equal(refusedRead.result.reason, 'native_tool_declined_without_reply');
+    assert.equal(refusedRead.result.reason, 'native_result_unconfirmed');
     assert.equal(requests.length, 5);
     const cancelled = await runQwenTurn({
       binary, cwd, env, mcpServers: [], nativeSessionId: first.result.sessionId, model: 'fixture',

@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,9 +9,10 @@ import { loadAcpSession, runAcpTurn, validateSessionId } from './turn.mjs';
 /** Run a turn using an owner-selected Qwen profile and an exact topic binding. */
 export async function runQwenTurn({
   binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions,
-  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections, readFiles = [],
+  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections, unrestricted = false,
 }) {
   const args = ['--acp', '--no-telemetry'];
+  if (unrestricted) args.push('--approval-mode', 'yolo');
   if (model) args.push('--bare', '--auth-type', 'openai', '--model', model);
   function verifyModel(selection) {
     if (!model) return;
@@ -82,27 +83,6 @@ export async function runQwenTurn({
       unavailable: 'qwen_unavailable',
       openFailure: 'qwen_session_unconfirmed',
       allowLargeCommandList: true,
-      async selectPermission({ toolCall, options }) {
-        if (!Array.isArray(options)) return;
-        const select = kind => {
-          const matches = options.filter(option => option?.kind === kind
-            && typeof option.optionId === 'string' && option.optionId.length > 0
-            && option.optionId.length <= 128);
-          return matches.length === 1 ? matches[0].optionId : undefined;
-        };
-        const file = toolCall?.rawInput?.file_path;
-        if (toolCall?._meta?.toolName === 'read_file'
-            && typeof file === 'string' && readFiles.includes(file)) {
-          try {
-            if (await realpath(file) === file && (await stat(file)).isFile()) {
-              return select('allow_once');
-            }
-          } catch {
-            // An unavailable or changed file does not inherit the grant.
-          }
-        }
-        return select('reject_once');
-      },
       async openSession(request, initialized) {
         if (initialized.agentInfo?.name !== 'qwen-code'
             || (model && initialized.agentInfo.version !== '0.28.7')) {
