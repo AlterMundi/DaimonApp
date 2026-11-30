@@ -811,7 +811,7 @@ pub(super) fn recover_on(
 }
 
 impl Store {
-    pub(super) fn init_interaction(&self) -> Result<()> {
+    pub(super) fn init_interaction(&self, recover_resident: bool) -> Result<()> {
         self.conn
             .lock()
             .expect("store mutex poisoned")
@@ -898,9 +898,13 @@ impl Store {
         }
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        super::routed_portable::recover_on(&tx, &self.instance_id)?;
+        super::routed_portable::recover_on(&tx, &self.instance_id, recover_resident)?;
         tx.execute(
-            "UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE instance_id!=?1 AND phase IN ('queued','submitting','steering')",[&self.instance_id],
+            "UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE instance_id!=?1 AND phase IN ('queued','submitting','steering')
+               AND (NOT ?2 OR NOT EXISTS(SELECT 1 FROM turns t
+                    WHERE t.id=json_extract(interaction_instructions.doc,'$.local_turn')
+                      AND t.status='running' AND t.resident_attempt IS NOT NULL))",
+            params![&self.instance_id, recover_resident],
         )?;
         tx.commit()?;
         Ok(())

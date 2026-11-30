@@ -570,6 +570,38 @@ command={json.dumps(host)}
 source={{kind="body", being_ref="{being}", embodiment_id="{body}"}}
 timeout_seconds=5
 """ + original_host)
+                resident_telegram = telegram_topic and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1"
+                if resident_telegram:
+                    state_root = journey.root / "resident"
+                    state_root.mkdir(mode=0o700)
+                    broker = foreground.ROOT / "scripts" / "resident_worker.py"
+                    journey.extra_env = {
+                        **getattr(journey, "extra_env", {}),
+                        "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"],
+                        "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
+                    }
+                    journey.config.write_text(journey.config.read_text() + f"""
+[interaction.claude_foreground.resident_worker]
+systemd_run="/usr/bin/systemd-run"
+broker_command=["/usr/bin/python3","-B",{json.dumps(str(broker))}]
+state_root={json.dumps(str(state_root))}
+""")
+                    provider.resident_release_final = Event()
+                if resident_telegram or (telegram_topic and os.environ.get("FOREGROUND_TEST_TELEGRAM_DRAFT") == "1"):
+                    provider.telegram_draft = Event()
+                    journey.config.write_text(journey.config.read_text().replace(
+                        "[telegram]\n", "[telegram]\nuse_message_drafts=true\n", 1,
+                    ))
+
+                    def observed_draft(payload):
+                        if payload.get("message_thread_id") == 7 and ANSWER in payload["text"]:
+                            self.assertEqual(journey.row(
+                                "SELECT status FROM turns WHERE id=?", (payload["draft_id"],),
+                            ), [("running",)])
+                            provider.telegram_draft.set()
+                        return True
+
+                    journey.observed_draft = observed_draft
                 server = Thread(target=provider.serve_forever, daemon=True)
                 server.start()
                 try:
@@ -601,7 +633,9 @@ timeout_seconds=5
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                         )
                         try:
-                            if visible_handoff:
+                            if resident_telegram:
+                                self._telegram_resident_draft(journey, provider, adapter)
+                            elif visible_handoff:
                                 self._visible_handoff(journey, provider, entry=visible_handoff == "entry")
                             elif os.environ.get("FOREGROUND_TEST_TELEGRAM_STEER") == "1":
                                 self._telegram_steer(journey, provider, profile)
@@ -629,6 +663,8 @@ timeout_seconds=5
                                 self._telegram_codex_handoff(journey, provider, profile)
                             else:
                                 self._telegram_topic_exchange(journey, provider, return_attempts, profile)
+                                if draft := getattr(provider, "telegram_draft", None):
+                                    self.assertTrue(draft.is_set())
                         finally:
                             if adapter.poll() is None:
                                 adapter.send_signal(signal.SIGINT)
@@ -2875,6 +2911,80 @@ timeout_seconds=5
             self.assertEqual(journey.row(
                 "SELECT count(*) FROM turns WHERE execution_harness='claude'"
             ), [(1,)])
+
+        def _telegram_resident_draft(self, journey, provider, adapter):
+            provider.original = "Reply to this isolated test while Gateway restarts."
+            with journey.lock:
+                provider.human_original = str(journey.sequence + 1)
+            projection = journey.socket.with_name(journey.socket.name + ".projection")
+            journey.wait(projection.is_socket)
+            rollback = os.environ.get("FOREGROUND_TEST_RESIDENT_ROLLBACK")
+            successor = journey.binary
+            if rollback:
+                journey.stop()
+                journey.binary = str(Path(rollback).resolve())
+                journey.start()
+                journey.wait_control_socket(journey.socket)
+            update = journey.admit(provider.original, topic=7)
+            self.assertEqual(str(update), provider.human_original)
+            try:
+                journey.wait(lambda: provider.failure or provider.telegram_draft.is_set(), seconds=40)
+                self.assertIsNone(provider.failure)
+                active = ("SELECT t.id,t.native_thread_id,t.resident_attempt,t.status FROM turns t "
+                          "JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=7 "
+                          "AND t.execution_harness='claude'")
+                [(local, native, attempt, status)] = journey.row(active)
+                self.assertTrue(native and attempt)
+                self.assertEqual(status, "running")
+                unit = f"daimon-worker-{uuid.UUID(attempt).hex}.service"
+                def worker_pid():
+                    return int(subprocess.check_output(
+                        ["systemctl", "--user", "show", unit, "--property=MainPID", "--value"],
+                        text=True, timeout=5,
+                    ))
+
+                worker = worker_pid()
+                self.assertGreater(worker, 0)
+                inode = projection.stat().st_ino
+                calls = list(provider.calls)
+                selections = [successor, str(Path(rollback).resolve())] if rollback else [successor]
+                for selected in selections:
+                    previous_pid = journey.process.pid
+                    journey.stop()
+                    self.assertEqual(worker_pid(), worker)
+                    self.assertIsNone(adapter.poll())
+                    journey.binary = selected
+                    journey.start()
+                    self.assertNotEqual(journey.process.pid, previous_pid)
+                    journey.wait_control_socket(journey.socket)
+                    self.assertEqual(journey.row(active), [(local, native, attempt, "running")])
+                    self.assertEqual(worker_pid(), worker)
+                    self.assertEqual(projection.stat().st_ino, inode)
+            finally:
+                provider.resident_release_final.set()
+            try:
+                journey.wait(lambda: provider.failure or journey.has(ANSWER, 7), seconds=20)
+            except AssertionError:
+                journal = journey.root / "resident" / uuid.UUID(attempt).hex / "journal.sqlite"
+                with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
+                    frames = db.execute("SELECT seq,json_extract(frame,'$.type'),"
+                                        "json_extract(frame,'$.outcome.phase') FROM output").fetchall()
+                    inputs = db.execute("SELECT seq,json_extract(frame,'$.type'),status FROM input").fetchall()
+                    terminal = db.execute("SELECT status,code FROM terminal").fetchall()
+                retained = journey.row("SELECT i.phase,t.status,t.resident_output_cursor "
+                                       "FROM interaction_instructions i JOIN turns t "
+                                       "ON t.id=json_extract(i.doc,'$.local_turn') WHERE t.id=?", (local,))
+                self.fail(f"Resident settlement missing. Frames={frames}; writes={inputs}; "
+                          f"terminal={terminal}; retained={retained}; provider={provider.failure}")
+            self.assertIsNone(provider.failure)
+            self.assertEqual(journey.row(active), [(local, native, attempt, "completed")])
+            self.assertEqual(provider.calls, calls)
+            self.assertEqual(len(set(provider.exposures)), 1)
+            self.assertEqual(journey.row("SELECT count(*) FROM interaction_results WHERE local_turn=?", (local,)), [(1,)])
+            self.assertEqual(sum(ANSWER in message["text"] for message, _ in journey.messages), 1)
+            self.assertIsNone(adapter.poll())
+            print("PASS installed Claude and TeleDaimon retained one native turn and a live draft across "
+                  + ("upgrade and rollback" if rollback else "restart"))
 
         def _telegram_topic_exchange(self, journey, provider, return_attempts, profile):
             codex = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=7")

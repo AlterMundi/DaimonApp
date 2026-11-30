@@ -1463,6 +1463,30 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn reserve_resident_recovery(shared: &AppShared, input: &Instruction) -> bool {
+    use std::collections::hash_map::Entry;
+    let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    let Entry::Vacant(entry) = runs.entry(input.target) else {
+        return false;
+    };
+    entry.insert(Run {
+        root: input.id.clone(),
+        pending: vec![],
+        active: None,
+        native_turn: None,
+    });
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn suspend_resident_recovery(shared: &AppShared, key: SessionKey, root: &str) {
+    let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    if let Some(run) = runs.get_mut(&key).filter(|run| run.root == root) {
+        run.active = None;
+    }
+}
+
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");

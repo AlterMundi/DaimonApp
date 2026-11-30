@@ -13,6 +13,13 @@ pub(super) async fn process_turn(
     registration: Option<String>,
     prepared_worker_lease: Option<super::attention::WorkerLease>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        !app.shared
+            .store
+            .resident_turn_pending(queued.request.session_key)?,
+        "A previous resident turn is still being reconciled"
+    );
     let profiled = app
         .shared
         .store

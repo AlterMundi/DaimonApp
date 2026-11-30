@@ -412,6 +412,24 @@ configuration, audience and main Conversation/native service invocations. These
 non-voice sidecars need no voice-call restart; a known-unselected preflight failure
 can continue the same frozen candidate after correcting its operator metadata.
 
+### Qualify a tagged successor for an older web composition
+
+An immutable deployment can contain an older qualified composition with web
+assets from multiple revisions. Resolve its source history before preparing
+the replacement. Compare its complete runtime closure (dashboard, imported
+scripts and templates) with the intended default-branch commit. For a differing
+served asset, establish whether its source is already an ancestor of the tag
+and qualify the behavior against the tagged successor. Keep newer validated
+implementations when an older asset's behavior is already represented there.
+
+For the first replacement of an older composition, exercise late voice
+confirmation, ordinary recording and recovery, the floating audio controls,
+and authenticated Conversation access on an isolated candidate. Compare owner,
+foreign and anonymous access without changing configured grants or selected
+voice providers. An older serving process may lack the speech fence header;
+use the existing bootstrap boundary below, retaining the old deployment and
+its exact selector until the new process and its served assets are verified.
+
 ## Finite Sysops consumption, including vendor/manual changes
 
 Cluster keeps the single fleet/operator writer; Heartbeat owns its cadence. An

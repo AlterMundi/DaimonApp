@@ -52,6 +52,11 @@ MCP call within the same turn, followed by an exact result and steer receipt.
 The signed body, selected provider, workspace binding and Gateway controller
 authorization still apply.
 
+MiniMax can include the owner-managed `hostToolDirectory` in the worker
+executable search path. The worker preserves its isolated token-plan account.
+Workspace write policy and native subagent accounting require separate
+qualification.
+
 The current Qwen and MiniMax profiles each have a signed read-only catalog
 with `daimon_status`, `shared_skill`, and `dmk_recall`. An authenticated
 operator probe used all three against each body, including the installed
@@ -343,6 +348,13 @@ while a selected MCP tool was pending. The second request received JSON-RPC
 The tested path therefore has no qualified in-turn receipt. Compare the
 specific provider and adapter versions at a tool boundary and after reconnect
 before advertising steer on this route.
+
+On the Gateway path, a correction for an active Antigravity turn queues
+under the same topic. A Gateway integration fixture holds the native final,
+submits the correction through Conversation while the Telegram turn is active,
+and verifies that no second native turn starts until the final is released.
+The worker then resumes the exact native session, acknowledges the correction
+once, and produces a separate result in that topic.
 
 The real agy test reads an installed fixture skill, searches DMK and reads
 the selected original. The staged ITACA binding separately verifies the

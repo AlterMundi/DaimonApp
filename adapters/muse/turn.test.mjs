@@ -23,7 +23,7 @@ test('Muse MSP returns a durable exact session and submits only journaled origin
     assert.equal(first.commandId, firstCommand);
 
     const secondCommand = museCommandId();
-    const second = await runMuseTurn({ ...options, nativeSessionId: first.sessionId,
+    const second = await runMuseTurn({ ...options, unrestricted: true, nativeSessionId: first.sessionId,
       commandId: secondCommand, text: 'MSP ECHO TWO' });
     assert.equal(second.phase, 'completed', second.reason);
     assert.equal(second.sessionId, first.sessionId);
@@ -57,6 +57,8 @@ const assert = require('node:assert/strict');
 const readline = require('node:readline');
 assert.equal(process.argv[2], 'serve');
 assert.ok(process.argv.includes('muse-wonder-1.0-contributor'));
+assert.ok(process.argv.includes('--disable-sandbox'));
+assert.ok(process.argv.includes('--trust-workspace'));
 const respond = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
 readline.createInterface({input:process.stdin}).on('line', line => {
   const request = JSON.parse(line);
@@ -68,8 +70,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     case 'account/read': return respond(request.id, {state:process.env.MUSE_TEST_ACCOUNT,credentialRequired:true});
     case 'session/start':
       assert.equal(process.env.MUSE_TEST_ACCOUNT, 'accountLogin');
+      assert.equal(request.params.approvalMode, 'allowAll');
       return respond(request.id, {session:{sessionId:${JSON.stringify(sessionId)},
-        workspaceRoot:process.cwd(),status:'idle'}});
+        workspaceRoot:process.cwd(),status:'idle',approvalMode:{mode:'allowAll'}}});
     default: process.exit(42);
   }
 });

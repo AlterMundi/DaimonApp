@@ -262,8 +262,9 @@ For private turns authenticated as the paired human, portable harnesses use
 their native full-access mode without per-tool approvals. Claude's Agent SDK
 uses `permissionMode: 'bypassPermissions'` with
 `allowDangerouslySkipPermissions: true` and Bash sandboxing disabled. The
-default native tool catalog is Bash, Read, Write, Edit, Glob, Grep and
-NotebookEdit. Startup remains bounded. After the Gateway records submission,
+paired subscription uses the full native Claude Code tool preset unless
+`hostTools` explicitly selects a subset. The separate API-key worker keeps its
+existing subprocess credential protections and restricted catalog. Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
 returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers
