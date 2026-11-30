@@ -2010,6 +2010,35 @@ mod tests {
                 .phase,
             P::Queued
         );
+
+        // Release committed, but dispatch never ran. Reopen the actual
+        // SQLite store as the next writer without fabricating a native turn.
+        drop(reopened);
+        let successor =
+            Store::open_with_external_bot(file.path(), &[100], &defaults, None, true).unwrap();
+        assert_eq!(
+            successor.released_session_holds_to_queue(100, 8).unwrap(),
+            vec![request.id.clone()]
+        );
+        let (recovered, newly_queued) = successor
+            .interaction_session_recover_unsent(100, &request.id)
+            .unwrap();
+        assert!(newly_queued);
+        assert_eq!(recovered.id, child.id);
+        assert_eq!(recovered.phase, P::Queued);
+        assert!(recovered.local_turn.is_none());
+        assert!(
+            successor
+                .released_session_holds_to_queue(100, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !successor
+                .interaction_session_recover_unsent(100, &request.id)
+                .unwrap()
+                .1
+        );
     }
 
     #[test]
