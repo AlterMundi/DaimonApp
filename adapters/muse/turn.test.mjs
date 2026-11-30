@@ -87,6 +87,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         workspaceRoot:process.cwd(),status:'idle',approvalMode:{mode:'allowAll'}}});
     case 'turn/start': {
       const turnId = request.params.commandId;
+      const work = process.env.MUSE_TEST_WORK;
+      if (work) console.log(JSON.stringify({jsonrpc:'2.0',method:work==='draft' ? 'item/completed' : 'item/started',
+        params:{sessionId:request.params.sessionId,item:{
+          kind:work==='draft' ? 'agentMessage' : 'toolCall',text:work==='draft' ? 'Intermediate answer' : undefined,
+          turnId:work==='foreign' ? 'another-turn' : turnId,
+        }}}));
       respond(request.id, {commandId:turnId, turnId, status:'accepted', disposition:'started', startedNewTurn:true});
       const message = process.env.MUSE_TEST_PROVIDER_MESSAGE;
       const error = message
@@ -135,6 +141,16 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       phase:'subscription_limited', sessionId, commandId, nativeTurn:commandId, terminalObserved:true,
       limit:{window:'provider_tier',resets_at:1796049048},
     });
+    for (const [receipt, expected] of [['tool', true], ['draft', true], ['foreign', undefined]]) {
+      const evidence = await runMuseTurn({
+        binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+        env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_WORK:receipt},
+        commandId: museCommandId(), text:'Check the exact native work receipt',
+        timeoutMs:5000, beforeSubmit:() => true,
+      });
+      assert.equal(evidence.phase, 'subscription_limited');
+      assert.equal(evidence.workObserved, expected);
+    }
     for (const [message, limit] of [
       ['API error 429: Subscription quota exhausted. Your usage window resets at 2026-11-30T09:10:47Z.',
         {window:'provider_tier',resets_at:1796029847}],

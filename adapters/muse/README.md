@@ -30,6 +30,10 @@ login and rejects the stored and environment API-key lanes. Meta decides
 whether the selected model is available to that account. The optional
 `muse usage --json` read can explain allowance and resets when Meta returns
 them. A missing usage snapshot does not by itself prevent submission.
+A settled Muse quota receipt can confirm work on the native turn when Muse
+reports assistant text or a tool call. Missing work evidence remains unknown:
+Muse can run workspace hooks before the first provider request. The terminal
+quota response alone cannot establish that resubmission is safe.
 The paired subscription worker selects the native trusted workspace and
 disables the host sandbox. New sessions use MSP `allowAll`. An existing
 session keeps its ID and the worker verifies the selected mode before

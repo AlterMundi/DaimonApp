@@ -199,6 +199,7 @@ export async function runMuseTurn({
     let nativeTurn;
     let originalObserved = false;
     const earlyItems = [];
+    const workTurns = new Set();
     async function observeTool(item) {
       if (item.turnId !== nativeTurn) return;
       if (item.kind === 'userMessage' && item.commandId === commandId) originalObserved = true;
@@ -207,8 +208,15 @@ export async function runMuseTurn({
     function event(packet) {
       const data = packet.params;
       if (data?.sessionId !== selected) return;
-      if (packet.method === 'item/completed' && data.item?.kind === 'agentMessage'
-          && data.item.messagePhase === 'finalAnswer') finalItem = data.item;
+      const { item } = data;
+      if (typeof item?.turnId === 'string' && (nativeTurn ? item.turnId === nativeTurn : workTurns.size < 16)
+          && (((packet.method === 'item/started' || packet.method === 'item/completed') && item.kind === 'toolCall')
+              || (packet.method === 'item/completed' && item.kind === 'agentMessage'
+                  && typeof item.text === 'string' && item.text.trim()))) {
+        workTurns.add(item.turnId);
+      }
+      if (packet.method === 'item/completed' && item?.kind === 'agentMessage'
+          && item.messagePhase === 'finalAnswer') finalItem = item;
       if (packet.method === 'turn/completed') terminal = data;
       if (!onNativeTool) return undefined;
       if ((packet.method === 'item/started' && data.item?.kind === 'toolCall')
@@ -233,7 +241,7 @@ export async function runMuseTurn({
       return {
         phase: 'subscription_limited', sessionId: selected, commandId, nativeTurn,
         terminalObserved: true,
-        ...(finalItem?.turnId === nativeTurn ? { workObserved: true } : {}),
+        ...(workTurns.has(nativeTurn) ? { workObserved: true } : {}),
         limit: quota,
       };
     }

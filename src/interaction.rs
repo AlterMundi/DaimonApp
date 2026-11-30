@@ -1009,6 +1009,8 @@ impl RequestRelation {
 pub struct SubscriptionLimit {
     pub window: Option<String>,
     pub resets_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_observed: Option<bool>,
 }
 
 impl SubscriptionLimit {
@@ -1032,6 +1034,7 @@ impl SubscriptionLimit {
                 resets_at: value["resets_at"]
                     .as_i64()
                     .filter(|seconds| chrono::DateTime::from_timestamp(*seconds, 0).is_some()),
+                work_observed: outcome["workObserved"].as_bool(),
             }
         })
     }

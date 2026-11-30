@@ -3677,6 +3677,7 @@ mod tests {
         let limit = crate::interaction::SubscriptionLimit {
             window: Some("seven_day".into()),
             resets_at: Some(reset),
+            work_observed: None,
         };
         let conn = store.conn.lock().unwrap();
         conn.execute(
