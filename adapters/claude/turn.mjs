@@ -168,12 +168,13 @@ export async function runClaudeTurn({
   const displayedTools = new Set();
   const displayedTasks = new Set();
   let rootDraft = false;
+  let progressOriginal = false;
   let remainingProgress = 96;
   async function publishProgress(event, rootReply) {
     if (!onProgress || !remainingProgress) return;
     const native = event.event;
     let progress;
-    if (event.type === 'stream_event' && event.parent_tool_use_id == null) {
+    if (event.type === 'stream_event' && event.parent_tool_use_id == null && !event.ambient) {
       if (native?.type === 'message_start') rootDraft = rootReply;
       if (native?.type === 'message_stop') rootDraft = false;
       if (rootDraft && native?.type === 'content_block_delta' && native.delta?.type === 'text_delta'
@@ -484,12 +485,21 @@ export async function runClaudeTurn({
         await steering.ready();
         steeringReady = true;
       }
-      if (!rootOutcome) await publishProgress(event, rootReply);
       // This CLI version echoes incorporated UUIDs on the status frame before
       // the next model request, even when the reply frames have no echo.
       const rootStatus = !rootOutcome && event.type === 'system' && event.subtype === 'status'
         && event.parent_tool_use_id == null && answered.includes(input.id);
       if (rootStatus && answered.length === 1) observedInputStatus = true;
+      if (!rootOutcome && onProgress) {
+        // A native turn stamps its first stream event only. Carry that proof
+        // across later response messages in this query, until an explicit
+        // different original supersedes it.
+        if (answered.length && event.parent_tool_use_id == null && !event.ambient) {
+          progressOriginal = rootReply || rootStatus;
+          if (!progressOriginal) rootDraft = false;
+        }
+        await publishProgress(event, progressOriginal);
+      }
       if (!observedAcceptance && onInputAccepted && (rootReply || rootStatus)) {
         observedAcceptance = await onInputAccepted(rootReply) !== false;
       }

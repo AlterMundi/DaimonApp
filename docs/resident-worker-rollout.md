@@ -133,7 +133,12 @@ status projection and durable recovery of live text still need qualification.
 
 The disposable Gateway creation fixture keeps the synthetic native worker
 open until the Telegram fixture observes the draft while the turn is running.
-It then releases the worker and verifies its canonical final.
+It then releases the worker and verifies its canonical final. The signed
+foreground fixture also covers the installed Claude CLI and SDK with a loopback
+provider and an independent TeleDaimon process. Set
+`FOREGROUND_TEST_TELEGRAM_TOPIC=1 FOREGROUND_TEST_TELEGRAM_DRAFT=1` for that
+fixture. The provider withholds the final SSE event until the Telegram endpoint
+observes the draft on the selected running turn.
 
 Use the existing joined Claude Telegram steer fixture as the native reference.
 It delays a bounded shell tool, submits both a Telegram original and a

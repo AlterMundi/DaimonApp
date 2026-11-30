@@ -429,6 +429,12 @@ test('Claude progress keeps tool names, child status and only the active draft',
         yield child('task_notification', 'child-a', 'agent-a', { status: 'completed', output_file: 'omitted' });
         yield stream({ type: 'message_stop' });
         yield stream(text('No active message.'), false);
+        yield stream({ type: 'message_start' }, false);
+        yield stream(text('Later message for the same original.'), false);
+        yield stream({ type: 'message_stop' }, false);
+        yield { ...stream({ type: 'message_start' }), user_message_uuid: 'different-original' };
+        yield stream(text('Different original.'), false);
+        yield stream({ type: 'message_stop' }, false);
         yield { type: 'result', session_id: input.sessionId, subtype: 'success',
           is_error: false, user_message_uuid: input.id, result: 'Selected final.' };
       },
@@ -440,6 +446,7 @@ test('Claude progress keeps tool names, child status and only the active draft',
     { kind: 'tool', name: 'Agent' },
     { kind: 'subagent', status: 'started' },
     { kind: 'subagent', status: 'completed' },
+    { kind: 'draft', text: 'Later message for the same original.' },
   ]);
   assert.equal(result.text, 'Selected final.');
 });

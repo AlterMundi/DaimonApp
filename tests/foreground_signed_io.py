@@ -570,6 +570,21 @@ command={json.dumps(host)}
 source={{kind="body", being_ref="{being}", embodiment_id="{body}"}}
 timeout_seconds=5
 """ + original_host)
+                if telegram_topic and os.environ.get("FOREGROUND_TEST_TELEGRAM_DRAFT") == "1":
+                    provider.telegram_draft = Event()
+                    journey.config.write_text(journey.config.read_text().replace(
+                        "[telegram]\n", "[telegram]\nuse_message_drafts=true\n", 1,
+                    ))
+
+                    def observed_draft(payload):
+                        if payload.get("message_thread_id") == 7 and ANSWER in payload["text"]:
+                            self.assertEqual(journey.row(
+                                "SELECT status FROM turns WHERE id=?", (payload["draft_id"],),
+                            ), [("running",)])
+                            provider.telegram_draft.set()
+                        return True
+
+                    journey.observed_draft = observed_draft
                 server = Thread(target=provider.serve_forever, daemon=True)
                 server.start()
                 try:
@@ -629,6 +644,8 @@ timeout_seconds=5
                                 self._telegram_codex_handoff(journey, provider, profile)
                             else:
                                 self._telegram_topic_exchange(journey, provider, return_attempts, profile)
+                                if draft := getattr(provider, "telegram_draft", None):
+                                    self.assertTrue(draft.is_set())
                         finally:
                             if adapter.poll() is None:
                                 adapter.send_signal(signal.SIGINT)
