@@ -241,7 +241,7 @@ fn owner_control_command(args: &[String]) -> Option<String> {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
         | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" => Some(args[3..].join(" ")),
+        | "coordination" | "hold" => Some(args[3..].join(" ")),
         _ => None,
     }
 }

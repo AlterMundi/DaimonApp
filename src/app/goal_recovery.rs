@@ -11,16 +11,49 @@ pub(super) async fn run(app: App) {
         .interaction
         .as_ref()
         .is_some_and(|cfg| !cfg.claude_quota_resume_topics.is_empty());
-    if !codex_enabled && !claude_enabled {
+    let session_holds = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .map(|cfg| cfg.human_id);
+    if !codex_enabled && !claude_enabled && session_holds.is_none() {
         return;
     }
+    let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
     let mut interval = tokio::time::interval(Duration::from_secs(settings.interval_seconds));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let held_deadline = session_holds.and_then(|human| {
+            super::session_requests::next_hold_deadline(&app.shared.store, human)
+                .ok()
+                .flatten()
+        });
+        let held_wakeup = async {
+            if let Some(at) = held_deadline {
+                let delay = (at - Utc::now()).to_std().unwrap_or_default();
+                tokio::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _=app.shared.shutdown.cancelled()=>return,
             _=app.shared.goal_recovery_wakeup.notified()=>{},
             _=interval.tick()=>{},
+            _=held_wakeup=>{},
+        }
+        if let Some(human) = session_holds
+            && super::session_requests::run_due_holds(
+                &app,
+                human,
+                settings.batch_size,
+                &mut hold_capacity,
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("Local holds remain pending");
         }
         if claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");

@@ -1160,10 +1160,23 @@ fn submitted_worker_outcome_matches(
         }
         Some("uncertain") => true,
         Some("subscription_limited") => {
-            engine == ForegroundEngine::Claude
-                && outcome["limit"].is_object()
-                && outcome["workObserved"].is_boolean()
-                && outcome["terminalObserved"].is_boolean()
+            outcome["limit"].is_object()
+                && match engine {
+                    ForegroundEngine::Claude => {
+                        outcome["workObserved"].is_boolean()
+                            && outcome["terminalObserved"].is_boolean()
+                    }
+                    ForegroundEngine::Muse => {
+                        outcome["terminalObserved"] == true
+                            && !outcome["nativeTurn"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .is_empty()
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true)
+                    }
+                    _ => false,
+                }
         }
         Some("interrupted") if interrupt_sent => match engine {
             ForegroundEngine::Claude => outcome["cancelled"].is_array(),
@@ -1311,6 +1324,17 @@ pub(super) async fn run_portable_turn(
             engine,
             config,
         )?;
+        let native_goal_command =
+            input.paired_actor && crate::interaction::native_claude_goal(&input.text);
+        let runtime_context = if input.paired_actor && !native_goal_command {
+            super::session_requests::hold_runtime_context(store, input.human, request.session_key)?
+        } else {
+            None
+        };
+        let prompt = runtime_context.and_then(|context| {
+            let body = format!("{context}\n\n[Current input]\n{}", input.text);
+            (body.len() <= 16 * 1024).then_some(body)
+        });
         execute_worker(
             &config.worker_command,
             engine,
@@ -1321,8 +1345,7 @@ pub(super) async fn run_portable_turn(
                 acp_topic: None,
                 bounded_acp_resume: None,
                 human_original: true,
-                native_goal_command: input.paired_actor
-                    && crate::interaction::native_claude_goal(&input.text),
+                native_goal_command,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -1337,7 +1360,7 @@ pub(super) async fn run_portable_turn(
                 project_checkpoint: None,
                 project_checkpoint_required: false,
                 require_recovery_context: false,
-                text: &input.text,
+                text: prompt.as_deref().unwrap_or(&input.text),
                 attachments: &[],
                 body: body.clone(),
                 cancel: &cancel,
@@ -1734,6 +1757,7 @@ pub(super) async fn recover_resident_turn(
                 output.finish().await?;
                 outcome.remove("steerResults");
                 outcome.remove("gatewayQuotaRecoveryProfile");
+                outcome.remove("gatewayHandoffQuotaProfile");
                 outcome.remove("resumeUnavailableBody");
                 outcome.remove("contextUnavailable");
                 let mut outcome = Value::Object(outcome);
@@ -1897,7 +1921,19 @@ pub(super) async fn run_routed_portable(
         && input.text.len() <= 8000)
         .then(|| super::execution_status::claude_quota_profile(&config.worker_command))
         .flatten();
+    let handoff_quota_profile = (engine == ForegroundEngine::Claude
+        && author
+            .as_ref()
+            .is_some_and(|source| source["kind"] == "session_request"))
+    .then(|| super::execution_status::claude_quota_profile(&config.worker_command))
+    .flatten();
     let quota_context = author.as_ref().filter(|a| a["kind"] == "quota_recovery");
+    let handoff_quota_pin = author.as_ref().and_then(|a| {
+        (a["kind"] == "session_request")
+            .then(|| a.get("handoff_quota_pin"))
+            .flatten()
+    });
+    let quota_pin = quota_context.or(handoff_quota_pin);
     // Retain the controller catalog on a canonical result so its receiving
     // turn can resume the requesting session. The journal checks each action
     // against its current input, and a result cannot authorize new work.
@@ -2001,9 +2037,9 @@ pub(super) async fn run_routed_portable(
         // A new status or clear command can address a goal that is still
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
-        let explicit_quota_scope = quota_context.and_then(|quota| quota["pinned_native_scope"].as_str());
+        let explicit_quota_scope = quota_pin.and_then(|quota| quota["pinned_native_scope"].as_str());
         let resume = if let Some(scope) = explicit_quota_scope {
-            let quota = quota_context.context("Missing quota continuation")?;
+            let quota = quota_pin.context("Missing quota continuation")?;
             anyhow::ensure!(engine == ForegroundEngine::Claude && crate::store::valid_claude_scope(scope),
                 "Invalid pinned Claude scope");
             vec![crate::store::ClaudeContinuation {
@@ -2016,11 +2052,11 @@ pub(super) async fn run_routed_portable(
         } else {
             Vec::new()
         };
-        if let Some(quota)=quota_context {
+        if let Some(quota)=quota_pin {
             let pinned=quota["pinned_native_session"].as_str();
             anyhow::ensure!(
-                cfg.claude_quota_resume_topics.contains(&input.target.thread_id)
-                    && selected_profile.is_none()
+                (quota_context.is_none() || (cfg.claude_quota_resume_topics.contains(&input.target.thread_id)
+                    && selected_profile.is_none()))
                     && super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
                     && resume.first().is_some_and(|row| Some(row.session_id.as_str())==pinned),
                 "Claude quota continuation no longer matches the selected native session or provider profile");
@@ -2063,6 +2099,13 @@ pub(super) async fn run_routed_portable(
             None
         };
         let human_original = direct_original || conversation_goal;
+        let hold_prompt = if human_authored && !native_goal_command {
+            super::session_requests::hold_runtime_context(store,input.human_id,input.target)?
+                .and_then(|context| {
+                    let body=format!("{context}\n\n[Current input]\n{}",request.prompt);
+                    (body.len()<=16*1024).then_some(body)
+                })
+        } else { None };
         let (history_seed, project_checkpoint, verified_checkpoint) = if engine == ForegroundEngine::Claude
             && routed_host_access
             && human_authored
@@ -2149,7 +2192,7 @@ pub(super) async fn run_routed_portable(
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
                     require_recovery_context: missing_resume.is_some(),
-                    text: &request.prompt,
+                    text: hold_prompt.as_deref().unwrap_or(&request.prompt),
                     attachments: &request.attachments,
                     body: body.clone(),
                     cancel: &cancel,
@@ -2172,7 +2215,7 @@ pub(super) async fn run_routed_portable(
                 },
                 |prepared| {
                     if cancel.is_cancelled()
-                        || quota_context.is_some_and(|quota| {
+                        || quota_pin.is_some_and(|quota| {
                             prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
                             || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
@@ -2248,7 +2291,7 @@ pub(super) async fn run_routed_portable(
             let Some(scope) = missing_resume_scope(&outcome) else {
                 break Ok(outcome);
             };
-            if quota_context.is_some() {
+            if quota_pin.is_some() {
                 break Ok(outcome);
             }
             if history_seed.is_none() && interruption.is_none() && !usable_project {
@@ -2262,6 +2305,16 @@ pub(super) async fn run_routed_portable(
     }.await.unwrap_or(Value::Null);
     if let Some(obj) = outcome.as_object_mut() {
         obj.remove("gatewayQuotaRecoveryProfile");
+        obj.remove("gatewayHandoffQuotaProfile");
+        if let Some(profile) = handoff_quota_profile
+            && super::execution_status::claude_quota_profile_matches(
+                &config.worker_command,
+                Some(profile.as_str()),
+            )
+        {
+            obj.insert("gatewayHandoffQuotaProfile".into(), json!(profile));
+        }
+
         if let Some(profile) = quota_profile
             && super::execution_status::claude_quota_profile_matches(
                 &config.worker_command,
@@ -2355,7 +2408,16 @@ fn notice_routed_outcome(
                     &limit,
                 )?)
         {
-            super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
+            let notice = if input
+                .target_execution
+                .as_ref()
+                .is_some_and(|selected| selected.harness == Harness::Muse)
+            {
+                limit.message_for("Muse Code")
+            } else {
+                limit.message()
+            };
+            super::routing::notice(app.shared.clone(), input.origin.clone(), notice);
         }
     }
     Ok(())

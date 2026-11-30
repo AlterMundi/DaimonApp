@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::SessionKey;
 
+pub(crate) mod session_hold;
+
 /// Keep one entry plus local destinations within the existing 128-session reader.
 pub const MAX_LOCAL_TARGETS: usize = 127;
 
@@ -1019,7 +1021,11 @@ impl SubscriptionLimit {
                     .filter(|window| {
                         matches!(
                             *window,
-                            "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet"
+                            "five_hour"
+                                | "seven_day"
+                                | "seven_day_opus"
+                                | "seven_day_sonnet"
+                                | "provider_tier"
                         )
                     })
                     .map(str::to_owned),
@@ -1037,12 +1043,16 @@ impl SubscriptionLimit {
     }
 
     pub(crate) fn message(&self) -> String {
+        self.message_for("Claude Code")
+    }
+
+    pub(crate) fn message_for(&self, harness: &str) -> String {
         let window = match self.window.as_deref() {
             Some("five_hour") => "5-hour usage limit",
             Some("seven_day" | "seven_day_opus" | "seven_day_sonnet") => "weekly usage limit",
             _ => "usage limit",
         };
-        let mut message = format!("Claude Code reached its {window}. Your message is saved.");
+        let mut message = format!("{harness} reached its {window}. Your message is saved.");
         if let Some(reset) = self
             .resets_at
             .and_then(|time| chrono::DateTime::from_timestamp(time, 0))

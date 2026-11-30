@@ -19,6 +19,14 @@ struct SendArgs {
     text: String,
     #[serde(default)]
     report_to_topic: bool,
+    hold: Option<crate::interaction::session_hold::HoldSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelHold {
+    request_id: String,
+    original_instruction: String,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +128,7 @@ pub(super) fn tool_call(
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
                     .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
-            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
+            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
                 bail!("Operation is unavailable for this work session");
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
@@ -137,12 +145,14 @@ pub(super) fn tool_call(
                 }
                 let mut catalog = json!({"schema":"telecodex.local-session/v1","operations":{
                     "capabilities":{}, "inputs":{}, "coordination_inputs":{}, "session_requests":request_read_capability(),
+                    "session_holds":{"arguments":{"before":"optional next_before cursor"}},
+                    "session_request_cancel":{"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}},
                     "project_checkpoint_shadow":project_shadow_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability(),
                     "session_receive":{"arguments":{"request_id":"exact retained local request id with recorded result evidence","include_requests":"optional true to include the recent inventory"}},
                     "topic_history":{"arguments":{"query":"short phrase or distinctive words from earlier work in this topic"},"description":"Read up to three verified exchanges from this topic for a paired human's current question. No native turn or external lookup."},
                     "session_request":{"arguments":{"parent_instruction":"current retained human instruction or first attributed handoff from inputs",
                         "request_id":"stable caller-chosen identifier", "selector":"stable_selector from targets, or general for our general conversation (display_name is a label)",
-                        "text":"bounded session-authored request under the current human instruction", "report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}
+                        "text":"bounded session-authored request under the current human instruction", "hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}
                 },"targets":app.shared.store.interaction_target_labels(&cfg)?,
                    "general":"Our general conversation on this Gateway. Same-being local coordination.",
                    "policy":"Use the current human instruction or its first attributed handoff to coordinate onward within the same request budget. Inspect admission and continue; do not replay uncertain effects."});
@@ -159,7 +169,7 @@ pub(super) fn tool_call(
                     Ok(serde_json::to_value(graph)?)
                 }
 
-                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
+                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["session_holds"]=json!({"arguments":{"before":"optional next_before cursor"}});capabilities["operations"]["session_request_cancel"]=json!({"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
                 "workflow_result"=>super::workflows::tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "publish_tasks"|"human_tasks"|"human_task"|"withdraw_task"=>super::interactions::live_task_tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "companion_hint"=>super::presentation::companion_hint(&app,key,human,&request,args.arguments,&closed).await,
@@ -220,7 +230,9 @@ pub(super) fn tool_call(
                     let admitted=selected.as_ref().map(|i|i.id.clone());
                     if let Some(i)=selected {let _=super::routing::dispatch(&app,&i.id,human).await;}
                     let retained=read_selected(&id)?;
-                    let canonical_result=if let Some(local)=portable_local.filter(|_|request.harness==crate::execution::Harness::Claude) {
+                    let canonical_result=if let Some(terminal)=retained.held_terminal_result() {
+                        Some(terminal)
+                    } else if let Some(local)=portable_local.filter(|_|request.harness==crate::execution::Harness::Claude) {
                         app.shared.store.read_portable_session_result(&retained,local)?
                     } else {None};
                     let mut response=json!({"request":retained,"canonical_result":canonical_result,"new_return_instruction":admitted,"policy":"Only retained canonical evidence was selected. No helper work was replayed."});
@@ -228,6 +240,26 @@ pub(super) fn tool_call(
                         response["requests"]=json!(read_requests()?);
                     }
                     Ok(response)
+                }
+                "session_holds" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct HoldPage { before:Option<i64> }
+                    let page:HoldPage=serde_json::from_value(args.arguments)?;
+                    app.shared.store.topic_session_holds(human,key,page.before)
+                }
+                "session_request_cancel" => {
+                    let args: CancelHold = serde_json::from_value(args.arguments)?;
+                    anyhow::ensure!(
+                        active_inputs()?.iter().any(|i| i.id == args.original_instruction),
+                        "Cancellation requires an original accepted in this native turn"
+                    );
+                    let returned = app.shared.store.settle_session_hold(human, &args.request_id,
+                        chrono::Utc::now(), false, Some(&args.original_instruction), &cfg)?;
+                    if let Some(instruction) = returned.as_ref() {
+                        super::routing::dispatch(&app, &instruction.id, human).await?;
+                    }
+                    Ok(json!({"request":app.shared.store.session_hold(human,&args.request_id)?}))
                 }
                 "session_request"=>{
                     let Ok(args) = serde_json::from_value::<SendArgs>(args.arguments) else {
@@ -256,8 +288,11 @@ pub(super) fn tool_call(
                     }
                     let (call,i,fresh)=app.shared.store.interaction_session_request_scoped(
                         key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
-                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic)?;
-                    let error=if fresh {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
+                        &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold)?;
+                    if fresh && call.hold.is_some() {
+                        app.shared.goal_recovery_wakeup.notify_one();
+                    }
+                    let error=if fresh && call.hold.is_none() {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
                     let instruction=app.shared.store.interaction_instruction(&i.id,human)?.map(|current|json!({
                         "id":current.id,"target":current.target,"phase":current.phase,"local_turn":current.local_turn,
                         "native_thread":current.native_thread,"native_turn":current.native_turn
@@ -278,6 +313,237 @@ pub(super) fn tool_call(
         let _ = send.send(value);
     });
     recv
+}
+
+pub(super) fn hold_runtime_context(
+    store: &Store,
+    human: i64,
+    topic: SessionKey,
+) -> Result<Option<String>> {
+    let page = store.topic_session_holds(human, topic, None)?;
+    if page["holds"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "[Gateway coordination context] Active held requests for this topic follow as attributed data. If the current human original directly contradicts a hold, call session_request_cancel with its request_id and the original_instruction from coordination_inputs, then tell the human what was canceled. If the relationship is ambiguous, clarify first. Read session_holds with next_before for older holds.\n{}",
+        serde_json::to_string(&page)?
+    )))
+}
+
+pub(super) fn next_hold_deadline(
+    store: &Store,
+    human: i64,
+) -> Result<Option<chrono::DateTime<Utc>>> {
+    use crate::interaction::session_hold::HoldCondition;
+
+    let now = Utc::now();
+    let mut earliest = None;
+    for request in store.session_hold_inventory(human)? {
+        let Some(hold) = request.hold else { continue };
+        let times = std::iter::once(hold.spec.expires_at)
+            .chain(hold.quota.as_ref().map(|quota| quota.reset))
+            .chain(
+                hold.spec
+                    .conditions()
+                    .iter()
+                    .filter_map(|condition| match condition {
+                        HoldCondition::Time { not_before } => Some(*not_before),
+                        _ => None,
+                    }),
+            );
+        for time in times.filter(|time| *time > now) {
+            earliest =
+                Some(earliest.map_or(time, |previous: chrono::DateTime<Utc>| previous.min(time)));
+        }
+    }
+    Ok(earliest)
+}
+
+#[derive(Default)]
+pub(super) struct HoldCapacityCache {
+    codex: Option<(std::time::Instant, Option<i64>)>,
+    muse: super::execution_status::MuseCapacityCache,
+}
+
+impl HoldCapacityCache {
+    async fn available(
+        &mut self,
+        app: &App,
+        config: &crate::interaction::InteractionConfig,
+        instruction: &str,
+        human: i64,
+        quota: Option<&crate::interaction::session_hold::HeldQuotaBoundary>,
+    ) -> Result<bool> {
+        use crate::execution::Harness;
+        let store = &app.shared.store;
+        let Some(input) = store.interaction_instruction(instruction, human)? else {
+            return Ok(false);
+        };
+        if !store.interaction_target_execution_allowed(&input)? {
+            return Ok(false);
+        }
+        if let Some(quota) = quota {
+            if quota.reset > Utc::now() {
+                return Ok(false);
+            }
+            let Some(worker) = config
+                .foreground(crate::interaction::ForegroundEngine::Claude)
+                .filter(|worker| worker.interaction_direct)
+            else {
+                return Ok(false);
+            };
+            return Ok(super::execution_status::claude_reset_available(
+                &worker.worker_command,
+                input.target_session,
+                &quota.profile,
+                &quota.window,
+                quota.reset.timestamp(),
+            )
+            .await);
+        }
+        match input
+            .target_execution
+            .as_ref()
+            .map(|binding| binding.harness)
+        {
+            Some(Harness::Codex) if app.shared.config.codex.shared_app_server => {
+                let until = match self.codex {
+                    Some((at, until)) if at.elapsed() < Duration::from_secs(60) => until,
+                    _ => {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            app.shared.codex.read_rate_limits(),
+                        )
+                        .await;
+                        let until = match result {
+                            Ok(Ok(Some(snapshot))) => {
+                                let usable = |window: Option<crate::limits::RateLimitWindow>| {
+                                    let window = window?;
+                                    (0.0..100.0)
+                                        .contains(&window.used_percent?)
+                                        .then_some(window.resets_at?)
+                                };
+                                usable(snapshot.primary)
+                                    .zip(usable(snapshot.secondary))
+                                    .map(|(first, second)| first.min(second))
+                            }
+                            _ => None,
+                        };
+                        self.codex = Some((std::time::Instant::now(), until));
+                        until
+                    }
+                };
+                Ok(until.is_some_and(|reset| reset > Utc::now().timestamp()))
+            }
+            Some(Harness::Muse) => {
+                let Some(worker) = config
+                    .foreground(crate::interaction::ForegroundEngine::Muse)
+                    .filter(|worker| worker.interaction_direct)
+                else {
+                    return Ok(false);
+                };
+                Ok(self.muse.available(&worker.worker_command).await)
+            }
+            Some(Harness::Claude) => {
+                let runtime = super::execution_status::portable_runtime(
+                    &app.shared,
+                    config,
+                    crate::interaction::ForegroundEngine::Claude,
+                )
+                .await;
+                Ok(runtime.fresh_capacity())
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+pub(super) async fn run_due_holds(
+    app: &App,
+    human: i64,
+    batch: usize,
+    capacity: &mut HoldCapacityCache,
+) -> Result<()> {
+    use crate::interaction::session_hold::HoldCondition;
+    let store = &app.shared.store;
+    for id in store.released_session_holds_to_queue(human, batch)? {
+        if let Ok((instruction, true)) = store.interaction_session_recover_unsent(human, &id) {
+            super::routing::dispatch(app, &instruction.id, human).await?;
+        }
+    }
+    let config = super::routing::profile(&app.shared)?;
+    for input in store.requeue_unsubmitted_hold_returns(human, batch)? {
+        super::routing::dispatch(app, &input.id, human).await?;
+    }
+    for id in store.settled_session_holds_to_return(human, batch)? {
+        if let Some(instruction) = store.return_settled_session_hold(human, &id, &config)? {
+            super::routing::dispatch(app, &instruction.id, human).await?;
+        }
+    }
+    let now = chrono::Utc::now();
+    let mut processed = 0;
+    for selected in store.session_hold_inventory(human)? {
+        if app.shared.shutdown.is_cancelled() || processed == batch {
+            break;
+        }
+        let expired = selected
+            .hold
+            .as_ref()
+            .is_some_and(|hold| hold.spec.expires_at <= now);
+        let ready = if expired {
+            processed += 1;
+            store.settle_session_hold(human, &selected.id, now, true, None, &config)?
+        } else {
+            let quota = selected.hold.as_ref().and_then(|hold| hold.quota.as_ref());
+            let needs_capacity = quota.is_some()
+                || selected.hold.as_ref().is_some_and(|hold| {
+                    hold.spec
+                        .conditions()
+                        .iter()
+                        .any(|condition| matches!(condition, HoldCondition::Capacity { .. }))
+                });
+            let available = needs_capacity
+                && capacity
+                    .available(app, &config, &selected.target_instruction, human, quota)
+                    .await?;
+            let instruction =
+                store.release_session_hold(human, &selected.id, Utc::now(), false, available)?;
+            processed += usize::from(instruction.is_some());
+            instruction
+        };
+        if let Some(instruction) = ready {
+            super::routing::dispatch(app, &instruction.id, human).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn owner_hold(app: &App, human: i64, raw: &str) -> Result<Value> {
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Local hold owner mismatch");
+    let store = &app.shared.store;
+    let fields: Vec<_> = raw.split_whitespace().collect();
+    match fields.as_slice() {
+        ["list"] => Ok(json!({"holds": store.session_hold_inventory(human)?})),
+        ["show", id] => Ok(json!({"request": store.session_hold(human,id)?})),
+        ["release", id] => {
+            let released =
+                store.release_session_hold(human, id, chrono::Utc::now(), true, false)?;
+            if let Some(instruction) = released.as_ref() {
+                super::routing::dispatch(app, &instruction.id, human).await?;
+            }
+            Ok(json!({"released":released.is_some(),"request":store.session_hold(human,id)?}))
+        }
+        ["cancel", id] => {
+            let returned =
+                store.settle_session_hold(human, id, chrono::Utc::now(), false, None, &cfg)?;
+            if let Some(instruction) = returned.as_ref() {
+                super::routing::dispatch(app, &instruction.id, human).await?;
+            }
+            Ok(json!({"request":store.session_hold(human,id)?}))
+        }
+        _ => anyhow::bail!("Use hold list, hold show ID, hold cancel ID, or hold release ID"),
+    }
 }
 
 pub(super) fn returned(
