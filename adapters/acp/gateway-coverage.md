@@ -46,13 +46,11 @@ provider. The [deployed retained-original path](https://github.com/AlterMundi/Da
 created the two live topics from their distinct owner originals. Gateway
 verified one topic per backend with zero native turns at creation.
 
-For Qwen, the owner worker profile may set `readFiles` to a list of at most 16 exact,
-canonical absolute regular-file paths. This only answers a native `read_file`
-permission request with a one-time approval for an exact selected path. Other
-permission requests receive a one-time decline when the native client offers it.
-An unresolved approval never causes Gateway to replay a prompt. The Qwen CLI
-fixture exercises both outcomes against a loopback provider. Receiving profile
-selection and a new end-to-end turn are separate checks.
+The paired Qwen worker selects Qwen Code's native YOLO approval mode. The
+loopback fixture verifies a native read outside the topic workspace and a signed
+MCP call within the same turn, followed by an exact result and steer receipt.
+The signed body, selected provider, workspace binding and Gateway controller
+authorization still apply.
 
 The current Qwen and MiniMax profiles each have a signed read-only catalog
 with `daimon_status`, `shared_skill`, and `dmk_recall`. An authenticated
