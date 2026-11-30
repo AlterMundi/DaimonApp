@@ -202,7 +202,11 @@ fn admit_selected_with_origin_on(
         || (source.origin.message_id.is_none()
             && !matches!(
                 source.channel.as_str(),
-                "conversation" | "local-session" | "local-session-result" | "local-quota-recovery" | "local-goal-continuation"
+                "conversation"
+                    | "local-session"
+                    | "local-session-result"
+                    | "local-quota-recovery"
+                    | "local-goal-continuation"
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64

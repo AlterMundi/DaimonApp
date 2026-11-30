@@ -405,7 +405,7 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
         }
         let parent = instruction_on(conn, &parent, human)?;
         return if author["claude_goal"] == true {
-            claude_goal_parent_on(conn, human, &parent, i.target)
+            Ok(claude_goal_parent_on(conn, human, &parent, i.target)? || goal_root_on(conn, &i)?)
         } else {
             Ok(coordination_root_on(conn, human, &parent)?.is_some())
         };
@@ -462,6 +462,44 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
         }
     }
     Ok(true)
+}
+
+/// A running goal turn carries its paired human's authority to the end. Its
+/// chain was verified at admission (a paired `goal` set or a Gateway goal
+/// round); later expiry of that chain's turns must not orphan the goal.
+/// Nicolás, 2026-11-30: goals without limitations.
+pub(super) fn goal_root_on(conn: &Connection, i: &Instruction) -> Result<bool> {
+    let Some(author) = author_on(conn, &i.input_id)? else {
+        return Ok(false);
+    };
+    let claude_goal = author["kind"] == "session_request" && author["claude_goal"] == true;
+    let continuation = author["kind"] == "goal_continuation";
+    if !(claude_goal || continuation)
+        || author["authorized_human"].as_i64() != Some(i.human_id)
+        || i.phase != crate::interaction::TransportPhase::Submitting
+    {
+        return Ok(false);
+    }
+    if continuation && !super::gateway_goals::continuation_allowed_on(conn, i, &author)? {
+        return Ok(false);
+    }
+    if claude_goal {
+        let admitted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_session_requests
+             WHERE id=?1 AND human_id=?2 AND target_instruction=?3 AND phase='requested')",
+            params![author["local_request"].as_str(), i.human_id, i.id],
+            |r| r.get(0),
+        )?;
+        if !admitted {
+            return Ok(false);
+        }
+    }
+    let running: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND status='running')",
+        params![i.local_turn, i.target_session],
+        |r| r.get(0),
+    )?;
+    Ok(running && current_bound_turn_on(conn, i)?)
 }
 
 pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
@@ -667,6 +705,9 @@ pub(super) fn controller_parent_eligible_on(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(true);
     };
+    if goal_root_on(conn, parent)? {
+        return Ok(true);
+    }
     if author["kind"] == "session_result" {
         return paired_result_parent_on(conn, parent);
     }
@@ -702,6 +743,9 @@ fn coordination_root_with(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(Some(parent.clone()));
     };
+    if goal_root_on(conn, parent)? {
+        return Ok(Some(parent.clone()));
+    }
     if author["kind"] != "session_request" {
         return Ok(None);
     }
@@ -756,6 +800,9 @@ fn claude_goal_parent_on(
     parent: &Instruction,
     target: SessionKey,
 ) -> Result<bool> {
+    if goal_root_on(conn, parent)? {
+        return Ok(true);
+    }
     if author_on(conn, &parent.input_id)?.is_some_and(|author| author["kind"] == "session_result") {
         let _ = target;
         return paired_result_parent_on(conn, parent);
@@ -1226,7 +1273,7 @@ impl Store {
         }) {
             let root_source = super::routing::source_on(&tx, &root.id, human)?;
             anyhow::ensure!(
-                paired_original_on(&tx, &root, &root_source)?,
+                goal_root_on(&tx, &root)? || paired_original_on(&tx, &root, &root_source)?,
                 "The selected portable handoff requires a paired human original"
             );
         }
