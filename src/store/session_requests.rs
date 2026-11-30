@@ -401,7 +401,11 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
             return Ok(false);
         }
         let parent = instruction_on(conn, &parent, human)?;
-        return Ok(coordination_root_on(conn, human, &parent)?.is_some());
+        return if author["claude_goal"] == true {
+            claude_goal_parent_on(conn, human, &parent, i.target)
+        } else {
+            Ok(coordination_root_on(conn, human, &parent)?.is_some())
+        };
     }
     if author["kind"] == "session_result" && author["result_origin"] == "gateway_hold" {
         let Some(raw): Option<String> = conn
@@ -731,10 +735,28 @@ pub(super) fn paired_request_parent_on(conn: &Connection, child: &Instruction) -
         return Ok(false);
     };
     let immediate = instruction_on(conn, &parent, human)?;
+    if author_on(conn, &child.input_id)?.is_some_and(|author| author["claude_goal"] == true) {
+        return claude_goal_parent_on(conn, human, &immediate, child.target);
+    }
     let Some(parent) = coordination_root_on(conn, human, &immediate)? else {
         return Ok(false);
     };
     paired_source_on(conn, &parent, child)
+}
+
+fn claude_goal_parent_on(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+    target: SessionKey,
+) -> Result<bool> {
+    if author_on(conn, &parent.input_id)?.is_some_and(|author| author["kind"] == "session_result") {
+        return Ok(parent.target == target && paired_result_parent_on(conn, parent)?);
+    }
+    let Some(root) = coordination_root_on(conn, human, parent)? else {
+        return Ok(false);
+    };
+    paired_source_on(conn, &root, parent)
 }
 
 pub(super) fn paired_result_parent_on(conn: &Connection, child: &Instruction) -> Result<bool> {
@@ -1051,7 +1073,7 @@ impl Store {
     ) -> Result<(SessionRequest, Instruction, bool)> {
         self.interaction_session_request_scoped(
             caller, human, native, turn, parent, client, target, text, closed, None, None, false,
-            None,
+            None, false,
         )
     }
 
@@ -1071,8 +1093,9 @@ impl Store {
         config: Option<&crate::interaction::InteractionConfig>,
         report_to_topic: bool,
         hold: Option<HoldSpec>,
+        claude_goal: bool,
     ) -> Result<(SessionRequest, Instruction, bool)> {
-        if caller == target
+        if (caller == target && !claude_goal)
             || text.trim().is_empty()
             || text.len() > 16000
             || client.is_empty()
@@ -1124,8 +1147,21 @@ impl Store {
                 "Local request has no current accepted human parent"
             ));
         }
-        let root = coordination_root_on(&tx, human, &p)?
-            .context("Local coordination needs a current human original or its first helper")?;
+        let root = if claude_goal {
+            anyhow::ensure!(
+                portable_local.is_some()
+                    && !report_to_topic
+                    && hold.is_none()
+                    && crate::interaction::native_claude_goal(text)
+                    && (text == "/goal" || !crate::interaction::native_claude_goal_control(text))
+                    && claude_goal_parent_on(&tx, human, &p, target)?,
+                "A Claude goal requires an eligible paired parent and an immediate set or status command"
+            );
+            coordination_root_on(&tx, human, &p)?.unwrap_or_else(|| p.clone())
+        } else {
+            coordination_root_on(&tx, human, &p)?
+                .context("Local coordination needs a current human original or its first helper")?
+        };
         let onward = root.id != p.id;
         anyhow::ensure!(
             !onward || (target != root.target && !report_to_topic),
@@ -1149,6 +1185,13 @@ impl Store {
             return Err(anyhow!("Parent admission retired or closed"));
         }
         let route = local_portable_route(config, target)?;
+        anyhow::ensure!(
+            !claude_goal
+                || route.is_some_and(
+                    |(engine, _, _)| engine == crate::interaction::ForegroundEngine::Claude
+                ),
+            "The selected topic does not use Claude"
+        );
         anyhow::ensure!(
             route
                 .and_then(|(engine, _, agy_cli)| engine.attributed_handoff_text_limit(agy_cli))
@@ -1250,6 +1293,8 @@ impl Store {
                     .unwrap_or(&call.target_instruction)
                     != &i.id
                 || call.report_to_topic != report_to_topic
+                || author_on(&tx, &i.input_id)?.is_some_and(|a| a["claude_goal"] == true)
+                    != claude_goal
                 || call
                     .hold
                     .as_ref()
@@ -1318,6 +1363,9 @@ impl Store {
             phase: "requested".into(),
         };
         let mut author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human, "human_parent":{"channel":original.channel,"input_ref":super::dialogue::source_reference(&original),"origin":original.origin}});
+        if claude_goal {
+            author["claude_goal"] = json!(true);
+        }
         if report_to_topic {
             author["report_to_topic"] = json!(true);
         }
@@ -1870,6 +1918,7 @@ mod tests {
                 None,
                 false,
                 Some(hold),
+                false,
             )
             .unwrap();
         assert!(fresh);
@@ -1975,6 +2024,7 @@ mod tests {
                     Some(&config),
                     false,
                     None,
+                    false,
                 )
                 .unwrap()
         };
@@ -2213,6 +2263,7 @@ mod tests {
                 Some(&profile),
                 report_to_topic,
                 None,
+                false,
             )
         };
         let oversized = "任".repeat(
@@ -2457,8 +2508,48 @@ mod tests {
             Some(&profile),
             false,
             None,
+            false,
         );
         assert_eq!(onward.is_ok(), paired);
+        if !later && !recover_onward && update.is_none() && !cooldown {
+            let own_goal = |text, operation| {
+                store.interaction_session_request_scoped(
+                    target.key,
+                    100,
+                    &native,
+                    &delivered.id,
+                    &delivered.id,
+                    "own-goal",
+                    target.key,
+                    text,
+                    &Default::default(),
+                    Some(local),
+                    Some(&profile),
+                    false,
+                    None,
+                    operation,
+                )
+            };
+            assert!(own_goal("/goal", false).is_err());
+            assert!(own_goal("/goal clear", true).is_err());
+            let selected = own_goal("/goal", true);
+            assert_eq!(selected.is_ok(), paired);
+            if let Ok((first, child, fresh)) = selected {
+                assert!(fresh);
+                assert!(
+                    store
+                        .interaction_session_input_allowed(&child.id, 100)
+                        .unwrap()
+                );
+                assert_eq!(
+                    store.interaction_author(&child.id, 100).unwrap().unwrap()["claude_goal"],
+                    true
+                );
+                let (retry, _, fresh) = own_goal("/goal", true).unwrap();
+                assert_eq!(retry.id, first.id);
+                assert!(!fresh);
+            }
+        }
         if recover_onward {
             let (call, helper, _) = onward.unwrap();
             assert!(
