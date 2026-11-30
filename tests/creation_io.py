@@ -388,6 +388,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
 
     resident = harness == 'claude' and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
     restart_resident = resident and os.environ.get('RESIDENT_WORKER_TEST_RESTART') == '1'
+    retry_reply = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
 
     class EmptyCreation(Warm):
         routed_source_topics = (1, 7, 8, 77)
@@ -492,6 +493,16 @@ if harness == 'antigravity':
 if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
 if 'Hold the final for Telegram ingress projection.' in first['text']:
+    callback_restart = harness == 'claude' and 'Retain controller receipts across restart.' in first['text']
+    def callback(call):
+        assert first['controller']
+        respond({'type':'controller_call','nativeSessionId':session,'callId':call,
+                 'operation':'capabilities','arguments':{}})
+        answer = json.loads(sys.stdin.readline())
+        assert answer['type'] == 'controller_reply' and answer['callId'] == call and answer['success'], answer
+        assert 'operations' in json.loads(answer['text'])
+    if callback_restart and 'Hold the controller reply before native write.' not in first['text']:
+        callback(1)
     if harness == 'claude':
         assert first['progressStream'] and decision['progressStream']
         respond({'type':'native_progress','progress':{'kind':'draft',
@@ -500,11 +511,15 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         if cgroup.is_file():
             (Path(first['workspace']) / 'native-cgroup').write_text(cgroup.read_text())
         (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+    if callback_restart and 'Hold the controller reply before native write.' in first['text']:
+        callback(1)
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
         time.sleep(0.03)
+    if callback_restart:
+        callback(2)
 if harness == 'antigravity' and 'Continue this topic from Conversation.' in first['text']:
     release = Path(first['workspace']) / 'release-accepted-original-fixture'
     until = time.monotonic() + 14
@@ -613,12 +628,24 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                     state.mkdir(mode=0o700)
                     broker_dir = pathlib.Path(__file__).resolve().parents[1] / 'scripts'
                     fixture_broker = self.root / 'disconnect-broker.py'
-                    fixture_broker.write_text(f'''import sys
+                    fixture_broker.write_text(f'''import asyncio
+import sys
 from pathlib import Path
 sys.path.insert(0, {str(broker_dir)!r})
 import resident_worker
 
 class DisconnectOnce(resident_worker.ResidentWorker):
+    async def submit(self, seq, frame):
+        hold = Path({str(self.root / 'controller-reply-held')!r})
+        if {retry_reply!r} and frame.get("type") == "controller_reply" and frame.get("callId") == 1 and not hold.exists():
+            hold.touch()
+            release = Path({str(self.root / 'controller-reply-handoff')!r})
+            async with asyncio.timeout(10):
+                while not release.exists():
+                    await asyncio.sleep(0.02)
+            raise ConnectionResetError("synthetic Gateway exit before writing the callback reply")
+        return await super().submit(seq, frame)
+
     def read(self, cursor):
         marker = Path({str(self.root / 'collector-disconnected')!r})
         if cursor == 2 and not marker.exists():
@@ -752,7 +779,12 @@ timeout_seconds=5
         if harness == 'claude':
             assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
             assert j.topic_calls == 1
-            assert j.admit(first_prompt + ' Hold the final for Telegram ingress projection.', topic=77)
+            prompt = first_prompt + ' Hold the final for Telegram ingress projection.'
+            if restart_resident:
+                prompt += ' Retain controller receipts across restart.'
+            if retry_reply:
+                prompt += ' Hold the controller reply before native write.'
+            assert j.admit(prompt, topic=77)
             if restart_resident:
                 j.wait((j.root / 'resident-draft-observed').exists)
                 j.wait((j.root / 'native-pid').exists)
@@ -761,9 +793,22 @@ timeout_seconds=5
                     "SELECT id,native_thread_id,resident_attempt FROM turns WHERE session_id=? AND status='running'",
                     (binding['conversation_id'],),
                 )
+                if retry_reply:
+                    j.wait((j.root / 'controller-reply-held').exists)
+                [(call_id, reply)] = j.row(
+                    'SELECT call_id,reply FROM resident_controller_receipts WHERE turn_id=?', (local,),
+                )
+                assert call_id == 1 and reply
+                first_reply = json.loads(reply)
+                if retry_reply:
+                    import sqlite3
+                    with sqlite3.connect(j.root / 'resident' / uuid.UUID(attempt).hex / 'journal.sqlite') as worker_db:
+                        assert worker_db.execute('SELECT count(*) FROM input').fetchone() == (2,)
                 predecessor = j.process.pid
                 j.stop()
                 assert pathlib.Path(f'/proc/{native}').exists()
+                if retry_reply:
+                    (j.root / 'controller-reply-handoff').touch()
                 j.start()
                 assert j.process.pid != predecessor
                 j.wait_control_socket(j.socket)
@@ -803,8 +848,17 @@ timeout_seconds=5
                 with sqlite3.connect(journal) as db:
                     assert db.execute("SELECT max(seq) FROM output").fetchone() == (cursor,)
                     assert db.execute("SELECT status,code FROM terminal").fetchall() == [('exited', 0)]
-                    assert db.execute("SELECT count(*) FROM input WHERE status='written'").fetchone() == (2,)
-                print('PASS Gateway restarted and retained the same worker and turn' if restart_resident
+                    written = db.execute(
+                        "SELECT json_extract(frame,'$.type'),json_extract(frame,'$.callId') "
+                        "FROM input WHERE status='written' ORDER BY seq"
+                    ).fetchall()
+                    assert written == [('start', None), ('submission_decision', None)] + (
+                        [('controller_reply', 1), ('controller_reply', 2)] if restart_resident else []
+                    ), written
+                    if restart_resident:
+                        (retained_reply,) = db.execute('SELECT frame FROM input WHERE seq=3').fetchone()
+                        assert json.loads(retained_reply) == first_reply
+                print('PASS Gateway restarted, retained the same turn and delivered each callback reply once' if restart_resident
                       else 'PASS Gateway reconnected to the same external Claude worker after a collector connection loss')
             print('PASS Claude Code creates empty, then a later original shows a live draft before one final')
             return

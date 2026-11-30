@@ -71,9 +71,9 @@ pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
-#[cfg(target_os = "linux")]
-pub(crate) use routed_portable::ResidentRecovery;
 pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
+#[cfg(target_os = "linux")]
+pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
 pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
@@ -1797,6 +1797,15 @@ impl Store {
                 started_at TEXT NOT NULL,
                 completed_at TEXT,
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS resident_controller_receipts(
+                turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                attempt TEXT NOT NULL,
+                call_id INTEGER NOT NULL,
+                request_digest TEXT NOT NULL,
+                reply TEXT,
+                PRIMARY KEY(turn_id, attempt, call_id)
             );
 
             CREATE TABLE IF NOT EXISTS handoff_messages(

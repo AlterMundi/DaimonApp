@@ -1632,7 +1632,74 @@ pub(crate) struct ResidentRecovery {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) enum ResidentControllerClaim {
+    Fresh,
+    Unconfirmed,
+    Settled(Value),
+}
+
+#[cfg(target_os = "linux")]
 impl Store {
+    pub(crate) fn claim_resident_controller(
+        &self,
+        local: i64,
+        attempt: &str,
+        call: u64,
+        frame: &Value,
+    ) -> Result<ResidentControllerClaim> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(frame)?));
+        if conn.execute(
+            "INSERT OR IGNORE INTO resident_controller_receipts(turn_id,attempt,call_id,request_digest)
+             SELECT id,?2,?3,?4 FROM turns WHERE id=?1 AND resident_attempt=?2 AND status='running'
+             AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
+            params![local, attempt, call, digest, self.instance_id],
+        )? == 1 {
+            return Ok(ResidentControllerClaim::Fresh);
+        }
+        let (expected, reply): (String, Option<String>) = conn
+            .query_row(
+                "SELECT request_digest,reply FROM resident_controller_receipts
+             WHERE turn_id=?1 AND attempt=?2 AND call_id=?3",
+                params![local, attempt, call],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("Resident controller call has no retained authority")?;
+        anyhow::ensure!(expected == digest, "Resident controller request changed");
+        match reply {
+            Some(raw) => Ok(ResidentControllerClaim::Settled(serde_json::from_str(
+                &raw,
+            )?)),
+            None => Ok(ResidentControllerClaim::Unconfirmed),
+        }
+    }
+
+    pub(crate) fn settle_resident_controller(
+        &self,
+        local: i64,
+        attempt: &str,
+        call: u64,
+        response: &Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        anyhow::ensure!(
+            conn.execute(
+                "UPDATE resident_controller_receipts SET reply=?4
+             WHERE turn_id=?1 AND attempt=?2 AND call_id=?3 AND reply IS NULL
+             AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
+                params![
+                    local,
+                    attempt,
+                    call,
+                    serde_json::to_string(response)?,
+                    self.instance_id
+                ],
+            )? == 1,
+            "Resident controller reply already settled or writer changed"
+        );
+        Ok(())
+    }
+
     pub(crate) fn resident_turn_pending(&self, key: SessionKey) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
@@ -2994,6 +3061,10 @@ impl Store {
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
             [input.target_session],
         )?;
+        tx.execute(
+            "DELETE FROM resident_controller_receipts WHERE turn_id=?1",
+            [local],
+        )?;
         super::topic_publications::completed_handoff_projection_on(&tx, input, local, &deliveries)?;
         if let Some(entry) = projection_entry {
             for original in exchange_inputs {
@@ -3008,6 +3079,67 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_controller_requires_exact_and_confirmed_receipts_before_reuse() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "synthetic original".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let local = store.record_turn_started(session.id, &request).unwrap();
+        let attempt = Uuid::new_v4().to_string();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET resident_attempt=?2 WHERE id=?1",
+                params![local, attempt],
+            )
+            .unwrap();
+        let frame = json!({"operation":"session_request","arguments":{"request_id":"synthetic"}});
+        assert!(matches!(
+            store
+                .claim_resident_controller(local, &attempt, 1, &frame)
+                .unwrap(),
+            ResidentControllerClaim::Fresh
+        ));
+        assert!(matches!(
+            store
+                .claim_resident_controller(local, &attempt, 1, &frame)
+                .unwrap(),
+            ResidentControllerClaim::Unconfirmed
+        ));
+        assert!(
+            store
+                .claim_resident_controller(local, &attempt, 1, &json!({"operation":"different"}))
+                .is_err()
+        );
+        let reply = json!({"type":"controller_reply","callId":1,"success":true,"text":"retained"});
+        store
+            .settle_resident_controller(local, &attempt, 1, &reply)
+            .unwrap();
+        assert!(
+            matches!(store.claim_resident_controller(local, &attempt, 1, &frame).unwrap(),
+            ResidentControllerClaim::Settled(retained) if retained == reply)
+        );
+        assert!(
+            store
+                .settle_resident_controller(local, &attempt, 1, &json!({}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn claude_interruption_survives_a_definite_pre_admission_quota_refusal() {

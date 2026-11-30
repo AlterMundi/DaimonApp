@@ -212,7 +212,7 @@ pub(super) async fn reattach_committed(
     attempt: &str,
     schema: &str,
     cursor: u64,
-) -> Result<ResidentOutput> {
+) -> Result<(ResidentInput, ResidentOutput, u64, bool)> {
     let id = uuid::Uuid::parse_str(attempt)?;
     let socket = config
         .state_root
@@ -220,7 +220,15 @@ pub(super) async fn reattach_committed(
         .join("worker.sock");
     let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
     let mut stream = connect(&socket, &binding, cursor).await?;
-    tokio::time::timeout(ATTACH_TIMEOUT, async {
+    let (seq, last_call, controller) = tokio::time::timeout(ATTACH_TIMEOUT, async {
+        let start = exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
+        ensure!(
+            start["seq"] == 1
+                && start["status"] == "written"
+                && start["receipt"]["type"] == "start",
+            "Resident native start is unconfirmed"
+        );
+        let controller = start["receipt"]["controller"] == true;
         let decision =
             exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
         ensure!(
@@ -230,18 +238,41 @@ pub(super) async fn reattach_committed(
                 && decision["receipt"]["committed"] == true,
             "Resident original release was not confirmed"
         );
-        let later = exchange(&mut stream, json!({"operation":"input_receipt","after":2})).await?;
-        ensure!(
-            later["pending"] == true,
-            "Resident control receipts require reconciliation"
-        );
-        Ok::<_, anyhow::Error>(())
+        let mut seq = 2;
+        let mut last_call = 0;
+        loop {
+            let receipt = exchange(
+                &mut stream,
+                json!({"operation":"input_receipt","after":seq}),
+            )
+            .await?;
+            if receipt["pending"] == true {
+                break;
+            }
+            ensure!(
+                receipt["seq"].as_u64() == Some(seq + 1)
+                    && receipt["status"] == "written"
+                    && receipt["receipt"]["type"] == "controller_reply"
+                    && receipt["receipt"]["callId"].as_u64() == Some(last_call + 1)
+                    && controller,
+                "Resident input requires independent reconciliation"
+            );
+            seq += 1;
+            last_call += 1;
+        }
+        Ok::<_, anyhow::Error>((seq, last_call, controller))
     })
     .await??;
-    Ok(ResidentOutput {
-        broker: collect(stream, socket, binding, attempt.to_owned()),
-        cursor,
-    })
+    let broker = collect(stream, socket, binding, attempt.to_owned());
+    Ok((
+        ResidentInput {
+            broker: broker.clone(),
+            seq: seq + 1,
+        },
+        ResidentOutput { broker, cursor },
+        last_call,
+        controller,
+    ))
 }
 
 pub(super) async fn release_settled(

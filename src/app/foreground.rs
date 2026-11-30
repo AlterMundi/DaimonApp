@@ -3,6 +3,8 @@
 mod resident;
 
 use super::AppShared;
+#[cfg(target_os = "linux")]
+use crate::store::ResidentControllerClaim;
 use crate::store::{ClaudeContinuation, valid_claude_scope};
 use crate::{
     execution::{Harness, ToolInvocation},
@@ -191,6 +193,31 @@ fn checkpoint_yields_to_the_original_at_the_worker_frame_bound() {
     assert_eq!(start, original);
     attach_claude_context(&mut start, "projectCheckpoint", json!("Verified revision.")).unwrap();
     assert_eq!(start["projectCheckpoint"], "Verified revision.");
+}
+
+#[cfg(unix)]
+fn controller_frame_matches(frame: &Value, native: &str, call: u64) -> bool {
+    frame.as_object().is_some_and(|object| object.len() == 8)
+        && frame["nativeSessionId"] == native
+        && frame["callId"].as_u64() == Some(call)
+        && frame["operation"]
+            .as_str()
+            .is_some_and(|name| name.len() <= 64)
+        && frame["arguments"].is_object()
+        && frame["arguments"].to_string().len() <= 15600
+}
+
+#[cfg(unix)]
+fn controller_response(frame: &Value, success: bool, text: String) -> Result<Value> {
+    let mut response = json!({"schema":frame["schema"],"type":"controller_reply",
+        "inputId":frame["inputId"],"sessionId":frame["sessionId"],"callId":frame["callId"],
+        "success":success,"text":text});
+    if serde_json::to_vec(&response)?.len() > 128 * 1024 {
+        response["success"] = json!(false);
+        response["text"] =
+            json!("Controller result exceeds the worker frame. Inspect a smaller selection.");
+    }
+    Ok(response)
 }
 
 #[cfg(unix)]
@@ -823,20 +850,28 @@ pub(in crate::app) async fn execute_worker(
                 .as_ref()
                 .context("Worker has no recorded execution")?;
             anyhow::ensure!(
-                frame.as_object().is_some_and(|object| object.len() == 8)
-                    && frame["nativeSessionId"] == *native
-                    && frame["callId"].as_u64() == Some(next_call)
-                    && frame["operation"]
-                        .as_str()
-                        .is_some_and(|name| name.len() <= 64)
-                    && frame["arguments"].is_object()
-                    && frame["arguments"].to_string().len() <= 15600,
+                controller_frame_matches(&frame, native, next_call),
                 "Invalid native controller call"
             );
             if (agy.is_some() || bounded_acp) && interrupt_sent {
                 next_call += 1;
                 frame = Value::Null;
                 continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(_) = output {
+                anyhow::ensure!(
+                    matches!(
+                        owner.app.shared.store.claim_resident_controller(
+                            owner.local_turn,
+                            session,
+                            next_call,
+                            &frame
+                        )?,
+                        ResidentControllerClaim::Fresh
+                    ),
+                    "Resident controller call was already retained"
+                );
             }
             let request = ToolInvocation {
                 local_turn: owner.local_turn,
@@ -878,16 +913,15 @@ pub(in crate::app) async fn execute_worker(
                 }
                 reply = result => reply.context("Native controller result unavailable; inspect retained effects")?,
             };
-            let mut response = json!({"schema":schema,"type":"controller_reply",
-                "inputId":id,"sessionId":session,"callId":next_call,
-                "success":reply.success,"text":reply.text});
-            // Bound the encoded line, including escaped text, to the reader's
-            // frame limit. Do not convert a retained result into a turn abort.
-            if serde_json::to_vec(&response)?.len() > 128 * 1024 {
-                response["success"] = json!(false);
-                response["text"] = json!(
-                    "Controller result exceeds the worker frame. Inspect a smaller selection."
-                );
+            let response = controller_response(&frame, reply.success, reply.text)?;
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(_) = output {
+                owner.app.shared.store.settle_resident_controller(
+                    owner.local_turn,
+                    session,
+                    next_call,
+                    &response,
+                )?;
             }
             send(&mut input, response).await?;
             next_call += 1;
@@ -1374,7 +1408,7 @@ pub(super) async fn recover_resident_turn(
         .native_thread
         .as_deref()
         .context("Resident result missing its native thread")?;
-    let mut output = resident::reattach_committed(
+    let (mut wire_input, mut output, mut replied_call, controller) = resident::reattach_committed(
         config,
         &input.id,
         &selected.attempt,
@@ -1430,6 +1464,68 @@ pub(super) async fn recover_resident_turn(
                 }
             }
             Some("steer_ready") => {}
+            Some("controller_call") if controller => {
+                let call = frame["callId"]
+                    .as_u64()
+                    .context("Recovered controller call has no ID")?;
+                anyhow::ensure!(
+                    controller_frame_matches(&frame, native, call)
+                        && call > 0
+                        && call <= replied_call + 1,
+                    "Recovered controller call changed"
+                );
+                if call <= replied_call {
+                    // The independent worker already has the reply.
+                    continue;
+                }
+                let retained =
+                    store.claim_resident_controller(local, &selected.attempt, call, &frame)?;
+                let response = match retained {
+                    ResidentControllerClaim::Settled(response) => response,
+                    ResidentControllerClaim::Unconfirmed => {
+                        let response = controller_response(&frame, false,
+                            "This call may already have taken effect. Inspect its retained outcome before retrying.".into())?;
+                        store.settle_resident_controller(
+                            local,
+                            &selected.attempt,
+                            call,
+                            &response,
+                        )?;
+                        response
+                    }
+                    ResidentControllerClaim::Fresh => {
+                        let invocation = ToolInvocation {
+                            local_turn: local,
+                            harness: engine.harness(),
+                            native_session: native.to_owned(),
+                            native_turn: input.id.clone(),
+                            tool: "interaction_controller".into(),
+                            namespace: None,
+                            arguments: json!({"operation":frame["operation"],"arguments":frame["arguments"]}),
+                        };
+                        let reply = super::session_requests::tool_call(
+                            app.clone(),
+                            input.target,
+                            input.human_id,
+                            invocation,
+                            app.shared.shutdown.child_token(),
+                            Some(local),
+                        )
+                        .await
+                        .context("Recovered controller reply unavailable")?;
+                        let response = controller_response(&frame, reply.success, reply.text)?;
+                        store.settle_resident_controller(
+                            local,
+                            &selected.attempt,
+                            call,
+                            &response,
+                        )?;
+                        response
+                    }
+                };
+                wire_input.send(response).await?;
+                replied_call = call;
+            }
             Some("outcome") => {
                 let mut outcome = frame["outcome"]
                     .as_object()
@@ -1474,6 +1570,7 @@ pub(super) async fn recover_resident_turn(
         store.finish_routed_portable(input, local, &outcome, Some(cfg.entry()), None)?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
+    drop(wire_input);
     drop(output); // Release the collector lease before retiring the committed broker.
     if resident::release_settled(config, &input.id, &outcome)
         .await

@@ -82,17 +82,22 @@ its submission, native acceptance and terminal settlement. On startup an opted-i
 receiver reserves the session worker for recovery of the original resident attempt.
 It checks the retained owner, native body, topic generation, broker binding and
 written submission decision before reading from the committed cursor. It starts no
-new upstream process. Unsupported callback, correction or terminal receipts leave
-the original available for reconciliation and retain the single-writer boundary.
+new upstream process. The collector journals controller calls before dispatch
+and saves the bounded reply before writing it to the worker. A successor skips replies the worker
+already received, sends a saved reply when its wire input is confirmed absent,
+and reports an unconfirmed effect without invoking the call again. Unsupported
+correction or terminal receipts retain the single-writer boundary.
 
 The disposable Claude creation fixture can restart the actual Gateway while the
 synthetic native adapter remains in flight. Enable
 `RESIDENT_WORKER_TEST_SYSTEMD=1 RESIDENT_WORKER_TEST_RESTART=1` for that case.
 The fixture verifies the same worker process, one native attempt, one canonical
-result and one Telegram reply. The separate socket-loss case verifies the broker
-stays reachable until canonical settlement.
+result and one Telegram reply. It checks a controller reply on either side of
+the restart. Set `RESIDENT_WORKER_TEST_REPLAY_REPLY=1` to hold the first reply
+between canonical storage and native delivery. The separate socket-loss case
+verifies the broker stays reachable until canonical settlement.
 
-Startup coverage still requires control-call and steering reconciliation,
+Startup coverage still requires steering reconciliation,
 artifact and error settlement, and the six-harness restart and rollback exercise
 with the receiving adapters. Production must continue using the existing route
 until this passes.
