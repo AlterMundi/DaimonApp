@@ -317,7 +317,7 @@ pub(in crate::store) fn rehold_quota_refusal_on(
         "INSERT INTO interaction_session_authors VALUES(?1,?2)",
         params![successor.input_id, author.to_string()],
     )?;
-    let hold = request.hold.get_or_insert_with(|| HoldReceipt {
+    let hold = request.hold.get_or_insert(HoldReceipt {
         spec: HoldSpec {
             start: HoldStart::Single(HoldCondition::Capacity {
                 capacity: HoldCapacity::Target,
