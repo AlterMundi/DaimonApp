@@ -2078,13 +2078,13 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
-        if config.agy_cli
+        if (config.agy_cli || engine == ForegroundEngine::Muse)
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
         {
             anyhow::ensure!(
                 store.routed_acp_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
-                "Antigravity return cannot resume its requesting native session"
+                "Portable return cannot resume its requesting native session"
             );
         }
         let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);

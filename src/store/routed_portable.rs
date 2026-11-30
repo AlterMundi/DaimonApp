@@ -1595,9 +1595,9 @@ fn acp_return_matches_on(
     anyhow::ensure!(
         matches!(
             harness,
-            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         ),
-        "The selected harness has no ACP return contract"
+        "The selected harness has no scoped worker return contract"
     );
     let call = author["local_request"]
         .as_str()
@@ -2446,7 +2446,7 @@ impl Store {
         }
         if matches!(
             harness,
-            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         ) && let Some(author) = super::session_requests::author_on(&tx, &current.input_id)?
             && author["kind"] == "session_result"
             && !acp_return_matches_on(
