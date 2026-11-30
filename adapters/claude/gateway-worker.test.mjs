@@ -154,7 +154,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 }
                 const objectSchemas = text === 'Synthetic paired Tribe chat tools.';
                 const withMessaging = objectSchemas || text === 'Synthetic paired chat tools.';
-                const paired = ownerDefault || withMessaging || !!expectedQuote || atSelectedWorkspace || fromCodex || recovered || text === 'Synthetic private tool grant.' || text === 'Synthetic paired progress.';
+                const nativeCatalog = text === 'Synthetic paired subscription tools.';
+                const paired = nativeCatalog || ownerDefault || withMessaging || !!expectedQuote || atSelectedWorkspace
+                  || fromCodex || recovered || ['Synthetic private tool grant.', 'Synthetic paired progress.'].includes(text);
                 assert.equal(!!options.mcpServers.matrix_chat, withMessaging);
                 if (withMessaging) {
                   assert.equal(options.mcpServers.matrix_chat.args.at(-1),
@@ -177,7 +179,13 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 const expectedTools = ownerDefault
                   ? ['Bash', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'Write']
                   : paired ? ['Bash', 'Read'] : [];
-                assert.deepEqual(options.tools, [...expectedTools, 'Skill']);
+                assert.deepEqual(options.tools, nativeCatalog
+                  ? { type: 'preset', preset: 'claude_code' } : [...expectedTools, 'Skill']);
+                if (nativeCatalog) {
+                  assert.equal(options.allowedTools.includes('Bash'), false);
+                  assert.ok(options.allowedTools.includes('Glob'));
+                  assert.ok(options.allowedTools.includes('Grep'));
+                }
                 assert.equal(options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,
                   options.env.CLAUDE_CONFIG_DIR && paired ? '1' : undefined);
                 await writeFile(${JSON.stringify(exposure)}, text, { flag: 'wx' });
@@ -304,7 +312,10 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
           await writeFile(chatClient, JSON.stringify({ ...chatGrant,
             capability: { ...chatGrant.capability, methods: [...chatGrant.capability.methods, 'runtime.admin'] } }));
         }
-        if (decision === 'subscription-committed') await writeFile(selection, JSON.stringify(subscription));
+        if (decision === 'subscription-committed') {
+          const { hostTools: _hostTools, ...defaultSubscription } = subscription;
+          await writeFile(selection, JSON.stringify(defaultSubscription));
+        }
         if (decision === 'subscription-wrong-account') {
           await writeFile(selection, JSON.stringify({ ...subscription, subscriptionEmail: 'other@example.test' }));
         }
@@ -323,8 +334,13 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         try {
           const pairedMessaging = decision.startsWith('messaging-paired');
           const messagingChanged = decision === 'messaging-binding-changed';
-          const humanOriginal = pairedMessaging || messagingChanged || ['committed', 'progress-committed', 'owner-default', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', ...refusedMessaging].includes(decision);
+          const humanOriginal = pairedMessaging || messagingChanged || [
+            'committed', 'progress-committed', 'subscription-committed', 'owner-default', 'updated-guidance-resume',
+            'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume',
+            'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', ...refusedMessaging,
+          ].includes(decision);
           const text = decision === 'progress-committed' ? 'Synthetic paired progress.'
+            : decision === 'subscription-committed' ? 'Synthetic paired subscription tools.'
             : decision === 'owner-default' ? 'Synthetic private default.'
             : decision === 'messaging-paired-tribe' ? 'Synthetic paired Tribe chat tools.'
             : pairedMessaging || messagingChanged ? 'Synthetic paired chat tools.'

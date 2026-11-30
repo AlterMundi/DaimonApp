@@ -482,7 +482,7 @@ test('pinned Agent SDK observes the effective MCP catalog without releasing a pr
             readCount += 1;
             return liveOnSecondRead || readCount === 1 ? status : null;
           }},
-          profile: { binary: claudePath, cwd: directory, cliVersion, env: {
+          profile: { binary: claudePath, cwd: directory, cliVersion, fullAccess: true, nativeCatalog: true, env: {
             HOME: directory, PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: directory,
             DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1',
           }},

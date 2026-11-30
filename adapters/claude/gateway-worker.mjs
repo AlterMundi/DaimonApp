@@ -877,6 +877,7 @@ async function main() {
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
+        nativeCatalog: fullAccess && !!profile.subscriptionEmail && profile.hostTools === undefined,
         fullAccess, routedHuman, bodyGuidance: guidance, standingIdentity, standingIdentityFirst, sessionInstructions, outputDirectory,
         persistSession: true,
         ...(profile.maxBudgetUsd === undefined ? {} : {

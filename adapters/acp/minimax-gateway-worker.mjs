@@ -25,7 +25,9 @@ async function requireSelectedAccount(profile, env, signal) {
 
 async function run(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
-  if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'bodyGuidanceFile', 'matrixStatusCommand'])
+  const hostTools = Object.hasOwn(profile ?? {}, 'hostToolDirectory') ? ['hostToolDirectory'] : [];
+  if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'bodyGuidanceFile',
+    'matrixStatusCommand', ...hostTools])
       || ![profile.binary, profile.cwd, profile.stateRoot, profile.bodyGuidanceFile]
         .every(value => typeof value === 'string' && isAbsolute(value))
       || !validObservationCommand(profile.matrixStatusCommand) || !closed(profile.body, BODY)
@@ -38,12 +40,23 @@ async function run(path) {
       || await realpath(profile.cwd) !== profile.cwd) {
     throw new Error('Invalid MiniMax state directory or workspace');
   }
+  const hostToolDirectory = profile.hostToolDirectory;
+  if (hostTools.length) {
+    if (typeof hostToolDirectory !== 'string' || !isAbsolute(hostToolDirectory)
+        || hostToolDirectory.includes(':') || await realpath(hostToolDirectory) !== hostToolDirectory) {
+      throw new Error('Invalid MiniMax host tool directory');
+    }
+    const tools = await lstat(hostToolDirectory);
+    if (!tools.isDirectory() || tools.uid !== process.getuid() || (tools.mode & 0o022)) {
+      throw new Error('MiniMax host tool directory must be owner-managed');
+    }
+  }
   await runBoundedWorker(SCHEMA, profile, 'mcp__matrix__interaction_controller', async (input, native) => {
     const { signal } = native;
     const env = {
       HOME: profile.stateRoot,
       MINIMAX_DATA_DIR: join(profile.stateRoot, '.minimax'),
-      PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: [dirname(process.execPath), '/usr/bin', '/bin', ...hostTools.map(() => hostToolDirectory)].join(':'),
       LANG: 'C.UTF-8',
     };
     await readBodyGuidance(profile.bodyGuidanceFile);
