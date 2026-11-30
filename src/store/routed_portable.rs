@@ -901,7 +901,11 @@ pub(super) fn controller_parent_on(
         || parent.native_thread.as_deref() != Some(native)
         || !matches!(
             harness,
-            Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
+            Harness::Claude
+                | Harness::Antigravity
+                | Harness::Qwen
+                | Harness::MiniMax
+                | Harness::Muse
         )
         || (harness != Harness::Claude
             && (!parent.native_input_accepted || !paired_host_access_on(conn, parent)?))
