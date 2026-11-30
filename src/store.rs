@@ -20,6 +20,8 @@ pub use conversation_routing::{
 };
 mod conversation_requests;
 pub use conversation_requests::ConversationRequest;
+mod coordination_graph;
+pub(crate) use coordination_graph::OPERATION as COORDINATION_GRAPH;
 mod creation;
 pub(crate) use creation::TelegramUpdateAdmission;
 mod dialogue;
