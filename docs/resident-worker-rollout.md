@@ -87,8 +87,9 @@ and saves the bounded reply before writing it to the worker. A successor skips
 replies already received, sends a saved reply when its wire input is confirmed
 absent, and reports an unconfirmed effect without invoking the call again. It
 also restores already-written corrections and reconciles their acknowledgement
-and final coverage without sending them again. Unsupported terminal receipts
-retain the single-writer boundary.
+and final coverage. After native steering readiness, the successor accepts new
+corrections on the same worker when the retained workspace still matches.
+Unsupported terminal receipts retain the single-writer boundary.
 
 The disposable Claude creation fixture can restart the actual Gateway while the
 synthetic native adapter remains in flight. Enable
@@ -100,11 +101,12 @@ between canonical storage and native delivery. Set
 `RESIDENT_WORKER_TEST_STEER=1` to submit a correction before the restart and
 receive its native acknowledgement and final coverage afterwards. Add
 `RESIDENT_WORKER_TEST_STEER_ACK_BEFORE=1` to verify recovery of an already-applied
-acknowledgement. The separate socket-loss case verifies that the broker stays
-reachable until canonical settlement.
+acknowledgement. Add `RESIDENT_WORKER_TEST_STEER_AFTER=1` to send a second
+correction to the successor and observe a fresh Telegram draft before final
+settlement. The socket-loss case verifies the broker stays reachable until the
+canonical transaction is complete.
 
-Startup coverage still requires accepting new steering after reattachment,
-artifact and error settlement, and the six-harness restart and rollback exercise
+Startup coverage still requires artifact and error settlement, and the six-harness restart and rollback exercise
 with the receiving adapters. Production must continue using the existing route
 until this passes.
 

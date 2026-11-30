@@ -391,6 +391,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
     retry_reply = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
     recover_steer = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
     steer_ack_before = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_ACK_BEFORE') == '1'
+    steer_after = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_AFTER') == '1'
 
     class EmptyCreation(Warm):
         routed_source_topics = (1, 7, 8, 77)
@@ -400,6 +401,9 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
             if payload.get('message_thread_id') == 77:
                 assert 'Claude is still working.' in payload['text'], payload
                 assert '<daimon-result>' not in payload['text'], payload
+                if 'Resumed stream.' in payload['text']:
+                    (self.root / 'resident-post-restart-draft').touch()
+                    return True
                 assert self.row("SELECT status FROM turns WHERE id=?", (payload['draft_id'],)) == [('running',)]
                 if resident:
                     [(attempt, cursor)] = self.row(
@@ -484,6 +488,7 @@ def respond(frame):
 steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for corrections.' in first['text']
 resident_steer = harness == 'claude' and 'Recover a correction already written to Claude.' in first['text']
 correction = None
+second_correction = None
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
          'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root or resident_steer else {}),
@@ -526,6 +531,12 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         (Path(first['workspace']) / 'resident-correction').write_text(correction['id'])
         if 'Acknowledge the correction before restart.' in first['text']:
             respond({'type':'steer_accepted','ids':[correction['id']]})
+    if resident_steer and 'Accept a new correction after restart.' in first['text']:
+        second_correction = json.loads(sys.stdin.readline())
+        assert second_correction['type'] == 'steer' and second_correction['text'] == 'Correct the recovered answer.'
+        (Path(first['workspace']) / 'resident-later-correction').write_text(second_correction['id'])
+        respond({'type':'native_progress','progress':{'kind':'draft',
+                 'text':'Claude is still working. Resumed stream.'}})
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
@@ -536,7 +547,10 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
     if resident_steer:
         if 'Acknowledge the correction before restart.' not in first['text']:
             respond({'type':'steer_accepted','ids':[correction['id']]})
-        respond({'type':'steer_result','ids':[correction['id']],'text':None})
+        if second_correction:
+            respond({'type':'steer_accepted','ids':[second_correction['id']]})
+        respond({'type':'steer_result','ids':[item['id'] for item in (correction, second_correction) if item],
+                 'text':None})
 if harness == 'antigravity' and 'Continue this topic from Conversation.' in first['text']:
     release = Path(first['workspace']) / 'release-accepted-original-fixture'
     until = time.monotonic() + 14
@@ -584,7 +598,8 @@ if 'First explicit input after initialization.' in first['text']:
     time.sleep(float(sys.argv[1]))
 respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                                     'text':completion,
-                                    **({'steerSubmitted':[correction['id']]} if resident_steer else {})}})
+                                    **({'steerSubmitted':[item['id'] for item in (correction, second_correction) if item]}
+                                       if resident_steer else {})}})
 ''')
                 delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
                                 os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
@@ -806,6 +821,8 @@ timeout_seconds=5
                 prompt += ' Recover a correction already written to Claude.'
             if steer_ack_before:
                 prompt += ' Acknowledge the correction before restart.'
+            if steer_after:
+                prompt += ' Accept a new correction after restart.'
             assert j.admit(prompt, topic=77)
             if restart_resident:
                 j.wait((j.root / 'resident-draft-observed').exists)
@@ -846,6 +863,14 @@ timeout_seconds=5
                     (binding['conversation_id'],),
                 ) == [(local, native_thread, attempt, 'running')]
                 assert pathlib.Path(f'/proc/{native}').exists()
+                if steer_after:
+                    j.admit('Correct the recovered answer.', topic=77)
+                    j.wait((j.root / 'resident-later-correction').exists)
+                    later = (j.root / 'resident-later-correction').read_text()
+                    j.wait((j.root / 'resident-post-restart-draft').exists)
+                    assert later != correction
+                    assert j.row("SELECT phase,json_extract(doc,'$.local_turn') FROM interaction_instructions WHERE id=?",
+                                 (later,)) == [('steering', local)]
                 (j.root / 'release-telegram-ingress-fixture').touch()
             else:
                 j.wait((j.root / 'release-telegram-ingress-fixture').exists)
@@ -883,11 +908,15 @@ timeout_seconds=5
                     ).fetchall()
                     assert written == [('start', None), ('submission_decision', None)] + (
                         [('controller_reply', 1)] + ([('steer', None)] if recover_steer else [])
+                        + ([('steer', None)] if steer_after else [])
                         + [('controller_reply', 2)] if restart_resident else []
                     ), written
                     if recover_steer:
                         assert j.row('SELECT phase FROM interaction_instructions WHERE id=?',
                                      (correction,)) == [('accepted',)]
+                    if steer_after:
+                        assert j.row("SELECT phase,json_extract(doc,'$.local_turn') FROM interaction_instructions WHERE id=?",
+                                     (later,)) == [('accepted', local)]
                     if restart_resident:
                         (retained_reply,) = db.execute('SELECT frame FROM input WHERE seq=3').fetchone()
                         assert json.loads(retained_reply) == first_reply

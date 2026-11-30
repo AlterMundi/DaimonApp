@@ -1430,9 +1430,10 @@ pub(super) async fn recover_resident_turn(
         mut output,
         mut replied_call,
         controller,
-        steer_ids,
+        mut steer_ids,
         steering,
         progress_after,
+        workspace,
     } = resident::reattach_committed(
         config,
         &input.id,
@@ -1445,9 +1446,50 @@ pub(super) async fn recover_resident_turn(
         store.adopt_resident_recovery(&selected, &steer_ids)?,
         "Resident owner, target or retained cursor changed"
     );
-    let human_authored = store
-        .interaction_author(&input.id, input.human_id)?
-        .is_none();
+    let author = store.interaction_author(&input.id, input.human_id)?;
+    let human_authored = author.is_none();
+    let attributed_root = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+        && author.as_ref().is_some_and(|value| {
+            matches!(
+                value["kind"].as_str(),
+                Some("session_request" | "session_result")
+            )
+        });
+    let quota_resume = engine == ForegroundEngine::Claude
+        && author
+            .as_ref()
+            .is_some_and(|value| value["kind"] == "quota_recovery");
+    let session = store
+        .get_session(input.target)?
+        .filter(|session| session.id == input.target_session)
+        .context("Recovered topic workspace is missing")?;
+    let mut recovered_steering = workspace
+        .as_deref()
+        .filter(|workspace| {
+            steering
+                && *workspace == session.cwd.as_path()
+                && (human_authored || attributed_root || quota_resume)
+        })
+        .map(|workspace| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            WorkerSteering {
+                app,
+                root: input,
+                workspace,
+                active: super::ActiveTurnSteerHandle {
+                    harness: engine.harness(),
+                    turn_id: local,
+                    attributed_root,
+                    physical_turn: Default::default(),
+                    sender,
+                    attachments: Default::default(),
+                    controller_hint: None,
+                },
+                receiver,
+                sent: Vec::new(),
+            }
+        });
+    let mut steer_ready = false;
     let mut progress = (engine == ForegroundEngine::Claude
         && human_authored
         && input.origin.message_id.is_some()
@@ -1459,8 +1501,36 @@ pub(super) async fn recover_resident_turn(
     let mut steer_results = Vec::new();
     let outcome = loop {
         let frame = tokio::select! {
+            biased;
             _ = app.shared.shutdown.cancelled() => return Ok(()),
             frame = output.receive() => frame?,
+            queued = async {
+                match recovered_steering.as_mut().filter(|_| steer_ready) {
+                    Some(adapter) => adapter.receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = queued {
+                    if request.client_message_id.as_deref().is_some_and(|id| steer_ids.iter().any(|prior| prior == id)) {
+                        let _ = request.response.send(Err(crate::codex::CodexSteerError::Undetermined(
+                            "This correction already has a retained native write".into(),
+                        )));
+                    } else if steer_ids.len() >= MAX_WORKER_STEERS {
+                        let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                            "This turn cannot accept more corrections".into(),
+                        )));
+                    } else if let Some((id, text)) = recovered_steering.as_mut()
+                        .context("Recovered steering became unavailable")?.prepare(request).await {
+                        wire_input.send(json!({"schema":schema,"type":"steer","inputId":input.id,
+                            "sessionId":selected.attempt,"id":id,"text":text})).await?;
+                        steer_ids.push(id);
+                    }
+                } else {
+                    steer_ready = false;
+                }
+                continue;
+            }
+
         };
         anyhow::ensure!(
             frame["schema"] == schema
@@ -1489,7 +1559,17 @@ pub(super) async fn recover_resident_turn(
                     progress.receive(&frame["progress"]);
                 }
             }
-            Some("steer_ready" | "native_progress") => {}
+            Some("native_progress") => {}
+            Some("steer_ready") if steering => {
+                anyhow::ensure!(
+                    !steer_ready && frame.as_object().is_some_and(|object| object.len() == 4),
+                    "Recovered steering readiness changed"
+                );
+                if let Some(adapter) = &recovered_steering {
+                    super::routing::started(app, input.target, &input.id, adapter.active.clone())?;
+                    steer_ready = true;
+                }
+            }
             Some("steer_accepted") if steering && engine == ForegroundEngine::Claude => {
                 let ids = frame["ids"]
                     .as_array()
@@ -1632,6 +1712,9 @@ pub(super) async fn recover_resident_turn(
     drop(progress);
     let deliveries =
         store.finish_routed_portable(input, local, &outcome, Some(cfg.entry()), None)?;
+    if let Some(steering) = recovered_steering {
+        steering.resolve(&outcome)?;
+    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     drop(wire_input);

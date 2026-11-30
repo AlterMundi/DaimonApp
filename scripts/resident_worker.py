@@ -135,7 +135,7 @@ class ResidentWorker:
         frame = json.loads(raw)
         # The successor needs protocol decisions and correlation IDs. Prompt,
         # correction and tool-result bodies have their own retained records.
-        keys = ("type", "id", "callId", "controller", "committed", "observeAcceptance",
+        keys = ("type", "id", "callId", "workspace", "controller", "committed", "observeAcceptance",
                 "requireWork", "targetedInterrupt", "steering", "progressStream")
         return {"seq": seq, "status": status,
                 "receipt": {key: frame[key] for key in keys if key in frame}}

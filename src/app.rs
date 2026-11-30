@@ -579,8 +579,10 @@ impl App {
             .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled)
         {
             for recovery in self.shared.store.resident_recoveries()? {
-                self.worker_for_start(recovery.instruction.target, Some(recovery))
-                    .await?;
+                if routing::reserve_resident_recovery(&self.shared, &recovery.instruction) {
+                    self.worker_for_start(recovery.instruction.target, Some(recovery))
+                        .await?;
+                }
             }
         }
         artifact_outputs::recover(self.shared.clone())?;
@@ -3308,6 +3310,8 @@ impl App {
 
         let shared = self.shared.clone();
         let workers = Arc::downgrade(&self.workers);
+        #[cfg(target_os = "linux")]
+        let recovered_sender = tx.clone();
         tokio::spawn(async move {
             #[cfg(target_os = "linux")]
             if let Some(recovery) = recovery
@@ -3317,11 +3321,23 @@ impl App {
                     shared: shared.clone(),
                     workers: recovery_workers,
                 };
-                if foreground::recover_resident_turn(&recovery_app, recovery)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("Resident turn is retained for reconciliation");
+                let key = recovery.instruction.target;
+                let human = recovery.instruction.human_id;
+                let id = recovery.instruction.id.clone();
+                match foreground::recover_resident_turn(&recovery_app, recovery).await {
+                    Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
+                        &recovery_app,
+                        key,
+                        &id,
+                        human,
+                        None,
+                        &recovered_sender,
+                    ),
+                    Ok(()) => {}
+                    Err(_) => {
+                        routing::suspend_resident_recovery(&shared, key, &id);
+                        tracing::warn!("Resident turn is retained for reconciliation");
+                    }
                 }
             }
             let mut pending = std::collections::VecDeque::new();

@@ -212,6 +212,7 @@ pub(super) struct ReattachedWorker {
     pub steer_ids: Vec<String>,
     pub steering: bool,
     pub progress_after: u64,
+    pub workspace: Option<PathBuf>,
 }
 
 /// Claim only the retained process and verify the owner had released the
@@ -230,7 +231,7 @@ pub(super) async fn reattach_committed(
         .join("worker.sock");
     let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
     let mut stream = connect(&socket, &binding, cursor).await?;
-    let (seq, last_call, controller, steering, steer_ids, progress_after) =
+    let (seq, last_call, controller, steering, steer_ids, progress_after, workspace) =
         tokio::time::timeout(ATTACH_TIMEOUT, async {
             let start =
                 exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
@@ -241,6 +242,7 @@ pub(super) async fn reattach_committed(
                 "Resident native start is unconfirmed"
             );
             let controller = start["receipt"]["controller"] == true;
+            let workspace = start["receipt"]["workspace"].as_str().map(PathBuf::from);
             let decision =
                 exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
             ensure!(
@@ -299,13 +301,14 @@ pub(super) async fn reattach_committed(
                 steering,
                 steer_ids,
                 progress_after,
+                workspace,
             ))
         })
         .await??;
     let broker = collect(stream, socket, binding, attempt.to_owned());
     // Rebuild correction results from immutable output, regardless of which
     // acknowledgements the departing collector had already applied.
-    let read_from = if steer_ids.is_empty() { cursor } else { 1 };
+    let read_from = if steering { 1 } else { cursor };
     Ok(ReattachedWorker {
         input: ResidentInput {
             broker: broker.clone(),
@@ -320,6 +323,7 @@ pub(super) async fn reattach_committed(
         steer_ids,
         steering,
         progress_after,
+        workspace,
     })
 }
 
