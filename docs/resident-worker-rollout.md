@@ -128,6 +128,18 @@ one committed submission, the terminal output cursor and one published final.
 Receiving adapter qualification and the six-harness rollback exercise are
 still pending. Production continues to use the existing route until they pass.
 
+For installed Qwen Code, MiniMax Code and Muse, run
+`python3 -B tests/resident_portable_native_io.py PATH_TO_GATEWAY HARNESS PATH_TO_CLI`.
+Select the deployed Node version with `RESIDENT_ACP_TEST_NODE` when the CLI
+requires it. The loopback provider holds the root request open during an actual
+Gateway restart, and the test verifies the same CLI PID, cgroup, Gateway turn
+and native session plus one root submission and one canonical answer. It
+records native title and goal reminder requests separately. The Muse fixture
+also retains its exact MSP command ID, using a synthetic endpoint following
+the [Muse SDK quickstart](https://meta-models.github.io/muse-code-sdk/1.4/generated/examples/quickstart-journey/).
+These fixtures use synthetic credentials and do not test production allowance
+or authenticate against provider accounts.
+
 ## Keep owner ingress present during selection
 
 The owner service can inherit one systemd descriptor named `daimon-owner`.
