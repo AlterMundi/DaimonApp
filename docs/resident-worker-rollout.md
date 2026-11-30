@@ -112,3 +112,36 @@ The opt-in synthetic worker fixture can print local process/socket timings
 with `RESIDENT_WORKER_TEST_TIMINGS=1`. Those timings describe the transport
 and collector restart only. They include no provider, MCP discovery or
 subscription handshake.
+
+## First receiving lane: Claude SDK
+
+Use Claude SDK first. Keep the existing native streaming input and the
+paired-human steering authority on the original turn. The adapter offers
+`progressStream` only when an authorized start explicitly opts in. The
+acknowledged submission decision must select it before the adapter emits any
+`native_progress` frames. Progress carries bounded root draft text, tool names
+and correlated child start/terminal status. It does not carry tool arguments,
+child transcripts or paths. The Gateway collector needs to retain and project
+these events through its existing owner/topic checks and Telegram draft route,
+with coalescing and terminal replacement. A progress projection failing must
+leave native execution and steering intact.
+
+Use the existing joined Claude Telegram steer fixture as the native reference.
+It delays a bounded shell tool, submits both a Telegram original and a
+Conversation original while Claude is working, and verifies their receipts on
+the original native turn, one Claude turn, and one canonical result. Use the
+resident transport fixture to check collector replacement and duplicate input.
+The joined receiving test must then exercise both properties in one run,
+including a Gateway restart after native admission while the tool is held,
+a live Telegram draft and subsequent progress. Observe unchanged native
+worker identity, one final result, no repeated original, and working
+TeleDaimon, Activity and Alerts.
+
+After the authorized rollout, an owner can verify steer in the paired Claude
+topic by starting a harmless turn with one tool long enough for a correction,
+sending a different final-answer marker while that tool is running, and
+checking that the correction changes the answer in the same turn. Inspect
+both original and correction receipts and ensure the native turn ID is shared.
+A visibly queued correction that only takes effect on the next turn fails
+this check. Use the rolling-update qualification above before a production
+binary change.

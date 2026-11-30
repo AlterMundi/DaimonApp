@@ -566,6 +566,7 @@ async function main() {
     const routedHuman = first?.routedHuman === true;
     const routedHostAccess = first?.routedHostAccess === true;
     const fullAccess = first?.humanOriginal === true || routedHostAccess;
+    const progressOffered = fullAccess && !nativeGoalCommand && first?.progressStream === true;
     const alternates = Object.hasOwn(first ?? {}, 'resumeAlternates') ? first.resumeAlternates : [];
     const validResume = prior => closed(prior, ['sessionId', 'scope',
       ...(prior?.quotaBoundary === true ? ['quotaBoundary'] : [])])
@@ -577,6 +578,7 @@ async function main() {
       ...(subscriptionRequired ? ['subscriptionRequired'] : []),
       ...(controllerSelected ? ['controller'] : []), ...(routedHuman ? ['routedHuman'] : []), ...(routedHostAccess ? ['routedHostAccess'] : []),
       ...(nativeGoalCommand ? ['nativeGoalCommand'] : []),
+      ...(progressOffered ? ['progressStream'] : []),
       ...(attachments === undefined ? [] : ['attachments']),
       ...(sessionInstructions === undefined ? [] : ['sessionInstructions']),
       ...(standingIdentity === undefined ? [] : ['standingIdentity']),
@@ -736,6 +738,7 @@ async function main() {
     let observeAcceptance = false;
     let requireWork = false;
     let steeringSelected = false;
+    let progressSelected = false;
     let interruptSelected = false;
     const targetedInterrupt = new AbortController();
     let acceptingSteers = false;
@@ -854,6 +857,10 @@ async function main() {
     }
     const outcome = await runClaudeTurn({
       query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions, interruptSignal: targetedInterrupt.signal,
+      ...(progressOffered ? { async onProgress(progress) {
+        if (!progressSelected) return;
+        await writeFrame(process.stdout, { ...correlation, type: 'native_progress', progress }, stop.signal);
+      } } : {}),
       async onInputAccepted(workObserved) {
         if (requireWork && !workObserved) return false;
         if (observeAcceptance) {
@@ -884,15 +891,17 @@ async function main() {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
           inputAcceptance: true, workAcceptance: true,
+          ...(progressOffered ? { progressStream: true } : {}),
           ...(workspace === undefined ? {} : { workspace }),
           ...(steering ? { steering: true, targetedInterrupt: true } : {}) }, stop.signal);
         const decision = (await input.next()).value;
         steeringSelected = !!steering && decision?.steering === true;
+        progressSelected = progressOffered && decision?.progressStream === true;
         interruptSelected = !!steering && decision?.targetedInterrupt === true;
         observeAcceptance = decision?.observeAcceptance === true;
         requireWork = observeAcceptance && decision.requireWork === true;
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed',
-          ...(steeringSelected ? ['steering'] : []), ...(observeAcceptance ? ['observeAcceptance'] : []),
+          ...(steeringSelected ? ['steering'] : []), ...(progressSelected ? ['progressStream'] : []), ...(observeAcceptance ? ['observeAcceptance'] : []),
           ...(requireWork ? ['requireWork'] : []), ...(interruptSelected ? ['targetedInterrupt'] : [])])
           || decision.schema !== VERSION || decision.type !== 'submission_decision'
           || decision.inputId !== inputId || decision.sessionId !== first.sessionId
