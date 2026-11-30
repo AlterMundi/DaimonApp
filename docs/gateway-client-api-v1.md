@@ -38,6 +38,23 @@ by receipt lookup produces one original. Include own, wrong-binding, anonymous
 and revoked clients, expired cursors, stale writes and a slow subscriber. A
 Telegram echo cannot enter the native writer as a new human input.
 
+### Owned browser API
+
+The receiving dashboard exposes the existing owned session projection as
+`GET /api/gateway/v1/topics/{topic}/history` and `GET
+/api/gateway/v1/topics/{topic}/events`. Use the workspace session identifier
+and the browser's current grant. Send the history page's opaque `earlier` on
+older-page reads. A stream starts from the latest page's `resume` and
+reconnects with its last event ID. Discard a stale cursor on HTTP 409 or an
+SSE `resync` event. IDs and message rows come from the native projection.
+
+`POST /api/gateway/v1/originals` and
+`GET /api/gateway/v1/originals/{original}` use the existing paired
+Conversation entry writer and receipt. The writer still requires its entry
+binding revision, client-allocated original ID and CSRF header. Browser
+workspace scope, original binding and native acceptance remain independently
+checked. The topic reads do not add a direct topic writer or a transport grant.
+
 ## Home publication from a topic
 
 The [Home journey](https://github.com/AlterMundi/daimon-home/pull/3) already
