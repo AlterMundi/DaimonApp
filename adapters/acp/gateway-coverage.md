@@ -33,7 +33,7 @@ each establish different stages of readiness.
 | Harness | Observed receiving state | Next live acceptance |
 | --- | --- | --- |
 | Codex | Primary App Server route. The paired human's four Telegram steers reached one private Codex turn and its final was retained. Direct replies in separate turns reached Telegram. | Confirm one separate human reply from a private turn in the live topic. [DaimonApp #1185](https://github.com/AlterMundi/DaimonApp/pull/1185) |
-| Claude Code | Agent SDK route. Char Design switched to Opus 5.5 medium on the same native session. A direct Telegram `/goal` activated the native goal on that session. | Conditional goal controls by the session itself, paused-state and quota recovery, and interactive Code Mode. |
+| Claude Code | Agent SDK route. Char Design switched to Opus 5.5 medium on the same native session. A direct Telegram `/goal` activated the native goal on that session. The Gateway empty-topic route now also supports a paired subscription worker. The disposable creation fixture covers zero-work creation and later Claude dispatch. Rollout and first live creation are separate. | Conditional goal controls by the session itself, paused-state and quota recovery, and interactive Code Mode. |
 | Antigravity | The designated topic uses native Antigravity through ACP. Live Telegram turns and an attributed delegation return used the same native session. A retained Conversation original and two Telegram originals each match an exact user step in that native session. Their Gateway outcomes remain unconfirmed. | Verify a fresh Conversation answer and its Telegram projection. The retained native user steps establish input receipt only. |
 | Muse Code | The signed body and native MSP topic completed direct turns. Gateway admitted its first live attributed request, which did not reach a native turn. The selected CLI subsequently reported `server_sent_no_usage` on the old preflight while the selected MSP process reported `accountLogin`. | Retry the exact retained request after the receiving fix and verify native admission and return. Visible reports, outbound coordination and steering remain separate capabilities. |
 | Goose | The native ACP worker passed local-provider resume, interruption and catalog fixtures. | Observe a signed production topic from both clients, then delegated work and its return. |
@@ -51,6 +51,11 @@ loopback fixture verifies a native read outside the topic workspace and a signed
 MCP call within the same turn, followed by an exact result and steer receipt.
 The signed body, selected provider, workspace binding and Gateway controller
 authorization still apply.
+
+MiniMax can include the owner-managed `hostToolDirectory` in the worker
+executable search path. The worker preserves its isolated token-plan account.
+Workspace write policy and native subagent accounting require separate
+qualification.
 
 The current Qwen and MiniMax profiles each have a signed read-only catalog
 with `daimon_status`, `shared_skill`, and `dmk_recall`. An authenticated

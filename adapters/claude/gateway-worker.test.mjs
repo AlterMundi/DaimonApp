@@ -154,7 +154,8 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 }
                 const objectSchemas = text === 'Synthetic paired Tribe chat tools.';
                 const withMessaging = objectSchemas || text === 'Synthetic paired chat tools.';
-                const paired = ownerDefault || withMessaging || !!expectedQuote || atSelectedWorkspace || fromCodex || recovered || text === 'Synthetic private tool grant.';
+                const nativeCatalog = text === 'Synthetic paired subscription tools.';
+                const paired = nativeCatalog || ownerDefault || withMessaging || !!expectedQuote || atSelectedWorkspace || fromCodex || recovered || text === 'Synthetic private tool grant.';
                 assert.equal(!!options.mcpServers.matrix_chat, withMessaging);
                 if (withMessaging) {
                   assert.equal(options.mcpServers.matrix_chat.args.at(-1),
@@ -177,7 +178,13 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 const expectedTools = ownerDefault
                   ? ['Bash', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'Write']
                   : paired ? ['Bash', 'Read'] : [];
-                assert.deepEqual(options.tools, [...expectedTools, 'Skill']);
+                assert.deepEqual(options.tools, nativeCatalog
+                  ? { type: 'preset', preset: 'claude_code' } : [...expectedTools, 'Skill']);
+                if (nativeCatalog) {
+                  assert.equal(options.allowedTools.includes('Bash'), false);
+                  assert.ok(options.allowedTools.includes('Glob'));
+                  assert.ok(options.allowedTools.includes('Grep'));
+                }
                 assert.equal(options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,
                   options.env.CLAUDE_CONFIG_DIR && paired ? '1' : undefined);
                 await writeFile(${JSON.stringify(exposure)}, text, { flag: 'wx' });
@@ -251,7 +258,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
       const refusedMessaging = ['messaging-foreign', 'messaging-foreign-socket', 'messaging-expired', 'messaging-broad-grant'];
       const decisions = ['disconnected', 'rejected', 'wrong-correlation', 'profile-changed', 'committed', 'result-lost', 'skill-changed-during-submission',
         'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', 'companion-after-human', 'companion-resume', 'companion-selected-resume', 'owner-default',
-        'subscription-committed', 'subscription-wrong-account', 'subscription-account-drift',
+        'subscription-required-on-api', 'subscription-committed', 'subscription-wrong-account', 'subscription-account-drift',
         'messaging-paired', 'messaging-paired-tribe', 'messaging-paired-isolated',
         'messaging-binding-changed', 'messaging-unpaired', ...refusedMessaging];
       let restrictedScope;
@@ -298,7 +305,10 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
           await writeFile(chatClient, JSON.stringify({ ...chatGrant,
             capability: { ...chatGrant.capability, methods: [...chatGrant.capability.methods, 'runtime.admin'] } }));
         }
-        if (decision === 'subscription-committed') await writeFile(selection, JSON.stringify(subscription));
+        if (decision === 'subscription-committed') {
+          const { hostTools: _hostTools, ...defaultSubscription } = subscription;
+          await writeFile(selection, JSON.stringify(defaultSubscription));
+        }
         if (decision === 'subscription-wrong-account') {
           await writeFile(selection, JSON.stringify({ ...subscription, subscriptionEmail: 'other@example.test' }));
         }
@@ -317,8 +327,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         try {
           const pairedMessaging = decision.startsWith('messaging-paired');
           const messagingChanged = decision === 'messaging-binding-changed';
-          const humanOriginal = pairedMessaging || messagingChanged || ['committed', 'owner-default', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', ...refusedMessaging].includes(decision);
-          const text = decision === 'owner-default' ? 'Synthetic private default.'
+          const humanOriginal = pairedMessaging || messagingChanged || ['committed', 'subscription-committed', 'owner-default', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', ...refusedMessaging].includes(decision);
+          const text = decision === 'subscription-committed' ? 'Synthetic paired subscription tools.'
+            : decision === 'owner-default' ? 'Synthetic private default.'
             : decision === 'messaging-paired-tribe' ? 'Synthetic paired Tribe chat tools.'
             : pairedMessaging || messagingChanged ? 'Synthetic paired chat tools.'
             : decision === 'telegram-quoted-resume' ? 'Synthetic paired Telegram quote.'
@@ -341,6 +352,8 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             : decision === 'workspace-missing' ? join(root, 'absent') : undefined;
           worker.stdin.write(JSON.stringify({ ...correlation, type: 'start', freshNativeSessionId: nativeSessionId,
             resume, humanOriginal, text, body,
+            ...(['subscription-required-on-api', 'subscription-committed'].includes(decision)
+              ? { subscriptionRequired: true } : {}),
             ...(workspace === undefined ? {} : { workspace }),
             ...(decision === 'workspace-selected' ? { topicId: '63' } : {}),
             ...(['changed-skill-metadata', 'updated-guidance-resume'].includes(decision) ? { historySeed } : {}),
@@ -353,7 +366,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             ...(hasAlternate ? { resumeAlternates: [{ sessionId: alternateId, scope: restrictedScope }] } : {}),
           }) + '\n');
           const firstLine = await lines.next();
-          if (refusedMessaging.includes(decision)) {
+          if (refusedMessaging.includes(decision) || decision === 'subscription-required-on-api') {
             assert.equal(firstLine.done, true);
             assert.equal((await exited)[0], 1);
             await assert.rejects(readFile(exposure), { code: 'ENOENT' });

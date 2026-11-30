@@ -32,14 +32,23 @@ intent. A reserved intent binds its exact relay and rechecks it before
 submission and enrollment. If a topic outcome is uncertain, inspect the
 existing intent and keep the existing recovery rules.
 
+A later human title is a separate original. Verify that choice at its source
+before setting `name` on the existing creation request. The intent retains
+`input_ref` as its creation authority and records `name` as the caller's
+selection. It does not link a second original or treat `reason` as human text.
+Use the same creation reference when inspecting an attempt.
+
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-worker/v2`, submit
+When `create.empty_profile` advertises `owner-selected-worker/v3`, submit
 the exact human original, title and reason, an empty `context_selectors`
 list, and an `empty_profile` selecting an installed direct worker.
 For Antigravity, include the exact configured `model` and `effort`. For
-Qwen and MiniMax, specify only `harness`. Their owner-installed profiles
-select the account and model. The older `owner-selected-antigravity/v1`
+Claude, Qwen and MiniMax, specify only `harness`. Their owner-installed
+profiles select the account and model. Claude requires a direct worker with
+a paired subscription profile. The older `owner-selected-worker/v2` does
+not support Claude. Upgrade Gateway and its Claude worker together before
+using the new selection. The older `owner-selected-antigravity/v1`
 capability supports only the explicit Antigravity selection.
 
 Gateway verifies the workspace and enrolls the binding before releasing
@@ -71,6 +80,33 @@ session identity, submission outcome and controls they actually support.
 Matrix authenticates bodies and records their authorized communication.
 Gateway selects the execution adapter for new work. Existing work keeps its
 recorded harness and native session.
+
+### Select a new adapter package for future turns
+
+A portable worker whose wire contract is unchanged can be updated independently
+of the Gateway executable. Install `scripts/selected_worker.py` at an owner-managed
+stable location and configure the engine's existing `worker_command` as:
+
+```text
+PYTHON SELECTED_WORKER SELECTOR INTERPRETER RELATIVE_ENTRY [WORKER_ARGS...]
+```
+
+Use absolute paths for the launcher, selector and interpreter. Prepare a complete
+package in a sibling version directory of the selector. Keep that directory
+immutable while selected or in use. Pin both the command and any matching
+preflight to that selector. After checking the candidate against the serving
+Gateway's worker protocol and profile, replace the selector symlink by atomic
+rename in its parent directory. Future worker processes use the new package.
+An existing worker has already resolved its entry to the previous package and
+keeps that version, including its relative imports and files. Roll back by
+reselecting the previous package. Retain it until its last worker exits.
+
+This first configuration change uses the existing Gateway release procedure.
+The launcher is an adapter-package selector. Replacing the Gateway executable
+with portable workers active still requires independent worker supervision
+and receipt reattachment ([#1199](https://github.com/AlterMundi/DaimonApp/issues/1199)).
+
+### TeleDaimon runtime
 
 TeleDaimon owns the Telegram Bot API, polling offsets, Telegram-specific
 media, topic bindings and outbound delivery receipts. It should exchange
@@ -239,12 +275,42 @@ publish and restore use the same typed owner control after activation. If an
 older manual menu rollback is already bound to a different receiver config,
 keep that record for its original profile.
 
-Track the remaining client extraction in [DaimonApp #452](https://github.com/AlterMundi/DaimonApp/issues/452)
-and the native dispatch boundary in [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
-Retire the Telecodex binary and product name after the independent clients
-have passed receiving acceptance and existing installations have a migration
-path. The MIT license retains the upstream copyright and Telecodex provenance.
-No separate repository or second durable store is required for the cutover.
+### Telecodex retirement roadmap
+
+The work topic is now named DaimonGateway and covers both DaimonGateway and
+TeleDaimon. The named components already serve the split Telegram path. Track
+the remaining native receiver and compatibility entry points in the existing
+issues before retiring the executable.
+
+1. **Finish the component split.** DaimonGateway owns logical topics, native
+   execution and continuation, the canonical journal, goals, coordination and
+   owner controls. TeleDaimon owns Telegram credentials, polling and presentation
+   through Gateway's supported client contract. Move remaining direct Bot API
+   callers, including Activity status and topic markers, behind TeleDaimon.
+   Verify web Conversation without Telegram available and verify Telegram
+   against the same Gateway state. [DaimonApp #452](https://github.com/AlterMundi/DaimonApp/issues/452)
+2. **Remove implicit Codex selection and dependencies from shared paths.**
+   Inventory shared startup, ingress, history, steering, goals, coordination and
+   recovery for Codex-only assumptions. Route common operations through the
+   selected harness binding. If a native operation is unavailable, report the
+   capability gap without starting Codex. Keep Codex-specific behavior in its
+   adapter. Qualify the common lifecycle with Codex and with at least one
+   supported non-Codex harness in an installation with Codex absent. Track
+   remaining capability differences per harness in the
+   [coverage inventory](../adapters/acp/gateway-coverage.md).
+   [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497)
+3. **Migrate the remaining installations and verify continuity.** Use the
+   no-interruption update procedure. Compare logical topics, native session IDs,
+   live turns, goals and accounting, outstanding requests and results, uncertain
+   effects, and Telegram cursor and projection receipts before and after. Verify
+   the live clients and retain the exact predecessor for rollback. Preserve the
+   existing journal and never replay an uncertain effect to prove readiness.
+   [DaimonApp #1199](https://github.com/AlterMundi/DaimonApp/issues/1199)
+4. **Retire the legacy runtime once the named components cover its maintained
+   responsibilities.** Verify that services, operator entry points and supported
+   rollback routes have a compatible successor, then remove the legacy executable
+   from active selection and packaging. Retain the migration instructions, MIT
+   attribution and Telecodex provenance.
 
 ### Logical conversations and native execution
 
@@ -408,6 +474,12 @@ Gateway does not publish a Codex goal snapshot or apply an old Codex intent for 
 currently assigned to Claude. The shared goal controller still needs a
 portable goal binding for inspection and delegated mutations from other
 conversations.
+
+Gateway reserves a reply to an accepted direct Telegram message from the same
+Claude exchange even if the worker declares coverage only for earlier work.
+Declared coverage and completion stay intact. An existing public delivery to
+that topic takes precedence, including its notice if a pending correction
+withholds the answer. Private attributed turns keep their own audience.
 
 The Goose and Antigravity proof profiles expose signed status and the
 owner-selected DMK read. Their observed adapters open a fresh native session
