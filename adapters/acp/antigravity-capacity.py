@@ -26,6 +26,8 @@ BUCKETS = ('gemini-5h', 'gemini-weekly')
 VERSION = '1.5.20'
 USAGE_ENTRY = re.compile(rb'/usage\s+View model quota usage')
 TERMINAL_CONTROL = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
+QUOTA_LOADING = b'loading quota summary'
+QUOTA_FAILED = b'failed to retrieve user quota summary'
 
 
 def collect_status(destination):
@@ -112,24 +114,31 @@ def observe(binary, cwd, model, effort):
     with tempfile.TemporaryDirectory(prefix='daimon-agy-capacity-') as directory:
         root = Path(directory)
         status = root / 'status.json'
+        native_log = root / 'native.log'
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), '--status', str(status)])
         settings = json.dumps({'statusLine': {'type': 'command', 'command': command}})
         child, terminal = pty.fork()
         if child == 0:
             os.chdir(cwd)
             os.environ['TERM'] = 'xterm-256color'
-            os.execv(binary, [binary, '--settings', settings, '--log-file', str(root / 'native.log'),
+            os.execv(binary, [binary, '--settings', settings, '--log-file', str(native_log),
                               '--model', model_id])
         try:
             fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 110, 0, 0))
             display = bytearray()
             phase = 'ready'
+            log_offset = None
             while time.monotonic() < deadline:
                 if select.select([terminal], [], [], .1)[0]:
                     data = os.read(terminal, 16384)
                     if not data:
                         break
                     display = (display + data)[-16384:]
+                if log_offset is not None and native_log.is_file():
+                    with native_log.open('rb') as log:
+                        log.seek(log_offset)
+                        if QUOTA_FAILED in log.read(65536).lower():
+                            return None
                 try:
                     with status.open(encoding='utf-8') as sample:
                         snapshot = json.load(sample)
@@ -147,11 +156,17 @@ def observe(binary, cwd, model, effort):
                     display.clear()
                     phase = 'typed'
                 elif phase == 'typed' and USAGE_ENTRY.search(TERMINAL_CONTROL.sub(b'', display)):
+                    log_offset = native_log.stat().st_size if native_log.is_file() else 0
                     os.write(terminal, b'\r')
                     display.clear()
                     refreshed_after = time.time_ns()
                     phase = 'confirmed'
-                elif phase == 'confirmed' and b'quota' in display.lower() and any(label in display.lower()
+                elif phase == 'confirmed' and QUOTA_LOADING in TERMINAL_CONTROL.sub(b'', display).lower():
+                    # A cached panel can redraw both windows and re-run the
+                    # status line even after a server refresh fails.
+                    display.clear()
+                    phase = 'loading'
+                elif phase == 'loading' and b'quota' in display.lower() and any(label in display.lower()
                         for label in (b'weekly', b'5-hour', b'remaining', b'models & quota')):
                     os.write(terminal, b'\x1b')
                     phase = 'closed'

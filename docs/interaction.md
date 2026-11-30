@@ -1592,9 +1592,9 @@ Token Plan package that provides the native account-quota RPC. Gateway reads
 MiniMax capacity before opening any native session. Older MiniMax packages
 leave capacity unknown. A qualified Antigravity 1.5.20 Gemini route reads the
 selected model's five-hour and weekly quota from the native status line after
-opening its quota panel. The read does not start a conversation. Unsupported
-models, missing windows, and unrecognized terminal states leave capacity
-unknown. Gateway holds a new attributed Muse request before
+observing the native quota panel load. The read does not start a conversation.
+Unsupported models, missing windows, cached panel redraws, and native refresh
+failures leave capacity unknown. Gateway holds a new attributed Muse request before
 opening a native turn when the selected subscription explicitly reports an
 exhausted window. It retains the same request ID and waits for its reset and
 fresh positive capacity. Missing, stale or invalid usage leaves ordinary

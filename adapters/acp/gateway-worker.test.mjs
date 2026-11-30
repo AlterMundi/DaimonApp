@@ -47,7 +47,7 @@ test('Antigravity capacity requires the native quota menu and both fresh model w
       cwd: root, home: root, model: 'gemini-4-neon', effort: 'high',
       matrixStatusCommand: await fixtureObservation(root) }), { mode: 0o600 });
     await writeFile(binary, `#!/usr/bin/python3
-import datetime, json, os, shlex, subprocess, sys, tty
+import datetime, json, os, select, shlex, subprocess, sys, time, tty
 from pathlib import Path
 if sys.argv[1:] == ['models']:
     print('gemini-4-neon-high\\tGemini 4 Neon (High)')
@@ -69,14 +69,20 @@ status({'gemini-5h': window, 'gemini-weekly': window})
 assert sys.stdin.read(6) == '/usage'
 if mode == 'unknown menu':
     print('/usage  Start generic work with quota text', flush=True)
-    import select
     if select.select([sys.stdin.fileno()], [], [], 0.5)[0]:
         Path('sent-unrecognized').touch()
     sys.exit(0)
 print('/usage  View model quota usage', flush=True)
 assert sys.stdin.read(1) == '\\r'
+if mode != 'cached panel':
+    print('Loading quota summary', flush=True)
+    time.sleep(0.2)
+if mode == 'backend failure':
+    logfile = Path(args[args.index('--log-file') + 1])
+    logfile.write_text('Failed to retrieve user quota summary\\n')
 print('Models & Quota - weekly', flush=True)
-assert sys.stdin.read(1) == '\\x1b'
+if mode not in ('cached panel', 'backend failure'):
+    assert sys.stdin.read(1) == '\\x1b'
 windows = {'gemini-5h': window, 'gemini-weekly': window}
 if mode == 'exhausted':
     windows['gemini-5h'] = {**window, 'remaining_fraction': 0}
@@ -84,11 +90,11 @@ if mode == 'missing window':
     del windows['gemini-weekly']
 if mode != 'cached only':
     status(windows)
-import time
 time.sleep(0.4)
 `, { mode: 0o700 });
     for (const [mode, key] of [['available', 'availableUntilMs'], ['exhausted', 'exhaustedUntilMs'],
-      ['missing window', null], ['unknown menu', null], ['cached only', null]]) {
+      ['missing window', null], ['unknown menu', null], ['cached only', null],
+      ['cached panel', null], ['backend failure', null]]) {
       await writeFile(scenario, mode);
       const { stdout } = await exec(process.execPath, [worker, '--observe-capacity', profile], { env: {} });
       const result = JSON.parse(stdout);
