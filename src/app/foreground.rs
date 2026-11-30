@@ -131,10 +131,16 @@ impl WorkerProgress {
         }
     }
 
-    fn receive(&mut self, progress: &Value) {
+    fn working(&self) {
+        if self.text.is_empty() && self.drafts.borrow().is_empty() {
+            self.drafts.send_replace("Working…".to_owned());
+        }
+    }
+
+    fn receive(&mut self, progress: &Value, publish: bool) {
         if matches!(progress["kind"].as_str(), Some("tool" | "subagent")) {
-            if self.text.is_empty() && self.drafts.borrow().is_empty() {
-                self.drafts.send_replace("Working…".to_owned());
+            if publish {
+                self.working();
             }
             return;
         }
@@ -146,9 +152,21 @@ impl WorkerProgress {
             // snapshot for a slow transport.
             let remaining = 640_usize.saturating_sub(self.text.chars().count());
             self.text.extend(delta.chars().take(remaining));
-            if remaining != 0 {
-                self.drafts.send_replace(self.text.clone());
+            if publish && remaining != 0 {
+                self.publish_text();
             }
+        }
+    }
+
+    fn publish_text(&self) {
+        if !self.text.is_empty() {
+            self.drafts.send_if_modified(|published| {
+                if published == &self.text {
+                    return false;
+                }
+                published.clone_from(&self.text);
+                true
+            });
         }
     }
 }
@@ -157,6 +175,28 @@ impl Drop for WorkerProgress {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_progress_reconstructs_one_preview_before_receiving_new_text() {
+    let (drafts, mut updates) = tokio::sync::watch::channel(String::new());
+    let mut progress = WorkerProgress {
+        drafts,
+        task: tokio::spawn(std::future::pending()),
+        text: String::new(),
+    };
+    progress.working();
+    assert_eq!(&*updates.borrow_and_update(), "Working…");
+    progress.receive(&json!({"kind":"draft","text":"First"}), false);
+    progress.receive(&json!({"kind":"draft","text":" sentence."}), false);
+    assert!(!updates.has_changed().unwrap());
+    progress.publish_text();
+    assert_eq!(&*updates.borrow_and_update(), "First sentence.");
+    progress.publish_text();
+    assert!(!updates.has_changed().unwrap());
+    progress.receive(&json!({"kind":"draft","text":" Second."}), true);
+    assert_eq!(&*updates.borrow_and_update(), "First sentence. Second.");
 }
 
 pub(in crate::app) struct WorkerController<'a> {
@@ -742,7 +782,7 @@ pub(in crate::app) async fn execute_worker(
             }
             if frame["type"] == "native_progress" && negotiated_progress {
                 if let Some(progress) = progress.as_mut() {
-                    progress.receive(&frame["progress"]);
+                    progress.receive(&frame["progress"], true);
                 }
                 frame = Value::Null;
                 continue;
@@ -762,6 +802,9 @@ pub(in crate::app) async fn execute_worker(
                     frame["nativeSessionId"].as_str() == Some(native),
                     "Native input receipt differs from the committed turn"
                 );
+                if let Some(progress) = progress.as_ref() {
+                    progress.working();
+                }
                 #[cfg(target_os = "linux")]
                 let resident_position = match &output {
                     Output::Resident(output) => Some((session, output.cursor())),
@@ -1641,12 +1684,11 @@ pub(super) async fn recover_resident_turn(
                     super::topic_publications::wake(app.shared.clone(), input.target);
                 }
             }
-            Some("native_progress") if output.cursor() > progress_after => {
+            Some("native_progress") => {
                 if let Some(progress) = progress.as_mut() {
-                    progress.receive(&frame["progress"]);
+                    progress.receive(&frame["progress"], output.cursor() > progress_after);
                 }
             }
-            Some("native_progress") => {}
             Some("steer_ready") if steering => {
                 anyhow::ensure!(
                     !steer_ready && frame.as_object().is_some_and(|object| object.len() == 4),
@@ -1786,6 +1828,15 @@ pub(super) async fn recover_resident_turn(
                 break outcome;
             }
             _ => anyhow::bail!("Resident callback or steer needs further reconciliation"),
+        }
+        if output.cursor() == progress_after
+            && let Some(progress) = progress.as_ref()
+        {
+            if progress.text.is_empty() {
+                progress.working();
+            } else {
+                progress.publish_text();
+            }
         }
     };
     outcome["residentAttempt"] = json!(selected.attempt);
