@@ -101,6 +101,17 @@ An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.
 
+For a Gateway binary replacement, the owner socket can arm
+`rollout begin UUID` before checking active resident workers.
+`rollout status UUID` reports how many routed portable turns still lack their
+resident binding. Wait for `ready` before replacing the collector. The fence
+retains new portable originals before native preparation and keeps SQLite
+available to existing workers and the old collector. The successor requeues
+only those confirmed unsent originals under their retained binding and epoch.
+Steering and the receipt paths of existing turns stay available.
+If the replacement is abandoned, `rollout cancel UUID` releases the matching
+fence. A fence applies only to its writer and expires after three minutes.
+
 This first configuration change uses the existing Gateway release procedure.
 The launcher is an adapter-package selector. Replacing the Gateway executable
 with portable workers active still requires independent worker supervision

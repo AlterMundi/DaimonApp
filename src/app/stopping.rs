@@ -32,6 +32,7 @@ pub(super) async fn telegram_command(
     if args.starts_with("quota ")
         || args.starts_with("coordination graph")
         || args.starts_with("hold ")
+        || args.starts_with("rollout ")
     {
         bail!("This owner control requires the local owner socket");
     }
@@ -55,6 +56,21 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if let Some(selected) = args.strip_prefix("rollout ") {
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
+        let (verb, id) = selected
+            .split_once(' ')
+            .context("Use rollout begin|status|cancel UUID")?;
+        let result = app
+            .shared
+            .store
+            .portable_rollout_control(verb, Uuid::parse_str(id)?)?;
+        if verb == "cancel" {
+            super::backend::recover_rollout_originals(app).await;
+        }
+        return Ok(result);
+    }
     if let Some(selected) = args.strip_prefix("hold ") {
         return super::session_requests::owner_hold(app, human, selected).await;
     }

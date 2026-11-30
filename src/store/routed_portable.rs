@@ -804,7 +804,7 @@ fn telegram_original_epoch_on(
     Ok((!accepted.is_empty()).then_some(epoch))
 }
 
-fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
     let source = super::routing::source_on(conn, &input.id, input.human_id)?;
     let allowed = if source.channel == "conversation" {
         source.tribu_source.is_none()
@@ -1895,7 +1895,7 @@ impl Store {
         &self,
         input: &Instruction,
         request: &TurnRequest,
-    ) -> Result<(i64, bool)> {
+    ) -> Result<Option<(i64, bool)>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
@@ -1908,6 +1908,10 @@ impl Store {
                 && current_on(&tx, &current, &self.instance_id)?,
             "Routed input retired before native preparation"
         );
+        if super::portable_rollout::defer_on(&tx, &self.instance_id, &current)? {
+            tx.commit()?;
+            return Ok(None);
+        }
         let paired = paired_host_access_on(&tx, &current)?;
         let local =
             super::record_turn_started_on(&tx, current.target_session, request, Some(&current.id))?;
@@ -1932,8 +1936,9 @@ impl Store {
             "UPDATE sessions SET busy=1 WHERE id=?1",
             [current.target_session],
         )?;
+        super::portable_rollout::claimed_on(&tx, &current.id)?;
         tx.commit()?;
-        Ok((local, paired))
+        Ok(Some((local, paired)))
     }
 
     pub(crate) fn routed_acp_session(
@@ -3386,7 +3391,10 @@ mod tests {
             review_mode: None,
             override_search_mode: None,
         };
-        let (local, paired) = store.begin_routed_portable(&input, &request).unwrap();
+        let (local, paired) = store
+            .begin_routed_portable(&input, &request)
+            .unwrap()
+            .unwrap();
         assert!(paired);
         let owner =
             json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
@@ -3600,7 +3608,10 @@ mod tests {
             prompt: next.text.clone(),
             ..request
         };
-        let (local, paired) = store.begin_routed_portable(&next, &continuation).unwrap();
+        let (local, paired) = store
+            .begin_routed_portable(&next, &continuation)
+            .unwrap()
+            .unwrap();
         assert!(paired);
         assert!(
             store

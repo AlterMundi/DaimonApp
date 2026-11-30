@@ -69,6 +69,7 @@ pub(crate) use matrix::publication::{
 };
 pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
+mod portable_rollout;
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
 pub(crate) use routed_portable::{
