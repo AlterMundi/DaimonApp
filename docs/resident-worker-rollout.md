@@ -147,7 +147,9 @@ Run `python3 -B tests/resident_codex_io.py PATH_TO_GATEWAY PATH_TO_CODEX`
 for the separately supervised Codex App Server. The loopback Responses
 provider holds a real native turn while Gateway restarts. Gateway checks
 retained native output at startup and attaches to the exact physical writer.
-The fixture requires automatic attachment before the periodic recovery pass,
+The startup pass selects collections with a recorded physical turn. Nexus
+continues to reconcile its accepted requests through its exact-turn summary
+reader. The fixture requires automatic attachment before the periodic recovery pass,
 one provider request, one displayed final and settlement of the original
 Telegram receipt. The independent Activity observer keeps its PID and publishes
 a fresh connected reading after replacement. A legacy rollback has until its
