@@ -2793,9 +2793,12 @@ mod tests {
         store
             .record_turn_finished(local, "completed", None)
             .unwrap();
-        edge(Some("TASK_STATE_COMPLETED"));
-        let completed = query(&store, 100, None, args.clone());
-        assert_eq!(completed["edges"][0]["return"], "none");
+        // The destination's turn ended without declaring the request done:
+        // nobody is working on it, so the caller must continue or close it.
+        edge(Some("TASK_STATE_INPUT_REQUIRED"));
+        let ended = query(&store, 100, None, args.clone());
+        assert_eq!(ended["edges"][0]["return"], "none");
+        assert_eq!(ended["edges"][0]["actions"][0], "provide_input");
 
         let (with_result, work, _) = send("returns");
         let delivery = result(&store, &target, &work);

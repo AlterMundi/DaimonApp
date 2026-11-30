@@ -172,9 +172,10 @@ impl Evidence {
                         apply(Event::Failed(FailureReason::Quota))?
                     }
                     Some("failed") => return Err(ProjectionGap::FailureReasonUnavailable),
-                    Some("completed") if confirmed && !self.result_deferred => {
-                        apply(Event::Completed)?
-                    }
+                    // The destination's turn ended without declaring the request
+                    // done (a progress result, a deferral or no result at all).
+                    // Nobody is working on it now: the caller has to continue or close it.
+                    Some("completed") if confirmed => apply(Event::InputRequired)?,
                     Some("completed") if !confirmed => {
                         return Err(ProjectionGap::InconsistentDelivery);
                     }
