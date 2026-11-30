@@ -33,8 +33,12 @@ class Merge(Goals):
             return True
         if method == 'thread/turns/list' and p.get('itemsView') == 'full':
             assert p['sortDirection'] == 'desc'
-            history = list(reversed(self.histories[p['threadId']]))
-            if self.holding.get(p['threadId']):
+            thread = p['threadId']
+            if thread not in self.histories:
+                send({'id': ident, 'error': {'code': -32602, 'message': 'Thread history unavailable'}})
+                return True
+            history = list(reversed(self.histories[thread]))
+            if self.holding.get(thread):
                 history.insert(0,{'id':self.holding[p['threadId']],'status':'inProgress','items':[{'type':'userMessage','content':[{'type':'text','text':self.inputs[p['threadId']]}]},{'type':'agentMessage','text':'A provisional research intuition; not an agreement.'}]})
             result={'data':history}
             if self.repeat_cursor:result['nextCursor']='repeated'

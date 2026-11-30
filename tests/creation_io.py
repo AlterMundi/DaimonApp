@@ -915,7 +915,21 @@ timeout_seconds=5
                 }[resident_terminal]
             if resident_terminal == 'interrupted' and interrupt_after:
                 prompt += ' Interrupt after restart.'
-            assert j.admit(prompt, topic=77)
+            rollout = str(uuid.uuid4())
+            fence = j.read('rollout', 'begin', rollout)['result']
+            assert fence['ready'] and fence['preparing'] == 0
+            j.read('rollout', 'cancel', str(uuid.uuid4()), ok=False)
+            assert j.read('rollout', 'status', rollout)['result'] == fence
+            update = j.admit(prompt, topic=77)
+            query = ("SELECT i.phase,json_extract(i.doc,'$.local_turn') "
+                     "FROM interaction_instructions i JOIN interaction_sources s ON i.input_id=s.id "
+                     "WHERE s.update_id=?")
+            j.wait(lambda: j.row(query, (update,)) == [('retained_unsent', None)])
+            assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
+            j.stop()
+            j.start()
+            j.wait_control_socket(j.socket)
+            assert not j.read('rollout', 'status', rollout)['result']['armed']
             if restart_resident:
                 j.wait((j.root / 'resident-draft-observed').exists)
                 j.wait((j.root / 'native-pid').exists)
@@ -952,6 +966,8 @@ timeout_seconds=5
                 if resident_terminal == 'interrupted' and not interrupt_after:
                     j.admit('/interrupt', topic=77)
                     j.wait((j.root / 'resident-native-interrupt').exists)
+                live_gate = str(uuid.uuid4())
+                assert j.read('rollout', 'begin', live_gate)['result']['ready']
                 predecessor = j.process.pid
                 j.stop()
                 assert pathlib.Path(f'/proc/{native}').exists()

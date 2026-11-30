@@ -25,10 +25,45 @@ behavior, including recovery after lost acknowledgements.
 
 ## Current receiving status
 
-Status recorded on 2026-11-29. The sections below retain qualification evidence
-from earlier revisions. A signed receiving body, a provider turn outside
+A signed receiving body, a provider turn outside
 Gateway, an isolated cross-surface fixture and a live cross-surface topic
 each establish different stages of readiness.
+
+### Turn continuity and scheduled handoffs
+
+Updated on 2026-11-30. The installed Claude, Codex, Antigravity, Muse, Qwen
+and MiniMax workers each kept a live turn in one disposable stack across
+Gateway upgrade, rollback and re-upgrade. Each original produced one retained
+result. TeleDaimon, Activity and Alerts remained healthy, and Claude showed
+its draft before the final result. The combined production acceptance is open.
+[Qualification evidence](https://github.com/AlterMundi/DaimonApp/issues/1199#issuecomment-7291772492)
+
+- Codex startup collection is merged for already-bound turns. It uses the
+  existing external App Server and keeps Nexus on its dedicated recovery path.
+  [Codex startup recovery](https://github.com/AlterMundi/DaimonApp/pull/1226)
+- The portable collector fix covers known-unsent originals and committed turns
+  whose source admission retired. Production selection awaits independent
+  technical review and integration.
+  [Portable collector recovery](https://github.com/AlterMundi/DaimonApp/pull/1222)
+- Claude model and effort selection are merged as a per-topic, per-turn
+  facility. Provider model readback remains the live verification boundary.
+  [Claude model and effort](https://github.com/AlterMundi/DaimonApp/pull/1213)
+- Gateway supports timed and dependent handoffs. The expiry regression checks
+  that a request which expires while Gateway is stopped returns exactly once
+  to its caller and never starts at the destination.
+  [Expiry qualification](https://github.com/AlterMundi/DaimonApp/pull/1229)
+
+| Selected provider | Capacity evidence for explicit holds | Remaining acceptance |
+| --- | --- | --- |
+| Codex and Claude | Existing structured App Server and subscription reads. | Qualify the release decision on each selected account. |
+| Muse | Installed native usage and exact history were qualified in an isolated restart after a confirmed refusal before work. | Integrate and verify the selected package, including accounts with missing usage data. [Muse recovery](https://github.com/AlterMundi/DaimonApp/pull/1228) |
+| Antigravity | The selected 1.5.20 Gemini route returned both windows without starting a turn. Tests cover failed refreshes that redraw cached windows and one delayed handoff through restart. | Integrate and verify a production capacity hold. [Antigravity capacity](https://github.com/AlterMundi/DaimonApp/pull/1231) |
+| Qwen | The selected Singapore Token Plan route retains typed provider quota failures. | Verify a model-free quota observation tied to the same inference plan. [Qwen quota](https://github.com/AlterMundi/DaimonApp/pull/1219) |
+| MiniMax | The isolated Gateway held an original through restart and returned one result when its test account reported capacity. Stock MiniMax 0.8.0 lacks the structured account RPC. | Obtain the observation through a maintained native release and verify the selected OAuth profile. [MiniMax capacity](https://github.com/AlterMundi/DaimonApp/pull/1230) |
+
+### Topic-level receiving evidence
+
+Observations recorded on 2026-11-29.
 
 | Harness | Observed receiving state | Next live acceptance |
 | --- | --- | --- |
@@ -182,7 +217,7 @@ limit, a repeated limit, a changed account, and explicit pause before reset.
 | Claude Code | One-shot recovery and same-session guards are present for selected topics. Prove the automatic arm, reset, one notice and same-session continuation together. Qualify native goal pause and resume separately. |
 | Antigravity | Native session load is qualified. Identify the structured provider refusal and the installed adapter's reset/readback evidence. |
 | Goose | Observe the selected provider's quota signal through ACP or its native side channel and qualify resumed work on the same Goose session. |
-| Qwen Code | Qualify Singapore Token Plan exhaustion and recovery with the same signed topic and OAuth selection. |
+| Qwen Code | Gateway can retain a typed subscription quota receipt from Qwen ACP 0.28.7, including reset when supplied. The selected Singapore Token Plan uses the OpenAI-compatible lane. Its installed ACP process reduces a provider 429 to a generic rate-limit error. The pinned native patch preserves the documented Token Plan quota response and kept normal throttling distinct in a disposable ACP test. A rebuilt receiving artifact and fresh capacity evidence on the selected lane still need qualification. [Qwen subscription contract](https://github.com/QwenLM/qwen-code/blob/main/docs/design/qwen-subscription.md) · [Token Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/token-plan-faq) |
 | MiniMax Code | Qualify Global Token Plan exhaustion, reset and resumed work with the original native goal/accounting. |
 | Muse Code | MSP documents `usage/read` and `usage/changed`. The selected account may omit usage. Qualify an actual terminal quota refusal and independently observable reset before scheduling recovery. [Muse Code release notes](https://dev.meta.ai/docs/muse-code/changelog) |
 

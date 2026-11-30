@@ -10,6 +10,7 @@ import subprocess
 import sqlite3
 import sys
 import threading
+import time
 from routing_io import Routing
 
 
@@ -192,6 +193,131 @@ def scheduled_local_hold(binary, seconds):
         print('PASS a held request survived Gateway restart, started at its retained time and returned once')
     finally:
         j.close()
+
+def expired_dependency_returns_to_caller_after_restart(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        initial_rpc_count = len(j.rpc)
+        j.admit('/self#Alpha Schedule a dependency that will expire.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        parent = j.instructions(7)[0][0]
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def send(key, start, expires):
+            success, result = j.tool(7, 'session_request', {
+                'parent_instruction': parent, 'request_id': key,
+                'selector': '/self#Beta', 'text': key,
+                'hold': {'start': start, 'expires_at': expires.isoformat()},
+            })
+            assert success and result['new_admission'], result
+            assert result['request']['hold']['phase'] == 'held'
+            return result['request']['id'], result['instruction']['id']
+
+        prerequisite, _ = send('expiry-prerequisite', {
+            'not_before': (now + datetime.timedelta(minutes=3)).isoformat(),
+        }, now + datetime.timedelta(minutes=4))
+        expires = now + datetime.timedelta(seconds=15)
+        expiring, target = send('expiry-dependent', {
+            'after_request': {'request_id': prerequisite},
+        }, expires)
+        j.defer(7)
+        j.idle()
+
+        def start_after(previous_pid):
+            j.start()
+            j.wait_control_socket(j.socket)
+            assert j.process.pid != previous_pid
+
+        def target_submissions():
+            return [call['method'] for call in j.rpc[initial_rpc_count:]
+                    if call.get('method') in ('turn/start', 'turn/steer')
+                    and call.get('params', {}).get('threadId') == 'native-topic-8']
+
+        def request():
+            return j.read('hold', 'show', expiring)['result']['request']
+
+        previous_pid = j.process.pid
+        j.stop()
+        retained = j.row('SELECT doc FROM interaction_session_requests WHERE id=?', (expiring,))
+        assert json.loads(retained[0][0])['hold']['phase'] == 'held'
+        time.sleep(max(0, (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()))
+        start_after(previous_pid)
+        j.wait(lambda: request()['hold']['phase'] == 'expired'
+               and bool(request()['return_instruction']), seconds=35)
+        returned = request()['return_instruction']
+        j.wait(lambda: j.row('SELECT phase FROM interaction_instructions WHERE id=?',
+                            (returned,)) == [('accepted',)], seconds=25)
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?',
+                     (target,)) == [('cancelled',)]
+        assert any(row[0] == returned for row in j.instructions(7))
+        success, result = j.tool(7, 'session_receive', {'request_id': expiring})
+        assert success and result['canonical_result']['status'] == 'hold_expired', result
+        assert result['canonical_result']['return_instruction'] == returned
+        assert not target_submissions(), target_submissions()
+        j.answer(7, 'Acknowledged the expired synthetic request.')
+        j.idle()
+        previous_pid = j.process.pid
+        j.stop()
+        start_after(previous_pid)
+        assert request()['return_instruction'] == returned
+        assert sum(row[0] == returned for row in j.instructions(7)) == 1
+        assert not target_submissions(), target_submissions()
+        print('PASS an expired dependency returns once to the original caller across restarts')
+    finally:
+        j.close()
+
+
+def current_human_original_cancels_exact_hold(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.allow_native_launch = True
+        j.admit('/self#Alpha Schedule a synthetic request to Beta.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        previous = j.instructions(7)[0][0]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ok, result = j.tool(7, 'session_request', {
+            'parent_instruction': previous,
+            'request_id': 'fixture-hold',
+            'selector': '/self#Beta',
+            'text': 'Synthetic request to hold.',
+            'hold': {'start': {'not_before': (now + datetime.timedelta(minutes=5)).isoformat()},
+                     'expires_at': (now + datetime.timedelta(minutes=10)).isoformat()},
+        })
+        assert ok and result['request']['hold']['phase'] == 'held', result
+        held = result['request']['id']
+        target = result['instruction']['id']
+        j.defer(7)
+        j.idle()
+        j.admit('Cancel my scheduled request to Beta.', topic=7)
+        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        packet = j.packets['native-topic-7'][-1]
+        context = ''.join(value['value'] for key, value in sorted(packet['additionalContext'].items())
+                          if key == 'telecodex.runtime' or key.startswith('telecodex.runtime.'))
+        assert held in context and 'session_request_cancel' in context
+        ok, inputs = j.tool(7, 'coordination_inputs', {})
+        current = j.instructions(7)[1][0]
+        assert ok and any(item['instruction'] == current and item['eligible_human_parent'] for item in inputs['inputs']), inputs
+        ok, refusal = j.tool(7, 'session_request_cancel',
+                             {'request_id': held, 'original_instruction': previous})
+        assert not ok and 'accepted in this native turn' in refusal, refusal
+        assert j.read('hold', 'show', held)['result']['request']['hold']['phase'] == 'held'
+        ok, settled = j.tool(7, 'session_request_cancel',
+                             {'request_id': held, 'original_instruction': current})
+        assert ok and settled['request']['hold']['phase'] == 'canceled', settled
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (target,)) == [('cancelled',)]
+        ok, returned = j.tool(7, 'session_receive', {'request_id': held})
+        assert ok and returned['canonical_result']['status'] == 'hold_canceled', returned
+        canonical = returned['canonical_result']
+        ok, repeated = j.tool(7, 'session_receive', {'request_id': held})
+        assert ok and repeated['canonical_result'] == canonical, repeated
+        assert repeated['new_return_instruction'] is None, repeated
+        assert 'native-topic-8' not in j.runs
+        print('PASS current human original carries the held request, stale original is refused, exact cancellation returns without target launch')
+    finally:
+        j.close()
+
 
 def dependent_hold_and_cancellation(binary):
     j = Sessions(binary, control=True)
@@ -647,7 +773,9 @@ if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     live_return(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
+    expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)
+    current_human_original_cancels_exact_hold(binary)
     general_continues_handoff(binary)
     private_draft_does_not_become_public(binary)
     direct_topic_request_and_return(binary)

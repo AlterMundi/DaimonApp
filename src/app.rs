@@ -602,6 +602,7 @@ impl App {
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
+        backend::recover_rollout_originals(self).await;
         stopping::start_control_socket(
             self.clone(),
             #[cfg(unix)]
@@ -631,6 +632,11 @@ impl App {
         });
         let heartbeat_app = self.clone();
         let heartbeat_loop = tokio::spawn(async move {
+            // Reattach retained Codex output as soon as the new Gateway owns
+            // the store. The periodic maintenance loop remains its fallback.
+            if native_recovery::startup(&heartbeat_app).await.is_err() {
+                tracing::warn!("Startup native output recovery remains pending");
+            }
             heartbeat_app.run_instance_heartbeat_loop().await;
         });
         *self

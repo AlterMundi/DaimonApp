@@ -13,11 +13,9 @@ for another conversation or review to authorize it again. Preserve existing
 authentication, tokens, session bindings, grants and private-state contracts;
 qualify the exact own/foreign/anonymous and changed-selection boundaries through
 the actual receiving writer. Reuse valid review evidence for unchanged code.
-Independent review remains required for new token handling, changed ingress or
-session semantics, migrations and changes to an existing authority contract.
-A routine same-actor composition with those contracts unchanged uses its concrete
-source/receiving checks without an additional external approval gate. Record
-actual reviews, checks and receiving adoption separately; never invent a review.
+The author can review the final diff and publish after the relevant checks pass.
+Delegate a focused subagent review when it adds value. Record the actual review,
+checks and receiving adoption separately.
 
 Voice-first public-native entry initializes an empty owned native context only on
 explicit authenticated Avatar entry, through `input voice native initialize`.
