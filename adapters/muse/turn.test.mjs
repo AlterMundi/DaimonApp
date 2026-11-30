@@ -88,9 +88,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     case 'turn/start': {
       const turnId = request.params.commandId;
       respond(request.id, {commandId:turnId, turnId, status:'accepted', disposition:'started', startedNewTurn:true});
+      const message = process.env.MUSE_TEST_PROVIDER_MESSAGE;
+      const error = message
+        ? {kind:'modelError',requestDenied:true,message}
+        : {kind:'modelError',requestDenied:true,quota:{limitKind:'tierLimit',resetsAtMs:1796049047100}};
       console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{
-        sessionId:request.params.sessionId,turnId,terminal:'failed',
-        error:{kind:'modelError',requestDenied:true,quota:{limitKind:'tierLimit',resetsAtMs:1796049047100}}
+        sessionId:request.params.sessionId,turnId,terminal:'failed',error,
       }}));
       return;
     }
@@ -132,6 +135,21 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       phase:'subscription_limited', sessionId, commandId, nativeTurn:commandId, terminalObserved:true,
       limit:{window:'provider_tier',resets_at:1796049048},
     });
+    for (const [message, limit] of [
+      ['API error 429: Subscription quota exhausted. Your usage window resets at 2026-11-30T09:10:47Z.',
+        {window:'provider_tier',resets_at:1796029847}],
+      ['API error 429: Request rate too high.', undefined],
+    ]) {
+      const commandId = museCommandId();
+      const outcome = await runMuseTurn({
+        binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+        env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_PROVIDER_MESSAGE:message},
+        commandId, text:'An isolated provider failure', timeoutMs:5000, beforeSubmit:() => true,
+      });
+      assert.equal(outcome.phase, limit ? 'subscription_limited' : 'uncertain');
+      assert.deepEqual(outcome.limit, limit);
+      assert.equal(outcome.workObserved, undefined);
+    }
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

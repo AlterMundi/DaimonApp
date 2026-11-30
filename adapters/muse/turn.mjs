@@ -99,6 +99,35 @@ export async function observeMuseCapacity(profile, signal = AbortSignal.timeout(
   }
 }
 
+function subscriptionLimit(terminal) {
+  if (terminal.terminal !== 'failed') return null;
+  const error = terminal.error;
+  const quota = error?.quota;
+  if (quota && typeof quota === 'object' && !Array.isArray(quota)) {
+    const resetsAt = Number.isSafeInteger(quota.resetsAtMs) && quota.resetsAtMs > 0
+      ? Math.ceil(quota.resetsAtMs / 1000) : undefined;
+    return {
+      ...(quota.limitKind === 'tierLimit' ? { window: 'provider_tier' } : {}),
+      ...(resetsAt === undefined ? {} : { resets_at: resetsAt }),
+    };
+  }
+  // Installed MSP v1 releases can carry a settled quota error as a provider
+  // message. Only classify the exact provider diagnostic on the matched
+  // terminal event. A generic 429 or a model message is not quota evidence.
+  const message = error?.message;
+  if (error?.kind !== 'modelError' || typeof message !== 'string' || message.length > 2048
+      || !/^API error 429\b/.test(message) || !message.includes('Subscription quota exhausted')) {
+    return null;
+  }
+  const reset = /Your usage window resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b/.exec(message)?.[1];
+  const millis = reset ? Date.parse(reset) : NaN;
+  return {
+    window: 'provider_tier',
+    ...(Number.isFinite(millis) && new Date(millis).toISOString() === reset.replace('Z', '.000Z')
+      ? { resets_at: Math.ceil(millis / 1000) } : {}),
+  };
+}
+
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
@@ -180,18 +209,13 @@ export async function runMuseTurn({
       throw new Error('MSP original was not confirmed on an independent native turn');
     }
     while (terminal?.turnId !== nativeTurn) event(await receive());
-    // MSP v1 carries typed quota details on the settled turn error. The
-    // receiving protocol distinguishes quota evidence from proof of no work.
-    const quota = terminal.error?.quota;
-    if (terminal.terminal === 'failed' && quota && typeof quota === 'object') {
-      const resetsAt = Number.isSafeInteger(quota.resetsAtMs) && quota.resetsAtMs > 0
-        ? Math.ceil(quota.resetsAtMs / 1000) : undefined;
+    const quota = subscriptionLimit(terminal);
+    if (quota) {
       return {
         phase: 'subscription_limited', sessionId: selected, commandId, nativeTurn,
         terminalObserved: true,
         ...(finalItem?.turnId === nativeTurn ? { workObserved: true } : {}),
-        limit: { ...(quota.limitKind === 'tierLimit' ? { window: 'provider_tier' } : {}),
-          ...(resetsAt === undefined ? {} : { resets_at: resetsAt }) },
+        limit: quota,
       };
     }
     if (terminal.terminal !== 'completed' || finalItem?.turnId !== nativeTurn
