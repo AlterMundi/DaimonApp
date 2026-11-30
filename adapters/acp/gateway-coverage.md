@@ -184,7 +184,7 @@ limit, a repeated limit, a changed account, and explicit pause before reset.
 | Goose | Observe the selected provider's quota signal through ACP or its native side channel and qualify resumed work on the same Goose session. |
 | Qwen Code | Qualify Singapore Token Plan exhaustion and recovery with the same signed topic and OAuth selection. |
 | MiniMax Code | Qualify Global Token Plan exhaustion, reset and resumed work with the original native goal/accounting. |
-| Muse Code | MSP documents `usage/read` and `usage/changed`. The selected account may omit usage. Qualify an actual terminal quota refusal and independently observable reset before scheduling recovery. [Muse Code release notes](https://dev.meta.ai/docs/muse-code/changelog) |
+| Muse Code | An isolated Gateway with installed Muse retained a held request across an exhausted usage reading and restart. It dispatched once after a fresh positive reading. The current adapter branch retains positive work evidence with the quota receipt. Automatic retry still needs an effective runtime proof before repeating an input: the installed host can execute a pre-model hook even when a later hook inventory is empty. [Qualification](https://github.com/AlterMundi/DaimonApp/issues/1207#issuecomment-7285120155) |
 
 ## Upstream contribution map
 
