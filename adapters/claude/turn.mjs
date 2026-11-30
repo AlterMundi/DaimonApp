@@ -293,7 +293,7 @@ export async function runClaudeTurn({
       if (profile.sharedDmk) mcpServers.hmk = { ...mcpServers.hmk, alwaysLoad: true };
     }
     const builtins = [...hostTools, ...discoveryTools, ...(sharedSkills ? ['Skill'] : [])];
-    const allowedTools = [...hostTools, ...discoveryTools,
+    const allowedTools = [...(profile.nativeCatalog ? [] : [...hostTools, ...discoveryTools]),
       ...expected.flatMap(({ name, tools }) => tools.map(tool => `mcp__${name}__${tool}`)),
     ];
     const guidance = [
@@ -365,7 +365,8 @@ export async function runClaudeTurn({
           ...(profile.fullAccess ? { sandbox: { enabled: false } } : {}),
         },
         ...(sharedSkills ? { plugins: [{ type: 'local', path: sharedSkills.path }], skills: sharedSkills.names } : {}),
-        strictMcpConfig: true, tools: builtins,
+        strictMcpConfig: true,
+        tools: profile.nativeCatalog ? { type: 'preset', preset: 'claude_code' } : builtins,
         allowedTools, mcpServers,
         ...(profile.fullAccess
           ? { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true }

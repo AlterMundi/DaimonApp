@@ -46,6 +46,11 @@ provider. The [deployed retained-original path](https://github.com/AlterMundi/Da
 created the two live topics from their distinct owner originals. Gateway
 verified one topic per backend with zero native turns at creation.
 
+MiniMax can include the owner-managed `hostToolDirectory` in the worker
+executable search path. The worker preserves its isolated token-plan account.
+Workspace write policy and native subagent accounting require separate
+qualification.
+
 The current Qwen and MiniMax profiles each have a signed read-only catalog
 with `daimon_status`, `shared_skill`, and `dmk_recall`. An authenticated
 operator probe used all three against each body, including the installed
