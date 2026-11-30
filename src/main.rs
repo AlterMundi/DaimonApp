@@ -241,7 +241,7 @@ fn owner_control_command(args: &[String]) -> Option<String> {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
         | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" | "hold" => Some(args[3..].join(" ")),
+        | "coordination" | "hold" | "rollout" => Some(args[3..].join(" ")),
         _ => None,
     }
 }
@@ -275,5 +275,9 @@ mod control_cli_tests {
             Some("status id")
         );
         assert!(owner_control_command(&args(&["unknown", "id"])).is_none());
+        assert_eq!(
+            owner_control_command(&args(&["rollout", "cancel", "operation-id"])).as_deref(),
+            Some("rollout cancel operation-id")
+        );
     }
 }

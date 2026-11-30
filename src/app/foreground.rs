@@ -1968,7 +1968,9 @@ pub(super) async fn run_routed_portable(
             "Selected topic worker workspace changed"
         );
     }
-    let (local, routed_host_access) = store.begin_routed_portable(input, request)?;
+    let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
+        return Ok(());
+    };
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
     let direct_original =
