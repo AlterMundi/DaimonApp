@@ -136,10 +136,13 @@ topic_id=8
         enrolled=grants.enroll('History device',output,3600)
         device=json.loads(output.read_text());headers={'authorization':device['authorization']}
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,403)
         grants.workspace(enrolled['grant_id'],True)
         self.assertEqual(self.client.get(url,headers=headers).status_code,200)
+        self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,200)
         grants.workspace(enrolled['grant_id'],False)
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        self.assertEqual(self.client.get(api+'/events',headers={**headers,'Last-Event-ID':event_id}).status_code,403)
         history.write_text(json.dumps({'type':'session_meta','payload':{'id':'foreign'}})+'\n')
         self.assertEqual(self.client.get(url,headers=self.owner).status_code,409)
         self.assertEqual(self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':event_id}).status_code,409)
@@ -160,6 +163,7 @@ topic_id=8
         reply={'source':'session:2','revision':'b'*64}
         body={'id':str(uuid.uuid4()),'binding':'a'*64,'text':'Frozen original','reply':reply}
         self.assertEqual(self.client.post('/api/interaction/inputs',json=body,headers=headers).status_code,403)
+        self.assertEqual(self.client.post('/api/gateway/v1/originals',json=body,headers=headers).status_code,403)
         voice={**headers,'content-type':'audio/wav','x-input-id':str(uuid.uuid4()),'x-input-binding':'a'*64,'x-audio-sha256':'c'*64,'x-reply-source':reply['source'],'x-reply-revision':reply['revision']}
         self.assertEqual(self.client.post('/api/interaction/voice',content=b'RIFF',headers=voice).status_code,403)
         self.assertFalse(permitted('GET','/api/interaction/sessions','monitor_readonly',workspace_access=True))

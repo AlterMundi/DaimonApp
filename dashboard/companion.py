@@ -37,6 +37,10 @@ def authority(config, provider):
 
 
 def permitted(method, path, scope='interaction_only', artifact_access=False, alerts_access=False, coordination_access=False, coordination_control_access=False, workspace_access=False, native_decision_access=False):
+    if topic := re.fullmatch(r'/api/gateway/v1/topics/([a-f0-9]{24})/(?:history|events)', path):
+        path = '/api/interaction/sessions/' + topic[1]
+    if original := re.fullmatch(r'/api/gateway/v1/originals(/[a-f0-9-]{36})?', path):
+        path = '/api/interaction/inputs' + (original[1] or '')
     if method=='POST' and re.fullmatch(r'/api/interaction/requests/[a-f0-9]{32}',path):
         return scope=='interaction_only' and native_decision_access is True
     if path in ('/api/interaction/avatars/voice','/api/interaction/avatars/voice/previews'):
