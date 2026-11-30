@@ -900,3 +900,226 @@ pub(super) async fn inspect_shared(
     }
     Ok(result)
 }
+
+/// Goal control for an owned Codex topic requested by a session in the paired
+/// human's chain (any harness). Mirrors the Telegram /goal command without a
+/// message: set (start or replace), status, pause, resume and clear.
+pub(super) async fn session_control(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    action: &str,
+    objective: Option<&str>,
+) -> Result<serde_json::Value> {
+    if app.shared.store.stop_fenced(key)? {
+        bail!("Coordinated Stop holds this topic; no goal change submitted");
+    }
+    let session = app.ensure_resolved_session(key, human)?;
+    let current = match session.codex_thread_id.as_deref() {
+        Some(thread) => app.shared.codex.get_goal(thread).await?,
+        None => None,
+    };
+    let view = |goal: &Option<NativeGoal>| {
+        json!({"kind":"goal","harness":"codex","target":key,
+            "goal":goal.as_ref().map(|g| json!({"objective":g.objective,"status":g.status,"summary":summary(g)}))})
+    };
+    match (action, objective) {
+        ("status", None) => Ok(view(&current)),
+        ("clear", None) => {
+            revoke_queued(app, key)?;
+            let cleared = control_live(app, &session, GoalControl::Clear).await?
+                || match session.codex_thread_id.as_deref() {
+                    Some(thread) => app.shared.codex.clear_goal(thread).await?,
+                    None => false,
+                };
+            app.shared
+                .pending_goal_controls
+                .lock()
+                .await
+                .retain(|_, p| p.key != key);
+            Ok(json!({"kind":"goal","harness":"codex","target":key,"cleared":cleared}))
+        }
+        ("pause", None) => {
+            revoke_queued(app, key)?;
+            if !control_live(app, &session, GoalControl::Pause).await? {
+                let thread = session
+                    .codex_thread_id
+                    .as_deref()
+                    .context("No goal currently set")?;
+                app.shared
+                    .codex
+                    .set_goal(thread, json!({"status":"paused"}))
+                    .await?;
+            }
+            let goal = match session.codex_thread_id.as_deref() {
+                Some(thread) => app.shared.codex.get_goal(thread).await?,
+                None => None,
+            };
+            Ok(view(&goal))
+        }
+        ("resume", None) | ("set", Some(_)) => {
+            let (expected, objective, replace) = if action == "resume" {
+                let goal = current.context("No goal currently set")?;
+                goal.ensure_resumable()?;
+                (Some(goal), None, false)
+            } else {
+                let replace = current.is_some();
+                (
+                    current,
+                    Some(materialize(app, objective.unwrap_or_default())?),
+                    replace,
+                )
+            };
+            let attached = app
+                .workers
+                .lock()
+                .await
+                .get(&key)
+                .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
+            let activation = GoalActivation {
+                intent: Uuid::now_v7().to_string(),
+                native_thread: session.codex_thread_id.clone(),
+                expected,
+                objective,
+                replace,
+                attach_turn: None,
+                conditional: None,
+            };
+            if let Some(attached) = attached {
+                let (response, ack) = oneshot::channel();
+                attached
+                    .sender
+                    .send(CodexSteerRequest {
+                        tool_output: None,
+                        observation: None,
+                        images: vec![],
+                        admission_check: None,
+                        client_message_id: None,
+                        text: String::new(),
+                        goal: Some(GoalControl::Activate(Box::new(activation))),
+                        response,
+                    })
+                    .map_err(|_| {
+                        anyhow!("The goal subscriber just finished; inspect status and retry")
+                    })?;
+                match tokio::time::timeout(Duration::from_secs(12), ack).await {
+                    Ok(Ok(Ok(_))) => {}
+                    Ok(Ok(Err(error))) => bail!("Native goal update was not confirmed: {error:?}"),
+                    _ => bail!(
+                        "Native goal update acknowledgment unavailable; inspect status before retrying"
+                    ),
+                }
+                let goal = match session.codex_thread_id.as_deref() {
+                    Some(thread) => app.shared.codex.get_goal(thread).await?,
+                    None => None,
+                };
+                return Ok(view(&goal));
+            }
+            if !app.shared.codex.auth_status().await?.authenticated {
+                bail!("Codex is not authenticated for this Gateway");
+            }
+            app.shared
+                .store
+                .save_bot_state(&intent_key(key), &activation.intent)?;
+            app.enqueue_goal_turn(
+                TurnRequest {
+                    session_key: key,
+                    from_user_id: human,
+                    prompt: "Continue the native goal requested in the paired human's chain. Use its native state and account for progress there.".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+                if key.chat_id < 0 { "supergroup" } else { "private" },
+                Some(activation),
+            )
+            .await?;
+            Ok(
+                json!({"kind":"goal","harness":"codex","target":key,"state":"activation_queued",
+                "detail":"Native goal work queued; inspect with action status."}),
+            )
+        }
+        _ => bail!("Use set with an objective, or status, pause, resume or clear without one"),
+    }
+}
+
+/// Goal control for portable topics whose harness has no native goal loop.
+pub(super) async fn gateway_control(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+    parent: &str,
+    action: &str,
+    objective: Option<&str>,
+) -> Result<serde_json::Value> {
+    let store = &app.shared.store;
+    let goal = match (action, objective) {
+        ("status", None) => store.gateway_goal(key, human)?,
+        ("set", Some(objective)) => Some(store.gateway_goal_set(key, human, objective, parent)?),
+        ("pause", None) => store.gateway_goal_status(key, human, "paused", None)?,
+        ("resume", None) => store.gateway_goal_status(key, human, "active", None)?,
+        ("complete", None) => store.gateway_goal_status(key, human, "complete", None)?,
+        ("clear", None) => store.gateway_goal_status(key, human, "cleared", None)?,
+        _ => bail!(
+            "Use set with an objective, or status, pause, resume, complete or clear without one"
+        ),
+    };
+    // Start work now when the topic is idle; otherwise the current turn's end continues it.
+    let idle = !app
+        .shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .contains_key(&key);
+    let started = if matches!(action, "set" | "resume") && idle {
+        store
+            .claim_gateway_goal_continuation(cfg, key, parent)?
+            .map(|next| next.id)
+    } else {
+        None
+    };
+    if started.is_some() {
+        app.shared.goal_recovery_wakeup.notify_one();
+    }
+    Ok(
+        json!({"kind":"goal","harness":"gateway","target":key,"goal":goal,"started_instruction":started,
+        "detail":"Gateway continues this goal after each completed turn until it is complete, paused or cleared."}),
+    )
+}
+
+/// After a completed portable turn, admit the next round of an active Gateway goal.
+pub(super) fn continue_gateway_goal(
+    app: &App,
+    input: &crate::interaction::Instruction,
+    outcome: &serde_json::Value,
+) {
+    if outcome["phase"] != "completed" {
+        return;
+    }
+    let Ok(cfg) = super::routing::profile(&app.shared) else {
+        return;
+    };
+    match app
+        .shared
+        .store
+        .claim_gateway_goal_continuation(&cfg, input.target, &input.id)
+    {
+        Ok(Some(_)) => app.shared.goal_recovery_wakeup.notify_one(),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "Gateway goal continuation not admitted"),
+    }
+}
+
+/// Hand admitted Gateway goal continuations to their writers. Runs in the
+/// shared recovery loop, outside any worker's own turn.
+pub(super) async fn dispatch_gateway_goals(app: &App) -> Result<()> {
+    for (instruction, human) in app.shared.store.gateway_goals_pending()? {
+        app.shared.store.gateway_goal_dispatched(&instruction)?;
+        if let Err(error) = super::routing::dispatch(app, &instruction, human).await {
+            tracing::warn!(%error, "Gateway goal continuation dispatch unconfirmed; not replayed");
+        }
+    }
+    Ok(())
+}

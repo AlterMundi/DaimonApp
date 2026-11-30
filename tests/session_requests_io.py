@@ -604,6 +604,13 @@ def completed_group_not_renarrated(binary,mixed=False):
         prior=j.row("SELECT d.request_id,d.doc FROM interaction_public_deliveries d JOIN interaction_results r ON r.id=d.result_id WHERE r.body='Original grouped human answer.'")
         assert len(prior)==1 and prior[0][0]==requests[1],'Exercise the non-primary first request'
         assert json.loads(prior[0][1])['completed'] is (not mixed)
+        # Telegram can receive the streamed final answer before Gateway
+        # settles the native turn. This case verifies a return after
+        # completion; an earlier return may steer the still-running turn.
+        j.wait(lambda: j.row(
+            "SELECT t.status, s.busy FROM turns t JOIN sessions s ON s.id=t.session_id "
+            "WHERE s.thread_id=7 ORDER BY t.id DESC LIMIT 1"
+        ) == [('completed', 0)])
         j.answer(8,'Helper finished after original human work completed.')
         j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='accepted')
         j.answer(7,'Unwanted repeated completion of the first original task.',item='unwanted-repeat')

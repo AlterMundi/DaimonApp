@@ -380,6 +380,9 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
     if author["kind"] == "workflow_step" {
         return super::workflows::input_allowed_on(conn, &author, &i);
     }
+    if author["kind"] == "goal_continuation" {
+        return super::gateway_goals::continuation_allowed_on(conn, &i, &author);
+    }
     let call = author["local_request"]
         .as_str()
         .context("Missing local request provenance")?;
@@ -402,7 +405,7 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
         }
         let parent = instruction_on(conn, &parent, human)?;
         return if author["claude_goal"] == true {
-            claude_goal_parent_on(conn, human, &parent, i.target)
+            Ok(claude_goal_parent_on(conn, human, &parent, i.target)? || goal_root_on(conn, &i)?)
         } else {
             Ok(coordination_root_on(conn, human, &parent)?.is_some())
         };
@@ -459,6 +462,44 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
         }
     }
     Ok(true)
+}
+
+/// A running goal turn carries its paired human's authority to the end. Its
+/// chain was verified at admission (a paired `goal` set or a Gateway goal
+/// round); later expiry of that chain's turns must not orphan the goal.
+/// Nicolás, 2026-11-30: goals without limitations.
+pub(super) fn goal_root_on(conn: &Connection, i: &Instruction) -> Result<bool> {
+    let Some(author) = author_on(conn, &i.input_id)? else {
+        return Ok(false);
+    };
+    let claude_goal = author["kind"] == "session_request" && author["claude_goal"] == true;
+    let continuation = author["kind"] == "goal_continuation";
+    if !(claude_goal || continuation)
+        || author["authorized_human"].as_i64() != Some(i.human_id)
+        || i.phase != crate::interaction::TransportPhase::Submitting
+    {
+        return Ok(false);
+    }
+    if continuation && !super::gateway_goals::continuation_allowed_on(conn, i, &author)? {
+        return Ok(false);
+    }
+    if claude_goal {
+        let admitted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_session_requests
+             WHERE id=?1 AND human_id=?2 AND target_instruction=?3 AND phase='requested')",
+            params![author["local_request"].as_str(), i.human_id, i.id],
+            |r| r.get(0),
+        )?;
+        if !admitted {
+            return Ok(false);
+        }
+    }
+    let running: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND status='running')",
+        params![i.local_turn, i.target_session],
+        |r| r.get(0),
+    )?;
+    Ok(running && current_bound_turn_on(conn, i)?)
 }
 
 pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
@@ -664,8 +705,14 @@ pub(super) fn controller_parent_eligible_on(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(true);
     };
+    if goal_root_on(conn, parent)? {
+        return Ok(true);
+    }
     if author["kind"] == "session_result" {
         return paired_result_parent_on(conn, parent);
+    }
+    if author["kind"] == "goal_continuation" {
+        return super::gateway_goals::continuation_allowed_on(conn, parent, &author);
     }
     if author["kind"] == "quota_recovery" {
         // Permit retained-result reads without making a recovery a coordination root.
@@ -696,6 +743,9 @@ fn coordination_root_with(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(Some(parent.clone()));
     };
+    if goal_root_on(conn, parent)? {
+        return Ok(Some(parent.clone()));
+    }
     if author["kind"] != "session_request" {
         return Ok(None);
     }
@@ -750,8 +800,12 @@ fn claude_goal_parent_on(
     parent: &Instruction,
     target: SessionKey,
 ) -> Result<bool> {
+    if goal_root_on(conn, parent)? {
+        return Ok(true);
+    }
     if author_on(conn, &parent.input_id)?.is_some_and(|author| author["kind"] == "session_result") {
-        return Ok(parent.target == target && paired_result_parent_on(conn, parent)?);
+        let _ = target;
+        return paired_result_parent_on(conn, parent);
     }
     let Some(root) = coordination_root_on(conn, human, parent)? else {
         return Ok(false);
@@ -1150,12 +1204,9 @@ impl Store {
         let root = if claude_goal {
             anyhow::ensure!(
                 portable_local.is_some()
-                    && !report_to_topic
-                    && hold.is_none()
                     && crate::interaction::native_claude_goal(text)
-                    && (text == "/goal" || !crate::interaction::native_claude_goal_control(text))
                     && claude_goal_parent_on(&tx, human, &p, target)?,
-                "A Claude goal requires an eligible paired parent and an immediate set or status command"
+                "A Claude goal requires an eligible paired parent and a /goal command"
             );
             coordination_root_on(&tx, human, &p)?.unwrap_or_else(|| p.clone())
         } else {
@@ -1164,7 +1215,7 @@ impl Store {
         };
         let onward = root.id != p.id;
         anyhow::ensure!(
-            !onward || (target != root.target && !report_to_topic),
+            claude_goal || !onward || (target != root.target && !report_to_topic),
             "An onward handoff cannot target its origin or publish to a topic"
         );
         // An interview receives historical evidence, not authority to resume or
@@ -1222,7 +1273,7 @@ impl Store {
         }) {
             let root_source = super::routing::source_on(&tx, &root.id, human)?;
             anyhow::ensure!(
-                paired_original_on(&tx, &root, &root_source)?,
+                goal_root_on(&tx, &root)? || paired_original_on(&tx, &root, &root_source)?,
                 "The selected portable handoff requires a paired human original"
             );
         }
@@ -2575,14 +2626,14 @@ mod tests {
         );
         assert_eq!(onward.is_ok(), paired);
         if !later && !recover_onward && update.is_none() && !cooldown {
-            let own_goal = |text, operation| {
+            let own_goal_as = |id, text, operation| {
                 store.interaction_session_request_scoped(
                     target.key,
                     100,
                     &native,
                     &delivered.id,
                     &delivered.id,
-                    "own-goal",
+                    id,
                     target.key,
                     text,
                     &Default::default(),
@@ -2593,8 +2644,13 @@ mod tests {
                     operation,
                 )
             };
+            let own_goal = |text, operation| own_goal_as("own-goal", text, operation);
             assert!(own_goal("/goal", false).is_err());
-            assert!(own_goal("/goal clear", true).is_err());
+            // A paired session may also clear its own goal.
+            assert_eq!(
+                own_goal_as("own-goal-clear", "/goal clear", true).is_ok(),
+                paired
+            );
             let selected = own_goal("/goal", true);
             assert_eq!(selected.is_ok(), paired);
             if let Ok((first, child, fresh)) = selected {
