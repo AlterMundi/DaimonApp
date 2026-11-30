@@ -648,3 +648,21 @@ resume scope and profile defaults remain the same. Originals without a
 Gateway topic ID use the normal profile. Remove an entry to restore its
 default on the next turn. The owner can pass the local topic ID after
 `--observe-runtime PROFILE` to read back the resolved Claude Code model.
+
+### Choosing the model and effort from the conversation
+
+With the `--session-selection-v1` worker argument (alone or with
+`--topic-models-v1`), Gateway sends the paired human's `/model` and
+`/effort` (alias `/think`) choice as `selection: { model?, effort? }` on
+each new turn of that topic. It overrides the profile and `topicModels` for
+that turn only. The native session, its resume scope and its history are
+unchanged, so the same conversation continues on the new model.
+`/model default` and `/effort default` return to the profile's choice.
+Efforts are `low`, `medium`, `high`, `xhigh` and `max`; `/think minimal`
+maps to `low`. `--observe-models PROFILE` lists the harness's own model
+catalog (`supportedModels()`) without submitting a prompt, and Gateway
+accepts only models in that list. The completed outcome carries
+`nativeModel`, the model the provider reported for the root reply, which
+Gateway records per turn and shows in `/status` beside the next turn's
+model and effort. A worker without the argument never receives a
+selection, and `/model` then says the topic keeps its configured model.

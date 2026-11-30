@@ -3082,6 +3082,7 @@ impl Store {
         }
         if current.phase == Phase::Submitting {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            super::retain_native_model_on(&tx, local, outcome)?;
         }
         if current.phase == Phase::Submitting
             && let Some(attempt) = outcome["residentAttempt"].as_str()

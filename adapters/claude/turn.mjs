@@ -260,10 +260,12 @@ export async function runClaudeTurn({
   const acceptedInRoot = new Set();
   const steerEnabled = () => !!steering && steering.enabled?.() !== false;
   let sessionUsage;
+  let nativeModel;
   const withTurnEvidence = outcome => ({
     ...outcome,
     ...(steerEnabled() ? { steerSubmitted: [...submitted] } : {}),
     ...(sessionUsage ? { sessionUsage } : {}),
+    ...(nativeModel ? { nativeModel } : {}),
   });
   const throttled = (terminalObserved, quotaResumeBound = false) => ({
     phase: 'subscription_limited', sessionId: input.sessionId, limit: throttle,
@@ -468,6 +470,12 @@ export async function runClaudeTurn({
         observedLimit = event.rate_limit_info?.status === 'rejected'
           ? limitWindow(event.rate_limit_info) : undefined;
         if (throttle && observedLimit?.resets_at) throttle = observedLimit;
+      }
+      if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error
+          && typeof event.message?.model === 'string' && event.message.model !== '<synthetic>'
+          && /^[a-zA-Z0-9._[\]-]{1,160}$/.test(event.message.model)) {
+        // The model the provider reports for the root reply, not the requested one.
+        nativeModel = event.message.model;
       }
       if (event.type === 'assistant') {
         const limit = nativeThrottle(event, observedLimit);

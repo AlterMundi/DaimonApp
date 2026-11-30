@@ -394,6 +394,27 @@ function topicProfile(profile, topicId) {
   return selection ? { ...profile, model: selection.model, effort: selection.effort } : profile;
 }
 
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const MODEL_LABEL = /^[a-zA-Z0-9._[\]-]{1,160}$/;
+
+// The owner's per-session choice, sent by Gateway for this turn only. It
+// changes neither the native session nor its continuity scope.
+function validSelection(selection) {
+  const fields = ['model', 'effort'].filter(key => Object.hasOwn(selection ?? {}, key));
+  return fields.length > 0 && closed(selection, fields)
+    && (!fields.includes('model') || (typeof selection.model === 'string' && MODEL_LABEL.test(selection.model)))
+    && (!fields.includes('effort') || EFFORTS.includes(selection.effort));
+}
+
+function selectedProfile(profile, selection) {
+  if (selection === undefined) return profile;
+  return {
+    ...profile,
+    ...(selection.model === undefined ? {} : { model: selection.model }),
+    ...(selection.effort === undefined ? {} : { effort: selection.effort }),
+  };
+}
+
 async function observeRuntime(path, topicId) {
   const profile = topicProfile(await ownerProfile(path), topicId);
   if (!profile.subscriptionEmail) return {};
@@ -487,6 +508,46 @@ async function observeCommands(path) {
   }
 }
 
+async function observeModels(path) {
+  const profile = await ownerProfile(path);
+  const deadline = AbortSignal.timeout(9000);
+  const env = await providerEnvironment(profile, deadline);
+  const { query } = await import(pathToFileURL(profile.sdk));
+  const abortController = new AbortController();
+  const cancel = () => abortController.abort();
+  deadline.addEventListener('abort', cancel, { once: true });
+  // Catalog metadata only: no prompt is ever submitted to this query.
+  const native = query({ prompt: (async function* () {})(), options: {
+    abortController, env, cwd: profile.cwd, pathToClaudeCodeExecutable: profile.binary,
+    model: profile.model, effort: profile.effort, tools: [], settingSources: [],
+    persistSession: false, strictMcpConfig: true,
+  } });
+  try {
+    const { claude_code_version: version } = await native.initializationResult();
+    if (version !== profile.cliVersion) throw new Error('Selected Claude version changed');
+    return modelCatalog(await native.supportedModels());
+  } finally {
+    native.close();
+    deadline.removeEventListener('abort', cancel);
+  }
+}
+
+function modelCatalog(models) {
+  const rows = [];
+  for (const model of Array.isArray(models) ? models : []) {
+    if (typeof model?.value !== 'string' || !MODEL_LABEL.test(model.value)
+        || rows.some(row => row.value === model.value)) continue;
+    rows.push({
+      value: model.value,
+      ...(typeof model.resolvedModel === 'string' && MODEL_LABEL.test(model.resolvedModel)
+        ? { resolved: model.resolvedModel } : {}),
+      efforts: Array.isArray(model.supportedEffortLevels)
+        ? EFFORTS.filter(level => model.supportedEffortLevels.includes(level)) : [],
+    });
+  }
+  return rows.slice(0, 32);
+}
+
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
   if (flag === '--check-profile' && extra.length === 0) {
@@ -505,6 +566,10 @@ async function main() {
     process.stdout.write(JSON.stringify(await observeCommands(path)) + '\n');
     return;
   }
+  if (flag === '--observe-models' && extra.length === 0) {
+    process.stdout.write(JSON.stringify(await observeModels(path)) + '\n');
+    return;
+  }
   if (flag === '--observe-runtime' && extra.length <= 1) {
     process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0])) + '\n');
     return;
@@ -516,8 +581,13 @@ async function main() {
     process.stdout.write(JSON.stringify({ revision, layoutRevision }) + '\n');
     return;
   }
-  const topicSelection = extra.length === 1 && extra[0] === '--topic-models-v1';
-  if (flag !== '--profile' || (extra.length && !topicSelection)) throw new Error('Owner profile required');
+  const declared = new Set(extra);
+  const topicSelection = declared.has('--topic-models-v1');
+  const sessionSelection = declared.has('--session-selection-v1');
+  if (flag !== '--profile' || declared.size !== extra.length
+      || extra.some(item => !['--topic-models-v1', '--session-selection-v1'].includes(item))) {
+    throw new Error('Owner profile required');
+  }
   const stop = new AbortController();
   const timeout = setTimeout(() => stop.abort(), 125_000);
   stop.signal.addEventListener('abort', () => process.stdin.destroy(), { once: true });
@@ -532,6 +602,7 @@ async function main() {
     const sessionInstructions = first?.sessionInstructions;
     const workspace = first?.workspace;
     const topicId = first?.topicId;
+    const selection = first?.selection;
     const outputDirectory = first?.outputDirectory;
     const historySeed = first?.historySeed;
     const interruption = first?.interruption;
@@ -585,6 +656,7 @@ async function main() {
       ...(standingIdentityFirst ? ['standingIdentityFirst'] : []),
       ...(workspace === undefined ? [] : ['workspace']),
       ...(topicId === undefined ? [] : ['topicId']),
+      ...(selection === undefined ? [] : ['selection']),
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
       ...(interruption === undefined ? [] : ['interruption']),
@@ -598,6 +670,7 @@ async function main() {
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
       || (topicId !== undefined && (!topicSelection || !fullAccess || workspace === undefined
         || typeof topicId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(topicId)))
+      || (selection !== undefined && (!sessionSelection || !validSelection(selection)))
       || (outputDirectory !== undefined && (!fullAccess || nativeGoalCommand
         || typeof workspace !== 'string' || typeof outputDirectory !== 'string'
         || outputDirectory.includes('\0') || Buffer.byteLength(outputDirectory) > 4096
@@ -662,7 +735,7 @@ async function main() {
       }
       profile = { ...profile, cwd: workspace };
     }
-    profile = topicProfile(profile, topicId);
+    profile = selectedProfile(topicProfile(profile, topicId), selection);
     let env;
     try {
       env = await providerEnvironment(profile, stop.signal);

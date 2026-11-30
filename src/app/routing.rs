@@ -294,7 +294,7 @@ pub(super) async fn handle_portable_topic(
     {
         let commands = match engine {
             crate::interaction::ForegroundEngine::Claude => {
-                "Use /status for activity, /new for a fresh session, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
+                "Use /status for activity and the next turn's model, /model and /effort to choose them, /new for a fresh session, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
             }
             _ => {
                 "Use /status for activity, /new for a fresh session, /interrupt to stop the current turn, or /interaction to inspect a saved input."
