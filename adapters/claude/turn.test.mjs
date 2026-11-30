@@ -398,6 +398,59 @@ test('committed private work can outlive startup while bounded work still expire
 const sdkPath = process.env.CLAUDE_TEST_SDK_PATH;
 const cliVersion = process.env.CLAUDE_TEST_CLI_VERSION ?? '2.1.323';
 const claudePath = process.env.CLAUDE_TEST_BINARY;
+test('Claude progress keeps tool names, child status and only the active draft', async () => {
+  const reported = [];
+  const stream = (event, root = true) => ({
+    type: 'stream_event', session_id: input.sessionId, parent_tool_use_id: null,
+    ...(root ? { user_message_uuid: input.id } : {}), event,
+  });
+  const text = value => ({ type: 'content_block_delta', delta: { type: 'text_delta', text: value } });
+  const child = (subtype, task_id, tool_use_id, fields = {}) => ({
+    type: 'system', subtype, session_id: input.sessionId, task_id, tool_use_id, ...fields,
+  });
+  const result = await runClaudeTurn(options({
+    beforeSubmit: () => true,
+    onProgress: async item => reported.push(item),
+    query: ({ prompt, options: nativeOptions }) => ({
+      async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+      async mcpServerStatus() { return connected; },
+      async *[Symbol.asyncIterator]() {
+        assert.equal(nativeOptions.includePartialMessages, true);
+        assert.equal((await prompt.next()).value.uuid, input.id);
+        yield stream({ type: 'message_start' }, false);
+        yield stream(text('Unattributed draft.'), false);
+        yield stream({ type: 'message_start' });
+        yield stream(text('Selected draft.'), false);
+        yield stream({ type: 'content_block_start', content_block: {
+          type: 'tool_use', id: 'agent-a', name: 'Agent', input: { private: 'omitted' },
+        } });
+        yield child('task_started', 'old-child', 'old-tool');
+        yield child('task_started', 'child-a', 'agent-a', { description: 'omitted' });
+        yield child('task_notification', 'child-a', 'agent-a', { status: 'completed', output_file: 'omitted' });
+        yield stream({ type: 'message_stop' });
+        yield stream(text('No active message.'), false);
+        yield stream({ type: 'message_start' }, false);
+        yield stream(text('Later message for the same original.'), false);
+        yield stream({ type: 'message_stop' }, false);
+        yield { ...stream({ type: 'message_start' }), user_message_uuid: 'different-original' };
+        yield stream(text('Different original.'), false);
+        yield stream({ type: 'message_stop' }, false);
+        yield { type: 'result', session_id: input.sessionId, subtype: 'success',
+          is_error: false, user_message_uuid: input.id, result: 'Selected final.' };
+      },
+      close() {},
+    }),
+  }));
+  assert.deepEqual(reported, [
+    { kind: 'draft', text: 'Selected draft.' },
+    { kind: 'tool', name: 'Agent' },
+    { kind: 'subagent', status: 'started' },
+    { kind: 'subagent', status: 'completed' },
+    { kind: 'draft', text: 'Later message for the same original.' },
+  ]);
+  assert.equal(result.text, 'Selected final.');
+});
+
 test('pinned Agent SDK observes the effective MCP catalog without releasing a prompt',
   { skip: !sdkPath || !claudePath, timeout: 25_000 }, async () => {
     const { query, tool, createSdkMcpServer } = await import(pathToFileURL(sdkPath));

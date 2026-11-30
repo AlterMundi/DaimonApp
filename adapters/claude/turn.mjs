@@ -144,7 +144,7 @@ async function connectedCatalog(native, expected, signal) {
  * be advertised separately when their native behavior has been qualified.
  */
 export async function runClaudeTurn({
-  query, broker, expectedBody, toolNames, input, profile, beforeSubmit, signal, steering, onInputAccepted, interruptSignal,
+  query, broker, expectedBody, toolNames, input, profile, beforeSubmit, signal, steering, onInputAccepted, interruptSignal, onProgress,
 }) {
   if (typeof input?.text !== 'string' || (input.text.length === 0 && !input.attachments?.length)
       || Buffer.byteLength(input.text) > MAX_INPUT_BYTES
@@ -164,6 +164,44 @@ export async function runClaudeTurn({
     return { phase: 'not_submitted', reason: 'claude_goal_control_unavailable' };
   }
 
+  // Report only bounded display data attributable to the active original.
+  const displayedTools = new Set();
+  const displayedTasks = new Set();
+  let rootDraft = false;
+  let progressOriginal = false;
+  let remainingProgress = 96;
+  async function publishProgress(event, rootReply) {
+    if (!onProgress || !remainingProgress) return;
+    const native = event.event;
+    let progress;
+    if (event.type === 'stream_event' && event.parent_tool_use_id == null && !event.ambient) {
+      if (native?.type === 'message_start') rootDraft = rootReply;
+      if (native?.type === 'message_stop') rootDraft = false;
+      if (rootDraft && native?.type === 'content_block_delta' && native.delta?.type === 'text_delta'
+          && typeof native.delta.text === 'string' && native.delta.text.length > 0) {
+        progress = { kind: 'draft', text: native.delta.text.slice(0, 512) };
+      }
+      const block = native?.content_block;
+      if (rootDraft && native?.type === 'content_block_start' && block?.type === 'tool_use'
+          && typeof block.id === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(block.name ?? '')) {
+        if (['Agent', 'Task'].includes(block.name)) displayedTools.add(block.id);
+        progress = { kind: 'tool', name: block.name };
+      }
+    }
+    if (event.type === 'system' && !event.ambient && typeof event.task_id === 'string') {
+      if (event.subtype === 'task_started' && displayedTools.has(event.tool_use_id)) {
+        displayedTasks.add(event.task_id);
+        progress = { kind: 'subagent', status: 'started' };
+      } else if (event.subtype === 'task_notification' && displayedTasks.delete(event.task_id)
+          && ['completed', 'failed', 'stopped'].includes(event.status)) {
+        progress = { kind: 'subagent', status: event.status };
+      }
+    }
+    if (progress) {
+      remainingProgress--;
+      await onProgress(progress);
+    }
+  }
   let content = input.attachments?.length
     ? [...(input.text ? [{ type: 'text', text: input.text }] : []), ...await attachmentBlocks(input.attachments)]
     : input.text;
@@ -349,7 +387,7 @@ export async function runClaudeTurn({
       prompt: prompt(),
       options: {
         abortController, cwd: profile.cwd, pathToClaudeCodeExecutable: profile.binary,
-        ...(steering ? { includePartialMessages: true } : {}),
+        ...(steering || onProgress ? { includePartialMessages: true } : {}),
         env: {
           ...profile.env,
           CLAUDE_CODE_GOAL_CHECKIN_MINUTES: '0',
@@ -455,6 +493,16 @@ export async function runClaudeTurn({
       const rootStatus = !rootOutcome && event.type === 'system' && event.subtype === 'status'
         && event.parent_tool_use_id == null && answered.includes(input.id);
       if (rootStatus && answered.length === 1) observedInputStatus = true;
+      if (!rootOutcome && onProgress) {
+        // A native turn stamps its first stream event only. Carry that proof
+        // across later response messages in this query, until an explicit
+        // different original supersedes it.
+        if (answered.length && event.parent_tool_use_id == null && !event.ambient) {
+          progressOriginal = rootReply || rootStatus;
+          if (!progressOriginal) rootDraft = false;
+        }
+        await publishProgress(event, progressOriginal);
+      }
       if (!observedAcceptance && onInputAccepted && (rootReply || rootStatus)) {
         observedAcceptance = await onInputAccepted(rootReply) !== false;
       }

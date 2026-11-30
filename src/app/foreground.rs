@@ -1,5 +1,10 @@
 //! Native worker protocol shared by the Gateway's foreground entrypoints.
+#[cfg(target_os = "linux")]
+mod resident;
+
 use super::AppShared;
+#[cfg(target_os = "linux")]
+use crate::store::ResidentControllerClaim;
 use crate::store::{ClaudeContinuation, valid_claude_scope};
 use crate::{
     execution::{Harness, ToolInvocation},
@@ -44,6 +49,8 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub controller: Option<WorkerController<'a>>,
     pub steering: Option<&'a mut WorkerSteering<'s>>,
     pub acceptance: Option<WorkerAcceptance<'a>>,
+    pub(super) progress: Option<WorkerProgress>,
+    pub(super) resident: Option<&'a crate::interaction::ResidentWorkerConfig>,
 }
 
 pub(in crate::app) struct WorkerAcceptance<'a> {
@@ -66,6 +73,77 @@ pub(in crate::app) struct WorkerSteering<'a> {
 }
 
 const MAX_WORKER_STEERS: usize = 8;
+
+pub(super) struct WorkerProgress {
+    drafts: tokio::sync::watch::Sender<String>,
+    task: tokio::task::JoinHandle<()>,
+    text: String,
+}
+
+impl WorkerProgress {
+    fn telegram(shared: &Arc<AppShared>, key: crate::models::SessionKey, local_turn: i64) -> Self {
+        let (drafts, mut updates) = tokio::sync::watch::channel(String::new());
+        let telegram = super::presentation::turn_telegram(shared, Some(local_turn));
+        let debounce = std::time::Duration::from_millis(shared.config.edit_debounce_ms)
+            .max(crate::telegram::outbound_interval_for_chat(key.chat_id));
+        let task = tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let text = updates.borrow_and_update().clone();
+                // A streamed footer may not yet be valid JSON. Withhold it
+                // from the first complete opening label and carry partial labels.
+                const FOOTER: &str = "<daimon-result>";
+                let text = text.split(FOOTER).next().unwrap_or_default();
+                let text = (1..FOOTER.len())
+                    .rev()
+                    .find_map(|length| text.strip_suffix(&FOOTER[..length]))
+                    .unwrap_or(text);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let result = telegram
+                    .send_message_draft(crate::telegram::SendMessageDraft::html(
+                        key.chat_id,
+                        Some(key.thread_id).filter(|thread| *thread != 0),
+                        local_turn,
+                        html_escape::encode_safe(text).into_owned(),
+                    ))
+                    .await;
+                if result.is_err() {
+                    // A rejected or unconfirmed preview must never delay or
+                    // replace the canonical native reply.
+                    break;
+                }
+                tokio::time::sleep(debounce).await;
+            }
+        });
+        Self {
+            drafts,
+            task,
+            text: String::new(),
+        }
+    }
+
+    fn receive(&mut self, progress: &Value) {
+        if progress["kind"] != "draft" {
+            return;
+        }
+        if let Some(delta) = progress["text"].as_str().filter(|text| text.len() <= 2048) {
+            // Bound the escaped Telegram payload and keep only one latest
+            // snapshot for a slow transport.
+            let remaining = 640_usize.saturating_sub(self.text.chars().count());
+            self.text.extend(delta.chars().take(remaining));
+            if remaining != 0 {
+                self.drafts.send_replace(self.text.clone());
+            }
+        }
+    }
+}
+
+impl Drop for WorkerProgress {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 pub(in crate::app) struct WorkerController<'a> {
     app: &'a super::App,
@@ -118,6 +196,44 @@ fn checkpoint_yields_to_the_original_at_the_worker_frame_bound() {
 }
 
 #[cfg(unix)]
+fn controller_frame_matches(frame: &Value, native: &str, call: u64) -> bool {
+    frame.as_object().is_some_and(|object| object.len() == 8)
+        && frame["nativeSessionId"] == native
+        && frame["callId"].as_u64() == Some(call)
+        && frame["operation"]
+            .as_str()
+            .is_some_and(|name| name.len() <= 64)
+        && frame["arguments"].is_object()
+        && frame["arguments"].to_string().len() <= 15600
+}
+
+#[cfg(unix)]
+fn controller_response(frame: &Value, success: bool, text: String) -> Result<Value> {
+    let mut response = json!({"schema":frame["schema"],"type":"controller_reply",
+        "inputId":frame["inputId"],"sessionId":frame["sessionId"],"callId":frame["callId"],
+        "success":success,"text":text});
+    if serde_json::to_vec(&response)?.len() > 128 * 1024 {
+        response["success"] = json!(false);
+        response["text"] =
+            json!("Controller result exceeds the worker frame. Inspect a smaller selection.");
+    }
+    Ok(response)
+}
+
+#[cfg(unix)]
+fn worker_schema(engine: ForegroundEngine, acp_topic: bool) -> &'static str {
+    match engine {
+        ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
+        ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
+        ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
+        ForegroundEngine::Antigravity if acp_topic => "daimon-gateway.antigravity-turn/v2",
+        ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
+        ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
+        ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
+    }
+}
+
+#[cfg(unix)]
 pub(in crate::app) async fn execute_worker(
     command: &[String],
     engine: ForegroundEngine,
@@ -133,25 +249,44 @@ pub(in crate::app) async fn execute_worker(
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
-    async fn send(input: &mut tokio::process::ChildStdin, value: Value) -> Result<()> {
-        let mut raw = serde_json::to_vec(&value)?;
-        raw.push(b'\n');
-        input.write_all(&raw).await?;
-        Ok(())
+    enum Input {
+        Pipe(tokio::process::ChildStdin),
+        #[cfg(target_os = "linux")]
+        Resident(resident::ResidentInput),
     }
-    async fn receive(
-        output: &mut (impl AsyncBufReadExt + Unpin),
-        schema: &str,
-        id: &str,
-        session: &str,
-    ) -> Result<Value> {
-        let mut frame = Vec::new();
-        let length = output.take(528_385).read_until(b'\n', &mut frame).await?;
-        anyhow::ensure!(
-            length > 0 && frame.last() == Some(&b'\n'),
-            "Unconfirmed native worker frame"
-        );
-        let decoded: Value = serde_json::from_slice(&frame)?;
+    enum Output {
+        Pipe(BufReader<tokio::process::ChildStdout>),
+        #[cfg(target_os = "linux")]
+        Resident(resident::ResidentOutput),
+    }
+
+    async fn send(input: &mut Input, value: Value) -> Result<()> {
+        match input {
+            Input::Pipe(input) => {
+                let mut raw = serde_json::to_vec(&value)?;
+                raw.push(b'\n');
+                input.write_all(&raw).await?;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Input::Resident(input) => input.send(value).await,
+        }
+    }
+
+    async fn receive(output: &mut Output, schema: &str, id: &str, session: &str) -> Result<Value> {
+        let decoded: Value = match output {
+            Output::Pipe(output) => {
+                let mut frame = Vec::new();
+                let length = output.take(528_385).read_until(b'\n', &mut frame).await?;
+                anyhow::ensure!(
+                    length > 0 && frame.last() == Some(&b'\n'),
+                    "Unconfirmed native worker frame"
+                );
+                serde_json::from_slice(&frame)?
+            }
+            #[cfg(target_os = "linux")]
+            Output::Resident(output) => output.receive().await?,
+        };
         anyhow::ensure!(
             decoded["schema"] == schema
                 && decoded["inputId"] == id
@@ -160,17 +295,8 @@ pub(in crate::app) async fn execute_worker(
         );
         Ok(decoded)
     }
-    let schema = match engine {
-        ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
-        ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
-        ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
-        ForegroundEngine::Antigravity if turn.acp_topic.is_some() => {
-            "daimon-gateway.antigravity-turn/v2"
-        }
-        ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
-        ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
-        ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
-    };
+
+    let schema = worker_schema(engine, turn.acp_topic.is_some());
     let WorkerTurn {
         id,
         session,
@@ -200,6 +326,8 @@ pub(in crate::app) async fn execute_worker(
         controller,
         mut steering,
         acceptance,
+        mut progress,
+        resident,
     } = turn;
     let agy = acp_topic
         .as_ref()
@@ -209,17 +337,42 @@ pub(in crate::app) async fn execute_worker(
         "Native worker cancelled before preparation"
     );
     let fresh_native = uuid::Uuid::new_v4().to_string();
-    let mut child_command = Command::new(&command[0]);
-    child_command
-        .args(&command[1..])
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    child_command.as_std_mut().process_group(0);
-    let mut child = child_command.spawn().context("native worker unavailable")?;
-    let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+    let (mut input, mut output, mut local_process) = if let Some(config) = resident {
+        #[cfg(target_os = "linux")]
+        {
+            let (input, output) = resident::launch(config, command, session).await?;
+            (Input::Resident(input), Output::Resident(output), None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+            anyhow::bail!("Resident foreground transport requires Linux user systemd");
+        }
+    } else {
+        let mut child_command = Command::new(&command[0]);
+        child_command
+            .args(&command[1..])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        child_command.as_std_mut().process_group(0);
+        let mut child = child_command.spawn().context("native worker unavailable")?;
+        let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+        let input = child.stdin.take().context("Missing native worker input")?;
+        let output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .context("Missing native worker output")?,
+        );
+        (
+            Input::Pipe(input),
+            Output::Pipe(output),
+            Some((child, group)),
+        )
+    };
     let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
@@ -229,16 +382,12 @@ pub(in crate::app) async fn execute_worker(
     let negotiated_interrupt = AtomicBool::new(false);
     let deadline = tokio::time::sleep(Duration::from_secs(130));
     let exchange = async {
-        let mut input = child.stdin.take().context("Missing native worker input")?;
-        let mut output = BufReader::new(
-            child
-                .stdout
-                .take()
-                .context("Missing native worker output")?,
-        );
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
         if engine == ForegroundEngine::Claude {
+            if progress.is_some() {
+                start["progressStream"] = json!(true);
+            }
             if let Some(identity) = standing_identity {
                 start["standingIdentity"] = json!(identity.text);
                 if identity.identity_first {
@@ -367,6 +516,7 @@ pub(in crate::app) async fn execute_worker(
         let mut native_session = None;
         let mut negotiated_steering = false;
         let mut observe_acceptance = false;
+        let mut negotiated_progress = false;
         let mut muse_command = None;
         if frame["type"] == "prepare_submission" {
             let observed = frame.get("nativeSessionId");
@@ -425,6 +575,11 @@ pub(in crate::app) async fn execute_worker(
                 }
             };
             let mut prepared = json!({"native_session_id":selected});
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(output) = &output {
+                prepared["residentAttempt"] = json!(session);
+                prepared["residentOutputCursor"] = json!(output.cursor());
+            }
             if engine == ForegroundEngine::Muse {
                 let id = frame["commandId"]
                     .as_str()
@@ -506,6 +661,10 @@ pub(in crate::app) async fn execute_worker(
                     decision["requireWork"] = json!(true);
                 }
             }
+            if committed && progress.is_some() && frame["progressStream"] == true {
+                negotiated_progress = true;
+                decision["progressStream"] = json!(true);
+            }
             if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
@@ -563,6 +722,13 @@ pub(in crate::app) async fn execute_worker(
                     }
                 }
             }
+            if frame["type"] == "native_progress" && negotiated_progress {
+                if let Some(progress) = progress.as_mut() {
+                    progress.receive(&frame["progress"]);
+                }
+                frame = Value::Null;
+                continue;
+            }
             if frame["type"] == "input_accepted" {
                 anyhow::ensure!(
                     observe_acceptance && frame.as_object().is_some_and(|object| object.len() == 5),
@@ -578,6 +744,13 @@ pub(in crate::app) async fn execute_worker(
                     frame["nativeSessionId"].as_str() == Some(native),
                     "Native input receipt differs from the committed turn"
                 );
+                #[cfg(target_os = "linux")]
+                let resident_position = match &output {
+                    Output::Resident(output) => Some((session, output.cursor())),
+                    Output::Pipe(_) => None,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let resident_position = None;
                 // A withdrawal or reset may fence this receipt after dispatch.
                 // Keep collecting the exposed worker's outcome in that case.
                 if receipt.shared.store.record_routed_input_acceptance(
@@ -590,6 +763,7 @@ pub(in crate::app) async fn execute_worker(
                         .interaction
                         .as_ref()
                         .map(|config| config.entry()),
+                    resident_position,
                 )? {
                     super::topic_publications::wake(receipt.shared.clone(), receipt.input.target);
                 }
@@ -651,6 +825,7 @@ pub(in crate::app) async fn execute_worker(
                         .interaction
                         .as_ref()
                         .map(|config| config.entry()),
+                    false,
                 )?;
                 super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
                 frame = Value::Null;
@@ -676,20 +851,28 @@ pub(in crate::app) async fn execute_worker(
                 .as_ref()
                 .context("Worker has no recorded execution")?;
             anyhow::ensure!(
-                frame.as_object().is_some_and(|object| object.len() == 8)
-                    && frame["nativeSessionId"] == *native
-                    && frame["callId"].as_u64() == Some(next_call)
-                    && frame["operation"]
-                        .as_str()
-                        .is_some_and(|name| name.len() <= 64)
-                    && frame["arguments"].is_object()
-                    && frame["arguments"].to_string().len() <= 15600,
+                controller_frame_matches(&frame, native, next_call),
                 "Invalid native controller call"
             );
             if (agy.is_some() || bounded_acp) && interrupt_sent {
                 next_call += 1;
                 frame = Value::Null;
                 continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(_) = output {
+                anyhow::ensure!(
+                    matches!(
+                        owner.app.shared.store.claim_resident_controller(
+                            owner.local_turn,
+                            session,
+                            next_call,
+                            &frame
+                        )?,
+                        ResidentControllerClaim::Fresh
+                    ),
+                    "Resident controller call was already retained"
+                );
             }
             let request = ToolInvocation {
                 local_turn: owner.local_turn,
@@ -731,16 +914,15 @@ pub(in crate::app) async fn execute_worker(
                 }
                 reply = result => reply.context("Native controller result unavailable; inspect retained effects")?,
             };
-            let mut response = json!({"schema":schema,"type":"controller_reply",
-                "inputId":id,"sessionId":session,"callId":next_call,
-                "success":reply.success,"text":reply.text});
-            // Bound the encoded line, including escaped text, to the reader's
-            // frame limit. Do not convert a retained result into a turn abort.
-            if serde_json::to_vec(&response)?.len() > 128 * 1024 {
-                response["success"] = json!(false);
-                response["text"] = json!(
-                    "Controller result exceeds the worker frame. Inspect a smaller selection."
-                );
+            let response = controller_response(&frame, reply.success, reply.text)?;
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(_) = output {
+                owner.app.shared.store.settle_resident_controller(
+                    owner.local_turn,
+                    session,
+                    next_call,
+                    &response,
+                )?;
             }
             send(&mut input, response).await?;
             next_call += 1;
@@ -749,57 +931,44 @@ pub(in crate::app) async fn execute_worker(
         let outcome = frame["outcome"].take();
         anyhow::ensure!(
             frame["type"] == "outcome"
-                && (engine != ForegroundEngine::Muse
-                    || outcome["phase"] == "not_submitted"
-                    || (muse_command.is_some()
-                        && outcome["commandId"].as_str() == muse_command.as_deref()))
-                && match outcome["phase"].as_str() {
-                    Some("completed") =>
-                        outcome["sessionId"].as_str() == native_session.as_deref()
-                            && native_session.is_some()
-                            && (outcome.get("cancelled").is_none()
-                                || (interrupt_sent
-                                    && engine == ForegroundEngine::Claude
-                                    && outcome["cancelled"].is_array()))
-                            && outcome["text"]
-                                .as_str()
-                                .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536),
-                    Some("uncertain") =>
-                        outcome["sessionId"].as_str() == native_session.as_deref()
-                            && native_session.is_some(),
-                    Some("subscription_limited") =>
-                        engine == ForegroundEngine::Claude
-                            && outcome["sessionId"].as_str() == native_session.as_deref()
-                            && native_session.is_some()
-                            && outcome["limit"].is_object()
-                            && outcome["workObserved"].is_boolean()
-                            && outcome["terminalObserved"].is_boolean(),
-                    Some("interrupted") =>
-                        interrupt_sent
-                            && native_session.is_some()
-                            && outcome["sessionId"].as_str() == native_session.as_deref()
-                            && match engine {
-                                ForegroundEngine::Claude => outcome["cancelled"].is_array(),
-                                ForegroundEngine::Muse => false,
-                                ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
-                                    acp_topic.is_some() && outcome.get("cancelled").is_none(),
-                                ForegroundEngine::Qwen | ForegroundEngine::MiniMax =>
-                                    outcome.get("cancelled").is_none(),
-                            },
-                    Some("not_submitted") => true,
-                    _ => false,
-                },
+                && (outcome["phase"] == "not_submitted"
+                    || submitted_worker_outcome_matches(
+                        engine,
+                        native_session.as_deref(),
+                        muse_command.as_deref(),
+                        interrupt_sent,
+                        acp_topic.is_some(),
+                        &outcome,
+                    )),
             "Unconfirmed native worker outcome"
         );
-        anyhow::ensure!(
-            child.wait().await?.success(),
-            "native worker exited without a verified outcome"
-        );
+        match &mut output {
+            Output::Pipe(_) => {
+                let (child, _) = local_process
+                    .as_mut()
+                    .context("Missing owned worker process")?;
+                anyhow::ensure!(
+                    child.wait().await?.success(),
+                    "native worker exited without a verified outcome"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            Output::Resident(output) => output.finish().await?,
+        }
         let mut outcome = outcome;
         if let Some(object) = outcome.as_object_mut() {
             object.remove("resumeUnavailableBody");
             object.remove("contextUnavailable");
             object.remove("steerResults");
+            object.remove("residentAttempt");
+            object.remove("residentOutputCursor");
+            object.remove("residentSchema");
+            #[cfg(target_os = "linux")]
+            if let Output::Resident(output) = &output {
+                object.insert("residentAttempt".into(), json!(session));
+                object.insert("residentSchema".into(), json!(schema));
+                object.insert("residentOutputCursor".into(), json!(output.cursor()));
+            }
         }
         if negotiated_steering {
             let adapter = steering
@@ -844,8 +1013,18 @@ pub(in crate::app) async fn execute_worker(
         result = exchange => result,
     };
     drop(lease);
-    drop(group);
-    let _ = child.wait().await;
+    #[cfg(target_os = "linux")]
+    if !shutdown.is_cancelled()
+        && result.is_err()
+        && let Input::Resident(input) = &input
+        && input.abort().await.is_err()
+    {
+        tracing::warn!("Resident worker abort remains unconfirmed");
+    }
+    if let Some((mut child, group)) = local_process {
+        drop(group);
+        let _ = child.wait().await;
+    }
     result
 }
 
@@ -901,60 +1080,13 @@ impl WorkerSteering<'_> {
     }
 
     fn validate_outcome(&self, outcome: &Value, results: &[Value]) -> Result<()> {
-        if outcome.get("cancelled").is_none()
-            && outcome["phase"] != "interrupted"
-            && self.sent.is_empty()
-            && results.is_empty()
-            && outcome["steerSubmitted"].is_null()
-        {
-            return Ok(());
-        }
-        let submitted = outcome["steerSubmitted"]
-            .as_array()
-            .context("Native correction accounting missing")?;
-        let mut submitted_ids = std::collections::HashSet::new();
-        for id in submitted {
-            let id = id.as_str().context("Invalid native correction ID")?;
-            anyhow::ensure!(
-                self.sent.iter().any(|(sent, _)| sent == id) && submitted_ids.insert(id),
-                "Unknown or duplicate native correction"
-            );
-        }
-        if self.active.harness == Harness::Claude
-            && (outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted")
-        {
-            let cancelled = outcome["cancelled"]
-                .as_array()
-                .context("Claude interrupt receipt missing")?;
-            let cancelled_ids = cancelled
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<std::collections::HashSet<_>>();
-            anyhow::ensure!(
-                cancelled.len() == cancelled_ids.len()
-                    && cancelled_ids == submitted_ids
-                    && results.is_empty(),
-                "Claude interrupt receipt differs from the submitted corrections"
-            );
-        }
-        let mut covered = std::collections::HashSet::new();
-        for (index, result) in results.iter().enumerate() {
-            anyhow::ensure!(
-                outcome["phase"] == "completed" && (!result["text"].is_null() || index == 0),
-                "Native correction result has no matching root outcome"
-            );
-            for id in result["ids"]
-                .as_array()
-                .context("Native correction result is missing IDs")?
-            {
-                let id = id.as_str().context("Invalid native correction result ID")?;
-                anyhow::ensure!(
-                    submitted_ids.contains(id) && covered.insert(id),
-                    "Native correction result included an unsubmitted or duplicate ID"
-                );
-            }
-        }
-        Ok(())
+        validate_steer_outcome(
+            self.active.harness,
+            self.sent.len(),
+            |id| self.sent.iter().any(|(sent, _)| sent == id),
+            outcome,
+            results,
+        )
     }
 
     fn resolve(mut self, outcome: &Value) -> Result<()> {
@@ -992,6 +1124,116 @@ impl WorkerSteering<'_> {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn submitted_worker_outcome_matches(
+    engine: ForegroundEngine,
+    native: Option<&str>,
+    muse_command: Option<&str>,
+    interrupt_sent: bool,
+    acp_topic: bool,
+    outcome: &Value,
+) -> bool {
+    if native.is_none()
+        || outcome["sessionId"].as_str() != native
+        || (engine == ForegroundEngine::Muse
+            && (muse_command.is_none() || outcome["commandId"].as_str() != muse_command))
+    {
+        return false;
+    }
+    match outcome["phase"].as_str() {
+        Some("completed") => {
+            (outcome.get("cancelled").is_none()
+                || (interrupt_sent
+                    && engine == ForegroundEngine::Claude
+                    && outcome["cancelled"].is_array()))
+                && outcome["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)
+        }
+        Some("uncertain") => true,
+        Some("subscription_limited") => {
+            engine == ForegroundEngine::Claude
+                && outcome["limit"].is_object()
+                && outcome["workObserved"].is_boolean()
+                && outcome["terminalObserved"].is_boolean()
+        }
+        Some("interrupted") if interrupt_sent => match engine {
+            ForegroundEngine::Claude => outcome["cancelled"].is_array(),
+            ForegroundEngine::Muse => false,
+            ForegroundEngine::Antigravity | ForegroundEngine::Goose => {
+                acp_topic && outcome.get("cancelled").is_none()
+            }
+            ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+                outcome.get("cancelled").is_none()
+            }
+        },
+        _ => false,
+    }
+}
+
+fn validate_steer_outcome(
+    harness: Harness,
+    sent_count: usize,
+    sent: impl Fn(&str) -> bool,
+    outcome: &Value,
+    results: &[Value],
+) -> Result<()> {
+    if outcome.get("cancelled").is_none()
+        && outcome["phase"] != "interrupted"
+        && sent_count == 0
+        && results.is_empty()
+        && outcome["steerSubmitted"].is_null()
+    {
+        return Ok(());
+    }
+    let submitted = outcome["steerSubmitted"]
+        .as_array()
+        .context("Native correction accounting missing")?;
+    let mut submitted_ids = std::collections::HashSet::new();
+    for id in submitted {
+        let id = id.as_str().context("Invalid native correction ID")?;
+        anyhow::ensure!(
+            sent(id) && submitted_ids.insert(id),
+            "Unknown or duplicate native correction"
+        );
+    }
+    if harness == Harness::Claude
+        && (outcome.get("cancelled").is_some() || outcome["phase"] == "interrupted")
+    {
+        let cancelled = outcome["cancelled"]
+            .as_array()
+            .context("Claude interrupt receipt missing")?;
+        let cancelled_ids = cancelled
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        anyhow::ensure!(
+            cancelled.len() == cancelled_ids.len()
+                && cancelled_ids == submitted_ids
+                && results.is_empty(),
+            "Claude interrupt receipt differs from the submitted corrections"
+        );
+    }
+    let mut covered = std::collections::HashSet::new();
+    for (index, result) in results.iter().enumerate() {
+        anyhow::ensure!(
+            outcome["phase"] == "completed" && (!result["text"].is_null() || index == 0),
+            "Native correction result has no matching root outcome"
+        );
+        for id in result["ids"]
+            .as_array()
+            .context("Native correction result is missing IDs")?
+        {
+            let id = id.as_str().context("Invalid native correction result ID")?;
+            anyhow::ensure!(
+                submitted_ids.contains(id) && covered.insert(id),
+                "Native correction result included an unsubmitted or duplicate ID"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -1089,6 +1331,8 @@ pub(super) async fn run_portable_turn(
                 shutdown: &app.shared.shutdown,
                 steering: None,
                 acceptance: None,
+                progress: None,
+                resident: None,
                 controller: (cfg.entry() == request.session_key && cfg.human_id == input.human)
                     .then_some(WorkerController {
                         app,
@@ -1146,6 +1390,425 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
         .unwrap()
         .remove("resumeUnavailableBody");
     assert_eq!(missing_resume_scope(&uncertain), None);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn recover_resident_turn(
+    app: &super::App,
+    selected: crate::store::ResidentRecovery,
+    cancel_slot: &std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+) -> Result<()> {
+    use crate::{interaction::MatrixDestination, store::MatrixAuthor};
+    let input = &selected.instruction;
+    let cfg = super::routing::profile(&app.shared)?;
+    let (engine, profile) = cfg
+        .portable_route(input.target)
+        .context("Resident route changed")?;
+    let requested = input
+        .target_execution
+        .as_ref()
+        .context("Resident execution binding missing")?;
+    let config = profile
+        .resident_worker
+        .as_ref()
+        .filter(|_| {
+            requested.harness == engine.harness()
+                && requested.body.as_ref() == Some(&profile.transport.source)
+        })
+        .context("Resident worker selection changed")?;
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &profile.transport.source
+    else {
+        anyhow::bail!("Resident recovery requires an authenticated body");
+    };
+    let source = MatrixAuthor {
+        being_ref: being_ref.clone(),
+        embodiment_id: embodiment_id.clone(),
+    };
+    let (_, receiving_body) =
+        super::matrix::authenticate_foreground_body(&profile.transport, &source).await?;
+    anyhow::ensure!(
+        receiving_body == selected.body,
+        "Resident execution identity changed"
+    );
+    let schema = worker_schema(engine, profile.agy_cli);
+    let store = &app.shared.store;
+    let local = input
+        .local_turn
+        .context("Resident result missing its local turn")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Resident result missing its native thread")?;
+    let resident::ReattachedWorker {
+        input: mut wire_input,
+        mut output,
+        mut replied_call,
+        controller,
+        mut steer_ids,
+        mut interrupt_sent,
+        targeted_interrupt,
+        steering,
+        progress_after,
+        workspace,
+    } = resident::reattach_committed(
+        config,
+        &input.id,
+        &selected.attempt,
+        schema,
+        selected.cursor,
+    )
+    .await?;
+    anyhow::ensure!(
+        store.adopt_resident_recovery(&selected, &steer_ids)?,
+        "Resident owner, target or retained cursor changed"
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    if targeted_interrupt && !interrupt_sent {
+        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    }
+    let author = store.interaction_author(&input.id, input.human_id)?;
+    let human_authored = author.is_none();
+    let attributed_root = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+        && author.as_ref().is_some_and(|value| {
+            matches!(
+                value["kind"].as_str(),
+                Some("session_request" | "session_result")
+            )
+        });
+    let quota_resume = engine == ForegroundEngine::Claude
+        && author
+            .as_ref()
+            .is_some_and(|value| value["kind"] == "quota_recovery");
+    let session = store
+        .get_session(input.target)?
+        .filter(|session| session.id == input.target_session)
+        .context("Recovered topic workspace is missing")?;
+    let mut recovered_steering = workspace
+        .as_deref()
+        .filter(|workspace| {
+            steering
+                && *workspace == session.cwd.as_path()
+                && (human_authored || attributed_root || quota_resume)
+        })
+        .map(|workspace| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            WorkerSteering {
+                app,
+                root: input,
+                workspace,
+                active: super::ActiveTurnSteerHandle {
+                    harness: engine.harness(),
+                    turn_id: local,
+                    attributed_root,
+                    physical_turn: Default::default(),
+                    sender,
+                    attachments: Default::default(),
+                    controller_hint: None,
+                },
+                receiver,
+                sent: Vec::new(),
+            }
+        });
+    let mut steer_ready = false;
+    let mut progress = (engine == ForegroundEngine::Claude
+        && human_authored
+        && input.origin.message_id.is_some()
+        && !super::routing::relayed(input)
+        && input.target.chat_id > 0
+        && app.shared.config.telegram.enabled
+        && app.shared.config.telegram.use_message_drafts)
+        .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
+    let muse_command = input.native_muse_command_id.map(|id| id.to_string());
+    let mut steer_results = Vec::new();
+    let mut outcome = loop {
+        let observed = tokio::select! {
+            biased;
+            _ = app.shared.shutdown.cancelled() => return Ok(()),
+            observed = output.observe() => observed?,
+            _ = cancel.cancelled(), if targeted_interrupt && !interrupt_sent => {
+                wire_input.send(json!({"schema":schema,"type":"interrupt","inputId":input.id,
+                    "sessionId":selected.attempt})).await?;
+                interrupt_sent = true;
+                continue;
+            }
+            queued = async {
+                match recovered_steering.as_mut().filter(|_| steer_ready && !interrupt_sent) {
+                    Some(adapter) => adapter.receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = queued {
+                    if request.client_message_id.as_deref().is_some_and(|id| steer_ids.iter().any(|prior| prior == id)) {
+                        let _ = request.response.send(Err(crate::codex::CodexSteerError::Undetermined(
+                            "This correction already has a retained native write".into(),
+                        )));
+                    } else if steer_ids.len() >= MAX_WORKER_STEERS {
+                        let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                            "This turn cannot accept more corrections".into(),
+                        )));
+                    } else if let Some((id, text)) = recovered_steering.as_mut()
+                        .context("Recovered steering became unavailable")?.prepare(request).await {
+                        wire_input.send(json!({"schema":schema,"type":"steer","inputId":input.id,
+                            "sessionId":selected.attempt,"id":id,"text":text})).await?;
+                        steer_ids.push(id);
+                    }
+                } else {
+                    steer_ready = false;
+                }
+                continue;
+            }
+
+        };
+        let frame = match observed {
+            resident::WorkerObservation::Frame(frame) => frame,
+            resident::WorkerObservation::Exited => {
+                // The independent worker exited and no native terminal frame
+                // exists. Retain the attempt as uncertain without inferring that
+                // work or corrections did not reach the provider.
+                break json!({"phase":"uncertain", "sessionId": native});
+            }
+        };
+        anyhow::ensure!(
+            frame["schema"] == schema
+                && frame["inputId"] == input.id
+                && frame["sessionId"] == selected.attempt,
+            "Resident output no longer matches its admitted turn"
+        );
+        match frame["type"].as_str() {
+            Some("input_accepted") => {
+                anyhow::ensure!(
+                    frame["nativeSessionId"] == native,
+                    "Resident acceptance thread changed"
+                );
+                if store.record_routed_input_acceptance(
+                    input,
+                    local,
+                    native,
+                    Some(cfg.entry()),
+                    Some((&selected.attempt, output.cursor())),
+                )? {
+                    super::topic_publications::wake(app.shared.clone(), input.target);
+                }
+            }
+            Some("native_progress") if output.cursor() > progress_after => {
+                if let Some(progress) = progress.as_mut() {
+                    progress.receive(&frame["progress"]);
+                }
+            }
+            Some("native_progress") => {}
+            Some("steer_ready") if steering => {
+                anyhow::ensure!(
+                    !steer_ready && frame.as_object().is_some_and(|object| object.len() == 4),
+                    "Recovered steering readiness changed"
+                );
+                if let Some(adapter) = &recovered_steering {
+                    super::routing::started(app, input.target, &input.id, adapter.active.clone())?;
+                    steer_ready = true;
+                }
+            }
+            Some("steer_accepted") if steering && engine == ForegroundEngine::Claude => {
+                let ids = frame["ids"]
+                    .as_array()
+                    .filter(|ids| {
+                        !ids.is_empty()
+                            && ids.len() <= MAX_WORKER_STEERS
+                            && frame.as_object().is_some_and(|object| object.len() == 5)
+                    })
+                    .context("Recovered native correction receipt is invalid")?;
+                let mut accepted = Vec::with_capacity(ids.len());
+                for value in ids {
+                    let id = value
+                        .as_str()
+                        .context("Recovered correction has no identifier")?;
+                    anyhow::ensure!(
+                        steer_ids.iter().any(|sent| sent == id) && !accepted.contains(&id),
+                        "Recovered correction receipt has an unknown or repeated ID"
+                    );
+                    accepted.push(id);
+                }
+                store.acknowledge_claude_steer(input, local, &accepted, Some(cfg.entry()), true)?;
+                super::topic_publications::wake(app.shared.clone(), input.target);
+            }
+            Some("steer_result") if steering => {
+                anyhow::ensure!(steer_results.len() < MAX_WORKER_STEERS
+                    && frame.as_object().is_some_and(|object| object.len() == 6)
+                    && frame["ids"].as_array().is_some_and(|ids| !ids.is_empty() && ids.len() <= MAX_WORKER_STEERS)
+                    && (frame["text"].is_null() || frame["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)),
+                    "Recovered correction result is invalid");
+                steer_results.push(json!({"ids":frame["ids"], "text":frame["text"]}));
+            }
+            Some("controller_call") if controller => {
+                let call = frame["callId"]
+                    .as_u64()
+                    .context("Recovered controller call has no ID")?;
+                anyhow::ensure!(
+                    controller_frame_matches(&frame, native, call)
+                        && call > 0
+                        && call <= replied_call + 1,
+                    "Recovered controller call changed"
+                );
+                if call <= replied_call {
+                    // The independent worker already has the reply.
+                    continue;
+                }
+                let retained =
+                    store.claim_resident_controller(local, &selected.attempt, call, &frame)?;
+                let response = match retained {
+                    ResidentControllerClaim::Settled(response) => response,
+                    ResidentControllerClaim::Unconfirmed => {
+                        let response = controller_response(&frame, false,
+                            "This call may already have taken effect. Inspect its retained outcome before retrying.".into())?;
+                        store.settle_resident_controller(
+                            local,
+                            &selected.attempt,
+                            call,
+                            &response,
+                        )?;
+                        response
+                    }
+                    ResidentControllerClaim::Fresh => {
+                        let invocation = ToolInvocation {
+                            local_turn: local,
+                            harness: engine.harness(),
+                            native_session: native.to_owned(),
+                            native_turn: input.id.clone(),
+                            tool: "interaction_controller".into(),
+                            namespace: None,
+                            arguments: json!({"operation":frame["operation"],"arguments":frame["arguments"]}),
+                        };
+                        let reply = super::session_requests::tool_call(
+                            app.clone(),
+                            input.target,
+                            input.human_id,
+                            invocation,
+                            app.shared.shutdown.child_token(),
+                            Some(local),
+                        )
+                        .await
+                        .context("Recovered controller reply unavailable")?;
+                        let response = controller_response(&frame, reply.success, reply.text)?;
+                        store.settle_resident_controller(
+                            local,
+                            &selected.attempt,
+                            call,
+                            &response,
+                        )?;
+                        response
+                    }
+                };
+                wire_input.send(response).await?;
+                replied_call = call;
+            }
+            Some("outcome") => {
+                let mut outcome = frame["outcome"]
+                    .as_object()
+                    .cloned()
+                    .context("Resident worker outcome is invalid")?;
+                anyhow::ensure!(
+                    submitted_worker_outcome_matches(
+                        engine,
+                        Some(native),
+                        muse_command.as_deref(),
+                        interrupt_sent,
+                        profile.agy_cli || profile.goose_topic_store_id.is_some(),
+                        &frame["outcome"],
+                    ),
+                    "Resident outcome needs further reconciliation"
+                );
+                output.finish().await?;
+                outcome.remove("steerResults");
+                outcome.remove("gatewayQuotaRecoveryProfile");
+                outcome.remove("resumeUnavailableBody");
+                outcome.remove("contextUnavailable");
+                let mut outcome = Value::Object(outcome);
+                validate_steer_outcome(
+                    engine.harness(),
+                    steer_ids.len(),
+                    |id| steer_ids.iter().any(|sent| sent == id),
+                    &outcome,
+                    &steer_results,
+                )?;
+                if steering {
+                    outcome["steerResults"] = json!(steer_results);
+                }
+                break outcome;
+            }
+            _ => anyhow::bail!("Resident callback or steer needs further reconciliation"),
+        }
+    };
+    outcome["residentAttempt"] = json!(selected.attempt);
+    outcome["residentSchema"] = json!(schema);
+    outcome["residentOutputCursor"] = json!(output.cursor());
+    drop(progress);
+    let artifact_job = if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
+        selected.output_anchor.as_ref().and_then(|anchor| {
+            match super::artifact_outputs::reopen_routed_output(anchor) {
+                Ok(workspace) => routed_artifact_job(app, input, &workspace),
+                Err(error) => {
+                    tracing::warn!(%error, "Resident generated files could not be collected");
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+    let deliveries = store.finish_routed_portable(
+        input,
+        local,
+        &outcome,
+        Some(cfg.entry()),
+        artifact_job.as_ref(),
+    )?;
+    if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
+        tracing::warn!("Generated file recovery remains pending");
+    }
+    if let Some(steering) = recovered_steering {
+        steering.resolve(&outcome)?;
+    }
+    notice_routed_outcome(
+        app,
+        input,
+        local,
+        human_authored,
+        human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input),
+    )?;
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, input.human_id, deliveries);
+    drop(wire_input);
+    drop(output); // Release the collector lease before retiring the committed broker.
+    if resident::release_settled(config, &input.id, &outcome)
+        .await
+        .is_err()
+    {
+        tracing::warn!("The recovered resident worker still needs retirement");
+    }
+    Ok(())
+}
+
+fn routed_artifact_job(
+    app: &super::App,
+    input: &crate::interaction::Instruction,
+    workspace: &super::TurnWorkspace,
+) -> Option<Value> {
+    match super::artifact_outputs::job_at_completion(workspace) {
+        Ok(Some(mut job)) => {
+            job["publish_files"] = json!(super::topic_publications::enabled(
+                &app.shared,
+                input.target,
+                input.human_id,
+            ));
+            Some(job)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%error, "Generated files remain in the turn workspace");
+            None
+        }
+    }
 }
 
 pub(super) async fn run_routed_portable(
@@ -1245,6 +1908,15 @@ pub(super) async fn run_routed_portable(
             None
         }
     });
+    let output_anchor = output_workspace.as_ref().and_then(|workspace| {
+        match super::artifact_outputs::routed_output_anchor(workspace) {
+            Ok(anchor) => anchor,
+            Err(error) => {
+                tracing::warn!(%error, "Generated file workspace could not be retained");
+                None
+            }
+        }
+    });
     let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let attributed_steer_root = acp_steering
         && author.as_ref().is_some_and(|a| {
@@ -1280,6 +1952,8 @@ pub(super) async fn run_routed_portable(
             }
         });
 
+    #[cfg(target_os = "linux")]
+    let mut resident_retirements = Vec::new();
     let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
@@ -1466,6 +2140,13 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
+                    resident: config.resident_worker.as_ref(),
+                    progress: (engine == ForegroundEngine::Claude
+                        && direct_original && routed_host_access && !native_goal_command
+                        && input.target.chat_id > 0
+                        && app.shared.config.telegram.enabled
+                        && app.shared.config.telegram.use_message_drafts)
+                        .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
                     acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
@@ -1501,6 +2182,7 @@ pub(super) async fn run_routed_portable(
                         return Ok(false);
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
+                        output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
@@ -1516,6 +2198,16 @@ pub(super) async fn run_routed_portable(
                     Ok(exposed)
                 },
             ).await;
+            #[cfg(target_os = "linux")]
+            if let Ok(outcome) = &result
+                && let Some(attempt) = outcome["residentAttempt"].as_str()
+            {
+                resident_retirements.push(json!({
+                    "residentAttempt":attempt,
+                    "residentOutputCursor":outcome["residentOutputCursor"],
+                    "residentSchema":outcome["residentSchema"],
+                }));
+            }
             if !exposed && !cancel.is_cancelled()
                 && (quote_unavailable || result.as_ref().is_err_and(|error| {
                     error.is::<crate::store::ClaudeContextUnavailable>()
@@ -1566,18 +2258,7 @@ pub(super) async fn run_routed_portable(
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
         if outcome["phase"] == "completed" {
-            let publish =
-                super::topic_publications::enabled(&app.shared, input.target, input.human_id);
-            match super::artifact_outputs::job_at_completion(workspace) {
-                Ok(Some(mut job)) => {
-                    job["publish_files"] = json!(publish);
-                    artifact_job = Some(job);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "Generated files remain in the turn workspace")
-                }
-            }
+            artifact_job = routed_artifact_job(app, input, workspace);
         }
         if std::fs::remove_dir(&workspace.out_dir).is_ok() {
             let _ = std::fs::remove_dir(&workspace.root);
@@ -1596,6 +2277,34 @@ pub(super) async fn run_routed_portable(
     if let Some(steering) = steering {
         steering.resolve(&outcome)?;
     }
+    notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, input.human_id, deliveries);
+    // Keep the independent broker available through canonical settlement.
+    // If Gateway vanishes before that transaction, its successor still has
+    // the original socket and durable terminal frames to reconcile.
+    #[cfg(target_os = "linux")]
+    if let Some(config) = &config.resident_worker {
+        for receipt in resident_retirements {
+            if resident::release_settled(config, &input.id, &receipt)
+                .await
+                .is_err()
+            {
+                tracing::warn!("The settled resident worker still needs retirement");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn notice_routed_outcome(
+    app: &super::App,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    human_authored: bool,
+    direct_original: bool,
+) -> Result<()> {
+    let store = &app.shared.store;
     if input.origin.message_id.is_some()
         && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
     {
@@ -1633,7 +2342,5 @@ pub(super) async fn run_routed_portable(
             super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
         }
     }
-    super::topic_publications::wake(app.shared.clone(), input.target);
-    super::routing::publish_results(app, input.human_id, deliveries);
     Ok(())
 }

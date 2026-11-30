@@ -441,7 +441,16 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                         self.server.original = recover_dependency["text"]
                         self.server.paired_human = False
                         self.server.calls.clear()
-            self.send_fixture_message(data, f"{fixture_id}_{prior}", block, delta, reason)
+            before_finish = None
+            if draft := getattr(self.server, "telegram_draft", None):
+                if reason == "end_turn" and not draft.is_set():
+                    def before_finish():
+                        assert draft.wait(12), "Telegram did not observe the native text delta"
+                        if release := getattr(self.server, "resident_release_final", None):
+                            assert release.wait(20), "Gateway did not return before the final delta"
+            self.send_fixture_message(
+                data, f"{fixture_id}_{prior}", block, delta, reason, before_finish=before_finish,
+            )
         except Exception as error:
             if (isinstance(error, (BrokenPipeError, ConnectionResetError))
                     and quote_gate and quote_gate[2].is_set()):

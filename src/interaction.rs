@@ -205,6 +205,8 @@ pub struct ForegroundConfig {
     pub worker_command: Vec<String>,
     /// Side-effect-free package and profile loader for deployment preflight.
     pub worker_preflight_command: Option<Vec<String>>,
+    /// Opt-in external transport for isolated resident worker qualification.
+    pub resident_worker: Option<ResidentWorkerConfig>,
     #[serde(default)]
     pub interaction_direct: bool,
     /// Use the signed-in agy CLI worker for the selected Antigravity topic.
@@ -214,6 +216,14 @@ pub struct ForegroundConfig {
     pub goose_topic_store_id: Option<String>,
     /// Owner-fixed sending body and command for explicitly selected Interaction text.
     pub interaction_origin: Option<MatrixTransportConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentWorkerConfig {
+    pub systemd_run: std::path::PathBuf,
+    pub broker_command: Vec<String>,
+    pub state_root: std::path::PathBuf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -711,6 +721,24 @@ impl InteractionConfig {
         }
         // Duplicate human labels remain resolvable through #t<topic_id>.
         Ok(())
+    }
+
+    pub(crate) fn resident_recovery_enabled(&self) -> bool {
+        cfg!(target_os = "linux")
+            && [
+                ForegroundEngine::Claude,
+                ForegroundEngine::Goose,
+                ForegroundEngine::Muse,
+                ForegroundEngine::Qwen,
+                ForegroundEngine::MiniMax,
+                ForegroundEngine::Antigravity,
+            ]
+            .iter()
+            .any(|engine| {
+                self.foreground(*engine).is_some_and(|config| {
+                    config.interaction_direct && config.resident_worker.is_some()
+                })
+            })
     }
 
     pub(crate) fn foreground(&self, engine: ForegroundEngine) -> Option<&ForegroundConfig> {

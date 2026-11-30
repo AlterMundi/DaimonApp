@@ -136,16 +136,96 @@ pub(crate) async fn connect_owner(path: &std::path::Path) -> Result<tokio::net::
     Ok(stream)
 }
 
-#[cfg(unix)]
-pub(crate) async fn bind_owner(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    use tokio::net::{UnixListener, UnixStream};
+// A supervised listener keeps the pathname and kernel backlog across a
+// Gateway restart. TeleDaimon continues to own its separate projection socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn inherited_owner_socket(
+    path: Option<&std::path::Path>,
+) -> Result<Option<tokio::net::UnixListener>> {
+    use std::{
+        os::fd::FromRawFd,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+    };
+    if std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        != Some(std::process::id())
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        std::env::var("LISTEN_FDS").as_deref() == Ok("1")
+            && std::env::var("LISTEN_FDNAMES").as_deref() == Ok("daimon-owner"),
+        "Gateway requires one activation descriptor named daimon-owner"
+    );
+    let path = path.context("The activation descriptor requires a session_control path")?;
     let uid = unsafe { libc::geteuid() };
+    check_owner_socket_parent(path, uid)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        meta.file_type().is_socket() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Unsafe activated owner socket"
+    );
+
+    // systemd assigned descriptor 3 to this process. Mark it close-on-exec
+    // before bootstrap starts any harness or calls an external provider.
+    let fd = 3;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    fn socket_option(fd: libc::c_int, option: libc::c_int) -> Result<libc::c_int> {
+        let mut value: libc::c_int = 0;
+        let mut size = std::mem::size_of_val(&value) as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut size,
+            )
+        };
+        if status < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(value)
+    }
+    anyhow::ensure!(
+        socket_option(fd, libc::SO_TYPE)? == libc::SOCK_STREAM
+            && socket_option(fd, libc::SO_ACCEPTCONN)? == 1
+            && listener.local_addr()?.as_pathname() == Some(path),
+        "Activated owner socket does not match the configured listener"
+    );
+    listener.set_nonblocking(true)?;
+    Ok(Some(tokio::net::UnixListener::from_std(listener)?))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn inherited_owner_socket(
+    _path: Option<&std::path::Path>,
+) -> Result<Option<tokio::net::UnixListener>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn check_owner_socket_parent(path: &std::path::Path, uid: libc::uid_t) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let parent = path.parent().context("Owner socket parent missing")?;
     let meta = std::fs::symlink_metadata(parent)?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         bail!("Owner socket needs an owner-only directory");
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) async fn bind_owner(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use tokio::net::{UnixListener, UnixStream};
+    let uid = unsafe { libc::geteuid() };
+    check_owner_socket_parent(path, uid)?;
     if let Ok(old) = std::fs::symlink_metadata(path) {
         if !old.file_type().is_socket() || old.uid() != uid {
             bail!("Refusing to replace an unsafe owner socket path");

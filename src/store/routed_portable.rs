@@ -934,12 +934,12 @@ pub(super) fn controller_parent_on(
     )?)
 }
 
-pub(super) fn recover_on(conn: &Connection, writer: &str) -> Result<()> {
+pub(super) fn recover_on(conn: &Connection, writer: &str, recover_resident: bool) -> Result<()> {
     conn.execute(
         "UPDATE turns SET status='failed',completed_at=?2 WHERE status='running'
-        AND execution_harness<>'codex' AND id IN (SELECT json_extract(doc,'$.local_turn')
+        AND execution_harness<>'codex' AND (NOT ?3 OR resident_attempt IS NULL) AND id IN (SELECT json_extract(doc,'$.local_turn')
         FROM interaction_instructions WHERE instance_id<>?1 AND phase IN ('queued','submitting','cancelled'))",
-        params![writer, now_string()],
+        params![writer, now_string(), recover_resident],
     )?;
     conn.execute("UPDATE sessions SET busy=0 WHERE busy=1 AND id IN (
         SELECT i.session_id FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
@@ -1623,10 +1623,192 @@ fn acp_return_matches_on(
     )?)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct RoutedOutputAnchor {
+    pub directory: std::path::PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ResidentRecovery {
+    pub instruction: Instruction,
+    pub attempt: String,
+    pub cursor: u64,
+    pub body: Value,
+    pub output_anchor: Option<RoutedOutputAnchor>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum ResidentControllerClaim {
+    Fresh,
+    Unconfirmed,
+    Settled(Value),
+}
+
+#[cfg(target_os = "linux")]
+impl Store {
+    pub(crate) fn claim_resident_controller(
+        &self,
+        local: i64,
+        attempt: &str,
+        call: u64,
+        frame: &Value,
+    ) -> Result<ResidentControllerClaim> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(frame)?));
+        if conn.execute(
+            "INSERT OR IGNORE INTO resident_controller_receipts(turn_id,attempt,call_id,request_digest)
+             SELECT id,?2,?3,?4 FROM turns WHERE id=?1 AND resident_attempt=?2 AND status='running'
+             AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
+            params![local, attempt, call, digest, self.instance_id],
+        )? == 1 {
+            return Ok(ResidentControllerClaim::Fresh);
+        }
+        let (expected, reply): (String, Option<String>) = conn
+            .query_row(
+                "SELECT request_digest,reply FROM resident_controller_receipts
+             WHERE turn_id=?1 AND attempt=?2 AND call_id=?3",
+                params![local, attempt, call],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("Resident controller call has no retained authority")?;
+        anyhow::ensure!(expected == digest, "Resident controller request changed");
+        match reply {
+            Some(raw) => Ok(ResidentControllerClaim::Settled(serde_json::from_str(
+                &raw,
+            )?)),
+            None => Ok(ResidentControllerClaim::Unconfirmed),
+        }
+    }
+
+    pub(crate) fn settle_resident_controller(
+        &self,
+        local: i64,
+        attempt: &str,
+        call: u64,
+        response: &Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        anyhow::ensure!(
+            conn.execute(
+                "UPDATE resident_controller_receipts SET reply=?4
+             WHERE turn_id=?1 AND attempt=?2 AND call_id=?3 AND reply IS NULL
+             AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
+                params![
+                    local,
+                    attempt,
+                    call,
+                    serde_json::to_string(response)?,
+                    self.instance_id
+                ],
+            )? == 1,
+            "Resident controller reply already settled or writer changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn resident_turn_pending(&self, key: SessionKey) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON t.session_id=s.id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running' AND t.resident_attempt IS NOT NULL)",
+            params![key.chat_id, key.thread_id], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn resident_recoveries(&self) -> Result<Vec<ResidentRecovery>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut statement = conn.prepare(
+            "SELECT i.id,t.from_user_id,t.resident_attempt,t.resident_output_cursor,t.execution_body,
+                    t.resident_output_anchor
+             FROM turns t JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
+             WHERE t.status='running' AND t.resident_attempt IS NOT NULL AND i.phase='submitting'
+               AND t.session_id=i.session_id ORDER BY t.id",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, human, attempt, cursor, body, output_anchor) = row?;
+            let instruction = super::interaction::instruction_on(&conn, &id, human)?
+                .context("Resident turn's routed instruction is missing")?;
+            Ok(ResidentRecovery {
+                instruction,
+                attempt,
+                cursor,
+                body: serde_json::from_str(&body)?,
+                output_anchor: output_anchor
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
+            })
+        })
+        .collect()
+    }
+
+    pub(crate) fn adopt_resident_recovery(
+        &self,
+        selected: &ResidentRecovery,
+        steers: &[String],
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let input = &selected.instruction;
+        if !current_on(&tx, input, &self.instance_id)? {
+            return Ok(false);
+        }
+        let adopted = tx.execute(
+            "UPDATE interaction_instructions SET instance_id=?1
+             WHERE id=?2 AND phase='submitting' AND EXISTS(SELECT 1 FROM turns t
+                 JOIN conversation_entry_generations g ON g.session_id=t.session_id
+                 WHERE t.id=json_extract(interaction_instructions.doc,'$.local_turn')
+                   AND t.status='running' AND t.resident_attempt=?3 AND t.resident_output_cursor=?4
+                   AND t.native_thread_id=?5 AND t.execution_generation=g.generation
+                   AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='stopped_turn:'||t.id))",
+            params![
+                self.instance_id,
+                input.id,
+                selected.attempt,
+                selected.cursor,
+                input.native_thread
+            ],
+        )?;
+        if adopted == 1 {
+            for id in steers {
+                let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
+                    .context("Resident correction is not retained")?;
+                anyhow::ensure!(
+                    matches!(steer.phase, Phase::Steering | Phase::Accepted)
+                        && steer.local_turn == input.local_turn
+                        && steer.target_execution == input.target_execution
+                        && steer.native_thread == input.native_thread
+                        && steer.admission_epoch == input.admission_epoch,
+                    "Resident correction changed its owner, turn or execution binding"
+                );
+                tx.execute(
+                    "UPDATE interaction_instructions SET instance_id=?2 WHERE id=?1",
+                    params![id, self.instance_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(adopted == 1)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RoutedStartupEvidence<'a> {
     pub history: Option<&'a Value>,
     pub interruption: Option<&'a Value>,
+    pub output_anchor: Option<&'a RoutedOutputAnchor>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
 }
 
@@ -2321,11 +2503,25 @@ impl Store {
                 return Ok(false);
             }
         }
-        let changed = tx.execute("UPDATE turns SET native_thread_id=?1,execution_native_scope=?2,execution_body=?3
+        let resident_attempt = prepared["residentAttempt"].as_str();
+        let resident_cursor = prepared["residentOutputCursor"].as_i64();
+        anyhow::ensure!(
+            resident_attempt.is_none() && resident_cursor.is_none()
+                || (resident_attempt.is_some_and(|id| Uuid::parse_str(id).is_ok())
+                    && resident_cursor == Some(1)),
+            "Invalid resident worker preparation receipt"
+        );
+        let output_anchor = resident_attempt
+            .and(evidence.output_anchor)
+            .map(serde_json::to_string)
+            .transpose()?;
+        let changed = tx.execute("UPDATE turns SET native_thread_id=?1,execution_native_scope=?2,execution_body=?3,
+            resident_attempt=?7,resident_output_cursor=?8,resident_output_anchor=?9
             WHERE id=?4 AND status='running' AND execution_harness=?5 AND native_thread_id IS NULL
             AND execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
             AND (?6 IS NULL OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=turns.session_id AND s.cwd=?6))",
-            params![native,scope,body.to_string(),local,harness.name(),prepared["workspace"].as_str()])?;
+            params![native,scope,body.to_string(),local,harness.name(),prepared["workspace"].as_str(),
+                resident_attempt,resident_cursor,output_anchor])?;
         if changed != 1 {
             return Ok(false);
         }
@@ -2419,6 +2615,7 @@ impl Store {
         local: i64,
         ids: &[&str],
         projection_entry: Option<SessionKey>,
+        recovering: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2441,12 +2638,18 @@ impl Store {
             let next = super::interaction::instruction_on(&tx, id, root.human_id)?
                 .context("Claude steer input missing")?;
             anyhow::ensure!(
-                next.phase == Phase::Steering
+                (next.phase == Phase::Steering
+                    || (recovering
+                        && next.phase == Phase::Accepted
+                        && next.native_turn.as_deref() == Some(anchor.as_str())))
                     && next.local_turn == Some(local)
                     && next.native_thread == active.native_thread
                     && next.target_execution == active.target_execution,
                 "Claude incorporation does not match the retained input"
             );
+            if next.phase == Phase::Accepted {
+                continue; // The previous collector committed this exact receipt.
+            }
             let incorporated = super::interaction::transport_on(
                 &tx,
                 id,
@@ -2476,6 +2679,7 @@ impl Store {
         local: i64,
         native: &str,
         projection_entry: Option<SessionKey>,
+        resident_position: Option<(&str, u64)>,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2495,6 +2699,18 @@ impl Store {
              AND EXISTS(SELECT 1 FROM turns WHERE id=?3 AND status='running' AND native_thread_id=?4)",
             params![input.id, self.instance_id, local, native],
         )?;
+        if let Some((attempt, cursor)) = resident_position {
+            // Commit the protocol cursor with the canonical receipt and
+            // projection. A successor cannot skip an uncommitted acceptance.
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE turns SET resident_output_cursor=?3
+                 WHERE id=?1 AND resident_attempt=?2 AND resident_output_cursor<=?3",
+                    params![local, attempt, cursor],
+                )? == 1,
+                "Resident input acceptance does not match the committed attempt"
+            );
+        }
         if changed == 1 {
             super::topic_publications::accepted_handoff_projection_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {
@@ -2867,6 +3083,21 @@ impl Store {
         if current.phase == Phase::Submitting {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
         }
+        if current.phase == Phase::Submitting
+            && let Some(attempt) = outcome["residentAttempt"].as_str()
+        {
+            let cursor = outcome["residentOutputCursor"]
+                .as_i64()
+                .context("Resident worker outcome omitted its output position")?;
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE turns SET resident_output_cursor=?3
+                 WHERE id=?1 AND resident_attempt=?2 AND resident_output_cursor<=?3",
+                    params![local, attempt, cursor],
+                )? == 1,
+                "Resident outcome does not match the committed turn attempt"
+            );
+        }
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),
             native_thread_id=coalesce(?7,native_thread_id),execution_body=coalesce(?8,execution_body)
@@ -2877,6 +3108,10 @@ impl Store {
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
             [input.target_session],
+        )?;
+        tx.execute(
+            "DELETE FROM resident_controller_receipts WHERE turn_id=?1",
+            [local],
         )?;
         super::topic_publications::completed_handoff_projection_on(&tx, input, local, &deliveries)?;
         if let Some(entry) = projection_entry {
@@ -2892,6 +3127,67 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_controller_requires_exact_and_confirmed_receipts_before_reuse() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "synthetic original".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let local = store.record_turn_started(session.id, &request).unwrap();
+        let attempt = Uuid::new_v4().to_string();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET resident_attempt=?2 WHERE id=?1",
+                params![local, attempt],
+            )
+            .unwrap();
+        let frame = json!({"operation":"session_request","arguments":{"request_id":"synthetic"}});
+        assert!(matches!(
+            store
+                .claim_resident_controller(local, &attempt, 1, &frame)
+                .unwrap(),
+            ResidentControllerClaim::Fresh
+        ));
+        assert!(matches!(
+            store
+                .claim_resident_controller(local, &attempt, 1, &frame)
+                .unwrap(),
+            ResidentControllerClaim::Unconfirmed
+        ));
+        assert!(
+            store
+                .claim_resident_controller(local, &attempt, 1, &json!({"operation":"different"}))
+                .is_err()
+        );
+        let reply = json!({"type":"controller_reply","callId":1,"success":true,"text":"retained"});
+        store
+            .settle_resident_controller(local, &attempt, 1, &reply)
+            .unwrap();
+        assert!(
+            matches!(store.claim_resident_controller(local, &attempt, 1, &frame).unwrap(),
+            ResidentControllerClaim::Settled(retained) if retained == reply)
+        );
+        assert!(
+            store
+                .settle_resident_controller(local, &attempt, 1, &json!({}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn claude_interruption_survives_a_definite_pre_admission_quota_refusal() {

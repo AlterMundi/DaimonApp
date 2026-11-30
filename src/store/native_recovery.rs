@@ -314,6 +314,67 @@ impl Store {
     }
 }
 
+/// A replacement collector may finish the exact physical turn a previous
+/// process had admitted. Reconcile the original input only from its own
+/// matching acceptance receipt. The successor remains the sole final writer.
+pub(super) fn settle_attached_original_on(
+    conn: &Connection,
+    collector: i64,
+    now: &str,
+) -> Result<()> {
+    let older = {
+        let mut query = conn.prepare(
+            "SELECT old.id,r.native_thread,r.native_turn FROM turns current
+             JOIN bot_state attached ON attached.key='collector_attachment:'||current.id
+             JOIN sessions s ON s.id=current.session_id
+             JOIN users u ON u.tg_user_id=s.creator_user_id
+             JOIN turns old ON old.session_id=current.session_id AND old.id<current.id
+                 AND old.native_thread_id=current.native_thread_id
+                 AND old.from_user_id=current.from_user_id AND old.execution_harness='codex'
+                 AND (old.execution_generation IS NULL OR old.execution_generation=current.execution_generation)
+             JOIN native_collections n ON n.local_turn=old.id
+             JOIN incoming_updates i ON i.turn_id=old.id AND i.status='undetermined'
+             JOIN native_input_receipts r ON r.update_id=i.update_id
+                 AND r.native_thread=current.native_thread_id AND r.native_turn=n.first_turn
+             WHERE current.id=?1 AND current.status='completed' AND old.status='failed'
+                 AND current.execution_harness='codex'
+                 AND current.from_user_id=s.creator_user_id AND u.allowed=1
+                 AND s.codex_thread_id=current.native_thread_id AND s.force_fresh_thread=0
+                 AND json_extract(attached.value,'$.native_thread')=r.native_thread
+                 AND json_extract(attached.value,'$.native_turn')=r.native_turn
+             GROUP BY old.id,r.native_thread,r.native_turn",
+        )?;
+        query
+            .query_map([collector], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (local, native, physical) in older {
+        conn.execute(
+            "UPDATE incoming_updates SET status='settled',updated_at=?4
+             WHERE turn_id=?1 AND status='undetermined' AND EXISTS(
+                 SELECT 1 FROM native_input_receipts r WHERE r.update_id=incoming_updates.update_id
+                     AND r.native_thread=?2 AND r.native_turn=?3)",
+            params![local, native, physical, now],
+        )?;
+        conn.execute(
+            "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1 AND status='failed'",
+            params![local, now],
+        )?;
+        conn.execute(
+            "UPDATE native_collections SET phase='transferred',detail='Exact native turn completed under its replacement collector'
+             WHERE local_turn=?1 AND first_turn=?2 AND phase IN ('open','boundary')",
+            params![local, physical],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn input_receipt_on(
     conn: &Connection,
     local: i64,

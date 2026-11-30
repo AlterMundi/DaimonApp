@@ -408,6 +408,10 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
             external_bot_id,
+            config
+                .interaction
+                .as_ref()
+                .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled),
         )?;
         // A configured cold entry needs only owned metadata, never a priming turn.
         if let Some(profile) = &config.interaction {
@@ -535,7 +539,11 @@ impl App {
         })
     }
 
-    pub async fn run(self, os_shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+    pub async fn run(
+        self,
+        os_shutdown: impl std::future::Future<Output = ()>,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
         let owner_shutdown = self.shared.shutdown.clone();
         let shutdown = async move {
             tokio::select! {
@@ -544,7 +552,11 @@ impl App {
             }
         };
         tokio::pin!(shutdown);
-        self.start_gateway().await?;
+        self.start_gateway(
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let telegram = (self.shared.telegram.is_available()
             && !self.shared.config.telegram.external_polling)
             .then(|| self.clone());
@@ -565,12 +577,35 @@ impl App {
         Ok(())
     }
 
-    async fn start_gateway(&self) -> Result<()> {
+    async fn start_gateway(
+        &self,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled)
+        {
+            for recovery in self.shared.store.resident_recoveries()? {
+                if routing::reserve_resident_recovery(&self.shared, &recovery.instruction) {
+                    self.worker_for_start(recovery.instruction.target, Some(recovery))
+                        .await?;
+                }
+            }
+        }
         artifact_outputs::recover(self.shared.clone())?;
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
-        stopping::start_control_socket(self.clone()).await?;
+        stopping::start_control_socket(
+            self.clone(),
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let maintenance_app = self.clone();
         tokio::spawn(async move {
             if scoped_maintenance::recover(maintenance_app, maintenance_pending)
@@ -3265,6 +3300,15 @@ impl App {
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
+        self.worker_for_start(key, None).await
+    }
+
+    async fn worker_for_start(
+        &self,
+        key: SessionKey,
+        #[cfg(target_os = "linux")] recovery: Option<crate::store::ResidentRecovery>,
+        #[cfg(not(target_os = "linux"))] _recovery: Option<()>,
+    ) -> Result<SessionWorkerHandle> {
         let mut workers = self.workers.lock().await;
         if let Some(existing) = workers.get(&key).cloned() {
             return Ok(existing);
@@ -3282,7 +3326,39 @@ impl App {
 
         let shared = self.shared.clone();
         let workers = Arc::downgrade(&self.workers);
+        #[cfg(target_os = "linux")]
+        let recovered_sender = tx.clone();
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(recovery) = recovery
+                && let Some(recovery_workers) = workers.upgrade()
+            {
+                let recovery_app = App {
+                    shared: shared.clone(),
+                    workers: recovery_workers,
+                };
+                let key = recovery.instruction.target;
+                let human = recovery.instruction.human_id;
+                let id = recovery.instruction.id.clone();
+                let outcome =
+                    foreground::recover_resident_turn(&recovery_app, recovery, &cancel).await;
+                *cancel.lock().expect("cancel mutex poisoned") = None;
+                match outcome {
+                    Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
+                        &recovery_app,
+                        key,
+                        &id,
+                        human,
+                        None,
+                        &recovered_sender,
+                    ),
+                    Ok(()) => {}
+                    Err(_) => {
+                        routing::suspend_resident_recovery(&shared, key, &id);
+                        tracing::warn!("Resident turn is retained for reconciliation");
+                    }
+                }
+            }
             let mut pending = std::collections::VecDeque::new();
             loop {
                 let turn = match pending.pop_front() {
