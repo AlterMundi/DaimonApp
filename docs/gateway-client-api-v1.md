@@ -63,6 +63,6 @@ Wire the same tool contract into each harness's supported registration path.
 Qualify one synthetic native turn per adapter through the actual registration
 and the same Home journey. Include an identical retry, a same-host wrong-topic
 attempt, a stale binding, and assertions on the resulting Home author and
-absence of the bearer in worker-visible material. Select the served route only
-through the no-interruption rollout. Worker package switching alone provides
-no evidence that a new Gateway broker is active.
+absence of the bearer in worker-visible material. Use the supported release
+route with rollback and an effect receipt. Verify the Gateway broker itself
+with an authenticated production readback.
