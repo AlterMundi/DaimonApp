@@ -60,6 +60,11 @@ impl ResidentInput {
     }
 }
 
+pub(super) enum WorkerObservation {
+    Frame(Value),
+    Exited,
+}
+
 pub(super) struct ResidentOutput {
     broker: Broker,
     cursor: u64,
@@ -86,7 +91,26 @@ impl ResidentOutput {
     }
 
     pub(super) async fn receive(&mut self) -> Result<Value> {
+        match self.observe().await? {
+            WorkerObservation::Frame(frame) => Ok(frame),
+            WorkerObservation::Exited => {
+                anyhow::bail!("Resident worker exited without a native outcome")
+            }
+        }
+    }
+
+    pub(super) async fn observe(&mut self) -> Result<WorkerObservation> {
         let value = self.next().await?;
+        if let Some(terminal) = value.get("terminal") {
+            ensure!(
+                matches!(
+                    terminal["status"].as_str(),
+                    Some("exited" | "unconfirmed_output" | "explicit_abort")
+                ) && terminal["code"].as_i64().is_some(),
+                "Resident worker terminal receipt is invalid"
+            );
+            return Ok(WorkerObservation::Exited);
+        }
         ensure!(
             value["cursor"].as_u64() == Some(self.cursor + 1),
             "Resident worker output sequence changed"
@@ -95,7 +119,7 @@ impl ResidentOutput {
             .as_object()
             .context("Resident worker did not provide an output frame")?;
         self.cursor += 1;
-        Ok(Value::Object(frame.clone()))
+        Ok(WorkerObservation::Frame(Value::Object(frame.clone())))
     }
 
     pub(super) async fn finish(&mut self) -> Result<()> {

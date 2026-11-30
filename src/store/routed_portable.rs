@@ -3092,7 +3092,7 @@ impl Store {
             anyhow::ensure!(
                 tx.execute(
                     "UPDATE turns SET resident_output_cursor=?3
-                 WHERE id=?1 AND resident_attempt=?2 AND resident_output_cursor<?3",
+                 WHERE id=?1 AND resident_attempt=?2 AND resident_output_cursor<=?3",
                     params![local, attempt, cursor],
                 )? == 1,
                 "Resident outcome does not match the committed turn attempt"

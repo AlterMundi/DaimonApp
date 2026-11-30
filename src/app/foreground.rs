@@ -1523,11 +1523,11 @@ pub(super) async fn recover_resident_turn(
         .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
     let muse_command = input.native_muse_command_id.map(|id| id.to_string());
     let mut steer_results = Vec::new();
-    let outcome = loop {
-        let frame = tokio::select! {
+    let mut outcome = loop {
+        let observed = tokio::select! {
             biased;
             _ = app.shared.shutdown.cancelled() => return Ok(()),
-            frame = output.receive() => frame?,
+            observed = output.observe() => observed?,
             _ = cancel.cancelled(), if targeted_interrupt && !interrupt_sent => {
                 wire_input.send(json!({"schema":schema,"type":"interrupt","inputId":input.id,
                     "sessionId":selected.attempt})).await?;
@@ -1561,6 +1561,15 @@ pub(super) async fn recover_resident_turn(
                 continue;
             }
 
+        };
+        let frame = match observed {
+            resident::WorkerObservation::Frame(frame) => frame,
+            resident::WorkerObservation::Exited => {
+                // The independent worker exited and no native terminal frame
+                // exists. Retain the attempt as uncertain without inferring that
+                // work or corrections did not reach the provider.
+                break json!({"phase":"uncertain", "sessionId": native});
+            }
         };
         anyhow::ensure!(
             frame["schema"] == schema
@@ -1714,9 +1723,6 @@ pub(super) async fn recover_resident_turn(
                 outcome.remove("gatewayQuotaRecoveryProfile");
                 outcome.remove("resumeUnavailableBody");
                 outcome.remove("contextUnavailable");
-                outcome.insert("residentAttempt".into(), json!(selected.attempt));
-                outcome.insert("residentSchema".into(), json!(schema));
-                outcome.insert("residentOutputCursor".into(), json!(output.cursor()));
                 let mut outcome = Value::Object(outcome);
                 validate_steer_outcome(
                     engine.harness(),
@@ -1733,6 +1739,9 @@ pub(super) async fn recover_resident_turn(
             _ => anyhow::bail!("Resident callback or steer needs further reconciliation"),
         }
     };
+    outcome["residentAttempt"] = json!(selected.attempt);
+    outcome["residentSchema"] = json!(schema);
+    outcome["residentOutputCursor"] = json!(output.cursor());
     drop(progress);
     let artifact_job = if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
         selected.output_anchor.as_ref().and_then(|anchor| {

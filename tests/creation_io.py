@@ -392,7 +392,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
     artifact = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_ARTIFACT') == '1'
     replace_artifact_dir = artifact and os.environ.get('RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR') == '1'
     resident_terminal = os.environ.get('RESIDENT_WORKER_TEST_TERMINAL') if restart_resident and claude else None
-    assert resident_terminal in (None, 'uncertain', 'subscription_limited', 'interrupted')
+    assert resident_terminal in (None, 'uncertain', 'subscription_limited', 'interrupted', 'exited')
     interrupt_after = os.environ.get('RESIDENT_WORKER_TEST_INTERRUPT_AFTER') == '1'
     retry_reply = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
     recover_steer = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
@@ -589,6 +589,8 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
         time.sleep(0.03)
+    if 'Exit without a resident outcome.' in first['text']:
+        sys.exit(5)
     fixture_outcome = {'sessionId': session}
     if interrupt_fixture:
         fixture_outcome.update(phase='interrupted', cancelled=[], steerSubmitted=[])
@@ -899,6 +901,7 @@ timeout_seconds=5
                     'uncertain': ' Return the resident uncertain outcome.',
                     'subscription_limited': ' Return the resident quota outcome.',
                     'interrupted': ' Confirm resident interruption.',
+                    'exited': ' Exit without a resident outcome.',
                 }[resident_terminal]
             if resident_terminal == 'interrupted' and interrupt_after:
                 prompt += ' Interrupt after restart.'
@@ -997,6 +1000,9 @@ timeout_seconds=5
                 j.wait(lambda: not (journal.parent / 'worker.sock').exists())
                 with sqlite3.connect(journal) as db:
                     assert db.execute('SELECT max(seq) FROM output').fetchone() == (cursor,)
+                    assert db.execute('SELECT status,code FROM terminal').fetchone() == (
+                        'exited', 5 if resident_terminal == 'exited' else 0
+                    )
                     written = db.execute(
                         "SELECT json_extract(frame,'$.type') FROM input WHERE status='written' ORDER BY seq"
                     ).fetchall()

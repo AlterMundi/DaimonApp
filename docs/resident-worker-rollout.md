@@ -116,7 +116,10 @@ notice, or `interrupted` to settle a native cancellation on the retained turn.
 The interrupt fixture confirms the wire write before the restart by default.
 Add `RESIDENT_WORKER_TEST_INTERRUPT_AFTER=1` to send it from Telegram after the
 successor has reattached. Both interrupt cases verify one command in the
-journal. A broker exit with no valid native outcome still needs reconciliation.
+journal. Set `RESIDENT_WORKER_TEST_TERMINAL=exited` to verify a confirmed
+independent worker exit without a native outcome. Gateway releases the running
+slot and retains the input as uncertain without resubmitting it. Losing only
+the collector connection remains a separate recoverable condition.
 
 The same systemd restart fixture covers the routed protocol for Antigravity,
 Qwen and MiniMax. Each synthetic adapter stays in the same cgroup and native
