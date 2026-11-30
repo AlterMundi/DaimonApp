@@ -1,0 +1,75 @@
+--- a/packages/core/src/core/openaiContentGenerator/openaiContentGenerator.ts
++++ b/packages/core/src/core/openaiContentGenerator/openaiContentGenerator.ts
+@@ -35,6 +35,7 @@
+         (error: unknown, request: GenerateContentParameters) =>
+           this.shouldSuppressErrorLogging(error, request),
+         contentGeneratorConfig.authType,
++        contentGeneratorConfig.baseUrl,
+       ),
+     };
+ 
+--- a/packages/core/src/core/openaiContentGenerator/errorHandler.ts
++++ b/packages/core/src/core/openaiContentGenerator/errorHandler.ts
+@@ -50,6 +50,7 @@
+       request: GenerateContentParameters,
+     ) => boolean = () => false,
+     private readonly authType?: AuthType,
++    private readonly providerBaseUrl?: string,
+   ) {}
+ 
+   handle(
+@@ -60,6 +61,24 @@
+     const redactedError = redactProxyError(error);
+     const status = getErrorStatus(redactedError);
+     let hasSubscriptionGatewayMessage = false;
++    // This code is subscription-specific on the dedicated Token Plan
++    // endpoint. Other OpenAI-compatible providers can use the same code.
++    if (
++      this.authType === AuthType.OPENAI &&
++      this.providerBaseUrl?.replace(/\/$/, '') ===
++        'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1' &&
++      status === 429 &&
++      redactedError instanceof Error &&
++      'error' in redactedError &&
++      redactedError.error &&
++      typeof redactedError.error === 'object' &&
++      (redactedError.error as Record<string, unknown>)['code'] ===
++        'insufficient_quota'
++    ) {
++      Object.assign(redactedError, {
++        subscriptionQuota: { type: 'subscription_quota' },
++      });
++    }
+     if (
+       this.authType === AuthType.QWEN_SUBSCRIPTION &&
+       status !== undefined &&
+--- a/packages/cli/src/acp-integration/session/Session.ts
++++ b/packages/cli/src/acp-integration/session/Session.ts
+@@ -9565,6 +9565,13 @@
+         });
+     }
+ 
++    if (quota) {
++      throw new RequestError(-32603, errorMessage, {
++        details: errorMessage,
++        subscriptionQuota: quota,
++      });
++    }
++
+     if (errorStatus === 429) {
+       throw new RequestError(
+         429,
+@@ -9572,13 +9579,6 @@
+           ? errorMessage
+           : 'Rate limit exceeded. Try again later.',
+       );
+-    }
+-
+-    if (quota) {
+-      throw new RequestError(-32603, errorMessage, {
+-        details: errorMessage,
+-        subscriptionQuota: quota,
+-      });
+     }
+ 
+     throw repetitiveToolCallsRequestError(errorMessage) ?? error;
