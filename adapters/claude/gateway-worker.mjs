@@ -526,6 +526,7 @@ async function main() {
   try {
     let profile = await ownerProfile(path);
     const first = (await input.next()).value;
+    const subscriptionRequired = first?.subscriptionRequired === true;
     const controllerSelected = first?.controller === true;
     const nativeGoalCommand = first?.nativeGoalCommand === true;
     const sessionInstructions = first?.sessionInstructions;
@@ -573,6 +574,7 @@ async function main() {
       && typeof prior.scope === 'string' && /^[a-f0-9]{64}$/.test(prior.scope);
     if (!closed(first, ['schema', 'type', 'inputId', 'sessionId', 'freshNativeSessionId', 'resume', 'humanOriginal', 'text', 'body',
       ...(Object.hasOwn(first ?? {}, 'resumeAlternates') ? ['resumeAlternates'] : []),
+      ...(subscriptionRequired ? ['subscriptionRequired'] : []),
       ...(controllerSelected ? ['controller'] : []), ...(routedHuman ? ['routedHuman'] : []), ...(routedHostAccess ? ['routedHostAccess'] : []),
       ...(nativeGoalCommand ? ['nativeGoalCommand'] : []),
       ...(attachments === undefined ? [] : ['attachments']),
@@ -585,6 +587,7 @@ async function main() {
       ...(historySeed === undefined ? [] : ['historySeed']),
       ...(interruption === undefined ? [] : ['interruption']),
       ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
+      || (subscriptionRequired && !profile.subscriptionEmail)
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
@@ -705,6 +708,7 @@ async function main() {
     const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
+      if (subscriptionRequired && !current.subscriptionEmail) return false;
       if (workspace !== undefined) {
         if (current.cwd !== profileCwd
           || await directoryIdentity(workspace).catch(() => undefined) !== selectedDirectory) return false;

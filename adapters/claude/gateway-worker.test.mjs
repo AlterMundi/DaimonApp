@@ -251,7 +251,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
       const refusedMessaging = ['messaging-foreign', 'messaging-foreign-socket', 'messaging-expired', 'messaging-broad-grant'];
       const decisions = ['disconnected', 'rejected', 'wrong-correlation', 'profile-changed', 'committed', 'result-lost', 'skill-changed-during-submission',
         'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', 'companion-after-human', 'companion-resume', 'companion-selected-resume', 'owner-default',
-        'subscription-committed', 'subscription-wrong-account', 'subscription-account-drift',
+        'subscription-required-on-api', 'subscription-committed', 'subscription-wrong-account', 'subscription-account-drift',
         'messaging-paired', 'messaging-paired-tribe', 'messaging-paired-isolated',
         'messaging-binding-changed', 'messaging-unpaired', ...refusedMessaging];
       let restrictedScope;
@@ -341,6 +341,8 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             : decision === 'workspace-missing' ? join(root, 'absent') : undefined;
           worker.stdin.write(JSON.stringify({ ...correlation, type: 'start', freshNativeSessionId: nativeSessionId,
             resume, humanOriginal, text, body,
+            ...(['subscription-required-on-api', 'subscription-committed'].includes(decision)
+              ? { subscriptionRequired: true } : {}),
             ...(workspace === undefined ? {} : { workspace }),
             ...(decision === 'workspace-selected' ? { topicId: '63' } : {}),
             ...(['changed-skill-metadata', 'updated-guidance-resume'].includes(decision) ? { historySeed } : {}),
@@ -353,7 +355,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             ...(hasAlternate ? { resumeAlternates: [{ sessionId: alternateId, scope: restrictedScope }] } : {}),
           }) + '\n');
           const firstLine = await lines.next();
-          if (refusedMessaging.includes(decision)) {
+          if (refusedMessaging.includes(decision) || decision === 'subscription-required-on-api') {
             assert.equal(firstLine.done, true);
             assert.equal((await exited)[0], 1);
             await assert.rejects(readFile(exposure), { code: 'ENOENT' });
