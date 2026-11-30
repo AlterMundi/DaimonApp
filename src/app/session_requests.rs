@@ -441,6 +441,37 @@ impl HoldCapacityCache {
             if quota.reset > Utc::now() {
                 return Ok(false);
             }
+            if input
+                .target_execution
+                .as_ref()
+                .map(|binding| binding.harness)
+                == Some(Harness::Muse)
+            {
+                let Some(worker) = config
+                    .foreground(crate::interaction::ForegroundEngine::Muse)
+                    .filter(|worker| worker.interaction_direct)
+                else {
+                    return Ok(false);
+                };
+                let command = &worker.worker_command;
+                if super::execution_status::muse_quota_profile(command).as_deref()
+                    != Some(quota.profile.as_str())
+                {
+                    return Ok(false);
+                }
+                let capacity = app
+                    .shared
+                    .muse_capacity_cache
+                    .lock()
+                    .await
+                    .observe_after(command, quota.reset.timestamp_millis())
+                    .await;
+                return Ok(matches!(
+                    capacity,
+                    super::execution_status::MuseCapacity::AvailableUntil(_)
+                ) && super::execution_status::muse_quota_profile(command).as_deref()
+                    == Some(quota.profile.as_str()));
+            }
             let Some(worker) = config
                 .foreground(crate::interaction::ForegroundEngine::Claude)
                 .filter(|worker| worker.interaction_direct)

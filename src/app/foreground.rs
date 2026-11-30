@@ -1233,7 +1233,7 @@ fn submitted_worker_outcome_matches(
                                 .unwrap_or_default()
                                 .is_empty()
                             && (outcome["workObserved"].is_null()
-                                || outcome["workObserved"] == true)
+                                || outcome["workObserved"].is_boolean())
                     }
                     _ => false,
                 }
@@ -2001,7 +2001,15 @@ pub(super) async fn run_routed_portable(
             .then(|| a.get("handoff_quota_pin"))
             .flatten()
     });
-    let quota_pin = quota_context.or(handoff_quota_pin);
+    let quota_pin =
+        quota_context.or(handoff_quota_pin.filter(|_| engine == ForegroundEngine::Claude));
+    let muse_pin = handoff_quota_pin.filter(|_| engine == ForegroundEngine::Muse);
+    let muse_profile = (engine == ForegroundEngine::Muse
+        && author
+            .as_ref()
+            .is_some_and(|source| source["kind"] == "session_request"))
+    .then(|| super::execution_status::muse_quota_profile(&config.worker_command))
+    .flatten();
     // Retain the controller catalog on a canonical result so its receiving
     // turn can resume the requesting session. The journal checks each action
     // against its current input, and a result cannot authorize new work.
@@ -2153,6 +2161,15 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
+        if let Some(pin) = muse_pin {
+            anyhow::ensure!(
+                acp_resume.as_deref() == pin["pinned_native_session"].as_str()
+                    && acp_resume.is_some()
+                    && muse_profile.as_deref() == pin["profile"].as_str()
+                    && muse_profile.is_some(),
+                "Muse quota continuation no longer matches the selected native session or provider profile"
+            );
+        }
         if config.agy_cli
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
@@ -2302,6 +2319,11 @@ pub(super) async fn run_routed_portable(
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
                             || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
                         })
+                        || muse_pin.is_some_and(|pin| {
+                            prepared["native_session_id"].as_str() != pin["pinned_native_session"].as_str()
+                                || super::execution_status::muse_quota_profile(&config.worker_command).as_deref()
+                                    != pin["profile"].as_str()
+                        })
                         || missing_resume.as_ref().is_some_and(|(scope, _)| {
                             prepared["native_session_scope"].as_str() != Some(scope.as_str())
                         })
@@ -2327,6 +2349,7 @@ pub(super) async fn run_routed_portable(
                         history: history_seed.as_ref(),
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
+                        muse_quota_profile: muse_profile.as_deref(),
                     };
                     exposed = match store.expose_routed_portable(input, local, &body, &prepared, routed_host_access, evidence) {
                         Ok(exposed) => exposed,

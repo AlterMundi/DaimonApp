@@ -1553,7 +1553,11 @@ fn owned_history_seed_on(
     Ok(Some(seed))
 }
 
-fn acp_scope(harness: Harness, workspace: &str, store_id: Option<&str>) -> Result<String> {
+pub(super) fn acp_scope(
+    harness: Harness,
+    workspace: &str,
+    store_id: Option<&str>,
+) -> Result<String> {
     let workspace = Sha256::digest(workspace.as_bytes());
     match (harness, store_id) {
         (Harness::Antigravity, None) => Ok(format!("agy-cli/{workspace:x}")),
@@ -1810,6 +1814,7 @@ pub(crate) struct RoutedStartupEvidence<'a> {
     pub interruption: Option<&'a Value>,
     pub output_anchor: Option<&'a RoutedOutputAnchor>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
+    pub muse_quota_profile: Option<&'a str>,
 }
 
 impl Store {
@@ -2545,6 +2550,13 @@ impl Store {
                 "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_muse_command_id',?2) WHERE id=?1",
                 params![input.id, command_id],
             )?;
+            if let Some(profile) = evidence.muse_quota_profile {
+                tx.execute(
+                    "UPDATE interaction_session_authors SET doc=json_set(doc,'$.muse_quota_profile',?2)
+                     WHERE input_id=?1 AND json_extract(doc,'$.kind')='session_request'",
+                    params![current.input_id, profile],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(true)

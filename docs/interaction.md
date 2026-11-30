@@ -1592,8 +1592,9 @@ that report fresh usage. Gateway holds a new attributed Muse request before
 opening a native turn when the selected subscription explicitly reports an
 exhausted window. It retains the same request ID and waits for its reset and
 fresh positive capacity. Missing, stale or invalid usage leaves ordinary
-admission available. A verified Claude rejection before work can be
-held until the retained profile reports capacity after its recorded reset.
+admission available. A verified Claude or Muse rejection before work can be
+held until the retained profile reports fresh capacity after its recorded reset.
+Muse checks the exact native turn history even when usage is absent.
 Ambiguous submissions and interrupted or partially executed work require
 inspection. They are ineligible for automatic retry.
 
