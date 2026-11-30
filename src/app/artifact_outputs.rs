@@ -48,7 +48,7 @@ pub(super) fn reopen_routed_output(
     retained: &crate::store::RoutedOutputAnchor,
 ) -> Result<TurnWorkspace> {
     use std::os::unix::fs::MetadataExt;
-    let source = Arc::new(directory_without_symlinks(&retained.directory)?);
+    let source = anchor(&retained.directory)?.context("Missing resident artifact directory")?;
     let meta = source.metadata()?;
     anyhow::ensure!(
         (meta.dev(), meta.ino()) == (retained.device, retained.inode),

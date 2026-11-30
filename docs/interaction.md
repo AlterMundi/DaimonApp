@@ -275,12 +275,42 @@ publish and restore use the same typed owner control after activation. If an
 older manual menu rollback is already bound to a different receiver config,
 keep that record for its original profile.
 
-Track the remaining client extraction in [DaimonApp #452](https://github.com/AlterMundi/DaimonApp/issues/452)
-and the native dispatch boundary in [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
-Retire the Telecodex binary and product name after the independent clients
-have passed receiving acceptance and existing installations have a migration
-path. The MIT license retains the upstream copyright and Telecodex provenance.
-No separate repository or second durable store is required for the cutover.
+### Telecodex retirement roadmap
+
+The work topic is now named DaimonGateway and covers both DaimonGateway and
+TeleDaimon. The named components already serve the split Telegram path. Track
+the remaining native receiver and compatibility entry points in the existing
+issues before retiring the executable.
+
+1. **Finish the component split.** DaimonGateway owns logical topics, native
+   execution and continuation, the canonical journal, goals, coordination and
+   owner controls. TeleDaimon owns Telegram credentials, polling and presentation
+   through Gateway's supported client contract. Move remaining direct Bot API
+   callers, including Activity status and topic markers, behind TeleDaimon.
+   Verify web Conversation without Telegram available and verify Telegram
+   against the same Gateway state. [DaimonApp #452](https://github.com/AlterMundi/DaimonApp/issues/452)
+2. **Remove implicit Codex selection and dependencies from shared paths.**
+   Inventory shared startup, ingress, history, steering, goals, coordination and
+   recovery for Codex-only assumptions. Route common operations through the
+   selected harness binding. If a native operation is unavailable, report the
+   capability gap without starting Codex. Keep Codex-specific behavior in its
+   adapter. Qualify the common lifecycle with Codex and with at least one
+   supported non-Codex harness in an installation with Codex absent. Track
+   remaining capability differences per harness in the
+   [coverage inventory](../adapters/acp/gateway-coverage.md).
+   [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497)
+3. **Migrate the remaining installations and verify continuity.** Use the
+   no-interruption update procedure. Compare logical topics, native session IDs,
+   live turns, goals and accounting, outstanding requests and results, uncertain
+   effects, and Telegram cursor and projection receipts before and after. Verify
+   the live clients and retain the exact predecessor for rollback. Preserve the
+   existing journal and never replay an uncertain effect to prove readiness.
+   [DaimonApp #1199](https://github.com/AlterMundi/DaimonApp/issues/1199)
+4. **Retire the legacy runtime once the named components cover its maintained
+   responsibilities.** Verify that services, operator entry points and supported
+   rollback routes have a compatible successor, then remove the legacy executable
+   from active selection and packaging. Retain the migration instructions, MIT
+   attribution and Telecodex provenance.
 
 ### Logical conversations and native execution
 
@@ -444,6 +474,12 @@ Gateway does not publish a Codex goal snapshot or apply an old Codex intent for 
 currently assigned to Claude. The shared goal controller still needs a
 portable goal binding for inspection and delegated mutations from other
 conversations.
+
+Gateway reserves a reply to an accepted direct Telegram message from the same
+Claude exchange even if the worker declares coverage only for earlier work.
+Declared coverage and completion stay intact. An existing public delivery to
+that topic takes precedence, including its notice if a pending correction
+withholds the answer. Private attributed turns keep their own audience.
 
 The Goose and Antigravity proof profiles expose signed status and the
 owner-selected DMK read. Their observed adapters open a fresh native session
