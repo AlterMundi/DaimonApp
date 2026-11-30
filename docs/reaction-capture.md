@@ -10,7 +10,7 @@ This option records receipt only. Reactions do not reach native Codex context ye
 
 ## Enable in the existing listener
 
-After qualifying the candidate and obtaining independent review, stop the owning
+After reviewing and qualifying the candidate, stop the owning
 listener at actual idle. Take and verify a SQLite backup using the backup API,
 preserving the existing configuration and binary for rollback. Record the exact
 candidate commit, source and binary hashes, and build feature set privately.
