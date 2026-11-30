@@ -75,6 +75,8 @@ struct Edge {
 struct Receipts {
     instruction: String,
     native_harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription_limit: Option<SubscriptionLimit>,
     canonical_result: Option<String>,
     return_instruction: Option<String>,
     return_claim: Option<String>,
@@ -418,6 +420,7 @@ impl Store {
                 receipts: Receipts {
                     instruction: evidence.instruction,
                     native_harness: evidence.native_harness,
+                    subscription_limit: evidence.subscription_limit,
                     canonical_result: evidence
                         .canonical_result
                         .or_else(|| hold_result.map(|id| id.to_string())),

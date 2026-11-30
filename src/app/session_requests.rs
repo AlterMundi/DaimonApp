@@ -99,7 +99,8 @@ pub(super) fn tool_call(
                 let helper=app.shared.store.interaction_instruction(target_instruction,human)?;
                 let local_turn=helper.as_ref().and_then(|i|i.local_turn);
                 Ok(json!({
-                    "phase":helper.map(|i|i.phase),
+                    "phase":helper.as_ref().map(|i|i.phase),
+                    "subscription_limit":helper.and_then(|i|i.subscription_limit),
                     "native_turn_status":local_turn.map(|id|app.shared.store.turn_status(id)).transpose()?.flatten(),
                     "started_local_turn":local_turn.is_some(),
                     "preparation_failure":app.shared.store.retained_portable_preparation_failure(target_instruction,human)?,
