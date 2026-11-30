@@ -5,6 +5,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -112,14 +113,44 @@ def qualify(binary):
         '[telegram]\n', '[telegram]\napi_base="http://127.0.0.1:1"\n'))
 
     alerts = None
+    legacy = os.environ.get("RESIDENT_BOOTSTRAP_TEST_PREDECESSOR")
     try:
         if os.environ.get("RESIDENT_ALERTS_TEST_BINARY"):
             alerts = observe_alerts(journey)
+        if legacy:
+            successor, journey.binary = journey.binary, legacy
+            journey.start()
+            journey.wait_control_socket(journey.socket)
+            journey.binary = successor
+            journey.start_adapter()
+            journey.admit("Establish a fixture topic.", topic=7)
+            journey.wait(lambda: journey.has("Initial goal turn delivered.", 7))
+            journey.idle()
+            before_adapter = journey.adapter.pid
+            before_projection = journey.socket.with_name(journey.socket.name + ".projection").stat().st_ino
+            legacy_inode = journey.socket.lstat().st_ino
+            # For the one-time conversion, receipt writes are fenced between
+            # the last idle read and the exit of the legacy collector.
+            with sqlite3.connect(journey.root / 'state.sqlite', timeout=3, isolation_level=None) as guard:
+                guard.execute("BEGIN IMMEDIATE")
+                assert guard.execute("SELECT count(*) FROM turns WHERE status='running'").fetchone() == (0,)
+                [(holder,)] = guard.execute("SELECT instance_id FROM app_instance_lock WHERE key='main'").fetchall()
+                old_gateway = journey.process
+                super(Projected, journey).stop()
+                assert old_gateway.poll() is not None
+                assert guard.execute("DELETE FROM app_instance_lock WHERE key='main' AND instance_id=?",
+                                     (holder,)).rowcount == 1
+                guard.commit()
+            if journey.socket.exists():
+                assert journey.socket.is_socket() and journey.socket.lstat().st_ino == legacy_inode
+                journey.socket.unlink()
+        gateway_log = journey.root / "systemd-gateway.log"
         start = subprocess.run([
             'systemd-run', '--user', '--unit=' + unit, '--collect',
             '--working-directory=' + str(journey.root),
             '--setenv=HOME=' + str(journey.root),
             '--setenv=CODEX_HOME=' + str(journey.root / 'codex-home'),
+            '--property=StandardError=append:' + str(gateway_log),
             '--property=ExecStartPre=/usr/bin/python3 ' + str(pre_start) + ' ' + str(gate),
             '--socket-property=ListenStream=' + str(journey.socket),
             '--socket-property=SocketMode=0600',
@@ -133,10 +164,15 @@ def qualify(binary):
             assert json.load(reply)['ok']
         first_pid = int(property_of(service, 'MainPID'))
         assert first_pid > 0
-        journey.start_adapter()
-        journey.admit('Establish a fixture topic.', topic=7)
-        journey.wait(lambda: journey.has('Initial goal turn delivered.', 7))
-        journey.idle()
+        if legacy:
+            assert journey.adapter.pid == before_adapter and journey.adapter.poll() is None
+            assert journey.socket.with_name(journey.socket.name + ".projection").stat().st_ino == before_projection
+            print("PASS the guarded legacy conversion retained TeleDaimon and activated the owner socket")
+        else:
+            journey.start_adapter()
+            journey.admit('Establish a fixture topic.', topic=7)
+            journey.wait(lambda: journey.has('Initial goal turn delivered.', 7))
+            journey.idle()
         owner_inode = journey.socket.stat().st_ino
         projection = journey.socket.with_name(journey.socket.name + '.projection')
         projection_inode = projection.stat().st_ino
@@ -171,6 +207,9 @@ def qualify(binary):
         journal = subprocess.run(['journalctl', '--user', '-u', service, '-n', '20', '--no-pager'],
                                  capture_output=True, text=True, timeout=10)
         print(journal.stdout.replace('synthetic-question-token', '[redacted]'), file=sys.stderr)
+        gateway_log = journey.root / "systemd-gateway.log"
+        if gateway_log.exists():
+            print(gateway_log.read_text()[-2000:].replace('synthetic-question-token', '[redacted]'), file=sys.stderr)
         raise
     finally:
         if alerts is not None:
