@@ -2928,7 +2928,16 @@ state_root={json.dumps(str(state_root))}
             update = journey.admit(provider.original, topic=7)
             self.assertEqual(str(update), provider.human_original)
             try:
-                journey.wait(lambda: provider.failure or provider.telegram_draft.is_set(), seconds=40)
+                try:
+                    journey.wait(lambda: provider.failure or provider.telegram_draft.is_set(), seconds=40)
+                except AssertionError:
+                    admitted = journey.row("SELECT status FROM incoming_updates WHERE update_id=?", (update,))
+                    turns = journey.row("SELECT execution_harness,status,resident_attempt IS NOT NULL "
+                                        "FROM turns ORDER BY id DESC LIMIT 8")
+                    receipts = journey.row("SELECT phase,json_extract(doc,'$.failure') "
+                                           "FROM interaction_instructions ORDER BY sequence DESC LIMIT 3")
+                    self.fail(f"Resident draft missing. New original={admitted}; turns={turns}; "
+                              f"receipts={receipts}; provider calls={len(provider.calls)}")
                 self.assertIsNone(provider.failure)
                 active = ("SELECT t.id,t.native_thread_id,t.resident_attempt,t.status FROM turns t "
                           "JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=7 "

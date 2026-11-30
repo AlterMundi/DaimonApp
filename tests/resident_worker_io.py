@@ -171,6 +171,29 @@ class ResidentWorkerTest(unittest.TestCase):
                                   "collector_restart_ms": restart_ns / 1e6}))
 
 
+class JournalRetention(unittest.TestCase):
+    def test_cleanup_requires_a_settled_release_and_a_closed_socket(self):
+        sys.path.insert(0, str(BROKER.parent))
+        from resident_worker import SETTLED_JOURNAL_RETENTION, prune_settled_journals
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            expired, recent, unresolved, active = (root / uuid4().hex for _ in range(4))
+            now = time.time()
+            for attempt in (expired, recent, unresolved, active):
+                attempt.mkdir()
+                (attempt / "journal.sqlite").touch()
+            for attempt in (expired, recent, active):
+                marker = attempt / "released"
+                marker.touch()
+                when = now if attempt == recent else now - SETTLED_JOURNAL_RETENTION - 1
+                os.utime(marker, (when, when))
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(active / "worker.sock"))
+                prune_settled_journals(root, now)
+            self.assertEqual(set(root.iterdir()), {recent, unresolved, active})
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["collector"]:
         collector(Path(sys.argv[2]), Path(sys.argv[3]))
