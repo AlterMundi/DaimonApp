@@ -268,6 +268,57 @@ def expired_dependency_returns_to_caller_after_restart(binary):
         j.close()
 
 
+def current_human_original_cancels_exact_hold(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.allow_native_launch = True
+        j.admit('/self#Alpha Schedule a synthetic request to Beta.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        previous = j.instructions(7)[0][0]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ok, result = j.tool(7, 'session_request', {
+            'parent_instruction': previous,
+            'request_id': 'fixture-hold',
+            'selector': '/self#Beta',
+            'text': 'Synthetic request to hold.',
+            'hold': {'start': {'not_before': (now + datetime.timedelta(minutes=5)).isoformat()},
+                     'expires_at': (now + datetime.timedelta(minutes=10)).isoformat()},
+        })
+        assert ok and result['request']['hold']['phase'] == 'held', result
+        held = result['request']['id']
+        target = result['instruction']['id']
+        j.defer(7)
+        j.idle()
+        j.admit('Cancel my scheduled request to Beta.', topic=7)
+        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        packet = j.packets['native-topic-7'][-1]
+        context = ''.join(value['value'] for key, value in sorted(packet['additionalContext'].items())
+                          if key == 'telecodex.runtime' or key.startswith('telecodex.runtime.'))
+        assert held in context and 'session_request_cancel' in context
+        ok, inputs = j.tool(7, 'coordination_inputs', {})
+        current = j.instructions(7)[1][0]
+        assert ok and any(item['instruction'] == current and item['eligible_human_parent'] for item in inputs['inputs']), inputs
+        ok, refusal = j.tool(7, 'session_request_cancel',
+                             {'request_id': held, 'original_instruction': previous})
+        assert not ok and 'accepted in this native turn' in refusal, refusal
+        assert j.read('hold', 'show', held)['result']['request']['hold']['phase'] == 'held'
+        ok, settled = j.tool(7, 'session_request_cancel',
+                             {'request_id': held, 'original_instruction': current})
+        assert ok and settled['request']['hold']['phase'] == 'canceled', settled
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (target,)) == [('cancelled',)]
+        ok, returned = j.tool(7, 'session_receive', {'request_id': held})
+        assert ok and returned['canonical_result']['status'] == 'hold_canceled', returned
+        canonical = returned['canonical_result']
+        ok, repeated = j.tool(7, 'session_receive', {'request_id': held})
+        assert ok and repeated['canonical_result'] == canonical, repeated
+        assert repeated['new_return_instruction'] is None, repeated
+        assert 'native-topic-8' not in j.runs
+        print('PASS current human original carries the held request, stale original is refused, exact cancellation returns without target launch')
+    finally:
+        j.close()
+
+
 def dependent_hold_and_cancellation(binary):
     j = Sessions(binary, control=True)
     try:
@@ -724,6 +775,7 @@ if __name__=='__main__':
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)
+    current_human_original_cancels_exact_hold(binary)
     general_continues_handoff(binary)
     private_draft_does_not_become_public(binary)
     direct_topic_request_and_return(binary)
