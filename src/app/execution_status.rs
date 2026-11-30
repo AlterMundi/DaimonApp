@@ -106,19 +106,19 @@ async fn observe_claude(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MuseCapacity {
+pub(super) enum SubscriptionCapacity {
     AvailableUntil(i64),
     ExhaustedUntil(i64),
     Unknown,
 }
 
 #[derive(Default)]
-pub(super) struct MuseCapacityCache {
-    observed: Option<([u8; 32], Instant, i64, MuseCapacity)>,
+pub(super) struct SubscriptionCapacityCache {
+    observed: Option<([u8; 32], Instant, i64, SubscriptionCapacity)>,
 }
 
-impl MuseCapacityCache {
-    pub(super) async fn observe(&mut self, command: &[String]) -> MuseCapacity {
+impl SubscriptionCapacityCache {
+    pub(super) async fn observe(&mut self, command: &[String]) -> SubscriptionCapacity {
         self.observe_after(command, i64::MIN).await
     }
 
@@ -126,9 +126,28 @@ impl MuseCapacityCache {
         &mut self,
         command: &[String],
         reset_ms: i64,
-    ) -> MuseCapacity {
+    ) -> SubscriptionCapacity {
+        self.observe_after_with_timeout(command, reset_ms, Duration::from_secs(10))
+            .await
+    }
+
+    pub(super) async fn observe_with_timeout(
+        &mut self,
+        command: &[String],
+        timeout: Duration,
+    ) -> SubscriptionCapacity {
+        self.observe_after_with_timeout(command, i64::MIN, timeout)
+            .await
+    }
+
+    async fn observe_after_with_timeout(
+        &mut self,
+        command: &[String],
+        reset_ms: i64,
+        timeout: Duration,
+    ) -> SubscriptionCapacity {
         let Some((index, key)) = capacity_profile_key(command) else {
-            return MuseCapacity::Unknown;
+            return SubscriptionCapacity::Unknown;
         };
         if let Some((cached, observed, sampled_at, capacity)) = self.observed
             && cached == key
@@ -136,14 +155,15 @@ impl MuseCapacityCache {
             && observed.elapsed() < Duration::from_secs(60)
         {
             match capacity {
-                MuseCapacity::AvailableUntil(until) | MuseCapacity::ExhaustedUntil(until)
+                SubscriptionCapacity::AvailableUntil(until)
+                | SubscriptionCapacity::ExhaustedUntil(until)
                     if until <= Utc::now().timestamp_millis() => {}
                 _ => return capacity,
             }
         }
         let sampled_at = Utc::now().timestamp_millis();
         if sampled_at < reset_ms {
-            return MuseCapacity::Unknown;
+            return SubscriptionCapacity::Unknown;
         }
         let mut probe = tokio::process::Command::new(&command[0]);
         probe
@@ -153,7 +173,7 @@ impl MuseCapacityCache {
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let observation = tokio::time::timeout(Duration::from_secs(10), probe.output()).await;
+        let observation = tokio::time::timeout(timeout, probe.output()).await;
         let capacity = match observation {
             Ok(Ok(output))
                 if output.status.success()
@@ -162,7 +182,7 @@ impl MuseCapacityCache {
                         .is_some_and(|bytes| fingerprint(command, &bytes) == key) =>
             {
                 serde_json::from_slice::<Value>(&output.stdout).map_or(
-                    MuseCapacity::Unknown,
+                    SubscriptionCapacity::Unknown,
                     |value| {
                         let now = Utc::now().timestamp_millis();
                         match (
@@ -170,17 +190,17 @@ impl MuseCapacityCache {
                             value["exhaustedUntilMs"].as_i64(),
                         ) {
                             (Some(until), None) if until > now => {
-                                MuseCapacity::AvailableUntil(until)
+                                SubscriptionCapacity::AvailableUntil(until)
                             }
                             (None, Some(until)) if until > now => {
-                                MuseCapacity::ExhaustedUntil(until)
+                                SubscriptionCapacity::ExhaustedUntil(until)
                             }
-                            _ => MuseCapacity::Unknown,
+                            _ => SubscriptionCapacity::Unknown,
                         }
                     },
                 )
             }
-            _ => MuseCapacity::Unknown,
+            _ => SubscriptionCapacity::Unknown,
         };
         self.observed = Some((key, Instant::now(), sampled_at, capacity));
         capacity

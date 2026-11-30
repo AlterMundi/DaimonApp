@@ -1587,8 +1587,10 @@ Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
 `after_request` selects a retained request of the same caller. Its default is
 `completed`; choose `any` for a confirmed terminal outcome. Missing or stale
 capacity keeps the request held until expiry. Capacity can be observed on the
-shared Codex server, the selected Claude subscription, and Muse subscriptions
-that report fresh usage. Gateway holds a new attributed Muse request before
+shared Codex server, the selected Claude or Muse subscription, and a MiniMax
+Token Plan package that provides the native account-quota RPC. Gateway reads
+MiniMax capacity before opening any native session. Older MiniMax packages
+leave capacity unknown. Gateway holds a new attributed Muse request before
 opening a native turn when the selected subscription explicitly reports an
 exhausted window. It retains the same request ID and waits for its reset and
 fresh positive capacity. Missing, stale or invalid usage leaves ordinary
