@@ -275,3 +275,63 @@ require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started');
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('Qwen retains only its structured terminal subscription quota evidence', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'qwen-quota-'));
+  const fixture = join(cwd, 'qwen-acp.mjs');
+  try {
+    await writeFile(fixture, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const emit = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }));
+const variant = process.env.FIXTURE_VARIANT;
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    emit({ id, result: { protocolVersion: 1, agentInfo: {
+      name: 'qwen-code', version: variant === 'different-version' ? '0.0.1' : '0.28.7',
+    } } });
+  } else if (method === 'session/new') {
+    emit({ id, result: { sessionId: 'qwen-quota-native' } });
+  } else if (method === 'session/prompt') {
+    if (variant === 'worked') {
+      emit({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Observed work' },
+      } } });
+    }
+    if (variant === 'completed') {
+      emit({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '402 quota exhausted' },
+      } } });
+      emit({ id, result: { stopReason: 'end_turn' } });
+      continue;
+    }
+    emit({ id: variant === 'different-command' ? id + 1 : id, error: {
+      code: -32603, message: 'Internal error', data: {
+        details: '402 insufficient_quota, resets at 2030-01-01',
+        ...(variant === 'untyped' ? {} : { subscriptionQuota: {
+          type: 'subscription_quota', resetAt: variant === 'invalid-reset' ? 'unknown' : 1893456000,
+        } }),
+      },
+    } });
+  }
+}
+`, { mode: 0o700 });
+    const run = variant => runQwenTurn({
+      binary: fixture, cwd, env: { FIXTURE_VARIANT: variant }, mcpServers: [], text: 'Selected original',
+      beforeSubmit: () => true, signal: AbortSignal.timeout(3000),
+    });
+    const limited = {
+      phase: 'subscription_limited', sessionId: 'qwen-quota-native', terminalObserved: true,
+      limit: { window: 'provider_tier', resets_at: 1893456000 },
+    };
+    assert.deepEqual(await run('typed'), limited);
+    assert.deepEqual(await run('worked'), { ...limited, workObserved: true });
+    assert.deepEqual(await run('invalid-reset'), { ...limited, limit: { window: 'provider_tier' } });
+    for (const variant of ['untyped', 'different-version', 'different-command']) {
+      assert.equal((await run(variant)).phase, 'uncertain', variant);
+    }
+    assert.equal((await run('completed')).phase, 'completed');
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
