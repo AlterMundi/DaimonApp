@@ -107,10 +107,11 @@ reselecting the previous package. Retain it until its last worker exits.
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
 `rollout status UUID` reports how many routed portable turns still lack their
-resident binding. Wait for `ready` before replacing the collector. The fence
+resident binding. `ready` is the preflight check for a continuity-preserving replacement. The fence
 retains new portable originals before native preparation and keeps SQLite
 available to existing workers and the old collector. The successor requeues
-only those confirmed unsent originals under their retained binding and epoch.
+the confirmed unsent originals under their retained binding and epoch,
+including portable session handoffs already queued before replacement.
 Steering and the receipt paths of existing turns stay available.
 If the replacement is abandoned, `rollout cancel UUID` releases the matching
 fence. A fence applies only to its writer and expires after three minutes.
