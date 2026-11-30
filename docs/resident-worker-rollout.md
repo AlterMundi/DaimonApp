@@ -110,9 +110,17 @@ with its exact content hash. Add `RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR=1`
 to verify a replacement directory is excluded while the original turn still
 delivers its answer.
 
-Startup coverage still requires error settlement and the six-harness restart
-and rollback exercise with the receiving adapters. Production must continue
-using the existing route until this passes.
+Set `RESIDENT_WORKER_TEST_TERMINAL=uncertain` to retain a worker-reported
+unknown effect, `subscription_limited` to retain the reset and show one quota
+notice, or `interrupted` to settle a native cancellation on the retained turn.
+The interrupt fixture confirms the wire write before the restart by default.
+Add `RESIDENT_WORKER_TEST_INTERRUPT_AFTER=1` to send it from Telegram after the
+successor has reattached. Both interrupt cases verify one command in the
+journal. A broker exit with no valid native outcome still needs reconciliation.
+
+Startup coverage still requires the six-harness restart and rollback exercise
+with the receiving adapters. Production must continue using the existing route
+until this passes.
 
 ## Warm-session latency
 

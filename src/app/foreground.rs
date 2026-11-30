@@ -931,46 +931,15 @@ pub(in crate::app) async fn execute_worker(
         let outcome = frame["outcome"].take();
         anyhow::ensure!(
             frame["type"] == "outcome"
-                && (engine != ForegroundEngine::Muse
-                    || outcome["phase"] == "not_submitted"
-                    || (muse_command.is_some()
-                        && outcome["commandId"].as_str() == muse_command.as_deref()))
-                && match outcome["phase"].as_str() {
-                    Some("completed") =>
-                        outcome["sessionId"].as_str() == native_session.as_deref()
-                            && native_session.is_some()
-                            && (outcome.get("cancelled").is_none()
-                                || (interrupt_sent
-                                    && engine == ForegroundEngine::Claude
-                                    && outcome["cancelled"].is_array()))
-                            && outcome["text"]
-                                .as_str()
-                                .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536),
-                    Some("uncertain") =>
-                        outcome["sessionId"].as_str() == native_session.as_deref()
-                            && native_session.is_some(),
-                    Some("subscription_limited") =>
-                        engine == ForegroundEngine::Claude
-                            && outcome["sessionId"].as_str() == native_session.as_deref()
-                            && native_session.is_some()
-                            && outcome["limit"].is_object()
-                            && outcome["workObserved"].is_boolean()
-                            && outcome["terminalObserved"].is_boolean(),
-                    Some("interrupted") =>
-                        interrupt_sent
-                            && native_session.is_some()
-                            && outcome["sessionId"].as_str() == native_session.as_deref()
-                            && match engine {
-                                ForegroundEngine::Claude => outcome["cancelled"].is_array(),
-                                ForegroundEngine::Muse => false,
-                                ForegroundEngine::Antigravity | ForegroundEngine::Goose =>
-                                    acp_topic.is_some() && outcome.get("cancelled").is_none(),
-                                ForegroundEngine::Qwen | ForegroundEngine::MiniMax =>
-                                    outcome.get("cancelled").is_none(),
-                            },
-                    Some("not_submitted") => true,
-                    _ => false,
-                },
+                && (outcome["phase"] == "not_submitted"
+                    || submitted_worker_outcome_matches(
+                        engine,
+                        native_session.as_deref(),
+                        muse_command.as_deref(),
+                        interrupt_sent,
+                        acp_topic.is_some(),
+                        &outcome,
+                    )),
             "Unconfirmed native worker outcome"
         );
         match &mut output {
@@ -1154,6 +1123,53 @@ impl WorkerSteering<'_> {
             let _ = response.send(result);
         }
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn submitted_worker_outcome_matches(
+    engine: ForegroundEngine,
+    native: Option<&str>,
+    muse_command: Option<&str>,
+    interrupt_sent: bool,
+    acp_topic: bool,
+    outcome: &Value,
+) -> bool {
+    if native.is_none()
+        || outcome["sessionId"].as_str() != native
+        || (engine == ForegroundEngine::Muse
+            && (muse_command.is_none() || outcome["commandId"].as_str() != muse_command))
+    {
+        return false;
+    }
+    match outcome["phase"].as_str() {
+        Some("completed") => {
+            (outcome.get("cancelled").is_none()
+                || (interrupt_sent
+                    && engine == ForegroundEngine::Claude
+                    && outcome["cancelled"].is_array()))
+                && outcome["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)
+        }
+        Some("uncertain") => true,
+        Some("subscription_limited") => {
+            engine == ForegroundEngine::Claude
+                && outcome["limit"].is_object()
+                && outcome["workObserved"].is_boolean()
+                && outcome["terminalObserved"].is_boolean()
+        }
+        Some("interrupted") if interrupt_sent => match engine {
+            ForegroundEngine::Claude => outcome["cancelled"].is_array(),
+            ForegroundEngine::Muse => false,
+            ForegroundEngine::Antigravity | ForegroundEngine::Goose => {
+                acp_topic && outcome.get("cancelled").is_none()
+            }
+            ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+                outcome.get("cancelled").is_none()
+            }
+        },
+        _ => false,
     }
 }
 
@@ -1380,6 +1396,7 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
 pub(super) async fn recover_resident_turn(
     app: &super::App,
     selected: crate::store::ResidentRecovery,
+    cancel_slot: &std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let input = &selected.instruction;
@@ -1431,6 +1448,8 @@ pub(super) async fn recover_resident_turn(
         mut replied_call,
         controller,
         mut steer_ids,
+        mut interrupt_sent,
+        targeted_interrupt,
         steering,
         progress_after,
         workspace,
@@ -1446,6 +1465,10 @@ pub(super) async fn recover_resident_turn(
         store.adopt_resident_recovery(&selected, &steer_ids)?,
         "Resident owner, target or retained cursor changed"
     );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    if targeted_interrupt && !interrupt_sent {
+        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    }
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
     let attributed_root = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
@@ -1498,14 +1521,21 @@ pub(super) async fn recover_resident_turn(
         && app.shared.config.telegram.enabled
         && app.shared.config.telegram.use_message_drafts)
         .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
+    let muse_command = input.native_muse_command_id.map(|id| id.to_string());
     let mut steer_results = Vec::new();
     let outcome = loop {
         let frame = tokio::select! {
             biased;
             _ = app.shared.shutdown.cancelled() => return Ok(()),
             frame = output.receive() => frame?,
+            _ = cancel.cancelled(), if targeted_interrupt && !interrupt_sent => {
+                wire_input.send(json!({"schema":schema,"type":"interrupt","inputId":input.id,
+                    "sessionId":selected.attempt})).await?;
+                interrupt_sent = true;
+                continue;
+            }
             queued = async {
-                match recovered_steering.as_mut().filter(|_| steer_ready) {
+                match recovered_steering.as_mut().filter(|_| steer_ready && !interrupt_sent) {
                     Some(adapter) => adapter.receiver.recv().await,
                     None => std::future::pending().await,
                 }
@@ -1669,20 +1699,14 @@ pub(super) async fn recover_resident_turn(
                     .cloned()
                     .context("Resident worker outcome is invalid")?;
                 anyhow::ensure!(
-                    outcome.get("sessionId").and_then(Value::as_str) == Some(native)
-                        && outcome.get("phase").and_then(Value::as_str) == Some("completed")
-                        && outcome
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)
-                        && outcome.get("cancelled").is_none()
-                        && (engine != ForegroundEngine::Muse
-                            || outcome
-                                .get("commandId")
-                                .and_then(Value::as_str)
-                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                                == input.native_muse_command_id
-                                && input.native_muse_command_id.is_some()),
+                    submitted_worker_outcome_matches(
+                        engine,
+                        Some(native),
+                        muse_command.as_deref(),
+                        interrupt_sent,
+                        profile.agy_cli || profile.goose_topic_store_id.is_some(),
+                        &frame["outcome"],
+                    ),
                     "Resident outcome needs further reconciliation"
                 );
                 output.finish().await?;
@@ -1736,6 +1760,13 @@ pub(super) async fn recover_resident_turn(
     if let Some(steering) = recovered_steering {
         steering.resolve(&outcome)?;
     }
+    notice_routed_outcome(
+        app,
+        input,
+        local,
+        human_authored,
+        human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input),
+    )?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     drop(wire_input);
@@ -2237,6 +2268,34 @@ pub(super) async fn run_routed_portable(
     if let Some(steering) = steering {
         steering.resolve(&outcome)?;
     }
+    notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, input.human_id, deliveries);
+    // Keep the independent broker available through canonical settlement.
+    // If Gateway vanishes before that transaction, its successor still has
+    // the original socket and durable terminal frames to reconcile.
+    #[cfg(target_os = "linux")]
+    if let Some(config) = &config.resident_worker {
+        for receipt in resident_retirements {
+            if resident::release_settled(config, &input.id, &receipt)
+                .await
+                .is_err()
+            {
+                tracing::warn!("The settled resident worker still needs retirement");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn notice_routed_outcome(
+    app: &super::App,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    human_authored: bool,
+    direct_original: bool,
+) -> Result<()> {
+    let store = &app.shared.store;
     if input.origin.message_id.is_some()
         && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
     {
@@ -2272,22 +2331,6 @@ pub(super) async fn run_routed_portable(
                 )?)
         {
             super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
-        }
-    }
-    super::topic_publications::wake(app.shared.clone(), input.target);
-    super::routing::publish_results(app, input.human_id, deliveries);
-    // Keep the independent broker available through canonical settlement.
-    // If Gateway vanishes before that transaction, its successor still has
-    // the original socket and durable terminal frames to reconcile.
-    #[cfg(target_os = "linux")]
-    if let Some(config) = &config.resident_worker {
-        for receipt in resident_retirements {
-            if resident::release_settled(config, &input.id, &receipt)
-                .await
-                .is_err()
-            {
-                tracing::warn!("The settled resident worker still needs retirement");
-            }
         }
     }
     Ok(())

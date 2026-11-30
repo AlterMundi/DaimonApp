@@ -390,6 +390,9 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
     restart_resident = resident and os.environ.get('RESIDENT_WORKER_TEST_RESTART') == '1'
     artifact = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_ARTIFACT') == '1'
     replace_artifact_dir = artifact and os.environ.get('RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR') == '1'
+    resident_terminal = os.environ.get('RESIDENT_WORKER_TEST_TERMINAL') if restart_resident else None
+    assert resident_terminal in (None, 'uncertain', 'subscription_limited', 'interrupted')
+    interrupt_after = os.environ.get('RESIDENT_WORKER_TEST_INTERRUPT_AFTER') == '1'
     retry_reply = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
     recover_steer = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
     steer_ack_before = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_ACK_BEFORE') == '1'
@@ -435,6 +438,23 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                 else:
                     release.touch()
             return True
+
+        def multipart_reply(self, method, headers, raw):
+            from email import policy
+            from email.parser import BytesParser
+
+            assert artifact and not replace_artifact_dir and method == 'sendDocument'
+            message = BytesParser(policy=policy.default).parsebytes(
+                ('Content-Type: ' + headers['Content-Type'] + '\r\n\r\n').encode() + raw
+            )
+            fields = {part.get_param('name', header='content-disposition'): part
+                      for part in message.iter_parts()}
+            assert fields['chat_id'].get_payload() == '100'
+            assert fields['message_thread_id'].get_payload() == '77'
+            document = fields['document']
+            self.resident_uploads.append((document.get_filename(), document.get_payload(decode=True)))
+            return {'ok': True, 'result': {'message_id': 1950, 'message_thread_id': 77,
+                                           'chat': {'id': 100, 'type': 'private'}}}
 
         def start(self):
             config = self.config.read_text()
@@ -496,11 +516,12 @@ def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
 steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for corrections.' in first['text']
 resident_steer = harness == 'claude' and 'Recover a correction already written to Claude.' in first['text']
+interrupt_fixture = harness == 'claude' and 'Confirm resident interruption.' in first['text']
 correction = None
 second_correction = None
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
-         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root or resident_steer else {}),
+         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root or resident_steer or interrupt_fixture else {}),
          **({'sessionScope': 'b'*64, 'progressStream': True} if harness == 'claude' else {})})
 decision = json.loads(sys.stdin.readline())
 assert decision['committed']
@@ -546,11 +567,36 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         (Path(first['workspace']) / 'resident-later-correction').write_text(second_correction['id'])
         respond({'type':'native_progress','progress':{'kind':'draft',
                  'text':'Claude is still working. Resumed stream.'}})
+    if interrupt_fixture:
+        if 'Interrupt after restart.' in first['text']:
+            attachment = Path(first['workspace']) / 'resident-interrupt-attachment'
+            until = time.monotonic() + 14
+            while not attachment.is_file():
+                assert time.monotonic() < until
+                time.sleep(0.03)
+            callback(2)
+            respond({'type':'native_progress','progress':{'kind':'draft',
+                     'text':'Claude is still working. Resumed stream.'}})
+        assert decision['targetedInterrupt']
+        assert json.loads(sys.stdin.readline()) == {**correlation, 'type':'interrupt'}
+        (Path(first['workspace']) / 'resident-native-interrupt').touch()
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
         time.sleep(0.03)
+    fixture_outcome = {'sessionId': session}
+    if interrupt_fixture:
+        fixture_outcome.update(phase='interrupted', cancelled=[], steerSubmitted=[])
+    elif 'Return the resident quota outcome.' in first['text']:
+        fixture_outcome.update(phase='subscription_limited',
+            limit={'window':'five_hour', 'resets_at':int(time.time()) + 60},
+            workObserved=True, terminalObserved=True)
+    elif 'Return the resident uncertain outcome.' in first['text']:
+        fixture_outcome.update(phase='uncertain')
+    if 'phase' in fixture_outcome:
+        respond({'type':'outcome', 'outcome':fixture_outcome})
+        sys.exit(0)
     if callback_restart:
         callback(2)
     if 'Write a file after Gateway restarts.' in first['text']:
@@ -731,6 +777,7 @@ timeout_seconds=5
             return {'message_thread_id': 77, 'name': payload['name']}
 
     j = EmptyCreation(binary)
+    j.resident_uploads = []
 
     def assert_projected(expected):
         present = []
@@ -843,6 +890,14 @@ timeout_seconds=5
                 prompt += ' Accept a new correction after restart.'
             if artifact:
                 prompt += ' Write a file after Gateway restarts.'
+            if resident_terminal:
+                prompt += {
+                    'uncertain': ' Return the resident uncertain outcome.',
+                    'subscription_limited': ' Return the resident quota outcome.',
+                    'interrupted': ' Confirm resident interruption.',
+                }[resident_terminal]
+            if resident_terminal == 'interrupted' and interrupt_after:
+                prompt += ' Interrupt after restart.'
             assert j.admit(prompt, topic=77)
             if restart_resident:
                 j.wait((j.root / 'resident-draft-observed').exists)
@@ -877,6 +932,9 @@ timeout_seconds=5
                     phase = 'accepted' if steer_ack_before else 'steering'
                     j.wait(lambda: j.row('SELECT phase FROM interaction_instructions WHERE id=?',
                                          (correction,)) == [(phase,)])
+                if resident_terminal == 'interrupted' and not interrupt_after:
+                    j.admit('/interrupt', topic=77)
+                    j.wait((j.root / 'resident-native-interrupt').exists)
                 predecessor = j.process.pid
                 j.stop()
                 assert pathlib.Path(f'/proc/{native}').exists()
@@ -893,6 +951,12 @@ timeout_seconds=5
                     (binding['conversation_id'],),
                 ) == [(local, native_thread, attempt, 'running')]
                 assert pathlib.Path(f'/proc/{native}').exists()
+                if resident_terminal == 'interrupted' and interrupt_after:
+                    # A post-restart draft is an observable successor attachment.
+                    (j.root / 'resident-interrupt-attachment').touch()
+                    j.wait((j.root / 'resident-post-restart-draft').exists)
+                    j.admit('/interrupt', topic=77)
+                    j.wait((j.root / 'resident-native-interrupt').exists)
                 if steer_after:
                     j.admit('Correct the recovered answer.', topic=77)
                     j.wait((j.root / 'resident-later-correction').exists)
@@ -904,12 +968,47 @@ timeout_seconds=5
                 (j.root / 'release-telegram-ingress-fixture').touch()
             else:
                 j.wait((j.root / 'release-telegram-ingress-fixture').exists)
+            if resident_terminal:
+                import sqlite3
+                expected = 'cancelled' if resident_terminal == 'interrupted' else 'uncertain'
+                j.wait(lambda: j.instructions(77)[-1][1] == expected)
+                [(session_turn, terminal_status, cursor)] = j.row(
+                    'SELECT id,status,resident_output_cursor FROM turns WHERE session_id=?',
+                    (binding['conversation_id'],),
+                )
+                assert session_turn == local and terminal_status != 'running'
+                document = json.loads(j.instructions(77)[-1][2])
+                if resident_terminal == 'subscription_limited':
+                    assert document['subscription_limit']['window'] == 'five_hour'
+                    assert isinstance(document['subscription_limit']['resets_at'], int)
+                    j.wait(lambda: j.has('Claude Code reached its 5-hour usage limit.', 77))
+                    assert sum(source.get('message_thread_id') == 77 and
+                               'Claude Code reached its 5-hour usage limit.' in source.get('text', '')
+                               for source, _ in j.messages) == 1
+                if resident_terminal == 'interrupted':
+                    assert document['native_interrupt_confirmed']
+                assert j.row('SELECT count(*) FROM interaction_results WHERE local_turn=?', (local,)) == [(0,)]
+                assert not j.has(completion, 77)
+                [journal] = (j.root / 'resident').glob('*/journal.sqlite')
+                j.wait(lambda: not (journal.parent / 'worker.sock').exists())
+                with sqlite3.connect(journal) as db:
+                    assert db.execute('SELECT max(seq) FROM output').fetchone() == (cursor,)
+                    written = db.execute(
+                        "SELECT json_extract(frame,'$.type') FROM input WHERE status='written' ORDER BY seq"
+                    ).fetchall()
+                    assert written == [('start',), ('submission_decision',), ('controller_reply',)] + (
+                        ([('controller_reply',)] if interrupt_after else []) + [('interrupt',)]
+                        if resident_terminal == 'interrupted' else []
+                    ), written
+                print(f'PASS Gateway settled resident {resident_terminal} on the original turn')
+                return
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
                          (binding['conversation_id'],)) == [('completed', 'claude')]
             if artifact and replace_artifact_dir:
                 assert (out / 'resumed.txt').is_file()
                 assert j.row('SELECT phase FROM interaction_artifact_jobs WHERE local=?', (local,)) == []
+                assert not j.resident_uploads
             elif artifact:
                 import hashlib
                 payload = b'Resident output after restart.'
@@ -918,6 +1017,7 @@ timeout_seconds=5
                                      (local,)) == [('done',)])
                 assert j.row('SELECT name,sha256 FROM interaction_artifacts WHERE source_local=?',
                              (local,)) == [('resumed.txt', digest)]
+                j.wait(lambda: j.resident_uploads == [('resumed.txt', payload)])
             assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
             assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
             if resident:

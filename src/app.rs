@@ -3324,7 +3324,10 @@ impl App {
                 let key = recovery.instruction.target;
                 let human = recovery.instruction.human_id;
                 let id = recovery.instruction.id.clone();
-                match foreground::recover_resident_turn(&recovery_app, recovery).await {
+                let outcome =
+                    foreground::recover_resident_turn(&recovery_app, recovery, &cancel).await;
+                *cancel.lock().expect("cancel mutex poisoned") = None;
+                match outcome {
                     Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
                         &recovery_app,
                         key,
