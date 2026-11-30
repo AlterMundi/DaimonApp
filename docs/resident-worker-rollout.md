@@ -118,9 +118,12 @@ Add `RESIDENT_WORKER_TEST_INTERRUPT_AFTER=1` to send it from Telegram after the
 successor has reattached. Both interrupt cases verify one command in the
 journal. A broker exit with no valid native outcome still needs reconciliation.
 
-Startup coverage still requires the six-harness restart and rollback exercise
-with the receiving adapters. Production must continue using the existing route
-until this passes.
+The same systemd restart fixture covers the routed protocol for Antigravity,
+Qwen and MiniMax. Each synthetic adapter stays in the same cgroup and native
+session while the Gateway process is replaced. The fixture checks one start,
+one committed submission, the terminal output cursor and one published final.
+Receiving adapter qualification and the six-harness rollback exercise are
+still pending. Production continues to use the existing route until they pass.
 
 ## Keep owner ingress present during selection
 

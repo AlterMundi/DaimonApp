@@ -386,15 +386,16 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
         resume_prompt += ' Reply with the marker you were asked to remember. Use no tools.'
     from warm_controller_io import Warm
 
-    resident = harness == 'claude' and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
+    resident = not live_provider and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
+    claude = harness == 'claude'
     restart_resident = resident and os.environ.get('RESIDENT_WORKER_TEST_RESTART') == '1'
-    artifact = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_ARTIFACT') == '1'
+    artifact = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_ARTIFACT') == '1'
     replace_artifact_dir = artifact and os.environ.get('RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR') == '1'
-    resident_terminal = os.environ.get('RESIDENT_WORKER_TEST_TERMINAL') if restart_resident else None
+    resident_terminal = os.environ.get('RESIDENT_WORKER_TEST_TERMINAL') if restart_resident and claude else None
     assert resident_terminal in (None, 'uncertain', 'subscription_limited', 'interrupted')
     interrupt_after = os.environ.get('RESIDENT_WORKER_TEST_INTERRUPT_AFTER') == '1'
-    retry_reply = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
-    recover_steer = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
+    retry_reply = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
+    recover_steer = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
     steer_ack_before = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_ACK_BEFORE') == '1'
     steer_after = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_AFTER') == '1'
 
@@ -553,6 +554,9 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         if cgroup.is_file():
             (Path(first['workspace']) / 'native-cgroup').write_text(cgroup.read_text())
         (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+    if 'Restart the portable fixture on the same worker.' in first['text']:
+        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+        (Path(first['workspace']) / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
     if callback_restart and 'Hold the controller reply before native write.' in first['text']:
         callback(1)
     if resident_steer:
@@ -1067,6 +1071,8 @@ timeout_seconds=5
             return
         if not live_provider:
             first_prompt += ' Hold the final for Telegram ingress projection.'
+        if restart_resident:
+            first_prompt += ' Restart the portable fixture on the same worker.'
         first_update = j.admit(first_prompt, topic=77)
         j.wait(lambda: bool(j.instructions(77)))
         if not live_provider:
@@ -1082,6 +1088,22 @@ timeout_seconds=5
                 'SELECT COUNT(*) FROM interaction_results r JOIN turns t ON t.id=r.local_turn WHERE t.session_id=?',
                 (binding['conversation_id'],),
             ) == [(0,)]
+            if restart_resident:
+                j.wait((j.root / 'native-cgroup').exists)
+                worker = int((j.root / 'native-pid').read_text())
+                worker_cgroup = (j.root / 'native-cgroup').read_text()
+                predecessor = j.process.pid
+                assert worker_cgroup != pathlib.Path(f'/proc/{predecessor}/cgroup').read_text()
+                active = ('SELECT id,native_thread_id,resident_attempt,status FROM turns WHERE session_id=?')
+                [(local, native, attempt, status)] = j.row(active, (binding['conversation_id'],))
+                assert native and attempt and status == 'running'
+                j.stop()
+                assert pathlib.Path(f'/proc/{worker}').exists()
+                j.start()
+                assert j.process.pid != predecessor
+                j.wait_control_socket(j.socket)
+                assert j.row(active, (binding['conversation_id'],)) == [(local, native, attempt, 'running')]
+                assert pathlib.Path(f'/proc/{worker}/cgroup').read_text() == worker_cgroup
             (j.root / 'release-telegram-ingress-fixture').touch()
         first = json.loads(j.instructions(77)[0][2])
         assert first['target_execution']['harness'] == harness
@@ -1093,6 +1115,21 @@ timeout_seconds=5
             assert accepted_original()
         assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness=?",
                      (binding['conversation_id'], harness)) == [('completed',)]
+        if restart_resident:
+            import sqlite3
+            journal = j.root / 'resident' / uuid.UUID(attempt).hex / 'journal.sqlite'
+            j.wait(lambda: not (journal.parent / 'worker.sock').exists())
+            with sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True) as db:
+                assert db.execute("SELECT json_extract(frame,'$.type') FROM input WHERE status='written' "
+                                  "ORDER BY seq").fetchall() == [('start',), ('submission_decision',)]
+                (cursor,) = db.execute('SELECT max(seq) FROM output').fetchone()
+            assert j.row('SELECT native_thread_id,resident_attempt,resident_output_cursor FROM turns WHERE id=?',
+                         (local,)) == [(native, attempt, cursor)]
+            assert j.row('SELECT count(*) FROM interaction_results WHERE local_turn=?', (local,)) == [(1,)]
+            assert sum(m.get('message_thread_id') == 77 and completion in m.get('text', '')
+                       for m, _ in j.messages) == 1
+            print(f'PASS {label} resident protocol reattached one native attempt without replay')
+            return
         workspace = j.read('input', 'workspace')['result']
         status = workspace['portable_status']['100:77']
         assert status['session'] == binding['conversation_id']
