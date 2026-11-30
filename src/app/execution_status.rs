@@ -266,8 +266,8 @@ pub(super) async fn portable_runtime(
         return runtime;
     }
     if command
-        .last()
-        .is_some_and(|argument| argument == "--topic-models-v1")
+        .iter()
+        .any(|argument| argument == "--topic-models-v1")
     {
         runtime.read_topic_models(&profile);
     }

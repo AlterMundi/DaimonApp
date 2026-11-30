@@ -34,6 +34,8 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub standing_identity: Option<&'a crate::identity_prompt::StandingIdentity>,
     pub workspace: Option<&'a std::path::Path>,
     pub topic_id: Option<i64>,
+    /// Owner-selected `{model?, effort?}` for a worker declaring per-turn selection.
+    pub selection: Option<&'a Value>,
     pub selected_profile: Option<&'a crate::interaction::EmptyTopicProfile>,
     pub output_directory: Option<&'a std::path::Path>,
     pub history_seed: Option<&'a Value>,
@@ -311,6 +313,7 @@ pub(in crate::app) async fn execute_worker(
         standing_identity,
         workspace,
         topic_id,
+        selection,
         selected_profile,
         output_directory,
         history_seed,
@@ -423,6 +426,9 @@ pub(in crate::app) async fn execute_worker(
             }
             if let Some(topic) = topic_id {
                 start["topicId"] = json!(topic.to_string());
+            }
+            if let Some(selection) = selection {
+                start["selection"] = selection.clone();
             }
             if let Some(path) = output_directory {
                 start["outputDirectory"] = json!(path);
@@ -1299,6 +1305,12 @@ pub(super) async fn run_portable_turn(
             },
             None => None,
         };
+        let portable_selection = super::model_selection::turn_selection(
+            &app.shared,
+            request.session_key,
+            engine,
+            config,
+        )?;
         execute_worker(
             &config.worker_command,
             engine,
@@ -1317,6 +1329,7 @@ pub(super) async fn run_portable_turn(
                 standing_identity: standing_identity.as_ref(),
                 workspace: None,
                 topic_id: None,
+                selection: portable_selection.as_ref(),
                 selected_profile: None,
                 output_directory: None,
                 history_seed: None,
@@ -2099,6 +2112,8 @@ pub(super) async fn run_routed_portable(
                     local_turn: local,
                     routed: true,
                 });
+            let turn_selection =
+                super::model_selection::turn_selection(&app.shared, input.target, engine, config)?;
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
             let result = execute_worker(
@@ -2121,8 +2136,9 @@ pub(super) async fn run_routed_portable(
                     session_instructions: session.session_prompt.as_deref(),
                     standing_identity: standing_identity.as_ref(),
                     topic_id: (engine == ForegroundEngine::Claude && routed_host_access
-                        && config.worker_command.last().is_some_and(|arg| arg == "--topic-models-v1"))
+                        && config.worker_command.iter().any(|arg| arg == "--topic-models-v1"))
                         .then_some(session.id),
+                    selection: turn_selection.as_ref(),
                     workspace: ((engine == ForegroundEngine::Claude && routed_host_access)
                         || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
                         .then_some(session.cwd.as_path()),
@@ -2343,4 +2359,80 @@ fn notice_routed_outcome(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn claude_start_carries_only_the_declared_session_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = root.path().join("worker.py");
+    let captured = root.path().join("start.json");
+    std::fs::write(
+        &worker,
+        r#"
+import json, sys
+first = json.loads(sys.stdin.readline())
+open(sys.argv[1], "w").write(json.dumps(first))
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
+"#,
+    )
+    .unwrap();
+    let command = vec![
+        "/usr/bin/python3".to_owned(),
+        worker.display().to_string(),
+        captured.display().to_string(),
+    ];
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    for selection in [
+        None,
+        Some(json!({"model":"claude-fable-5-2","effort":"high"})),
+    ] {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let outcome = execute_worker(
+            &command,
+            ForegroundEngine::Claude,
+            WorkerTurn {
+                id: &id,
+                session: &session,
+                resume: &[],
+                acp_topic: None,
+                bounded_acp_resume: None,
+                human_original: true,
+                native_goal_command: false,
+                routed_human: false,
+                routed_host_access: false,
+                session_instructions: None,
+                standing_identity: None,
+                workspace: None,
+                topic_id: None,
+                selection: selection.as_ref(),
+                selected_profile: None,
+                output_directory: None,
+                history_seed: None,
+                interruption: None,
+                project_checkpoint: None,
+                project_checkpoint_required: false,
+                require_recovery_context: false,
+                text: "Synthetic prompt",
+                attachments: &[],
+                body: json!({}),
+                cancel: &cancel,
+                shutdown: &shutdown,
+                controller: None,
+                steering: None,
+                acceptance: None,
+                progress: None,
+                resident: None,
+            },
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome["phase"], "not_submitted");
+        let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
+        assert_eq!(start.get("selection"), selection.as_ref());
+    }
 }
