@@ -75,8 +75,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       assert.ok(mode && process.env.MUSE_TEST_ACCOUNT === 'accountLogin');
       const now = Date.now();
       const window = {resetsAtMs:now + 60_000, usedPercent:mode === 'exhausted' ? 100 : 6};
+      const weekly = {resetsAtMs:now + 120_000,
+        usedPercent:mode === 'exhausted' ? 100 : mode === 'invalid' ? 101 : 7};
       return respond(request.id, mode === 'missing' ? {} : {
-        usage:{observedAtMs:mode === 'stale' ? now - 300_000 : now, window, weekly:window}
+        usage:{observedAtMs:mode === 'stale' ? now - 300_000 : now, window, weekly}
       });
     }
     case 'session/start':
@@ -113,13 +115,16 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         ? 'gateway_submission_not_recorded' : 'muse_subscription_credential_required'});
     }
     assert.deepEqual(allowed.map(row => row.sessionId), [sessionId]);
-    for (const usage of ['available', 'exhausted', 'missing', 'stale']) {
+    for (const usage of ['available', 'exhausted', 'invalid', 'missing', 'stale']) {
       const observed = await observeMuseCapacity({
         binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
         env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_USAGE:usage},
       });
-      if (usage === 'available') assert.ok(observed?.availableUntilMs > Date.now());
-      else assert.equal(observed, null);
+      if (usage === 'available') assert.deepEqual(Object.keys(observed), ['availableUntilMs']);
+      else if (usage === 'exhausted') {
+        assert.deepEqual(Object.keys(observed), ['exhaustedUntilMs']);
+        assert.ok(observed.exhaustedUntilMs > Date.now() + 60_000);
+      } else assert.equal(observed, null);
     }
     assert.equal(await observeMuseCapacity({
       binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
