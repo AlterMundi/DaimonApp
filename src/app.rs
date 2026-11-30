@@ -41,6 +41,8 @@ mod interactions;
 mod io;
 mod matrix;
 mod merging;
+mod model_selection;
+pub(crate) use model_selection::valid_model_label;
 #[cfg(unix)]
 mod native_account;
 mod native_recovery;
@@ -408,6 +410,10 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
             external_bot_id,
+            config
+                .interaction
+                .as_ref()
+                .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled),
         )?;
         // A configured cold entry needs only owned metadata, never a priming turn.
         if let Some(profile) = &config.interaction {
@@ -535,7 +541,11 @@ impl App {
         })
     }
 
-    pub async fn run(self, os_shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+    pub async fn run(
+        self,
+        os_shutdown: impl std::future::Future<Output = ()>,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
         let owner_shutdown = self.shared.shutdown.clone();
         let shutdown = async move {
             tokio::select! {
@@ -544,7 +554,11 @@ impl App {
             }
         };
         tokio::pin!(shutdown);
-        self.start_gateway().await?;
+        self.start_gateway(
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let telegram = (self.shared.telegram.is_available()
             && !self.shared.config.telegram.external_polling)
             .then(|| self.clone());
@@ -565,12 +579,35 @@ impl App {
         Ok(())
     }
 
-    async fn start_gateway(&self) -> Result<()> {
+    async fn start_gateway(
+        &self,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled)
+        {
+            for recovery in self.shared.store.resident_recoveries()? {
+                if routing::reserve_resident_recovery(&self.shared, &recovery.instruction) {
+                    self.worker_for_start(recovery.instruction.target, Some(recovery))
+                        .await?;
+                }
+            }
+        }
         artifact_outputs::recover(self.shared.clone())?;
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
-        stopping::start_control_socket(self.clone()).await?;
+        stopping::start_control_socket(
+            self.clone(),
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let maintenance_app = self.clone();
         tokio::spawn(async move {
             if scoped_maintenance::recover(maintenance_app, maintenance_pending)
@@ -832,6 +869,21 @@ impl App {
                     ) {
                         self.dispatch_command_text(&user, &message, text, None)
                             .await?;
+                        return Ok(());
+                    }
+                    if matches!(command.as_str(), "/model" | "/effort" | "/think") {
+                        let value = (!args.trim().is_empty()).then(|| args.trim().to_owned());
+                        if command == "/model" {
+                            self.portable_model_command(
+                                &message, topic_key, from.id, engine, profile, value,
+                            )
+                            .await?;
+                        } else {
+                            self.portable_effort_command(
+                                &message, topic_key, from.id, engine, profile, value,
+                            )
+                            .await?;
+                        }
                         return Ok(());
                     }
                     if engine == crate::interaction::ForegroundEngine::Claude && command == "/topic"
@@ -1620,11 +1672,26 @@ impl App {
                                 execution_status::portable_runtime(&self.shared, profile, engine)
                                     .await
                                     .for_topic(Some(session.id));
-                            if let Some(model) = runtime["model"].as_str() {
-                                text.push_str(&format!("\nModel: {model}"));
-                                if let Some(effort) = runtime["effort"].as_str() {
+                            let next = model_selection::next_turn(
+                                &self.shared,
+                                session_key,
+                                session.id,
+                                engine,
+                            )
+                            .await?;
+                            if let Some(model) = next.model.as_deref() {
+                                text.push_str(&format!("\nNext turn: {model}"));
+                                if let Some(effort) = next.effort.as_deref() {
                                     text.push_str(&format!(" · {effort}"));
                                 }
+                                if next.model_selected || next.effort_selected {
+                                    text.push_str(" (selected in this topic)");
+                                }
+                            }
+                            if let Some(observed) =
+                                self.shared.store.last_native_model(session.id)?
+                            {
+                                text.push_str(&format!("\nLast reply came from: {observed}"));
                             }
                             if let Some(weekly) = runtime["weekly_available_percent"].as_f64() {
                                 text.push_str(&format!("\n{weekly:.0}% weekly left"));
@@ -3265,6 +3332,15 @@ impl App {
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
+        self.worker_for_start(key, None).await
+    }
+
+    async fn worker_for_start(
+        &self,
+        key: SessionKey,
+        #[cfg(target_os = "linux")] recovery: Option<crate::store::ResidentRecovery>,
+        #[cfg(not(target_os = "linux"))] _recovery: Option<()>,
+    ) -> Result<SessionWorkerHandle> {
         let mut workers = self.workers.lock().await;
         if let Some(existing) = workers.get(&key).cloned() {
             return Ok(existing);
@@ -3282,7 +3358,39 @@ impl App {
 
         let shared = self.shared.clone();
         let workers = Arc::downgrade(&self.workers);
+        #[cfg(target_os = "linux")]
+        let recovered_sender = tx.clone();
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(recovery) = recovery
+                && let Some(recovery_workers) = workers.upgrade()
+            {
+                let recovery_app = App {
+                    shared: shared.clone(),
+                    workers: recovery_workers,
+                };
+                let key = recovery.instruction.target;
+                let human = recovery.instruction.human_id;
+                let id = recovery.instruction.id.clone();
+                let outcome =
+                    foreground::recover_resident_turn(&recovery_app, recovery, &cancel).await;
+                *cancel.lock().expect("cancel mutex poisoned") = None;
+                match outcome {
+                    Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
+                        &recovery_app,
+                        key,
+                        &id,
+                        human,
+                        None,
+                        &recovered_sender,
+                    ),
+                    Ok(()) => {}
+                    Err(_) => {
+                        routing::suspend_resident_recovery(&shared, key, &id);
+                        tracing::warn!("Resident turn is retained for reconciliation");
+                    }
+                }
+            }
             let mut pending = std::collections::VecDeque::new();
             loop {
                 let turn = match pending.pop_front() {

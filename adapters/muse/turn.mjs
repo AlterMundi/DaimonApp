@@ -16,61 +16,44 @@ export function museCommandId() {
 const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_TEXT = 16 * 1024;
 
-/** Execute a discrete MSP turn only after the caller journals the command and native session. */
-export async function runMuseTurn({
-  binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
-  timeoutMs = 90_000,
-}) {
-  if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
-    || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
-    || !['meta', 'echo'].includes(provider)) {
-    throw new TypeError('Invalid selected Muse original');
+function openHost({ binary, cwd, env, provider, model, unrestricted, stop }) {
+  const args = ['serve', '--provider', provider, '--disable-request-user-input'];
+  if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
+  if (unrestricted) args.push('--disable-sandbox', '--trust-workspace');
+  else if (provider === 'echo') args.push('--disable-write', '--disable-shell');
+  const child = spawn(binary, args, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
+  child.on('error', () => {});
+  child.stdin.on('error', () => {});
+  const closed = new Promise(resolve => child.once('close', resolve));
+  const cancellation = addAbortListener(stop, () => child.kill('SIGTERM'));
+  const messages = frames(child.stdout);
+  let nextId = 0;
+  async function send(packet) {
+    await writeFrame(child.stdin, { jsonrpc: '2.0', ...packet }, stop);
   }
-  const limit = AbortSignal.timeout(timeoutMs);
-  const stop = signal ? AbortSignal.any([signal, limit]) : limit;
-  let child;
-  let closed;
-  let cancellation;
-  let selected;
-  let exposed = false;
-  let reason = 'muse_host_unavailable';
-  try {
+  async function receive() {
     stop.throwIfAborted();
-    const args = ['serve', '--provider', provider, '--disable-request-user-input'];
-    if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
-    else args.push('--disable-write', '--disable-shell');
-    child = spawn(binary, args, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
-    child.on('error', () => {});
-    child.stdin.on('error', () => {});
-    closed = new Promise(resolve => child.once('close', resolve));
-    cancellation = addAbortListener(stop, () => child.kill('SIGTERM'));
-    const messages = frames(child.stdout);
-    let nextId = 0;
-    async function send(packet) {
-      await writeFrame(child.stdin, { jsonrpc: '2.0', ...packet }, stop);
-    }
-    async function receive() {
-      stop.throwIfAborted();
-      const { done, value } = await messages.next();
-      if (done || value.jsonrpc !== '2.0') throw new Error('MSP response unconfirmed');
-      return value;
-    }
-    async function request(method, params, onEvent = () => {}) {
-      const id = ++nextId;
-      await send({ id, method, params });
-      for (;;) {
-        const response = await receive();
-        if (typeof response.method === 'string') {
-          if (Object.hasOwn(response, 'id')) throw new Error('Unexpected Muse host request');
-          onEvent(response);
-          continue;
-        }
-        if (response.id !== id || !Object.hasOwn(response, 'result') || 'error' in response) {
-          throw new Error('MSP operation unconfirmed');
-        }
-        return response.result;
+    const { done, value } = await messages.next();
+    if (done || value.jsonrpc !== '2.0') throw new Error('MSP response unconfirmed');
+    return value;
+  }
+  async function request(method, params, onEvent = () => {}) {
+    const id = ++nextId;
+    await send({ id, method, params });
+    for (;;) {
+      const response = await receive();
+      if (typeof response.method === 'string') {
+        if (Object.hasOwn(response, 'id')) throw new Error('Unexpected Muse host request');
+        onEvent(response);
+        continue;
       }
+      if (response.id !== id || !Object.hasOwn(response, 'result') || 'error' in response) {
+        throw new Error('MSP operation unconfirmed');
+      }
+      return response.result;
     }
+  }
+  async function initialize() {
     const hello = await request('initialize', {
       clientInfo: { name: 'daimon_gateway', version: '1' },
       ...(provider === 'meta' ? { capabilities: { experimentalApi: true } } : {}),
@@ -79,6 +62,93 @@ export async function runMuseTurn({
       throw new Error('MSP v1 durable session host required');
     }
     await send({ method: 'initialized' });
+    return hello;
+  }
+  async function close() {
+    cancellation[Symbol.dispose]();
+    child.stdin.end();
+    child.stdout.destroy();
+    const cleanup = setTimeout(() => child.kill('SIGKILL'), 750);
+    try { await closed; }
+    finally { clearTimeout(cleanup); }
+  }
+  return { initialize, request, receive, close };
+}
+
+/** Query the selected subscription on an MSP host without opening a session. */
+export async function observeMuseCapacity(profile, signal = AbortSignal.timeout(8_000)) {
+  if (profile.provider !== 'meta') return null;
+  const since = Date.now();
+  const host = openHost({ ...profile, stop: signal, unrestricted: false });
+  try {
+    const hello = await host.initialize();
+    if (hello.experimentalApi !== true) return null;
+    const account = await host.request('account/read', {});
+    if (account?.state !== 'accountLogin' || account.credentialRequired !== true) return null;
+    const { usage } = await host.request('usage/refresh', {});
+    const now = Date.now();
+    if (!Number.isSafeInteger(usage?.observedAtMs)
+        || usage.observedAtMs < since || usage.observedAtMs > now) return null;
+    const windows = [usage.window, usage.weekly];
+    if (!windows.every(window => Number.isSafeInteger(window?.resetsAtMs)
+        && window.resetsAtMs > now && Number.isInteger(window?.usedPercent)
+        && window.usedPercent >= 0 && window.usedPercent < 100)) return null;
+    return { availableUntilMs: Math.min(...windows.map(window => window.resetsAtMs)) };
+  } finally {
+    await host.close();
+  }
+}
+
+function subscriptionLimit(terminal) {
+  if (terminal.terminal !== 'failed') return null;
+  const error = terminal.error;
+  const quota = error?.quota;
+  if (quota && typeof quota === 'object' && !Array.isArray(quota)) {
+    const resetsAt = Number.isSafeInteger(quota.resetsAtMs) && quota.resetsAtMs > 0
+      ? Math.ceil(quota.resetsAtMs / 1000) : undefined;
+    return {
+      ...(quota.limitKind === 'tierLimit' ? { window: 'provider_tier' } : {}),
+      ...(resetsAt === undefined ? {} : { resets_at: resetsAt }),
+    };
+  }
+  // Installed MSP v1 releases can carry a settled quota error as a provider
+  // message. Only classify the exact provider diagnostic on the matched
+  // terminal event. A generic 429 or a model message is not quota evidence.
+  const message = error?.message;
+  if (error?.kind !== 'modelError' || typeof message !== 'string' || message.length > 2048
+      || !/^API error 429\b/.test(message) || !message.includes('Subscription quota exhausted')) {
+    return null;
+  }
+  const reset = /Your usage window resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b/.exec(message)?.[1];
+  const millis = reset ? Date.parse(reset) : NaN;
+  return {
+    window: 'provider_tier',
+    ...(Number.isFinite(millis) && new Date(millis).toISOString() === reset.replace('Z', '.000Z')
+      ? { resets_at: Math.ceil(millis / 1000) } : {}),
+  };
+}
+
+/** Execute a discrete MSP turn only after the caller journals the command and native session. */
+export async function runMuseTurn({
+  binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
+  timeoutMs = 90_000, unrestricted = provider === 'meta',
+}) {
+  if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
+    || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
+    || !['meta', 'echo'].includes(provider)) {
+    throw new TypeError('Invalid selected Muse original');
+  }
+  const limit = AbortSignal.timeout(timeoutMs);
+  const stop = signal ? AbortSignal.any([signal, limit]) : limit;
+  let host;
+  let selected;
+  let exposed = false;
+  let reason = 'muse_host_unavailable';
+  try {
+    stop.throwIfAborted();
+    host = openHost({ binary, cwd, env, provider, model, unrestricted, stop });
+    const { request, receive } = host;
+    const hello = await host.initialize();
     if (provider === 'meta') {
       // Usage is optional telemetry. Verify the effective credential on the
       // same host that would execute the turn, with the Contributor model
@@ -95,12 +165,24 @@ export async function runMuseTurn({
     const parameters = { commandId: museCommandId(), recoveryMode: 'off' };
     const opened = nativeSessionId
       ? await request('session/resume', { ...parameters, sessionId: nativeSessionId, excludeItems: true })
-      : await request('session/start', { ...parameters, workspaceRoot: cwd, approvalMode: 'denyUnmatched' });
+      : await request('session/start', { ...parameters, workspaceRoot: cwd,
+        approvalMode: unrestricted ? 'allowAll' : 'denyUnmatched' });
     if (!UUID.test(opened.session?.sessionId ?? '') || opened.session.workspaceRoot !== cwd
         || opened.session.status !== 'idle' || (nativeSessionId && opened.session.sessionId !== nativeSessionId)) {
       throw new Error('MSP session does not match the selected idle workspace');
     }
     selected = opened.session.sessionId;
+    if (unrestricted && opened.session.approvalMode?.mode !== 'allowAll') {
+      reason = 'muse_native_approval_unconfirmed';
+      const changeId = museCommandId();
+      const approval = await request('session/setApprovalMode', {
+        sessionId: selected, commandId: changeId, mode: 'allowAll',
+      });
+      if (approval.commandId !== changeId || approval.status !== 'accepted'
+          || approval.effectiveMode?.mode !== 'allowAll') {
+        return { phase: 'not_submitted', reason };
+      }
+    }
     reason = 'gateway_submission_not_recorded';
     if (await beforeSubmit({ sessionId: selected, commandId }) !== true) {
       return { phase: 'not_submitted', reason };
@@ -127,6 +209,15 @@ export async function runMuseTurn({
       throw new Error('MSP original was not confirmed on an independent native turn');
     }
     while (terminal?.turnId !== nativeTurn) event(await receive());
+    const quota = subscriptionLimit(terminal);
+    if (quota) {
+      return {
+        phase: 'subscription_limited', sessionId: selected, commandId, nativeTurn,
+        terminalObserved: true,
+        ...(finalItem?.turnId === nativeTurn ? { workObserved: true } : {}),
+        limit: quota,
+      };
+    }
     if (terminal.terminal !== 'completed' || finalItem?.turnId !== nativeTurn
         || typeof finalItem.text !== 'string' || !finalItem.text.trim()
         || Buffer.byteLength(finalItem.text) > MAX_TEXT) {
@@ -137,13 +228,6 @@ export async function runMuseTurn({
     return exposed ? { phase: 'uncertain', reason, sessionId: selected, commandId }
       : { phase: 'not_submitted', reason };
   } finally {
-    cancellation?.[Symbol.dispose]();
-    if (child) {
-      child.stdin.end();
-      child.stdout.destroy();
-      const cleanup = setTimeout(() => child.kill('SIGKILL'), 750);
-      try { await closed; }
-      finally { clearTimeout(cleanup); }
-    }
+    await host?.close();
   }
 }

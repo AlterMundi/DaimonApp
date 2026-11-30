@@ -136,7 +136,11 @@ named its existing scope. A new profile can omit that field. Older
 inventory revisions outside the selected layout. The other scope inputs,
 including the body binding, memory and tools, continue to partition native
 history. Verify a resumed turn and the new installed skill before reporting
-receiving adoption.
+receiving adoption. Before an allowed shared skills update, read the active
+layout and record which revision currently names the native session. When
+the installed layout was never anchored, set the verified current layout and
+that exact revision before updating skill contents. Check that a genuinely
+different layout still changes scope.
 
 For paired topic inputs, Gateway can supply up to three completed exchanges
 from the current logical topic generation, with one exchange per native lineage.
@@ -262,8 +266,9 @@ For private turns authenticated as the paired human, portable harnesses use
 their native full-access mode without per-tool approvals. Claude's Agent SDK
 uses `permissionMode: 'bypassPermissions'` with
 `allowDangerouslySkipPermissions: true` and Bash sandboxing disabled. The
-default native tool catalog is Bash, Read, Write, Edit, Glob, Grep and
-NotebookEdit. Startup remains bounded. After the Gateway records submission,
+paired subscription uses the full native Claude Code tool preset unless
+`hostTools` explicitly selects a subset. The separate API-key worker keeps its
+existing subprocess credential protections and restricted catalog. Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
 returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers
@@ -647,3 +652,21 @@ resume scope and profile defaults remain the same. Originals without a
 Gateway topic ID use the normal profile. Remove an entry to restore its
 default on the next turn. The owner can pass the local topic ID after
 `--observe-runtime PROFILE` to read back the resolved Claude Code model.
+
+### Choosing the model and effort from the conversation
+
+With the `--session-selection-v1` worker argument (alone or with
+`--topic-models-v1`), Gateway sends the paired human's `/model` and
+`/effort` (alias `/think`) choice as `selection: { model?, effort? }` on
+each new turn of that topic. It overrides the profile and `topicModels` for
+that turn only. The native session, its resume scope and its history are
+unchanged, so the same conversation continues on the new model.
+`/model default` and `/effort default` return to the profile's choice.
+Efforts are `low`, `medium`, `high`, `xhigh` and `max`; `/think minimal`
+maps to `low`. `--observe-models PROFILE` lists the harness's own model
+catalog (`supportedModels()`) without submitting a prompt, and Gateway
+accepts only models in that list. The completed outcome carries
+`nativeModel`, the model the provider reported for the root reply, which
+Gateway records per turn and shows in `/status` beside the next turn's
+model and effort. A worker without the argument never receives a
+selection, and `/model` then says the topic keeps its configured model.

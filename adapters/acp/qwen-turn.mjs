@@ -9,9 +9,10 @@ import { loadAcpSession, runAcpTurn, validateSessionId } from './turn.mjs';
 /** Run a turn using an owner-selected Qwen profile and an exact topic binding. */
 export async function runQwenTurn({
   binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions,
-  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections,
+  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections, unrestricted = false,
 }) {
   const args = ['--acp', '--no-telemetry'];
+  if (unrestricted) args.push('--approval-mode', 'yolo');
   if (model) args.push('--bare', '--auth-type', 'openai', '--model', model);
   function verifyModel(selection) {
     if (!model) return;

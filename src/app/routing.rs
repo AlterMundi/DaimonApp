@@ -294,7 +294,7 @@ pub(super) async fn handle_portable_topic(
     {
         let commands = match engine {
             crate::interaction::ForegroundEngine::Claude => {
-                "Use /status for activity, /new for a fresh session, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
+                "Use /status for activity and the next turn's model, /model and /effort to choose them, /new for a fresh session, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."
             }
             _ => {
                 "Use /status for activity, /new for a fresh session, /interrupt to stop the current turn, or /interaction to inspect a saved input."
@@ -1463,6 +1463,30 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn reserve_resident_recovery(shared: &AppShared, input: &Instruction) -> bool {
+    use std::collections::hash_map::Entry;
+    let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    let Entry::Vacant(entry) = runs.entry(input.target) else {
+        return false;
+    };
+    entry.insert(Run {
+        root: input.id.clone(),
+        pending: vec![],
+        active: None,
+        native_turn: None,
+    });
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn suspend_resident_recovery(shared: &AppShared, key: SessionKey, root: &str) {
+    let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    if let Some(run) = runs.get_mut(&key).filter(|run| run.root == root) {
+        run.active = None;
+    }
+}
+
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
@@ -1804,10 +1828,16 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .interaction_files(&i.id, i.human_id)?
                 .is_empty());
     // Inputs that need separate context preparation use the existing run queue.
-    // A physical turn change must not steer them as plain text.
+    // A released hold owns a separate turn and result, even if its destination
+    // is still closing the turn that satisfied the start condition.
     if needs_human_turn
         || (direct_portable_topic(&i) && source.transcription.is_some())
         || needs_fresh_worker_turn
+        || (source.channel == "local-session"
+            && app
+                .shared
+                .store
+                .is_released_hold_instruction(i.human_id, &i.id)?)
         || app
             .shared
             .store
@@ -2280,6 +2310,12 @@ pub(super) fn publish_results(
     deliveries: Vec<crate::interaction::Delivery>,
 ) {
     let shared = &app.shared;
+    if deliveries
+        .iter()
+        .any(|delivery| delivery.internal == Some(true))
+    {
+        shared.goal_recovery_wakeup.notify_one();
+    }
     for delivery in deliveries {
         if super::session_requests::returned(app.clone(), &delivery, human).is_err() {
             tracing::warn!("Local dependency return retained without confirmed admission");

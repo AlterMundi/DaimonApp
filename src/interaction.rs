@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::SessionKey;
 
+pub(crate) mod session_hold;
+
 /// Keep one entry plus local destinations within the existing 128-session reader.
 pub const MAX_LOCAL_TARGETS: usize = 127;
 
@@ -205,6 +207,8 @@ pub struct ForegroundConfig {
     pub worker_command: Vec<String>,
     /// Side-effect-free package and profile loader for deployment preflight.
     pub worker_preflight_command: Option<Vec<String>>,
+    /// Opt-in external transport for isolated resident worker qualification.
+    pub resident_worker: Option<ResidentWorkerConfig>,
     #[serde(default)]
     pub interaction_direct: bool,
     /// Use the signed-in agy CLI worker for the selected Antigravity topic.
@@ -214,6 +218,14 @@ pub struct ForegroundConfig {
     pub goose_topic_store_id: Option<String>,
     /// Owner-fixed sending body and command for explicitly selected Interaction text.
     pub interaction_origin: Option<MatrixTransportConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentWorkerConfig {
+    pub systemd_run: std::path::PathBuf,
+    pub broker_command: Vec<String>,
+    pub state_root: std::path::PathBuf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -713,6 +725,24 @@ impl InteractionConfig {
         Ok(())
     }
 
+    pub(crate) fn resident_recovery_enabled(&self) -> bool {
+        cfg!(target_os = "linux")
+            && [
+                ForegroundEngine::Claude,
+                ForegroundEngine::Goose,
+                ForegroundEngine::Muse,
+                ForegroundEngine::Qwen,
+                ForegroundEngine::MiniMax,
+                ForegroundEngine::Antigravity,
+            ]
+            .iter()
+            .any(|engine| {
+                self.foreground(*engine).is_some_and(|config| {
+                    config.interaction_direct && config.resident_worker.is_some()
+                })
+            })
+    }
+
     pub(crate) fn foreground(&self, engine: ForegroundEngine) -> Option<&ForegroundConfig> {
         match engine {
             ForegroundEngine::Claude => self.claude_foreground.as_ref(),
@@ -991,7 +1021,11 @@ impl SubscriptionLimit {
                     .filter(|window| {
                         matches!(
                             *window,
-                            "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet"
+                            "five_hour"
+                                | "seven_day"
+                                | "seven_day_opus"
+                                | "seven_day_sonnet"
+                                | "provider_tier"
                         )
                     })
                     .map(str::to_owned),
@@ -1009,12 +1043,16 @@ impl SubscriptionLimit {
     }
 
     pub(crate) fn message(&self) -> String {
+        self.message_for("Claude Code")
+    }
+
+    pub(crate) fn message_for(&self, harness: &str) -> String {
         let window = match self.window.as_deref() {
             Some("five_hour") => "5-hour usage limit",
             Some("seven_day" | "seven_day_opus" | "seven_day_sonnet") => "weekly usage limit",
             _ => "usage limit",
         };
-        let mut message = format!("Claude Code reached its {window}. Your message is saved.");
+        let mut message = format!("{harness} reached its {window}. Your message is saved.");
         if let Some(reset) = self
             .resets_at
             .and_then(|time| chrono::DateTime::from_timestamp(time, 0))

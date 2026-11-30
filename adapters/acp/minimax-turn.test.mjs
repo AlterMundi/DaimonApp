@@ -160,10 +160,14 @@ test('MiniMax worker verifies the signed body and the OAuth selection before ope
     const binary = join(home, 'mcode');
     const selectionFile = join(home, 'provider.json');
     const activePrompt = join(home, 'active-prompt');
+    const hostToolDirectory = join(home, 'host-tools');
     const profile = join(home, 'profile.json');
     const bodyGuidanceFile = join(home, 'guidance.md');
     const body = { beingRef: 'fixture', embodimentId: 'body', incarnationId: 'inc', manifestHash: 'hash' };
     await mkdir(cwd);
+    await mkdir(hostToolDirectory, { mode: 0o700 });
+    await writeFile(join(hostToolDirectory, 'fixture-host-tool'),
+      '#!/bin/sh\nprintf "%s" "owner tool available"\n', { mode: 0o700 });
     await writeFile(bodyGuidanceFile, 'Receiving guidance.', { mode: 0o600 });
     await writeFile(status, 'process.stdout.write(' + JSON.stringify(JSON.stringify({
       schema: 'dm.runtime.status/v1', integrity: 'ok',
@@ -173,6 +177,8 @@ test('MiniMax worker verifies the signed body and the OAuth selection before ope
     await writeFile(binary, `#!/usr/bin/env node
 const fs = require('node:fs');
 if (process.argv[2] === 'provider') {
+  if (require('node:child_process').execFileSync('fixture-host-tool', {encoding:'utf8'})
+      !== 'owner tool available') process.exit(1);
   process.stdout.write(fs.readFileSync(${JSON.stringify(selectionFile)}));
 } else {
   const lines = require('node:readline').createInterface({input: process.stdin});
@@ -252,7 +258,7 @@ if (process.argv[2] === 'provider') {
   });
 }
 `, { mode: 0o700 });
-    const signed = { binary, cwd, stateRoot: home, bodyGuidanceFile, body,
+    const signed = { binary, cwd, stateRoot: home, bodyGuidanceFile, body, hostToolDirectory,
       matrixStatusCommand: [process.execPath, status] };
     const worker = fileURLToPath(new URL('./minimax-gateway-worker.mjs', import.meta.url));
     async function prepare(config, kind, mode) {

@@ -224,7 +224,7 @@ pub fn parse_command(command: &str, args: &str, original_text: &str) -> Result<P
         "/model" => BridgeCommand::Model {
             model: non_empty(args).map(ToOwned::to_owned),
         },
-        "/think" => BridgeCommand::Think {
+        "/think" | "/effort" => BridgeCommand::Think {
             level: non_empty(args).map(ToOwned::to_owned),
         },
         "/plan" => BridgeCommand::Collaboration {

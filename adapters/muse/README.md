@@ -30,7 +30,11 @@ login and rejects the stored and environment API-key lanes. Meta decides
 whether the selected model is available to that account. The optional
 `muse usage --json` read can explain allowance and resets when Meta returns
 them. A missing usage snapshot does not by itself prevent submission.
-Isolated tests use an explicit echo profile with its own home.
+The paired subscription worker selects the native trusted workspace and
+disables the host sandbox. New sessions use MSP `allowAll`. An existing
+session keeps its ID and the worker verifies the selected mode before
+submitting new work. Isolated tests use an explicit echo profile with its own
+home.
 
 The normal routed Gateway owner authenticates the configured Matrix body
 before the worker opens a session. MSP resumes only the native session retained

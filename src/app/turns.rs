@@ -13,6 +13,13 @@ pub(super) async fn process_turn(
     registration: Option<String>,
     prepared_worker_lease: Option<super::attention::WorkerLease>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        !app.shared
+            .store
+            .resident_turn_pending(queued.request.session_key)?,
+        "A previous resident turn is still being reconciled"
+    );
     let profiled = app
         .shared
         .store
@@ -669,6 +676,36 @@ pub(super) async fn process_turn(
     } else {
         enrich_runtime_request_with_context_pressure(&session, runtime_request).await
     };
+    let direct_original = queued
+        .interaction
+        .as_deref()
+        .map(|id| {
+            shared
+                .store
+                .interaction_author(id, queued.request.from_user_id)
+                .map(|author| author.is_none())
+        })
+        .transpose()?
+        .unwrap_or(queued.update_id.is_some() || queued.conversation_input.is_some());
+    if direct_original
+        && queued.workflow_return.is_none()
+        && queued.tribu_admission.is_none()
+        && queued.goal.is_none()
+        && let Some(context) = super::session_requests::hold_runtime_context(
+            &shared.store,
+            queued.request.from_user_id,
+            queued.request.session_key,
+        )?
+    {
+        runtime_request
+            .runtime_instructions
+            .get_or_insert_with(String::new)
+            .push_str("\n\n");
+        runtime_request
+            .runtime_instructions
+            .get_or_insert_with(String::new)
+            .push_str(&context);
+    }
     if routed {
         let files = if shared
             .config

@@ -349,6 +349,49 @@ pub(super) fn result_on(
         };
         selected.push((order, sequence, origin, authored, internal, request));
     }
+    // An ordinary Claude answer may carry a declaration for earlier work.
+    // Reserve its direct reply separately when that result has no public
+    // Telegram delivery to the same topic. Keep claimed delivery groups intact.
+    if root.native_input_accepted
+        && root.requests.as_slice() == [root.id.as_str()]
+        && matches!(root.relation, crate::interaction::RequestRelation::New)
+        && turn == format!("gateway:claude:{}", root.id)
+        && !selected.iter().any(|(_, _, origin, _, internal, _)| {
+            !internal
+                && origin.chat_id == root.target.chat_id
+                && origin.thread_id == root.target.thread_id
+                && origin.message_id.is_some()
+        })
+        && let Some((_, source)) = inputs.iter().find(|(input, source)| {
+            input.id == root.id
+                && source.channel.starts_with("telegram:")
+                && source.update_id.is_some()
+                && source.tribu_source.is_none()
+                && source.origin.chat_id == root.target.chat_id
+                && source.origin.thread_id == root.target.thread_id
+                && source.origin.message_id.is_some()
+        })
+        && super::session_requests::author_on(tx, &root.input_id)?.is_none()
+        && super::routed_portable::telegram_original_epoch_for_parent(tx, source, &root)?
+            .is_some_and(|epoch| root.admission_epoch.as_ref() == Some(&epoch))
+        && tx.query_row(
+            "SELECT t.private_handoff=0 AND t.execution_harness='claude'
+             AND EXISTS(SELECT 1 FROM conversation_entry_generations g
+                 WHERE g.session_id=t.session_id AND g.generation=t.execution_generation)
+             FROM turns t WHERE t.id=?1",
+            [local_turn],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        selected.push((
+            super::dialogue::original_order_on(tx, source)?,
+            root.sequence,
+            source.origin.clone(),
+            None,
+            false,
+            root.id.clone(),
+        ));
+    }
     selected.sort_by_key(|(order, sequence, _, _, _, _)| std::cmp::Reverse((*order, *sequence)));
     // An explicitly shared entry is one requesting conversation across both carriers.
     let shared_entry: Option<(i64, i64)> = tx
@@ -1505,6 +1548,130 @@ mod tests {
         assert_eq!(deliveries.len(), 1);
         assert!(deliveries[0].declared && deliveries[0].current);
         assert_eq!(deliveries[0].origin, i.origin);
+    }
+
+    #[test]
+    fn direct_claude_answer_survives_a_declaration_about_earlier_work() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let topic = target(&store, 7);
+        let earlier = admit(&store, &topic, 1, R::New);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [serde_json::json!({"id":42}).to_string()],
+            )
+            .unwrap();
+        for (update, private, matching, claimed) in [
+            (2, false, true, false),
+            (3, true, true, false),
+            (4, false, false, false),
+            (5, false, true, true),
+        ] {
+            let mut source = store.interaction_source(&earlier.id, 100).unwrap();
+            source.channel = "telegram:42".into();
+            source.event_id = update.to_string();
+            source.update_id = Some(update);
+            source.origin.thread_id = topic.key.thread_id;
+            source.origin.message_id = Some(update);
+            let raw = serde_json::json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update,"message_thread_id":topic.key.thread_id,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},
+                "text":if matching {source.text.as_str()} else {"Another original"}}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                [format!("stop_input_epoch:{update}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'handled','fixture','2026-11-30')",
+                params![update, raw.to_string()],
+            )
+            .unwrap();
+            drop(conn);
+            let direct = store
+                .interaction_admit(&source, topic.key, R::New)
+                .unwrap()
+                .0;
+            let local = accept(&store, &topic, &direct);
+            let anchor = format!("gateway:claude:{}", direct.id);
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true'),'$.native_turn',?2,'$.admission_epoch','initial') WHERE id=?1",
+                params![direct.id, anchor],
+            ).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turns SET execution_harness='claude',private_handoff=?2,
+                   execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+                 WHERE id=?1",
+                    params![local, private],
+                )
+                .unwrap();
+            let mut claim = serde_json::json!({"requests":[earlier.id],"covered":[],"completed":[],"deferred":[]});
+            let sibling = claimed.then(|| {
+                let mut source = source.clone();
+                source.channel = "fixture".into();
+                source.event_id = "sibling".into();
+                source.update_id = None;
+                let sibling = store.interaction_admit(&source, topic.key, R::New).unwrap().0;
+                store.interaction_transport(&sibling.id, 100, local, P::Submitting, None).unwrap();
+                store.interaction_transport(&sibling.id, 100, local, P::Accepted, Some(&anchor)).unwrap();
+                claim = serde_json::json!({"requests":[sibling.id],"covered":[sibling.id],"completed":[sibling.id],"deferred":[]});
+                sibling
+            });
+            let text = format!(
+                "Direct answer
+<daimon-result>{claim}</daimon-result>"
+            );
+            let native = topic.codex_thread_id.as_deref().unwrap();
+            let observe = || {
+                store
+                    .interaction_record_result(
+                        &direct.id, 100, local, native, &anchor, "final", &text, true,
+                    )
+                    .unwrap()
+            };
+            let deliveries = observe();
+            if private || !matching {
+                assert!(deliveries.is_empty());
+            } else {
+                assert_eq!(deliveries.len(), 1);
+                let delivery = &deliveries[0];
+                assert_eq!(delivery.origin, source.origin);
+                assert_eq!(delivery.body, "Direct answer");
+                assert_eq!(delivery.internal, Some(false));
+                if let Some(sibling) = &sibling {
+                    assert_eq!(delivery.requests(), std::slice::from_ref(&sibling.id));
+                    assert!(delivery.current && delivery.completed);
+                } else {
+                    assert_eq!(delivery.requests(), std::slice::from_ref(&direct.id));
+                    assert!(
+                        delivery.covered.is_empty() && !delivery.current && !delivery.completed
+                    );
+                }
+                assert!(
+                    store
+                        .interaction_begin_delivery(&delivery.id, 100)
+                        .unwrap()
+                        .is_some()
+                );
+                let (_, body) = store
+                    .interaction_reserve_part(&delivery.id, 100, 0, "Direct answer", "pending")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(body, "Direct answer");
+            }
+            assert!(observe().is_empty());
+        }
     }
 
     #[test]

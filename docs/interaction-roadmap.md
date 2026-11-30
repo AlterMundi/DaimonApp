@@ -72,6 +72,9 @@ Continue the missing real acceptance from the current receiving composition.
 
 ## Project name and pending Telegram separation —4November2026
 
+For the current component split and retirement criteria, see the
+[Telecodex retirement roadmap](interaction.md#telecodex-retirement-roadmap).
+
 Nicolas selected **DaimonApp** for the project, repository and existing development
 session formerly named Realtime. The app's visible/store name is **Daimon**.
 The existing repository was renamed in place from `AlterMundi/telecodex` to

@@ -147,6 +147,12 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                   assert.equal(options.effort, 'high');
                   assert.equal(options.resume, undefined);
                 }
+                const sessionSelected = text === 'Synthetic session selection.';
+                if (sessionSelected) {
+                  assert.equal(options.model, 'claude-opus-5-5');
+                  assert.equal(options.effort, 'max');
+                  assert.equal(options.resume, ${JSON.stringify(priorSessionId)});
+                }
                 const ownerDefault = text === 'Synthetic private default.';
                 if (ownerDefault) {
                   assert.equal(options.model, 'fixture-model');
@@ -154,7 +160,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 }
                 const objectSchemas = text === 'Synthetic paired Tribe chat tools.';
                 const withMessaging = objectSchemas || text === 'Synthetic paired chat tools.';
-                const paired = ownerDefault || withMessaging || !!expectedQuote || atSelectedWorkspace || fromCodex || recovered || text === 'Synthetic private tool grant.';
+                const nativeCatalog = text === 'Synthetic paired subscription tools.';
+                const paired = nativeCatalog || ownerDefault || sessionSelected || withMessaging || !!expectedQuote || atSelectedWorkspace
+                  || fromCodex || recovered || ['Synthetic private tool grant.', 'Synthetic paired progress.'].includes(text);
                 assert.equal(!!options.mcpServers.matrix_chat, withMessaging);
                 if (withMessaging) {
                   assert.equal(options.mcpServers.matrix_chat.args.at(-1),
@@ -169,7 +177,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 assert.equal(options.systemPrompt.append.includes(
                   'The Claude subscription account is a service credential and does not identify the sender.'), paired);
                 assert.equal(options.systemPrompt.append.includes('Synthetic body guidance:'), paired);
-                if (options.resume === ${JSON.stringify(priorSessionId)} && paired) {
+                if (options.resume === ${JSON.stringify(priorSessionId)} && paired && !sessionSelected) {
                   assert.match(options.systemPrompt.append, /Synthetic body guidance: updated/);
                 }
                 assert.equal(options.allowDangerouslySkipPermissions, paired ? true : undefined);
@@ -177,13 +185,29 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 const expectedTools = ownerDefault
                   ? ['Bash', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'Write']
                   : paired ? ['Bash', 'Read'] : [];
-                assert.deepEqual(options.tools, [...expectedTools, 'Skill']);
+                assert.deepEqual(options.tools, nativeCatalog
+                  ? { type: 'preset', preset: 'claude_code' } : [...expectedTools, 'Skill']);
+                if (nativeCatalog) {
+                  assert.equal(options.allowedTools.includes('Bash'), false);
+                  assert.ok(options.allowedTools.includes('Glob'));
+                  assert.ok(options.allowedTools.includes('Grep'));
+                }
                 assert.equal(options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,
                   options.env.CLAUDE_CONFIG_DIR && paired ? '1' : undefined);
                 await writeFile(${JSON.stringify(exposure)}, text, { flag: 'wx' });
                 if (request.message.content === 'Synthetic loss after native input.') return;
+                if (text === 'Synthetic paired progress.') {
+                  yield { type: 'stream_event', session_id: request.session_id, user_message_uuid: request.uuid,
+                    event: { type: 'message_start' } };
+                  yield { type: 'stream_event', session_id: request.session_id,
+                    event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Draft fragment.' } } };
+                }
                 yield { type: 'system', subtype: 'status', session_id: request.session_id,
                   user_message_uuids: [request.uuid] };
+                if (sessionSelected) {
+                  yield { type: 'assistant', session_id: request.session_id, parent_tool_use_id: null,
+                    user_message_uuid: request.uuid, message: { model: 'claude-opus-5-5', content: [] } };
+                }
                 yield { type: 'result', subtype: 'success', is_error: false,
                   session_id: request.session_id, result: 'Qualified fixture reply.' };
               }
@@ -249,7 +273,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
       const messagingProfile = { ...profile, skillContinuity, matrixMessaging,
         matrixStatusCommand: [...profile.matrixStatusCommand, '--binding', observerBinding, '--body-status'] };
       const refusedMessaging = ['messaging-foreign', 'messaging-foreign-socket', 'messaging-expired', 'messaging-broad-grant'];
-      const decisions = ['disconnected', 'rejected', 'wrong-correlation', 'profile-changed', 'committed', 'result-lost', 'skill-changed-during-submission',
+      const decisions = ['disconnected', 'rejected', 'wrong-correlation', 'profile-changed', 'committed', 'progress-committed', 'session-selected', 'selection-undeclared', 'selection-invalid', 'result-lost', 'skill-changed-during-submission',
         'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', 'companion-after-human', 'companion-resume', 'companion-selected-resume', 'owner-default',
         'subscription-required-on-api', 'subscription-committed', 'subscription-wrong-account', 'subscription-account-drift',
         'messaging-paired', 'messaging-paired-tribe', 'messaging-paired-isolated',
@@ -298,7 +322,10 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
           await writeFile(chatClient, JSON.stringify({ ...chatGrant,
             capability: { ...chatGrant.capability, methods: [...chatGrant.capability.methods, 'runtime.admin'] } }));
         }
-        if (decision === 'subscription-committed') await writeFile(selection, JSON.stringify(subscription));
+        if (decision === 'subscription-committed') {
+          const { hostTools: _hostTools, ...defaultSubscription } = subscription;
+          await writeFile(selection, JSON.stringify(defaultSubscription));
+        }
         if (decision === 'subscription-wrong-account') {
           await writeFile(selection, JSON.stringify({ ...subscription, subscriptionEmail: 'other@example.test' }));
         }
@@ -308,7 +335,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         if (decision === 'native-auth-rejected') {
           await writeFile(selection, JSON.stringify({ ...profile, binary: realBinary }));
         }
-        const worker = spawn(process.execPath, [executable, '--profile', selection, '--topic-models-v1'], {
+        const flags = decision === 'selection-undeclared' ? ['--topic-models-v1']
+          : ['--topic-models-v1', '--session-selection-v1'];
+        const worker = spawn(process.execPath, [executable, '--profile', selection, ...flags], {
           env: {},
           stdio: ['pipe', 'pipe', 'ignore'],
         });
@@ -317,8 +346,16 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         try {
           const pairedMessaging = decision.startsWith('messaging-paired');
           const messagingChanged = decision === 'messaging-binding-changed';
-          const humanOriginal = pairedMessaging || messagingChanged || ['committed', 'owner-default', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', ...refusedMessaging].includes(decision);
-          const text = decision === 'owner-default' ? 'Synthetic private default.'
+          const selectionCase = ['session-selected', 'selection-undeclared', 'selection-invalid'].includes(decision);
+          const humanOriginal = selectionCase || pairedMessaging || messagingChanged || [
+            'committed', 'progress-committed', 'subscription-committed', 'owner-default', 'updated-guidance-resume',
+            'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume',
+            'changed-skill-metadata', 'workspace-selected', 'workspace-replaced', 'workspace-missing', ...refusedMessaging,
+          ].includes(decision);
+          const text = selectionCase ? 'Synthetic session selection.'
+            : decision === 'progress-committed' ? 'Synthetic paired progress.'
+            : decision === 'subscription-committed' ? 'Synthetic paired subscription tools.'
+            : decision === 'owner-default' ? 'Synthetic private default.'
             : decision === 'messaging-paired-tribe' ? 'Synthetic paired Tribe chat tools.'
             : pairedMessaging || messagingChanged ? 'Synthetic paired chat tools.'
             : decision === 'telegram-quoted-resume' ? 'Synthetic paired Telegram quote.'
@@ -329,22 +366,26 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             : decision === 'split-history-resume' ? 'Synthetic split Claude exchange.'
             : humanOriginal ? 'Synthetic private tool grant.'
             : decision === 'result-lost' ? 'Synthetic loss after native input.' : original;
-          const previousScope = ['companion-after-human', 'companion-selected-resume', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'messaging-paired-tribe'].includes(decision) ? hostScope
+          const previousScope = ['companion-after-human', 'companion-selected-resume', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'workspace-selected', 'messaging-paired-tribe', 'session-selected'].includes(decision) ? hostScope
             : ['companion-resume', 'messaging-paired-isolated'].includes(decision) ? restrictedScope : undefined;
           const resume = previousScope ? { sessionId: priorSessionId, scope: previousScope } : null;
           const alternateId = '37da8c68-c490-404d-93a4-e4d6741a4397';
           const hasAlternate = decision === 'companion-selected-resume';
           const expectedSession = hasAlternate ? alternateId
-            : ['companion-resume', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'messaging-paired-tribe'].includes(decision) ? priorSessionId : nativeSessionId;
+            : ['companion-resume', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'messaging-paired-tribe', 'session-selected'].includes(decision) ? priorSessionId : nativeSessionId;
           const workspace = decision === 'updated-guidance-resume' ? root
             : ['workspace-selected', 'workspace-replaced'].includes(decision) ? alternateWorkspace
             : decision === 'workspace-missing' ? join(root, 'absent') : undefined;
           worker.stdin.write(JSON.stringify({ ...correlation, type: 'start', freshNativeSessionId: nativeSessionId,
             resume, humanOriginal, text, body,
+            ...(decision === 'progress-committed' ? { progressStream: true } : {}),
             ...(['subscription-required-on-api', 'subscription-committed'].includes(decision)
               ? { subscriptionRequired: true } : {}),
             ...(workspace === undefined ? {} : { workspace }),
             ...(decision === 'workspace-selected' ? { topicId: '63' } : {}),
+            ...(['session-selected', 'selection-undeclared'].includes(decision)
+              ? { selection: { model: 'claude-opus-5-5', effort: 'max' } } : {}),
+            ...(decision === 'selection-invalid' ? { selection: { model: 'opus', effort: 'turbo' } } : {}),
             ...(['changed-skill-metadata', 'updated-guidance-resume'].includes(decision) ? { historySeed } : {}),
             ...(decision === 'quoted-resume' ? { historySeed: exactQuote } : {}),
             ...(decision === 'telegram-quoted-resume' ? { historySeed: telegramQuote } : {}),
@@ -355,7 +396,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             ...(hasAlternate ? { resumeAlternates: [{ sessionId: alternateId, scope: restrictedScope }] } : {}),
           }) + '\n');
           const firstLine = await lines.next();
-          if (refusedMessaging.includes(decision) || decision === 'subscription-required-on-api') {
+          if (refusedMessaging.includes(decision) || ['subscription-required-on-api', 'selection-undeclared', 'selection-invalid'].includes(decision)) {
             assert.equal(firstLine.done, true);
             assert.equal((await exited)[0], 1);
             await assert.rejects(readFile(exposure), { code: 'ENOENT' });
@@ -378,14 +419,18 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             continue;
           }
           assert.match(first.sessionScope ?? JSON.stringify(first), /^[a-f0-9]{64}$/, decision);
-          if (decision === 'messaging-paired-tribe') assert.equal(first.sessionScope, hostScope);
+          if (['messaging-paired-tribe', 'session-selected'].includes(decision)) {
+            // A model or effort choice keeps the same native session and scope.
+            assert.equal(first.sessionScope, hostScope);
+          }
           if (decision === 'disconnected') restrictedScope = first.sessionScope;
           if (decision === 'committed') hostScope = first.sessionScope;
           assert.deepEqual(first,
             { ...correlation, type: 'prepare_submission', nativeSessionId: expectedSession,
               sessionScope: first.sessionScope, inputAcceptance: true, workAcceptance: true,
               ...(workspace === undefined ? {} : { workspace }),
-              ...(humanOriginal ? { steering: true, targetedInterrupt: true } : {}) });
+              ...(humanOriginal ? { steering: true, targetedInterrupt: true } : {}),
+              ...(decision === 'progress-committed' ? { progressStream: true } : {}) });
           await assert.rejects(readFile(exposure), { code: 'ENOENT' });
           if (decision === 'profile-changed') {
             await writeFile(selection, JSON.stringify({ ...profile, body: { ...body, incarnationId: 'replaced' } }));
@@ -402,17 +447,23 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
               sessionId: decision === 'wrong-correlation' ? correlation.inputId : correlation.sessionId,
               committed: decision !== 'rejected' && decision !== 'native-auth-rejected',
               ...(decision === 'committed' ? { observeAcceptance: true } : {}),
+              ...(decision === 'progress-committed' ? { progressStream: true } : {}),
             }) + '\n');
           }
           if (decision === 'committed') {
             assert.deepEqual(JSON.parse((await lines.next()).value),
               { ...correlation, type: 'input_accepted', nativeSessionId: expectedSession });
           }
+          if (decision === 'progress-committed') {
+            assert.deepEqual(JSON.parse((await lines.next()).value), { ...correlation,
+              type: 'native_progress', progress: { kind: 'draft', text: 'Draft fragment.' } });
+          }
           const frame = JSON.parse((await lines.next()).value);
-          const completed = pairedMessaging || ['committed', 'subscription-committed', 'workspace-selected', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'companion-after-human', 'companion-resume', 'companion-selected-resume', 'owner-default', 'messaging-unpaired'].includes(decision);
+          const completed = pairedMessaging || ['committed', 'progress-committed', 'subscription-committed', 'workspace-selected', 'updated-guidance-resume', 'quoted-resume', 'telegram-quoted-resume', 'native-quoted-resume', 'codex-seeded-resume', 'split-history-resume', 'changed-skill-metadata', 'companion-after-human', 'companion-resume', 'companion-selected-resume', 'owner-default', 'messaging-unpaired', 'session-selected'].includes(decision);
           const committed = completed || decision === 'result-lost';
           const outcome = completed
-            ? { phase: 'completed', sessionId: expectedSession, text: 'Qualified fixture reply.' }
+            ? { phase: 'completed', sessionId: expectedSession, text: 'Qualified fixture reply.',
+              ...(decision === 'session-selected' ? { nativeModel: 'claude-opus-5-5' } : {}) }
             : committed
               ? { phase: 'uncertain', reason: 'claude_result_unobserved', sessionId: nativeSessionId }
               : { phase: 'not_submitted', reason: 'gateway_submission_not_recorded' };

@@ -92,11 +92,14 @@ PYTHON SELECTED_WORKER SELECTOR INTERPRETER RELATIVE_ENTRY [WORKER_ARGS...]
 ```
 
 Use absolute paths for the launcher, selector and interpreter. Prepare a complete
-package in a sibling version directory of the selector. Keep that directory
+package in a sibling version directory of the selector. Package the selected
+entry with its shared relative modules. For an in-tree adapter, archive the
+`adapters/` tree from its exact Git revision. Keep the release directory
 immutable while selected or in use. Pin both the command and any matching
-preflight to that selector. After checking the candidate against the serving
-Gateway's worker protocol and profile, replace the selector symlink by atomic
-rename in its parent directory. Future worker processes use the new package.
+preflight to the same selector, interpreter, entry and profile. Before replacing
+the selector, invoke that preflight against the candidate through a temporary
+sibling selector. Then replace the live selector symlink by atomic rename in
+its parent directory. Future worker processes use the new package.
 An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.
@@ -275,12 +278,42 @@ publish and restore use the same typed owner control after activation. If an
 older manual menu rollback is already bound to a different receiver config,
 keep that record for its original profile.
 
-Track the remaining client extraction in [DaimonApp #452](https://github.com/AlterMundi/DaimonApp/issues/452)
-and the native dispatch boundary in [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
-Retire the Telecodex binary and product name after the independent clients
-have passed receiving acceptance and existing installations have a migration
-path. The MIT license retains the upstream copyright and Telecodex provenance.
-No separate repository or second durable store is required for the cutover.
+### Telecodex retirement roadmap
+
+The work topic is now named DaimonGateway and covers both DaimonGateway and
+TeleDaimon. The named components already serve the split Telegram path. Track
+the remaining native receiver and compatibility entry points in the existing
+issues before retiring the executable.
+
+1. **Finish the component split.** DaimonGateway owns logical topics, native
+   execution and continuation, the canonical journal, goals, coordination and
+   owner controls. TeleDaimon owns Telegram credentials, polling and presentation
+   through Gateway's supported client contract. Move remaining direct Bot API
+   callers, including Activity status and topic markers, behind TeleDaimon.
+   Verify web Conversation without Telegram available and verify Telegram
+   against the same Gateway state. [DaimonApp #452](https://github.com/AlterMundi/DaimonApp/issues/452)
+2. **Remove implicit Codex selection and dependencies from shared paths.**
+   Inventory shared startup, ingress, history, steering, goals, coordination and
+   recovery for Codex-only assumptions. Route common operations through the
+   selected harness binding. If a native operation is unavailable, report the
+   capability gap without starting Codex. Keep Codex-specific behavior in its
+   adapter. Qualify the common lifecycle with Codex and with at least one
+   supported non-Codex harness in an installation with Codex absent. Track
+   remaining capability differences per harness in the
+   [coverage inventory](../adapters/acp/gateway-coverage.md).
+   [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497)
+3. **Migrate the remaining installations and verify continuity.** Use the
+   no-interruption update procedure. Compare logical topics, native session IDs,
+   live turns, goals and accounting, outstanding requests and results, uncertain
+   effects, and Telegram cursor and projection receipts before and after. Verify
+   the live clients and retain the exact predecessor for rollback. Preserve the
+   existing journal and never replay an uncertain effect to prove readiness.
+   [DaimonApp #1199](https://github.com/AlterMundi/DaimonApp/issues/1199)
+4. **Retire the legacy runtime once the named components cover its maintained
+   responsibilities.** Verify that services, operator entry points and supported
+   rollback routes have a compatible successor, then remove the legacy executable
+   from active selection and packaging. Retain the migration instructions, MIT
+   attribution and Telecodex provenance.
 
 ### Logical conversations and native execution
 
@@ -444,6 +477,12 @@ Gateway does not publish a Codex goal snapshot or apply an old Codex intent for 
 currently assigned to Claude. The shared goal controller still needs a
 portable goal binding for inspection and delegated mutations from other
 conversations.
+
+Gateway reserves a reply to an accepted direct Telegram message from the same
+Claude exchange even if the worker declares coverage only for earlier work.
+Declared coverage and completion stay intact. An existing public delivery to
+that topic takes precedence, including its notice if a pending correction
+withholds the answer. Private attributed turns keep their own audience.
 
 The Goose and Antigravity proof profiles expose signed status and the
 owner-selected DMK read. Their observed adapters open a fresh native session
@@ -1529,6 +1568,40 @@ the active attributed instruction as its parent. Our general conversation uses
 uses the same bounded dependency budget as the original human instruction, and
 returns the result through each originating session. Looping back to the root,
 further chains and public topic reports are excluded from this continuation.
+
+### Hold a local request
+
+Add a `hold` to `session_request` when the human wants work to begin after a
+condition. `expires_at` is required and at most seven days from admission.
+The request ID, original human direction and selected topic remain pinned.
+Gateway evaluates these conditions without starting a model. Example `hold`
+objects, with the time and request ID supplied by the caller:
+
+```json
+{"start":{"not_before":"2026-12-01T13:30:00Z"},"expires_at":"2026-12-01T14:30:00Z"}
+{"start":{"after_request":{"request_id":"7b572dc3-2e95-4454-8051-46202542d711","outcome":"completed"}},"expires_at":"2026-12-01T14:30:00Z"}
+{"start":{"capacity":"target"},"expires_at":"2026-12-01T14:30:00Z"}
+```
+
+Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
+`after_request` selects a retained request of the same caller. Its default is
+`completed`; choose `any` for a confirmed terminal outcome. Missing or stale
+capacity keeps the request held until expiry. Capacity can be observed on the
+shared Codex server, the selected Claude subscription, and Muse subscriptions
+that report fresh usage. A request without a capacity condition still works on
+a provider that omits usage. A verified Claude rejection before work can be
+held until the retained profile reports capacity after its recorded reset.
+Ambiguous submissions and interrupted or partially executed work require
+inspection. They are ineligible for automatic retry.
+
+Use `session_holds` for active holds linked to the current topic and
+`session_requests` or `coordination_graph` for the retained outcome. An owner
+can run `daimon-gateway --control CONFIG hold list`, `hold show ID`,
+`hold cancel ID` or `hold release ID`. Cancellation and expiration return
+structured Gateway results to the original caller. When the current paired
+human's original directly contradicts a hold, use `session_request_cancel`
+with the exact request ID and original instruction from `coordination_inputs`,
+then tell the human what was canceled.
 
 Runtime context names the selected worker topic and instructs it to distinguish
 its task from integrator-only clauses in the unchanged human message. This is

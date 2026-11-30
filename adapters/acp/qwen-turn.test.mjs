@@ -24,6 +24,7 @@ test('Qwen preserves native context across processes and honors the journal', {
   const cwd = join(home, 'workspace');
   const requests = [];
   const steerRoot = 'Use a tool before completing this ACP turn.';
+  const deniedRoot = 'Try to read the ungranted file.';
   const correction = { id: randomUUID(), text: 'Change the planned answer after the tool.' };
   let correctionTaken = false;
   const interrupt = new AbortController();
@@ -54,11 +55,15 @@ test('Qwen preserves native context across processes and honors the journal', {
       id: 'fixture', created: 1, model: 'fixture', object: 'chat.completion.chunk',
     };
     const needsTool = payload.messages.at(-1).role !== 'tool'
-      && JSON.stringify(payload.messages).includes(steerRoot) && !correctionTaken;
+      && (JSON.stringify(payload.messages.at(-1)).includes(deniedRoot)
+        || (JSON.stringify(payload.messages).includes(steerRoot) && !correctionTaken));
     const delta = needsTool ? { role: 'assistant', tool_calls: [{
       id: 'call_status_fixture', index: 0, type: 'function',
       function: { name: payload.tools.find(tool => tool.function?.name.endsWith('shared_skill')).function.name,
         arguments: '{"name":"fixture"}' },
+    }, {
+      id: 'call_read_fixture', index: 1, type: 'function',
+      function: { name: 'read_file', arguments: JSON.stringify({ file_path: join(home, 'outside-workspace.txt') }) },
     }] } : { role: 'assistant', content: answer };
     const chunk = { ...completion, choices: [{ index: 0, delta, finish_reason: null }] };
     const end = { ...completion, choices: [{ index: 0, delta: {}, finish_reason: needsTool ? 'tool_calls' : 'stop' }] };
@@ -69,6 +74,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
     await mkdir(cwd);
+    await writeFile(join(home, 'outside-workspace.txt'), 'Synthetic native file receipt.\n');
     await mkdir(join(home, 'fixture'));
     await writeFile(join(home, 'fixture', 'SKILL.md'), 'Synthetic skill tool receipt.\n');
     const env = {
@@ -124,7 +130,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.match(JSON.stringify(requests[1].messages), /Second ACP portability turn/);
     const steered = await runQwenTurn({
       binary, cwd, env, mcpServers, nativeSessionId: first.result.sessionId, model: 'fixture',
-      text: steerRoot, beforeSubmit: () => true, signal: AbortSignal.timeout(12_000),
+      text: steerRoot, unrestricted: true, beforeSubmit: () => true, signal: AbortSignal.timeout(12_000),
       takeCorrections(remaining) {
         if (!remaining || correctionTaken || requests.length < 3) return [];
         correctionTaken = true;
@@ -140,6 +146,13 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.equal(requests[3].messages.filter(message => JSON.stringify(message).includes(correction.id)).length, 1);
     assert.ok(requests[3].messages.some(message =>
       message.role === 'tool' && JSON.stringify(message.content).includes('Synthetic skill tool receipt.')));
+    assert.ok(requests[3].messages.some(message => message.role === 'tool'
+      && message.tool_call_id === 'call_read_fixture'));
+    assert.ok(JSON.stringify(requests[3].messages).includes('Synthetic native file receipt.'));
+    const refusedRead = await step(deniedRoot);
+    assert.equal(refusedRead.result.phase, 'uncertain');
+    assert.equal(refusedRead.result.reason, 'native_result_unconfirmed');
+    assert.equal(requests.length, 5);
     const cancelled = await runQwenTurn({
       binary, cwd, env, mcpServers: [], nativeSessionId: first.result.sessionId, model: 'fixture',
       text: 'Interrupt this ACP turn.', interruptSignal: interrupt.signal, beforeSubmit: () => true,
@@ -147,7 +160,7 @@ test('Qwen preserves native context across processes and honors the journal', {
     assert.deepEqual(cancelled, {
       phase: 'interrupted', sessionId: first.result.sessionId,
     });
-    assert.equal(requests.length, 5);
+    assert.equal(requests.length, 6);
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

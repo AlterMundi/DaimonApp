@@ -20,6 +20,51 @@ pub(super) fn anchor(path: &Path) -> Result<Option<Arc<fs::File>>> {
     }
 }
 
+pub(super) fn routed_output_anchor(
+    workspace: &TurnWorkspace,
+) -> Result<Option<crate::store::RoutedOutputAnchor>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(source) = &workspace.out_anchor else {
+            return Ok(None);
+        };
+        let source = source.metadata()?;
+        Ok(Some(crate::store::RoutedOutputAnchor {
+            directory: workspace.out_dir.clone(),
+            device: source.dev(),
+            inode: source.ino(),
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = workspace;
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reopen_routed_output(
+    retained: &crate::store::RoutedOutputAnchor,
+) -> Result<TurnWorkspace> {
+    use std::os::unix::fs::MetadataExt;
+    let source = anchor(&retained.directory)?.context("Missing resident artifact directory")?;
+    let meta = source.metadata()?;
+    anyhow::ensure!(
+        (meta.dev(), meta.ino()) == (retained.device, retained.inode),
+        "Resident artifact directory identity changed"
+    );
+    Ok(TurnWorkspace {
+        root: retained
+            .directory
+            .parent()
+            .context("Missing turn directory")?
+            .to_owned(),
+        out_dir: retained.directory.clone(),
+        out_anchor: Some(source),
+    })
+}
+
 /// Persist the source identity before releasing the native session. No file
 /// bytes, storage lock or secondary delivery are awaited by the conversation.
 pub(super) fn retain(

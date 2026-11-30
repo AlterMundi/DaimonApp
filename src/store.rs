@@ -71,7 +71,11 @@ pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
-pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
+pub(crate) use routed_portable::{
+    ClaudeContextUnavailable, RoutedOutputAnchor, RoutedStartupEvidence, album_text,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
 pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
@@ -150,6 +154,24 @@ fn retain_claude_session_usage_on(
         WHERE id=?1 AND execution_harness='claude' AND native_thread_id=?2
           AND status='running' AND native_session_usage IS NULL",
         params![local, session, serde_json::to_string(&usage)?],
+    )?;
+    Ok(())
+}
+
+/// The model the native provider reported for the turn's root reply.
+fn retain_native_model_on(tx: &Connection, local: i64, outcome: &serde_json::Value) -> Result<()> {
+    let (Some(session), Some(model)) = (
+        outcome["sessionId"].as_str(),
+        outcome["nativeModel"]
+            .as_str()
+            .filter(|model| crate::app::valid_model_label(model)),
+    ) else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE turns SET native_model=?3
+        WHERE id=?1 AND native_thread_id=?2 AND status='running' AND native_model IS NULL",
+        params![local, session, model],
     )?;
     Ok(())
 }
@@ -290,7 +312,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn open(db_path: &Path, admin_ids: &[i64], defaults: &SessionDefaults) -> Result<Self> {
-        Self::open_with_external_bot(db_path, admin_ids, defaults, None)
+        Self::open_with_external_bot(db_path, admin_ids, defaults, None, false)
     }
 
     pub(crate) fn open_with_external_bot(
@@ -298,6 +320,7 @@ impl Store {
         admin_ids: &[i64],
         defaults: &SessionDefaults,
         external_bot_id: Option<i64>,
+        recover_resident: bool,
     ) -> Result<Self> {
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
@@ -318,7 +341,7 @@ impl Store {
         store.init_schema()?;
         store.init_tribu()?;
         store.init_interactions()?;
-        store.init_interaction()?;
+        store.init_interaction(recover_resident)?;
         store.init_artifacts()?;
         store.init_topic_publications()?;
         store.init_native_recovery()?;
@@ -367,7 +390,7 @@ impl Store {
                 params![now_string(), store.instance_id],
             )?;
         }
-        let recovered = store.recover_interrupted_turns()?;
+        let recovered = store.recover_interrupted_turns(recover_resident)?;
         store.seed_admins(admin_ids)?;
         store.audit(
             None,
@@ -487,26 +510,28 @@ impl Store {
         release_instance_lock_for(&conn, &self.instance_id)
     }
 
-    fn recover_interrupted_turns(&self) -> Result<InterruptedTurnRecovery> {
+    fn recover_interrupted_turns(&self, recover_resident: bool) -> Result<InterruptedTurnRecovery> {
         // The instance lock is already exclusively ours. Its stale threshold
         // selects ownership, not the age of work left by the departed owner.
         let now = now_string();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let locals = {
-            let mut q = tx.prepare("SELECT id FROM turns WHERE status='running'")?;
-            q.query_map([], |r| r.get::<_, i64>(0))?
+            let mut q = tx.prepare("SELECT id FROM turns WHERE status='running' AND (NOT ?1 OR resident_attempt IS NULL)")?;
+            q.query_map([recover_resident], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let interrupted_turns = tx.execute(
             "UPDATE turns SET status='failed',
              assistant_text=COALESCE(assistant_text, 'Listener restarted before local collection completed. Native execution and delivery remain unconfirmed; inspect the original before retrying.'),
-             completed_at=?1 WHERE status='running'",
-            [&now],
+             completed_at=?1 WHERE status='running' AND (NOT ?2 OR resident_attempt IS NULL)",
+            params![&now, recover_resident],
         )?;
         let busy_sessions = tx.execute(
-            "UPDATE sessions SET busy=0,updated_at=?1 WHERE busy!=0",
-            [&now],
+            "UPDATE sessions SET busy=0,updated_at=?1 WHERE busy!=0
+              AND (NOT ?2 OR NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id
+                    AND t.status='running' AND t.resident_attempt IS NOT NULL))",
+            params![&now, recover_resident],
         )?;
         for local in locals {
             heartbeat::recover_departed_collection_on(&tx, local)?;
@@ -1356,6 +1381,109 @@ impl Store {
         )
     }
 
+    /// Owner-selected model and effort for the next turns of one harness.
+    /// A selection made for another harness is never applied.
+    pub fn set_harness_selection(
+        &self,
+        key: SessionKey,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let (model, effort) = (model.map(str::to_owned), effort.map(str::to_owned));
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let previous: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT selection_harness, selection_model, selection_effort FROM sessions
+                 WHERE chat_id=?1 AND thread_id=?2",
+                params![key.chat_id, key.thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((previous_harness, previous_model, previous_effort)) = previous else {
+            anyhow::bail!(
+                "session not found for chat_id={} thread_id={}",
+                key.chat_id,
+                key.thread_id
+            );
+        };
+        let same = previous_harness.as_deref() == Some(harness);
+        let model = model.or(same.then_some(previous_model).flatten());
+        let effort = effort.or(same.then_some(previous_effort).flatten());
+        let selected = model.is_some() || effort.is_some();
+        conn.execute(
+            "UPDATE sessions SET selection_harness=?3, selection_model=?4, selection_effort=?5, updated_at=?6
+             WHERE chat_id=?1 AND thread_id=?2",
+            params![
+                key.chat_id,
+                key.thread_id,
+                selected.then_some(harness),
+                model,
+                effort,
+                now_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Clear one part of the selection; `model` true clears the model, false the effort.
+    pub fn clear_harness_selection(
+        &self,
+        key: SessionKey,
+        harness: &str,
+        model: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let column = if model {
+            "selection_model"
+        } else {
+            "selection_effort"
+        };
+        conn.execute(
+            &format!(
+                "UPDATE sessions SET {column}=NULL, updated_at=?4 WHERE chat_id=?1 AND thread_id=?2 AND selection_harness=?3"
+            ),
+            params![key.chat_id, key.thread_id, harness, now_string()],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET selection_harness=NULL WHERE chat_id=?1 AND thread_id=?2
+             AND selection_model IS NULL AND selection_effort IS NULL",
+            params![key.chat_id, key.thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// `(model, effort)` selected for this harness, if any.
+    pub fn harness_selection(
+        &self,
+        key: SessionKey,
+        harness: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT selection_model, selection_effort FROM sessions
+                 WHERE chat_id=?1 AND thread_id=?2 AND selection_harness=?3",
+                params![key.chat_id, key.thread_id, harness],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None)))
+    }
+
+    /// The model reported by the native reply of this session's latest turn that has one.
+    pub fn last_native_model(&self, session_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT native_model FROM turns WHERE session_id=?1 AND native_model IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn set_session_service_tier(
         &self,
         key: SessionKey,
@@ -1660,6 +1788,9 @@ impl Store {
                 self.instance_id
             ],
         )?;
+        if status == "completed" {
+            native_recovery::settle_attached_original_on(conn, turn_id, &now)?;
+        }
         Ok(())
     }
 
@@ -1794,6 +1925,15 @@ impl Store {
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS resident_controller_receipts(
+                turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                attempt TEXT NOT NULL,
+                call_id INTEGER NOT NULL,
+                request_digest TEXT NOT NULL,
+                reply TEXT,
+                PRIMARY KEY(turn_id, attempt, call_id)
+            );
+
             CREATE TABLE IF NOT EXISTS handoff_messages(
                 chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL, turn_id INTEGER NOT NULL, text TEXT NOT NULL,
@@ -1854,7 +1994,14 @@ impl Store {
         add_column_if_missing(&conn, "turns", "execution_native_scope", "TEXT")?;
         add_column_if_missing(&conn, "turns", "execution_body", "TEXT")?;
         add_column_if_missing(&conn, "turns", "execution_generation", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "resident_attempt", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "resident_output_cursor", "INTEGER")?;
+        add_column_if_missing(&conn, "turns", "resident_output_anchor", "TEXT")?;
         add_column_if_missing(&conn, "turns", "native_session_usage", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "native_model", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "selection_harness", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "selection_model", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "selection_effort", "TEXT")?;
         add_column_if_missing(&conn, "original_ingress_order", "captured_at", "TEXT")?;
         add_column_if_missing(&conn, "incoming_updates", "topic_creation_id", "TEXT")?;
         add_column_if_missing(&conn, "incoming_updates", "media_group_id", "TEXT")?;
@@ -2122,6 +2269,88 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn harness_selection_is_per_harness_and_clears_part_by_part() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(9));
+        store.ensure_session(key, 100, &defaults()).unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, None)
+        );
+        store
+            .set_harness_selection(key, "claude", Some("claude-fable-5-2"), None)
+            .unwrap();
+        store
+            .set_harness_selection(key, "claude", None, Some("high"))
+            .unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (Some("claude-fable-5-2".into()), Some("high".into()))
+        );
+        // Another harness never sees it; the Codex session fields stay untouched.
+        assert_eq!(store.harness_selection(key, "qwen").unwrap(), (None, None));
+        let session = store.get_session(key).unwrap().unwrap();
+        assert_eq!(session.model, defaults().model);
+        assert_eq!(session.reasoning_effort, defaults().reasoning_effort);
+        store.clear_harness_selection(key, "claude", true).unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, Some("high".into()))
+        );
+        store.clear_harness_selection(key, "claude", false).unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, None)
+        );
+        // A selection made under a later harness replaces, never merges with, the old one.
+        store
+            .set_harness_selection(key, "claude", Some("opus"), Some("max"))
+            .unwrap();
+        store
+            .set_harness_selection(key, "goose", Some("x"), None)
+            .unwrap();
+        assert_eq!(
+            store.harness_selection(key, "goose").unwrap(),
+            (Some("x".into()), None)
+        );
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn native_reply_model_is_recorded_once_for_the_running_turn() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(10));
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO turns(session_id, from_user_id, prompt, status, native_thread_id, started_at) VALUES (?1, 100, 'p', 'running', 'native-1', '2026-11-30T00:00:00Z')",
+            params![session.id],
+        )
+        .unwrap();
+        let local = conn.last_insert_rowid();
+        for (model, session_id) in [
+            ("bad model", "native-1"),
+            ("claude-other", "native-2"),
+            ("claude-opus-5-5", "native-1"),
+            ("claude-later", "native-1"),
+        ] {
+            let outcome =
+                serde_json::json!({"phase":"completed","sessionId":session_id,"nativeModel":model});
+            retain_native_model_on(&conn, local, &outcome).unwrap();
+        }
+        drop(conn);
+        assert_eq!(
+            store.last_native_model(session.id).unwrap().as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 
     #[test]

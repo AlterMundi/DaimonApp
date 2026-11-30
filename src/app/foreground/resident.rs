@@ -1,0 +1,515 @@
+//! The independently supervised transport for the existing foreground JSONL protocol.
+use crate::interaction::ResidentWorkerConfig;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::mpsc,
+};
+
+const PROTOCOL: &str = "daimon.resident-worker/v1";
+const BROKER_FRAME_BYTES: u64 = 529_408;
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
+
+#[derive(Clone)]
+struct Broker(mpsc::Sender<Request>);
+
+impl Broker {
+    async fn request(&self, request: Value) -> Result<Value> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.0
+            .send((request, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("Resident worker connection closed"))?;
+        response
+            .await
+            .context("Resident worker receipt unavailable")?
+    }
+}
+
+pub(super) struct ResidentInput {
+    broker: Broker,
+    seq: u64,
+}
+
+impl ResidentInput {
+    pub(super) async fn abort(&self) -> Result<()> {
+        let response = self.broker.request(json!({"operation":"abort"})).await?;
+        ensure!(
+            response["aborted"] == true,
+            "Resident worker abort was not confirmed"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn send(&mut self, frame: Value) -> Result<()> {
+        let response = self
+            .broker
+            .request(json!({"operation":"input","seq":self.seq,"frame":frame}))
+            .await?;
+        ensure!(
+            response["status"] == "written",
+            "Resident worker did not confirm the input write"
+        );
+        self.seq += 1;
+        Ok(())
+    }
+}
+
+pub(super) enum WorkerObservation {
+    Frame(Value),
+    Exited,
+}
+
+pub(super) struct ResidentOutput {
+    broker: Broker,
+    cursor: u64,
+}
+
+impl ResidentOutput {
+    pub(super) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    async fn next(&mut self) -> Result<Value> {
+        let mut delay = 20;
+        loop {
+            let value = self
+                .broker
+                .request(json!({"operation":"output","after":self.cursor}))
+                .await?;
+            if value["pending"] != true {
+                return Ok(value);
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(160);
+        }
+    }
+
+    pub(super) async fn receive(&mut self) -> Result<Value> {
+        match self.observe().await? {
+            WorkerObservation::Frame(frame) => Ok(frame),
+            WorkerObservation::Exited => {
+                anyhow::bail!("Resident worker exited without a native outcome")
+            }
+        }
+    }
+
+    pub(super) async fn observe(&mut self) -> Result<WorkerObservation> {
+        let value = self.next().await?;
+        if let Some(terminal) = value.get("terminal") {
+            ensure!(
+                matches!(
+                    terminal["status"].as_str(),
+                    Some("exited" | "unconfirmed_output" | "explicit_abort")
+                ) && terminal["code"].as_i64().is_some(),
+                "Resident worker terminal receipt is invalid"
+            );
+            return Ok(WorkerObservation::Exited);
+        }
+        ensure!(
+            value["cursor"].as_u64() == Some(self.cursor + 1),
+            "Resident worker output sequence changed"
+        );
+        let frame = value["frame"]
+            .as_object()
+            .context("Resident worker did not provide an output frame")?;
+        self.cursor += 1;
+        Ok(WorkerObservation::Frame(Value::Object(frame.clone())))
+    }
+
+    pub(super) async fn finish(&mut self) -> Result<()> {
+        let value = self.next().await?;
+        ensure!(
+            value["terminal"]["status"] == "exited" && value["terminal"]["code"] == 0,
+            "Resident worker exited without a verified outcome"
+        );
+        Ok(())
+    }
+}
+
+async fn read(stream: &mut BufReader<UnixStream>) -> Result<Value> {
+    let mut line = Vec::new();
+    let n = stream
+        .take(BROKER_FRAME_BYTES + 1)
+        .read_until(b'\n', &mut line)
+        .await?;
+    ensure!(
+        n as u64 <= BROKER_FRAME_BYTES && line.last() == Some(&b'\n'),
+        "Invalid resident worker response"
+    );
+    Ok(serde_json::from_slice(&line)?)
+}
+
+async fn exchange(stream: &mut BufReader<UnixStream>, request: Value) -> Result<Value> {
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    ensure!(
+        line.len() as u64 <= BROKER_FRAME_BYTES,
+        "Resident worker request exceeds its bound"
+    );
+    stream.get_mut().write_all(&line).await?;
+    let response = read(stream).await?;
+    ensure!(
+        response.get("error").is_none(),
+        "Resident worker refused the operation"
+    );
+    Ok(response)
+}
+
+pub(super) async fn launch(
+    config: &ResidentWorkerConfig,
+    command: &[String],
+    attempt: &str,
+) -> Result<(ResidentInput, ResidentOutput)> {
+    use std::{os::unix::fs::MetadataExt, process::Stdio};
+    ensure!(
+        config.systemd_run.is_absolute()
+            && config.state_root.is_absolute()
+            && config
+                .broker_command
+                .first()
+                .is_some_and(|program| std::path::Path::new(program).is_absolute()),
+        "Resident worker launcher, broker and state must be configured with absolute paths"
+    );
+    let attempt =
+        uuid::Uuid::parse_str(attempt).context("Resident worker attempt requires a UUID")?;
+    let root = tokio::fs::symlink_metadata(&config.state_root).await?;
+    // The directory and its contents are created and retained by the receiver.
+    ensure!(
+        root.is_dir() && root.uid() == unsafe { libc::geteuid() } && root.mode() & 0o777 == 0o700,
+        "Resident worker state root must be a private receiver directory"
+    );
+    let state = config.state_root.join(attempt.simple().to_string());
+    let socket = state.join("worker.sock");
+    ensure!(
+        state
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "Resident worker attempt already exists"
+    );
+    let unit = format!("daimon-worker-{}.service", attempt.simple());
+    let mut working_directory = std::ffi::OsString::from("--working-directory=");
+    working_directory.push(std::env::current_dir()?);
+    let mut launcher = tokio::process::Command::new(&config.systemd_run);
+    launcher
+        .args([
+            "--user",
+            "--collect",
+            "--quiet",
+            "--unit",
+            &unit,
+            "--property=Type=exec",
+            "--property=TimeoutStopSec=5",
+            "--property=RuntimeMaxSec=24h",
+            "--property=KillMode=control-group",
+        ])
+        .arg(working_directory)
+        .arg("--")
+        .args(&config.broker_command)
+        .arg("--state")
+        .arg(&state)
+        .arg("--")
+        .args(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let launch = launcher.kill_on_drop(true).status();
+    ensure!(
+        tokio::time::timeout(ATTACH_TIMEOUT, launch)
+            .await??
+            .success(),
+        "Resident worker service launch was not confirmed"
+    );
+    attach_new(socket, attempt.to_string()).await
+}
+
+pub(super) struct ReattachedWorker {
+    pub input: ResidentInput,
+    pub output: ResidentOutput,
+    pub replied_call: u64,
+    pub controller: bool,
+    pub steer_ids: Vec<String>,
+    pub interrupt_sent: bool,
+    pub targeted_interrupt: bool,
+    pub steering: bool,
+    pub progress_after: u64,
+    pub workspace: Option<PathBuf>,
+}
+
+/// Claim only the retained process and verify the owner had released the
+/// original. No input frame is sent by this collector.
+pub(super) async fn reattach_committed(
+    config: &ResidentWorkerConfig,
+    input: &str,
+    attempt: &str,
+    schema: &str,
+    cursor: u64,
+) -> Result<ReattachedWorker> {
+    let id = uuid::Uuid::parse_str(attempt)?;
+    let socket = config
+        .state_root
+        .join(id.simple().to_string())
+        .join("worker.sock");
+    let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
+    let mut stream = connect(&socket, &binding, cursor).await?;
+    let (
+        seq,
+        last_call,
+        controller,
+        steering,
+        steer_ids,
+        interrupt_sent,
+        targeted_interrupt,
+        progress_after,
+        workspace,
+    ) = tokio::time::timeout(ATTACH_TIMEOUT, async {
+        let start = exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
+        ensure!(
+            start["seq"] == 1
+                && start["status"] == "written"
+                && start["receipt"]["type"] == "start",
+            "Resident native start is unconfirmed"
+        );
+        let controller = start["receipt"]["controller"] == true;
+        let workspace = start["receipt"]["workspace"].as_str().map(PathBuf::from);
+        let decision =
+            exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
+        ensure!(
+            decision["seq"] == 2
+                && decision["status"] == "written"
+                && decision["receipt"]["type"] == "submission_decision"
+                && decision["receipt"]["committed"] == true,
+            "Resident original release was not confirmed"
+        );
+        let progress_after =
+            exchange(&mut stream, json!({"operation":"status"})).await?["lastOutput"]
+                .as_u64()
+                .context("Resident worker did not report its output position")?;
+        let mut seq = 2;
+        let mut last_call = 0;
+        let steering = decision["receipt"]["steering"] == true;
+        let mut steer_ids = Vec::new();
+        let mut interrupt_sent = false;
+        let targeted_interrupt = decision["receipt"]["targetedInterrupt"] == true;
+        loop {
+            let receipt = exchange(
+                &mut stream,
+                json!({"operation":"input_receipt","after":seq}),
+            )
+            .await?;
+            if receipt["pending"] == true {
+                break;
+            }
+            ensure!(
+                receipt["seq"].as_u64() == Some(seq + 1) && receipt["status"] == "written",
+                "Resident input requires independent reconciliation"
+            );
+            let frame = &receipt["receipt"];
+            match frame["type"].as_str() {
+                Some("controller_reply")
+                    if controller && frame["callId"].as_u64() == Some(last_call + 1) =>
+                {
+                    last_call += 1
+                }
+                Some("steer") if steering && steer_ids.len() < super::MAX_WORKER_STEERS => {
+                    let id = frame["id"]
+                        .as_str()
+                        .context("Resident steer has no retained ID")?;
+                    ensure!(
+                        !steer_ids.iter().any(|prior| prior == id),
+                        "Resident steer ID was repeated"
+                    );
+                    steer_ids.push(id.to_owned());
+                }
+                Some("interrupt") if targeted_interrupt && !interrupt_sent => {
+                    interrupt_sent = true;
+                }
+                _ => anyhow::bail!("Resident input requires independent reconciliation"),
+            }
+            seq += 1;
+        }
+        Ok::<_, anyhow::Error>((
+            seq,
+            last_call,
+            controller,
+            steering,
+            steer_ids,
+            interrupt_sent,
+            targeted_interrupt,
+            progress_after,
+            workspace,
+        ))
+    })
+    .await??;
+    let broker = collect(stream, socket, binding, attempt.to_owned());
+    // Rebuild correction results from immutable output, regardless of which
+    // acknowledgements the departing collector had already applied.
+    let read_from = if steering { 1 } else { cursor };
+    Ok(ReattachedWorker {
+        input: ResidentInput {
+            broker: broker.clone(),
+            seq: seq + 1,
+        },
+        output: ResidentOutput {
+            broker,
+            cursor: read_from,
+        },
+        replied_call: last_call,
+        controller,
+        steer_ids,
+        interrupt_sent,
+        targeted_interrupt,
+        steering,
+        progress_after,
+        workspace,
+    })
+}
+
+pub(super) async fn release_settled(
+    config: &ResidentWorkerConfig,
+    input_id: &str,
+    outcome: &Value,
+) -> Result<()> {
+    let Some(attempt) = outcome["residentAttempt"].as_str() else {
+        return Ok(());
+    };
+    let id = uuid::Uuid::parse_str(attempt)?;
+    let cursor = outcome["residentOutputCursor"]
+        .as_u64()
+        .context("Resident result had no output cursor")?;
+    let schema = outcome["residentSchema"]
+        .as_str()
+        .context("Resident result had no protocol schema")?;
+    let socket = config
+        .state_root
+        .join(id.simple().to_string())
+        .join("worker.sock");
+    let binding = json!({"schema":schema,"inputId":input_id,"sessionId":attempt});
+    let mut stream = connect(&socket, &binding, cursor).await?;
+    let release = tokio::time::timeout(
+        ATTACH_TIMEOUT,
+        exchange(&mut stream, json!({"operation":"release","after":cursor})),
+    )
+    .await??;
+    ensure!(
+        release["released"] == true,
+        "Resident worker release was not confirmed"
+    );
+    Ok(())
+}
+
+/// Attempt selection is checked before collecting any journal frames.
+async fn connect(
+    socket: &std::path::Path,
+    binding: &Value,
+    cursor: u64,
+) -> Result<BufReader<UnixStream>> {
+    tokio::time::timeout(ATTACH_TIMEOUT, async {
+        loop {
+            let stream = match UnixStream::connect(socket).await {
+                Ok(stream) => stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut stream = BufReader::new(stream);
+            if read(&mut stream).await?["attached"] != true {
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let status = exchange(&mut stream, json!({"operation":"status"})).await?;
+            ensure!(
+                status["protocol"] == PROTOCOL
+                    && status["binding"] == *binding
+                    && status["lastOutput"]
+                        .as_u64()
+                        .is_some_and(|last| last >= cursor),
+                "Resident worker protocol, attempt binding or output position changed"
+            );
+            return Ok(stream);
+        }
+    })
+    .await
+    .context("Resident worker collector lease did not become reachable")?
+}
+
+async fn attach_new(socket: PathBuf, attempt: String) -> Result<(ResidentInput, ResidentOutput)> {
+    let stream = connect(&socket, &Value::Null, 0).await?;
+    let broker = collect(stream, socket, Value::Null, attempt);
+    Ok((
+        ResidentInput {
+            broker: broker.clone(),
+            seq: 1,
+        },
+        ResidentOutput { broker, cursor: 0 },
+    ))
+}
+
+fn collect(
+    mut stream: BufReader<UnixStream>,
+    socket: PathBuf,
+    mut binding: Value,
+    attempt: String,
+) -> Broker {
+    let (requests, mut queue) = mpsc::channel::<Request>(2);
+    tokio::spawn(async move {
+        while let Some((request, response)) = queue.recv().await {
+            // This task owns the wire exchange even if a caller drops its
+            // receive future while steering. A later request cannot read the
+            // acknowledgement to a different operation.
+            let initial =
+                (request["operation"] == "input" && request["seq"] == 1).then(|| &request["frame"]);
+            if let Some(frame) = initial {
+                binding = json!({"schema":frame["schema"],"inputId":frame["inputId"],"sessionId":attempt});
+            }
+            let result =
+                tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request.clone()))
+                    .await
+                    .context("Resident worker did not return a receipt")
+                    .and_then(|value| value);
+            let result = if result.is_err()
+                && request["operation"] == "output"
+                && !binding.is_null()
+                && let Some(cursor) = request["after"].as_u64()
+            {
+                // An output read never writes to the native worker. Reattach to
+                // its exact lease and repeat only that read, from the same cursor.
+                drop(stream);
+                match connect(&socket, &binding, cursor).await {
+                    Ok(fresh) => {
+                        stream = fresh;
+                        tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request))
+                            .await
+                            .context("Resident worker did not return a reattached receipt")
+                            .and_then(|value| value)
+                    }
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                        break;
+                    }
+                }
+            } else {
+                result
+            };
+            let failed = result.is_err();
+            let _ = response.send(result);
+            if failed {
+                break;
+            }
+        }
+    });
+    Broker(requests)
+}

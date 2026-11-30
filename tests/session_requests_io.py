@@ -2,7 +2,9 @@
 """Attributed local session requests across native/HTTP/SQLite boundaries.
 All accounts, turns and model output are simulated; no paid model call.
 """
+import datetime
 import json
+import os
 import pathlib
 import subprocess
 import sqlite3
@@ -147,6 +149,100 @@ def live_return(binary):
         assert len(public)==1 and public[0]['sequence']>0
         print('PASS attributed local request, immutable retry, self/recursive refusal, live context return, original request correlation and committed human returns')
     finally:j.close()
+
+
+
+def scheduled_local_hold(binary, seconds):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('/self#Alpha Schedule a reply from Beta.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        parent = j.instructions(7)[0][0]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        start = now + datetime.timedelta(seconds=seconds)
+        expires = start + datetime.timedelta(minutes=5)
+        accepted, result = j.tool(7, 'session_request', {
+            'parent_instruction': parent, 'request_id': 'hold-across-restart',
+            'selector': '/self#Beta', 'text': 'One scheduled synthetic request.',
+            'hold': {'start': {'not_before': start.isoformat()}, 'expires_at': expires.isoformat()},
+        })
+        assert accepted and result['new_admission'], result
+        selected = result['request']['id']
+        instruction = result['instruction']['id']
+        assert result['request']['hold']['phase'] == 'held'
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (instruction,)) == [('retained_unsent',)]
+        assert j.read('hold', 'show', selected)['result']['request']['hold']['phase'] == 'held'
+        j.defer(7)
+        j.idle()
+        previous = j.process.pid
+        j.stop()
+        j.start()
+        j.wait_control_socket(j.socket)
+        assert j.process.pid != previous
+        assert j.read('hold', 'show', selected)['result']['request']['hold']['phase'] == 'held'
+        j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted', seconds=seconds + 15)
+        assert datetime.datetime.now(datetime.timezone.utc) >= start
+        assert len(j.instructions(8)) == 1 and j.instructions(8)[0][0] == instruction
+        j.answer(8, 'Returned the scheduled synthetic request.')
+        j.wait(lambda: bool(j.row(
+            "SELECT id FROM interaction_session_requests WHERE id=? AND phase='returned'", (selected,)
+        )))
+        assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", ('Returned the scheduled synthetic request.',)) == [(1,)]
+        print('PASS a held request survived Gateway restart, started at its retained time and returned once')
+    finally:
+        j.close()
+
+def dependent_hold_and_cancellation(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('/self#Alpha Coordinate three cases with Beta.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        parent = j.instructions(7)[0][0]
+        _, initial = j.request()
+        initial_id = initial['request']['id']
+        now = datetime.datetime.now(datetime.timezone.utc)
+        expires = now + datetime.timedelta(minutes=10)
+
+        def send(key, start):
+            ok, result = j.tool(7, 'session_request', {
+                'parent_instruction': parent, 'request_id': key,
+                'selector': '/self#Beta', 'text': key,
+                'hold': {'start': start, 'expires_at': expires.isoformat()},
+            })
+            assert ok and result['new_admission'], result
+            return result['request']['id'], result['instruction']['id']
+
+        blocked, blocked_input = send('wait-for-completion', {'after_request': {'request_id': initial_id}})
+        canceled, canceled_input = send('do-not-run', {'not_before': (now + datetime.timedelta(minutes=4)).isoformat()})
+        j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)) == [('retained_unsent',)]
+        chosen = j.read('hold', 'cancel', canceled)['result']['request']
+        assert chosen['hold']['phase'] == 'canceled' and chosen['return_instruction']
+        assert j.read('hold', 'cancel', canceled)['result']['request']['return_instruction'] == chosen['return_instruction']
+        returned = j.tool(7, 'session_receive', {'request_id': canceled})[1]['canonical_result']
+        assert returned['status'] == 'hold_canceled'
+        assert returned['return_instruction'] == chosen['return_instruction']
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (canceled_input,)) == [('cancelled',)]
+        prior_turn = j.runs['native-topic-8']
+        j.answer(8, 'Prerequisite completed with exact native evidence.', finish=False)
+        j.wait(lambda: j.read('hold', 'show', blocked)['result']['request']['hold']['phase'] == 'released')
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)) == [('queued',)]
+        assert all(item.get('params', {}).get('clientUserMessageId') != blocked_input
+                   for item in j.rpc if item.get('method') == 'turn/steer')
+        j.broadcast('native-topic-8', 'turn/completed', {'turn': {'id': prior_turn, 'status': 'completed'}})
+        j.wait(lambda: j.row(
+            'SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)
+        ) == [('accepted',)], seconds=85)
+        assert j.read('hold', 'show', blocked)['result']['request']['hold']['phase'] == 'released'
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (canceled_input,)) == [('cancelled',)]
+        assert j.runs['native-topic-8'] != prior_turn
+        assert any(item.get('params', {}).get('clientUserMessageId') == blocked_input
+                   for item in j.rpc if item.get('method') == 'turn/start')
+        print('PASS dependency waits for task completion and an exact cancellation returns once')
+    finally:
+        j.close()
 
 
 def general_continues_handoff(binary):
@@ -508,6 +604,13 @@ def completed_group_not_renarrated(binary,mixed=False):
         prior=j.row("SELECT d.request_id,d.doc FROM interaction_public_deliveries d JOIN interaction_results r ON r.id=d.result_id WHERE r.body='Original grouped human answer.'")
         assert len(prior)==1 and prior[0][0]==requests[1],'Exercise the non-primary first request'
         assert json.loads(prior[0][1])['completed'] is (not mixed)
+        # Telegram can receive the streamed final answer before Gateway
+        # settles the native turn. This case verifies a return after
+        # completion; an earlier return may steer the still-running turn.
+        j.wait(lambda: j.row(
+            "SELECT t.status, s.busy FROM turns t JOIN sessions s ON s.id=t.session_id "
+            "WHERE s.thread_id=7 ORDER BY t.id DESC LIMIT 1"
+        ) == [('completed', 0)])
         j.answer(8,'Helper finished after original human work completed.')
         j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='accepted')
         j.answer(7,'Unwanted repeated completion of the first original task.',item='unwanted-repeat')
@@ -543,6 +646,8 @@ def cancelled_caller(binary):
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     live_return(binary)
+    scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
+    dependent_hold_and_cancellation(binary)
     general_continues_handoff(binary)
     private_draft_does_not_become_public(binary)
     direct_topic_request_and_return(binary)

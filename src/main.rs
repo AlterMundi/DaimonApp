@@ -188,6 +188,13 @@ async fn main() -> Result<()> {
         (false, path) => path.unwrap_or("telecodex.toml"),
     };
     let config = load_config(config_path.into())?;
+    #[cfg(unix)]
+    let inherited_owner = control_client::inherited_owner_socket(
+        config
+            .session_control
+            .as_ref()
+            .map(|control| control.socket_path.as_path()),
+    )?;
     // Listen before bootstrap can own the journal, including while the
     // optional adapter is identifying its bot.
     let shutdown = app::shutdown_signal();
@@ -197,7 +204,12 @@ async fn main() -> Result<()> {
         _ = &mut shutdown => return Ok(()),
         app = app::App::bootstrap(config) => app?,
     };
-    app.run(shutdown.as_mut()).await
+    app.run(
+        shutdown.as_mut(),
+        #[cfg(unix)]
+        inherited_owner,
+    )
+    .await
 }
 
 fn init_logging(load_dotenv: bool) {
@@ -229,7 +241,7 @@ fn owner_control_command(args: &[String]) -> Option<String> {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
         | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" => Some(args[3..].join(" ")),
+        | "coordination" | "hold" => Some(args[3..].join(" ")),
         _ => None,
     }
 }

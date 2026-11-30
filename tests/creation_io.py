@@ -386,12 +386,91 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
         resume_prompt += ' Reply with the marker you were asked to remember. Use no tools.'
     from warm_controller_io import Warm
 
+    resident = not live_provider and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
+    claude = harness == 'claude'
+    restart_resident = resident and os.environ.get('RESIDENT_WORKER_TEST_RESTART') == '1'
+    artifact = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_ARTIFACT') == '1'
+    replace_artifact_dir = artifact and os.environ.get('RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR') == '1'
+    resident_terminal = os.environ.get('RESIDENT_WORKER_TEST_TERMINAL') if restart_resident and claude else None
+    assert resident_terminal in (None, 'uncertain', 'subscription_limited', 'interrupted', 'exited')
+    interrupt_after = os.environ.get('RESIDENT_WORKER_TEST_INTERRUPT_AFTER') == '1'
+    retry_reply = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
+    recover_steer = restart_resident and claude and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
+    steer_ack_before = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_ACK_BEFORE') == '1'
+    steer_after = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_AFTER') == '1'
+
     class EmptyCreation(Warm):
         routed_source_topics = (1, 7, 8, 77)
         topic_calls = 0
 
+        def observed_draft(self, payload):
+            if payload.get('message_thread_id') == 77:
+                if payload['text'] == 'Working…':
+                    assert self.row("SELECT status FROM turns WHERE id=?", (payload['draft_id'],)) == [('running',)]
+                    (self.root / 'claude-tool-preview-observed').touch()
+                    return True
+                assert 'Claude is still working.' in payload['text'], payload
+                assert '<daimon-result>' not in payload['text'], payload
+                if 'Resumed stream.' in payload['text']:
+                    (self.root / 'resident-post-restart-draft').touch()
+                    return True
+                assert self.row("SELECT status FROM turns WHERE id=?", (payload['draft_id'],)) == [('running',)]
+                if resident:
+                    [(attempt, cursor)] = self.row(
+                        "SELECT resident_attempt,resident_output_cursor FROM turns WHERE id=?", (payload['draft_id'],),
+                    )
+                    assert uuid.UUID(attempt)
+                    assert cursor == 2, cursor
+                    assert self.row(
+                        "SELECT json_extract(doc,'$.native_input_accepted') FROM interaction_instructions "
+                        "WHERE json_extract(doc,'$.local_turn')=? AND phase='submitting'", (payload['draft_id'],),
+                    ) == [(1,)]
+                if restart_resident:
+                    (self.root / 'resident-draft-observed').touch()
+                    return True
+                release = self.root / 'release-telegram-ingress-fixture'
+                if resident:
+                    import sqlite3
+                    state = self.root / 'resident' / uuid.UUID(attempt).hex
+                    with sqlite3.connect(self.root / 'state.sqlite') as gateway_db:
+                        gateway_db.execute('BEGIN IMMEDIATE')
+                        release.touch()
+                        def terminal():
+                            with sqlite3.connect(state / 'journal.sqlite') as worker_db:
+                                return worker_db.execute('SELECT status,code FROM terminal').fetchall()
+                        self.wait(lambda: terminal() == [('exited', 0)], seconds=3)
+                        assert (state / 'worker.sock').is_socket(), 'Broker retired before canonical settlement'
+                else:
+                    release.touch()
+            return True
+
+        def multipart_reply(self, method, headers, raw):
+            from email import policy
+            from email.parser import BytesParser
+
+            assert artifact and not replace_artifact_dir and method == 'sendDocument'
+            message = BytesParser(policy=policy.default).parsebytes(
+                ('Content-Type: ' + headers['Content-Type'] + '\r\n\r\n').encode() + raw
+            )
+            fields = {part.get_param('name', header='content-disposition'): part
+                      for part in message.iter_parts()}
+            assert fields['chat_id'].get_payload() == '100'
+            assert fields['message_thread_id'].get_payload() == '77'
+            document = fields['document']
+            self.resident_uploads.append((document.get_filename(), document.get_payload(decode=True)))
+            return {'ok': True, 'result': {'message_id': 1950, 'message_thread_id': 77,
+                                           'chat': {'id': 100, 'type': 'private'}}}
+
         def start(self):
             config = self.config.read_text()
+            if harness == 'claude' and 'use_message_drafts=' not in config:
+                config = config.replace('[telegram]\n', '[telegram]\nuse_message_drafts=true\n')
+                self.config.write_text(config)
+            if self.routed and artifact and '[interaction.artifact_store]' not in config:
+                retained = self.root / 'retained'
+                retained.mkdir(mode=0o700)
+                config += '\n[interaction.artifact_store]\ndirectory=' + json.dumps(str(retained)) + '\n'
+                self.config.write_text(config)
             if self.routed and f'[{section}]' not in config:
                 profile = self.root / 'empty-profile.json'
                 selected_profile = {'adapter': 'agy', 'model': 'gemini-4-neon',
@@ -411,6 +490,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                 worker = self.root / 'paired-portable-worker.py'
                 worker.write_text('''
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -435,13 +515,19 @@ elif harness != 'qwen':
     session = '0c69fb41-9d72-46d6-a8f2-54aa63100855'
 if 'Continue this topic from Conversation.' in json.dumps(first):
     assert resume and resume == session
+if first['text'] == 'Apply this correction after the active turn.':
+    assert resume and resume == session
 def respond(frame):
     print(json.dumps({**correlation, **frame}), flush=True)
 steer_root = harness in ('qwen', 'minimax') and 'Open a tool boundary for corrections.' in first['text']
+resident_steer = harness == 'claude' and 'Recover a correction already written to Claude.' in first['text']
+interrupt_fixture = harness == 'claude' and 'Confirm resident interruption.' in first['text']
+correction = None
+second_correction = None
 respond({'type':'prepare_submission','nativeSessionId':session,
          'workspace':first['workspace'],'inputAcceptance':True,'workAcceptance':True,
-         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root else {}),
-         **({'sessionScope': 'b'*64} if harness == 'claude' else {})})
+         'targetedInterrupt':True,'longTurn':True,**({'steering':True} if steer_root or resident_steer or interrupt_fixture else {}),
+         **({'sessionScope': 'b'*64, 'progressStream': True} if harness == 'claude' else {})})
 decision = json.loads(sys.stdin.readline())
 assert decision['committed']
 if harness != 'claude':
@@ -451,7 +537,96 @@ if harness == 'antigravity':
 if decision.get('observeAcceptance'):
     respond({'type':'input_accepted','nativeSessionId':session})
 if 'Hold the final for Telegram ingress projection.' in first['text']:
+    callback_restart = harness == 'claude' and 'Retain controller receipts across restart.' in first['text']
+    def callback(call):
+        assert first['controller']
+        respond({'type':'controller_call','nativeSessionId':session,'callId':call,
+                 'operation':'capabilities','arguments':{}})
+        answer = json.loads(sys.stdin.readline())
+        assert answer['type'] == 'controller_reply' and answer['callId'] == call and answer['success'], answer
+        assert 'operations' in json.loads(answer['text'])
+    if callback_restart and 'Hold the controller reply before native write.' not in first['text']:
+        callback(1)
+    if resident_steer:
+        assert decision['steering']
+        respond({'type':'steer_ready'})
+    if harness == 'claude':
+        assert first['progressStream'] and decision['progressStream']
+        respond({'type':'native_progress','progress':{'kind':'tool','name':'FixturePrivateTool'}})
+        preview = Path(first['workspace']) / 'claude-tool-preview-observed'
+        until = time.monotonic() + 12
+        while not preview.is_file():
+            assert time.monotonic() < until
+            time.sleep(0.03)
+        respond({'type':'native_progress','progress':{'kind':'draft',
+                 'text':'Claude is still working. <daimon-result>internal'}})
+        cgroup = Path('/proc/self/cgroup')
+        if cgroup.is_file():
+            (Path(first['workspace']) / 'native-cgroup').write_text(cgroup.read_text())
+        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+    if 'Restart the portable fixture on the same worker.' in first['text']:
+        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+        (Path(first['workspace']) / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
+    if callback_restart and 'Hold the controller reply before native write.' in first['text']:
+        callback(1)
+    if resident_steer:
+        correction = json.loads(sys.stdin.readline())
+        assert correction['type'] == 'steer' and correction['text'] == 'Correct the resident answer.'
+        (Path(first['workspace']) / 'resident-correction').write_text(correction['id'])
+        if 'Acknowledge the correction before restart.' in first['text']:
+            respond({'type':'steer_accepted','ids':[correction['id']]})
+    if resident_steer and 'Accept a new correction after restart.' in first['text']:
+        second_correction = json.loads(sys.stdin.readline())
+        assert second_correction['type'] == 'steer' and second_correction['text'] == 'Correct the recovered answer.'
+        (Path(first['workspace']) / 'resident-later-correction').write_text(second_correction['id'])
+        respond({'type':'native_progress','progress':{'kind':'draft',
+                 'text':'Claude is still working. Resumed stream.'}})
+    if interrupt_fixture:
+        if 'Interrupt after restart.' in first['text']:
+            attachment = Path(first['workspace']) / 'resident-interrupt-attachment'
+            until = time.monotonic() + 14
+            while not attachment.is_file():
+                assert time.monotonic() < until
+                time.sleep(0.03)
+            callback(2)
+            respond({'type':'native_progress','progress':{'kind':'draft',
+                     'text':'Claude is still working. Resumed stream.'}})
+        assert decision['targetedInterrupt']
+        assert json.loads(sys.stdin.readline()) == {**correlation, 'type':'interrupt'}
+        (Path(first['workspace']) / 'resident-native-interrupt').touch()
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
+    until = time.monotonic() + 14
+    while not marker.is_file():
+        assert time.monotonic() < until, 'The native final was never released'
+        time.sleep(0.03)
+    if 'Exit without a resident outcome.' in first['text']:
+        sys.exit(5)
+    fixture_outcome = {'sessionId': session}
+    if interrupt_fixture:
+        fixture_outcome.update(phase='interrupted', cancelled=[], steerSubmitted=[])
+    elif 'Return the resident quota outcome.' in first['text']:
+        fixture_outcome.update(phase='subscription_limited',
+            limit={'window':'five_hour', 'resets_at':int(time.time()) + 60},
+            workObserved=True, terminalObserved=True)
+    elif 'Return the resident uncertain outcome.' in first['text']:
+        fixture_outcome.update(phase='uncertain')
+    if 'phase' in fixture_outcome:
+        respond({'type':'outcome', 'outcome':fixture_outcome})
+        sys.exit(0)
+    if callback_restart:
+        callback(2)
+    if 'Write a file after Gateway restarts.' in first['text']:
+        (Path(first['outputDirectory']) / 'resumed.txt').write_bytes(b'Resident output after restart.')
+
+    if resident_steer:
+        if 'Acknowledge the correction before restart.' not in first['text']:
+            respond({'type':'steer_accepted','ids':[correction['id']]})
+        if second_correction:
+            respond({'type':'steer_accepted','ids':[second_correction['id']]})
+        respond({'type':'steer_result','ids':[item['id'] for item in (correction, second_correction) if item],
+                 'text':None})
+if harness == 'antigravity' and first['text'] == 'Hold the active turn for one correction.':
+    marker = Path(first['workspace']) / 'release-antigravity-correction-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
@@ -502,7 +677,9 @@ if steer_root:
 if 'First explicit input after initialization.' in first['text']:
     time.sleep(float(sys.argv[1]))
 respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
-                                    'text':completion}})
+                                    'text':completion,
+                                    **({'steerSubmitted':[item['id'] for item in (correction, second_correction) if item]}
+                                       if resident_steer else {})}})
 ''')
                 delay = 135 if (os.environ.get('PORTABLE_TEST_PRODUCTION_DEADLINE') == '1' or
                                 os.environ.get('AGY_TEST_PRODUCTION_DEADLINE') == '1') else 0
@@ -556,6 +733,48 @@ respond({'type':'outcome','outcome':{'phase':'completed','sessionId':session,
                     }))
                     profile.chmod(0o600)
                 command += ['--profile', str(profile)]
+                resident_config = ''
+                if resident:
+                    for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
+                        self.extra_env = {**getattr(self, 'extra_env', {}), key: os.environ[key]}
+                    state = self.root / 'resident'
+                    state.mkdir(mode=0o700)
+                    broker_dir = pathlib.Path(__file__).resolve().parents[1] / 'scripts'
+                    fixture_broker = self.root / 'disconnect-broker.py'
+                    fixture_broker.write_text(f'''import asyncio
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(broker_dir)!r})
+import resident_worker
+
+class DisconnectOnce(resident_worker.ResidentWorker):
+    async def submit(self, seq, frame):
+        hold = Path({str(self.root / 'controller-reply-held')!r})
+        if {retry_reply!r} and frame.get("type") == "controller_reply" and frame.get("callId") == 1 and not hold.exists():
+            hold.touch()
+            release = Path({str(self.root / 'controller-reply-handoff')!r})
+            async with asyncio.timeout(10):
+                while not release.exists():
+                    await asyncio.sleep(0.02)
+            raise ConnectionResetError("synthetic Gateway exit before writing the callback reply")
+        return await super().submit(seq, frame)
+
+    def read(self, cursor):
+        marker = Path({str(self.root / 'collector-disconnected')!r})
+        if cursor == 2 and not marker.exists():
+            marker.touch()
+            raise ConnectionResetError("synthetic collector connection loss")
+        return super().read(cursor)
+
+resident_worker.ResidentWorker = DisconnectOnce
+resident_worker.main()
+''')
+                    resident_config = f"""
+[{section}.resident_worker]
+systemd_run="/usr/bin/systemd-run"
+broker_command=["/usr/bin/python3","-B",{json.dumps(str(fixture_broker))}]
+state_root={json.dumps(str(state))}
+"""
                 self.config.write_text(config + f"""
 [{section}]
 interaction_direct=true
@@ -565,7 +784,7 @@ worker_command={json.dumps(command)}
 command=["/usr/bin/python3",{json.dumps(str(worker))}]
 source={{kind="body",being_ref="dm:being:v1:{'a' * 43}",embodiment_id="synthetic-agy"}}
 timeout_seconds=5
-""")
+""" + resident_config)
             return super().start()
 
         def created_topic(self, payload):
@@ -574,6 +793,7 @@ timeout_seconds=5
             return {'message_thread_id': 77, 'name': payload['name']}
 
     j = EmptyCreation(binary)
+    j.resident_uploads = []
 
     def assert_projected(expected):
         present = []
@@ -673,16 +893,202 @@ timeout_seconds=5
         if harness == 'claude':
             assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
             assert j.topic_calls == 1
-            assert j.admit(first_prompt, topic=77)
+            prompt = first_prompt + ' Hold the final for Telegram ingress projection.'
+            if restart_resident:
+                prompt += ' Retain controller receipts across restart.'
+            if retry_reply:
+                prompt += ' Hold the controller reply before native write.'
+            if recover_steer:
+                prompt += ' Recover a correction already written to Claude.'
+            if steer_ack_before:
+                prompt += ' Acknowledge the correction before restart.'
+            if steer_after:
+                prompt += ' Accept a new correction after restart.'
+            if artifact:
+                prompt += ' Write a file after Gateway restarts.'
+            if resident_terminal:
+                prompt += {
+                    'uncertain': ' Return the resident uncertain outcome.',
+                    'subscription_limited': ' Return the resident quota outcome.',
+                    'interrupted': ' Confirm resident interruption.',
+                    'exited': ' Exit without a resident outcome.',
+                }[resident_terminal]
+            if resident_terminal == 'interrupted' and interrupt_after:
+                prompt += ' Interrupt after restart.'
+            assert j.admit(prompt, topic=77)
+            if restart_resident:
+                j.wait((j.root / 'resident-draft-observed').exists)
+                j.wait((j.root / 'native-pid').exists)
+                native = int((j.root / 'native-pid').read_text())
+                [(local, native_thread, attempt)] = j.row(
+                    "SELECT id,native_thread_id,resident_attempt FROM turns WHERE session_id=? AND status='running'",
+                    (binding['conversation_id'],),
+                )
+                if artifact:
+                    [(anchor,)] = j.row('SELECT resident_output_anchor FROM turns WHERE id=?', (local,))
+                    anchor = json.loads(anchor)
+                    out = pathlib.Path(anchor['directory'])
+                    assert out.relative_to(j.root).parts[:2] == ('.telecodex', 'turns')
+                    assert out.name == 'out' and out.is_dir()
+                    assert (out.stat().st_dev, out.stat().st_ino) == (anchor['device'], anchor['inode'])
+                if retry_reply:
+                    j.wait((j.root / 'controller-reply-held').exists)
+                [(call_id, reply)] = j.row(
+                    'SELECT call_id,reply FROM resident_controller_receipts WHERE turn_id=?', (local,),
+                )
+                assert call_id == 1 and reply
+                first_reply = json.loads(reply)
+                if retry_reply:
+                    import sqlite3
+                    with sqlite3.connect(j.root / 'resident' / uuid.UUID(attempt).hex / 'journal.sqlite') as worker_db:
+                        assert worker_db.execute('SELECT count(*) FROM input').fetchone() == (2,)
+                if recover_steer:
+                    j.admit('Correct the resident answer.', topic=77)
+                    j.wait((j.root / 'resident-correction').exists)
+                    correction = (j.root / 'resident-correction').read_text()
+                    phase = 'accepted' if steer_ack_before else 'steering'
+                    j.wait(lambda: j.row('SELECT phase FROM interaction_instructions WHERE id=?',
+                                         (correction,)) == [(phase,)])
+                if resident_terminal == 'interrupted' and not interrupt_after:
+                    j.admit('/interrupt', topic=77)
+                    j.wait((j.root / 'resident-native-interrupt').exists)
+                predecessor = j.process.pid
+                j.stop()
+                assert pathlib.Path(f'/proc/{native}').exists()
+                if replace_artifact_dir:
+                    out.rename(out.with_name('original-output'))
+                    out.mkdir()
+                if retry_reply:
+                    (j.root / 'controller-reply-handoff').touch()
+                j.start()
+                assert j.process.pid != predecessor
+                j.wait_control_socket(j.socket)
+                assert j.row(
+                    "SELECT id,native_thread_id,resident_attempt,status FROM turns WHERE session_id=?",
+                    (binding['conversation_id'],),
+                ) == [(local, native_thread, attempt, 'running')]
+                assert pathlib.Path(f'/proc/{native}').exists()
+                if resident_terminal == 'interrupted' and interrupt_after:
+                    # A post-restart draft is an observable successor attachment.
+                    (j.root / 'resident-interrupt-attachment').touch()
+                    j.wait((j.root / 'resident-post-restart-draft').exists)
+                    j.admit('/interrupt', topic=77)
+                    j.wait((j.root / 'resident-native-interrupt').exists)
+                if steer_after:
+                    j.admit('Correct the recovered answer.', topic=77)
+                    j.wait((j.root / 'resident-later-correction').exists)
+                    later = (j.root / 'resident-later-correction').read_text()
+                    j.wait((j.root / 'resident-post-restart-draft').exists)
+                    assert later != correction
+                    assert j.row("SELECT phase,json_extract(doc,'$.local_turn') FROM interaction_instructions WHERE id=?",
+                                 (later,)) == [('steering', local)]
+                (j.root / 'release-telegram-ingress-fixture').touch()
+            else:
+                j.wait((j.root / 'release-telegram-ingress-fixture').exists)
+            if resident_terminal:
+                import sqlite3
+                expected = 'cancelled' if resident_terminal == 'interrupted' else 'uncertain'
+                j.wait(lambda: j.instructions(77)[-1][1] == expected)
+                [(session_turn, terminal_status, cursor)] = j.row(
+                    'SELECT id,status,resident_output_cursor FROM turns WHERE session_id=?',
+                    (binding['conversation_id'],),
+                )
+                assert session_turn == local and terminal_status != 'running'
+                document = json.loads(j.instructions(77)[-1][2])
+                if resident_terminal == 'subscription_limited':
+                    assert document['subscription_limit']['window'] == 'five_hour'
+                    assert isinstance(document['subscription_limit']['resets_at'], int)
+                    j.wait(lambda: j.has('Claude Code reached its 5-hour usage limit.', 77))
+                    assert sum(source.get('message_thread_id') == 77 and
+                               'Claude Code reached its 5-hour usage limit.' in source.get('text', '')
+                               for source, _ in j.messages) == 1
+                if resident_terminal == 'interrupted':
+                    assert document['native_interrupt_confirmed']
+                assert j.row('SELECT count(*) FROM interaction_results WHERE local_turn=?', (local,)) == [(0,)]
+                assert not j.has(completion, 77)
+                [journal] = (j.root / 'resident').glob('*/journal.sqlite')
+                j.wait(lambda: not (journal.parent / 'worker.sock').exists())
+                with sqlite3.connect(journal) as db:
+                    assert db.execute('SELECT max(seq) FROM output').fetchone() == (cursor,)
+                    assert db.execute('SELECT status,code FROM terminal').fetchone() == (
+                        'exited', 5 if resident_terminal == 'exited' else 0
+                    )
+                    written = db.execute(
+                        "SELECT json_extract(frame,'$.type') FROM input WHERE status='written' ORDER BY seq"
+                    ).fetchall()
+                    assert written == [('start',), ('submission_decision',), ('controller_reply',)] + (
+                        ([('controller_reply',)] if interrupt_after else []) + [('interrupt',)]
+                        if resident_terminal == 'interrupted' else []
+                    ), written
+                print(f'PASS Gateway settled resident {resident_terminal} on the original turn')
+                return
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
                          (binding['conversation_id'],)) == [('completed', 'claude')]
+            if artifact and replace_artifact_dir:
+                assert (out / 'resumed.txt').is_file()
+                assert j.row('SELECT phase FROM interaction_artifact_jobs WHERE local=?', (local,)) == []
+                assert not j.resident_uploads
+            elif artifact:
+                import hashlib
+                payload = b'Resident output after restart.'
+                digest = hashlib.sha256(payload).hexdigest()
+                j.wait(lambda: j.row('SELECT phase FROM interaction_artifact_jobs WHERE local=?',
+                                     (local,)) == [('done',)])
+                assert j.row('SELECT name,sha256 FROM interaction_artifacts WHERE source_local=?',
+                             (local,)) == [('resumed.txt', digest)]
+                j.wait(lambda: j.resident_uploads == [('resumed.txt', payload)])
             assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
             assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
-            print('PASS Claude Code creates empty, then only a later original reaches the paired worker')
+            if resident:
+                import sqlite3
+                native_group = (j.root / 'native-cgroup').read_text()
+                gateway_group = pathlib.Path(f'/proc/{j.process.pid}/cgroup').read_text()
+                assert 'daimon-worker-' in native_group and native_group != gateway_group
+                assert (j.root / 'collector-disconnected').exists()
+                [journal] = (j.root / 'resident').glob('*/journal.sqlite')
+                j.wait(lambda: not (journal.parent / 'worker.sock').exists())
+                assert j.row(
+                    "SELECT count(*) FROM interaction_results r JOIN turns t ON r.local_turn=t.id "
+                    "WHERE t.session_id=? AND r.body=?",
+                    (binding['conversation_id'], completion),
+                ) == [(1,)]
+                assert len([m for m, _ in j.messages
+                            if m.get('message_thread_id') == 77 and completion in m.get('text', '')]) == 1
+                [(attempt, cursor)] = j.row(
+                    "SELECT resident_attempt,resident_output_cursor FROM turns WHERE session_id=?",
+                    (binding['conversation_id'],),
+                )
+                assert uuid.UUID(attempt).hex == journal.parent.name
+                with sqlite3.connect(journal) as db:
+                    assert db.execute("SELECT max(seq) FROM output").fetchone() == (cursor,)
+                    assert db.execute("SELECT status,code FROM terminal").fetchall() == [('exited', 0)]
+                    written = db.execute(
+                        "SELECT json_extract(frame,'$.type'),json_extract(frame,'$.callId') "
+                        "FROM input WHERE status='written' ORDER BY seq"
+                    ).fetchall()
+                    assert written == [('start', None), ('submission_decision', None)] + (
+                        [('controller_reply', 1)] + ([('steer', None)] if recover_steer else [])
+                        + ([('steer', None)] if steer_after else [])
+                        + [('controller_reply', 2)] if restart_resident else []
+                    ), written
+                    if recover_steer:
+                        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?',
+                                     (correction,)) == [('accepted',)]
+                    if steer_after:
+                        assert j.row("SELECT phase,json_extract(doc,'$.local_turn') FROM interaction_instructions WHERE id=?",
+                                     (later,)) == [('accepted', local)]
+                    if restart_resident:
+                        (retained_reply,) = db.execute('SELECT frame FROM input WHERE seq=3').fetchone()
+                        assert json.loads(retained_reply) == first_reply
+                print('PASS Gateway restarted, retained the same turn and delivered each callback reply once' if restart_resident
+                      else 'PASS Gateway reconnected to the same external Claude worker after a collector connection loss')
+            print('PASS Claude Code creates empty, then a later original shows a live draft before one final')
             return
         if not live_provider:
             first_prompt += ' Hold the final for Telegram ingress projection.'
+        if restart_resident:
+            first_prompt += ' Restart the portable fixture on the same worker.'
         first_update = j.admit(first_prompt, topic=77)
         j.wait(lambda: bool(j.instructions(77)))
         if not live_provider:
@@ -698,6 +1104,22 @@ timeout_seconds=5
                 'SELECT COUNT(*) FROM interaction_results r JOIN turns t ON t.id=r.local_turn WHERE t.session_id=?',
                 (binding['conversation_id'],),
             ) == [(0,)]
+            if restart_resident:
+                j.wait((j.root / 'native-cgroup').exists)
+                worker = int((j.root / 'native-pid').read_text())
+                worker_cgroup = (j.root / 'native-cgroup').read_text()
+                predecessor = j.process.pid
+                assert worker_cgroup != pathlib.Path(f'/proc/{predecessor}/cgroup').read_text()
+                active = ('SELECT id,native_thread_id,resident_attempt,status FROM turns WHERE session_id=?')
+                [(local, native, attempt, status)] = j.row(active, (binding['conversation_id'],))
+                assert native and attempt and status == 'running'
+                j.stop()
+                assert pathlib.Path(f'/proc/{worker}').exists()
+                j.start()
+                assert j.process.pid != predecessor
+                j.wait_control_socket(j.socket)
+                assert j.row(active, (binding['conversation_id'],)) == [(local, native, attempt, 'running')]
+                assert pathlib.Path(f'/proc/{worker}/cgroup').read_text() == worker_cgroup
             (j.root / 'release-telegram-ingress-fixture').touch()
         first = json.loads(j.instructions(77)[0][2])
         assert first['target_execution']['harness'] == harness
@@ -709,6 +1131,21 @@ timeout_seconds=5
             assert accepted_original()
         assert j.row("SELECT status FROM turns WHERE session_id=? AND execution_harness=?",
                      (binding['conversation_id'], harness)) == [('completed',)]
+        if restart_resident:
+            import sqlite3
+            journal = j.root / 'resident' / uuid.UUID(attempt).hex / 'journal.sqlite'
+            j.wait(lambda: not (journal.parent / 'worker.sock').exists())
+            with sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True) as db:
+                assert db.execute("SELECT json_extract(frame,'$.type') FROM input WHERE status='written' "
+                                  "ORDER BY seq").fetchall() == [('start',), ('submission_decision',)]
+                (cursor,) = db.execute('SELECT max(seq) FROM output').fetchone()
+            assert j.row('SELECT native_thread_id,resident_attempt,resident_output_cursor FROM turns WHERE id=?',
+                         (local,)) == [(native, attempt, cursor)]
+            assert j.row('SELECT count(*) FROM interaction_results WHERE local_turn=?', (local,)) == [(1,)]
+            assert sum(m.get('message_thread_id') == 77 and completion in m.get('text', '')
+                       for m, _ in j.messages) == 1
+            print(f'PASS {label} resident protocol reattached one native attempt without replay')
+            return
         workspace = j.read('input', 'workspace')['result']
         status = workspace['portable_status']['100:77']
         assert status['session'] == binding['conversation_id']
@@ -754,6 +1191,30 @@ timeout_seconds=5
                          (completion, continuation)) == [(2,)]
         else:
             assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(2,)]
+
+        if harness == 'antigravity' and not live_provider:
+            topic = (binding['conversation_id'],)
+            prior = len(j.instructions(77))
+            j.admit('Hold the active turn for one correction.', topic=77)
+            j.wait(lambda: len(j.instructions(77)) == prior + 1
+                   and json.loads(j.instructions(77)[-1][2]).get('native_input_accepted'))
+            active = j.read('input', 'workspace')['result']
+            destination = next(item['destination'] for item in active['items'] if item['audio_key'] == '100:77')
+            correction = {'id': str(uuid.uuid4()), 'binding': active['binding'], 'reply': destination,
+                          'text': 'Apply this correction after the active turn.'}
+            j.read('input', 'submit-human', json.dumps(correction))
+            j.wait(lambda: len(j.instructions(77)) == prior + 2 and j.instructions(77)[-1][1] == 'queued')
+            assert j.row('SELECT count(*) FROM turns WHERE session_id=?', topic) == [(3,)]
+            (j.root / 'release-antigravity-correction-fixture').touch()
+            j.wait(lambda: j.row(
+                "SELECT count(*), count(DISTINCT native_thread_id) FROM turns WHERE session_id=? AND status='completed'",
+                topic,
+            ) == [(4, 1)])
+            assert len(j.instructions(77)) == prior + 2
+            assert all(row[1] == 'accepted' and json.loads(row[2])['native_input_accepted']
+                       for row in j.instructions(77)[-2:])
+            j.wait(lambda: j.row("SELECT count(*) FROM interaction_results WHERE body=?", (completion,)) == [(4,)])
+            print('PASS Antigravity queued correction resumes the exact native session once')
 
         if harness in ('qwen', 'minimax') and not live_provider:
             j.admit("Hold this input for targeted interrupt.", topic=77)

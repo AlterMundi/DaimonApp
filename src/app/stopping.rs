@@ -29,7 +29,10 @@ pub(super) async fn telegram_command(
     {
         bail!("Paired Conversation input controls require the local owner socket");
     }
-    if args.starts_with("quota ") || args.starts_with("coordination graph") {
+    if args.starts_with("quota ")
+        || args.starts_with("coordination graph")
+        || args.starts_with("hold ")
+    {
         bail!("This owner control requires the local owner socket");
     }
     if args.starts_with("creation empty ") {
@@ -52,6 +55,9 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if let Some(selected) = args.strip_prefix("hold ") {
+        return super::session_requests::owner_hold(app, human, selected).await;
+    }
     if args == "coordination graph" || args.starts_with("coordination graph ") {
         let cfg = routing::profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");
@@ -711,12 +717,18 @@ async fn resume_target(app: &App, human: i64, t: &StopTarget, id: &str) -> Resul
 }
 
 #[cfg(unix)]
-pub(super) async fn start_control_socket(app: App) -> Result<()> {
+pub(super) async fn start_control_socket(
+    app: App,
+    inherited_owner: Option<tokio::net::UnixListener>,
+) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let Some(config) = app.shared.config.session_control.clone() else {
         return Ok(());
     };
-    let listener = crate::control_client::bind_owner(&config.socket_path).await?;
+    let listener = match inherited_owner {
+        Some(listener) => listener,
+        None => crate::control_client::bind_owner(&config.socket_path).await?,
+    };
     let uid = unsafe { libc::geteuid() };
     let capacity = Arc::new(tokio::sync::Semaphore::new(4));
     let telegram = app.shared.config.telegram.external_polling.then(|| {

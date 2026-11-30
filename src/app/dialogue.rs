@@ -320,7 +320,11 @@ pub(super) fn tool_call(
         if let Ok(args) = serde_json::from_value::<ControllerArgs>(request.arguments.clone()) {
             if matches!(
                 args.operation.as_str(),
-                "coordination_inputs" | "session_requests" | "session_request" | "session_receive"
+                "coordination_inputs"
+                    | "session_requests"
+                    | "session_request"
+                    | "session_request_cancel"
+                    | "session_receive"
             ) && app
                 .shared
                 .config
