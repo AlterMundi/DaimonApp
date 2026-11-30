@@ -3161,6 +3161,12 @@ impl App {
         )?;
         let mut contextual_text =
             nexus::input_prompt(&self.shared, update_id, session_key, from_user_id, text)?;
+        if update_id.is_some()
+            && active.harness == crate::execution::Harness::Codex
+            && self.shared.store.turn_has_private_handoff(active.turn_id)?
+        {
+            contextual_text.push_str(crate::interaction::PRIVATE_STEER_REPLY_INSTRUCTIONS);
+        }
         if !attachments.is_empty() {
             contextual_text.push_str(&format!(
                 "\n\nLocal files attached to this message:\n{}\nUse these exact files if relevant.",

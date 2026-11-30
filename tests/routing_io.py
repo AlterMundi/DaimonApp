@@ -44,20 +44,22 @@ class Routing(Goals):
         self.activity_unavailable = False
         super().__init__(binary)
 
-    def prepare(self, max_active_workers=2, telegram_ingress=True, seed_entry=False):
+    def prepare(self, max_active_workers=2, telegram_ingress=True, seed_entry=False, telegram_projection=None):
         self.start()
         for topic in ((7, 8, 1) if seed_entry else (7, 8)):
             self.admit('Seed existing native conversation', topic=topic)
             self.wait(lambda: self.has('Initial goal turn delivered.', topic))
             self.idle()
         self.stop()
+        projection = ('' if telegram_projection is None else
+                      f'telegram_projection={str(telegram_projection).lower()}\n')
         with self.config.open('a') as f:
             f.write(f'''\n[interaction]
 human_id=100
 chat_id=100
 topic_id=1
 telegram_ingress={str(telegram_ingress).lower()}
-max_active_workers={max_active_workers}
+{projection}max_active_workers={max_active_workers}
 [[interaction.targets]]
 name="Alpha"
 topic_id=7

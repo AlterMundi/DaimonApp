@@ -1185,6 +1185,16 @@ pub fn visible_answer(text: &str) -> &str {
     }
 }
 
+pub(crate) const PRIVATE_STEER_REPLY_INSTRUCTIONS: &str = "\n\n[Gateway presentation] This direct human message joined an internal work turn. In the final answer, leave internal coordination in the ordinary body. Put the separate answer addressed to the human for their direct messages in a <daimon-human-reply> block on its own lines at the end of the body, before any <daimon-result> footer. Include only text you intend to send to the human in this topic. [/Gateway presentation]";
+
+pub(crate) fn private_steer_reply(text: &str) -> Option<&str> {
+    let (_, reply) = visible_answer(text)
+        .trim_end()
+        .rsplit_once("\n<daimon-human-reply>\n")?;
+    let reply = reply.strip_suffix("\n</daimon-human-reply>")?.trim();
+    (!reply.is_empty() && reply.len() <= 16_384 && !reply.contains("<daimon-")).then_some(reply)
+}
+
 pub(crate) const WITHHELD_RESULT_NOTICE: &str = "this earlier result does not report incorporating your correction. Its canonical text remains retained for inspection.";
 
 pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {

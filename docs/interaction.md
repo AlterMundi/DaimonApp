@@ -1563,6 +1563,16 @@ original audience. During a known refusal before submission, normal queue
 selection can still give the original its own turn. An uncertain submission
 never authorizes a repeated send.
 
+For a direct Telegram message with an exact accepted steer receipt, the private
+Codex turn can supply a separate human-facing final reply to the same Telegram
+topic. Gateway retains it through the normal topic publication queue whether or
+not optional Telegram projection is enabled. If the turn provides no separate
+reply, Telegram receives a short notice explaining that the message reached the
+turn. Publication checks the source receipt, owner, generation and admission
+epoch. An active maintenance hold leaves the publication pending. The private
+transcript and sibling returns keep their original audience. No callback
+resubmits the original.
+
 A current covered human input in the caller's actual execution can still produce
 one ordinary human-facing answer incorporating that evidence. A genuinely deferred
 logical human task can also complete once across physical turns when its cumulative
@@ -1572,11 +1582,11 @@ helper coverage stays internal and cannot reserve a completed return. Internal-o
 executions also do not inherit an older native progress return binding. Legacy
 records use retained session authorship/coverage without erasing any delivery or
 uncertain-send receipt. Later corrections keep their existing freshness semantics.
-When an independently admitted paired human input arrives during a private
-native turn, Gateway retains it on the existing topic queue for its own native
-turn. It uses the same logical topic and native session. The private result may
-still return to its caller. A later human input cannot widen the already
-selected audience, and recovery never resubmits an earlier accepted original.
+When the active private writer declines a paired human steer before submission,
+Gateway retains the input on the existing topic queue for its own native turn.
+It uses the same logical topic and native session. The private result may still
+return to its caller. A later human input cannot widen the already selected
+audience, and recovery never resubmits an earlier accepted original.
 If a Codex collector failed locally after the direct Telegram input and its
 final native item were retained, the matching native receipts can still
 qualify an already admitted dependency result for return. Gateway checks the

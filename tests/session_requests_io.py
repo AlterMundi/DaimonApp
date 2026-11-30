@@ -190,10 +190,10 @@ def general_continues_handoff(binary):
         j.close()
 
 
-def private_draft_does_not_become_public(binary):
+def private_draft_does_not_become_public(binary, *, separate_reply=False):
     j = Sessions(binary, control=True)
     try:
-        j.prepare()
+        j.prepare(telegram_projection=not separate_reply)
         j.admit('#Alpha Consult Beta and return one answer.', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         original = j.instructions(7)[0][0]
@@ -242,15 +242,28 @@ def private_draft_does_not_become_public(binary):
         j.wait(lambda: j.row('SELECT native_thread,native_turn FROM native_input_receipts WHERE update_id=?', (update,))
                == [(thread, turn)])
         assert j.runs[thread] == turn
-        j.answer(8, 'The authorized dependency result.')
+        private = 'The authorized dependency result.'
+        public = 'Here is the separate answer to your direct question.'
+        fallback = 'Your message reached the active turn.'
+        body = private
+        if separate_reply:
+            body += f'\n<daimon-human-reply>\n{public}\n</daimon-human-reply>'
+        j.answer(8, body)
         j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
-        j.internal_delivery('The authorized dependency result.')
+        j.internal_delivery(body)
         human_packets = [packet for packet in j.rpc if packet.get('method') in ('turn/start', 'turn/steer')
                          and packet['params'].get('clientUserMessageId') == f'telegram:100:100:{update}']
         assert [packet['method'] for packet in human_packets] == ['turn/steer']
+        assert '<daimon-human-reply>' in json.dumps(human_packets[0]['params'])
+        visible = public if separate_reply else fallback
+        j.wait(lambda: j.has(visible, 8))
+        assert sum(visible in msg['text'] and msg.get('message_thread_id') == 8
+                   for msg, _ in j.messages) == 1
+        assert not j.has(visible, 1)
         assert not j.has('Private prefix.', 8)
-        assert not j.has('The authorized dependency result.', 8)
-        print('PASS human steering reaches the current private native turn without opening its audience')
+        assert not j.has(private, 8)
+        print('PASS one Telegram reply for a human steer without opening the private audience',
+              '(separate reply)' if separate_reply else '(receipt notice)')
     finally:
         j.close()
 
@@ -545,6 +558,7 @@ if __name__=='__main__':
     live_return(binary)
     general_continues_handoff(binary)
     private_draft_does_not_become_public(binary)
+    private_draft_does_not_become_public(binary, separate_reply=True)
     direct_topic_request_and_return(binary)
     one_slot_deferred_return(binary)
     local_preparation_wait_stays_private(binary)
