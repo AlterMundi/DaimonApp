@@ -42,9 +42,15 @@ for the selected owner, workspace and generation. Gateway records the UUIDv7
 command before allowing submission. Direct Telegram text and workspace status
 are supported. The topic can receive private session work under a paired
 human original (8 KiB maximum for attributed task text). Gateway binds the
-result to the original request and returns it to the caller. Visible handoff
-reports, outbound controller calls from Muse, mid-turn steering and Matrix
-messaging require separate adapter support.
+result to the original request and returns it to the caller. The per-profile `--controller-v1` worker option enables outbound controller
+calls when Gateway grants the committed turn controller access. The MCP tool
+is selected for that native session. Gateway accepts a call only after Muse
+reports the matching original and the worker sees a native tool receipt for
+that operation on the same turn. The MCP bridge's access stays in the
+worker's per-attempt runtime directory. Roll out the compatible worker and
+Gateway together before enabling the option. Restart or rollback uses the
+same worker attempt and controller receipts. Visible handoff reports,
+mid-turn steering and Matrix messaging remain separate capabilities.
 
 Run the local journey with the real Muse executable and a disposable echo
 account home. The native launcher script can use HOME to resolve its binary, so

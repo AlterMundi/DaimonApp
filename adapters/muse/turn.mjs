@@ -16,7 +16,7 @@ export function museCommandId() {
 const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_TEXT = 16 * 1024;
 
-function openHost({ binary, cwd, env, provider, model, unrestricted, stop }) {
+function openHost({ binary, cwd, env, provider, model, unrestricted, stop, sessionConfig }) {
   const args = ['serve', '--provider', provider, '--disable-request-user-input'];
   if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
   if (unrestricted) args.push('--disable-sandbox', '--trust-workspace');
@@ -56,7 +56,10 @@ function openHost({ binary, cwd, env, provider, model, unrestricted, stop }) {
   async function initialize() {
     const hello = await request('initialize', {
       clientInfo: { name: 'daimon_gateway', version: '1' },
-      ...(provider === 'meta' ? { capabilities: { experimentalApi: true } } : {}),
+      ...(provider === 'meta' || sessionConfig ? { capabilities: {
+        experimentalApi: true,
+        ...(sessionConfig ? { requestedCapabilities: ['sessionMcp'] } : {}),
+      } } : {}),
     });
     if (hello.schema?.version !== 1 || hello.sessionDurability !== 'durable') {
       throw new Error('MSP v1 durable session host required');
@@ -131,7 +134,7 @@ function subscriptionLimit(terminal) {
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
-  timeoutMs = 90_000, unrestricted = provider === 'meta',
+  timeoutMs = 90_000, unrestricted = provider === 'meta', sessionConfig, onNativeTool,
 }) {
   if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
     || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
@@ -146,7 +149,7 @@ export async function runMuseTurn({
   let reason = 'muse_host_unavailable';
   try {
     stop.throwIfAborted();
-    host = openHost({ binary, cwd, env, provider, model, unrestricted, stop });
+    host = openHost({ binary, cwd, env, provider, model, unrestricted, stop, sessionConfig });
     const { request, receive } = host;
     const hello = await host.initialize();
     if (provider === 'meta') {
@@ -162,7 +165,8 @@ export async function runMuseTurn({
       }
     }
     reason = 'muse_native_session_unconfirmed';
-    const parameters = { commandId: museCommandId(), recoveryMode: 'off' };
+    const parameters = { commandId: museCommandId(), recoveryMode: 'off',
+      ...(sessionConfig ? { config: sessionConfig } : {}) };
     const opened = nativeSessionId
       ? await request('session/resume', { ...parameters, sessionId: nativeSessionId, excludeItems: true })
       : await request('session/start', { ...parameters, workspaceRoot: cwd,
@@ -193,12 +197,26 @@ export async function runMuseTurn({
     let finalItem;
     let terminal;
     let nativeTurn;
+    let originalObserved = false;
+    const earlyItems = [];
+    async function observeTool(item) {
+      if (item.turnId !== nativeTurn) return;
+      if (item.kind === 'userMessage' && item.commandId === commandId) originalObserved = true;
+      if (originalObserved && item.kind === 'toolCall') await onNativeTool(item, selected);
+    }
     function event(packet) {
       const data = packet.params;
       if (data?.sessionId !== selected) return;
       if (packet.method === 'item/completed' && data.item?.kind === 'agentMessage'
           && data.item.messagePhase === 'finalAnswer') finalItem = data.item;
       if (packet.method === 'turn/completed') terminal = data;
+      if (!onNativeTool) return undefined;
+      if ((packet.method === 'item/started' && data.item?.kind === 'toolCall')
+          || (packet.method === 'item/completed' && data.item?.kind === 'userMessage')) {
+        if (nativeTurn) return observeTool(data.item);
+        if (earlyItems.length < 16) earlyItems.push(data.item);
+      }
+      return undefined;
     }
     const accepted = await request('turn/start', {
       commandId, sessionId: selected, input: [{ type: 'text', text }],
@@ -208,7 +226,8 @@ export async function runMuseTurn({
         || !accepted.startedNewTurn || accepted.status !== 'accepted' || accepted.disposition !== 'started') {
       throw new Error('MSP original was not confirmed on an independent native turn');
     }
-    while (terminal?.turnId !== nativeTurn) event(await receive());
+    for (const item of earlyItems) await observeTool(item);
+    while (terminal?.turnId !== nativeTurn) await event(await receive());
     const quota = subscriptionLimit(terminal);
     if (quota) {
       return {
