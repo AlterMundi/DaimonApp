@@ -901,7 +901,7 @@ pub(super) fn controller_parent_on(
         || parent.native_thread.as_deref() != Some(native)
         || !matches!(
             harness,
-            Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         )
         || (harness != Harness::Claude
             && (!parent.native_input_accepted || !paired_host_access_on(conn, parent)?))
@@ -918,7 +918,9 @@ pub(super) fn controller_parent_on(
          WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3
            AND u.allowed=1 AND t.native_thread_id=?4 AND t.execution_harness=?7
            AND (?7='claude' OR (?7='antigravity' AND t.execution_native_scope LIKE 'agy-cli/%')
-                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%')))
+                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%'))
+                OR (?7='muse' AND t.execution_native_scope LIKE 'muse-msp/%'
+                    AND json_type(i.doc,'$.native_muse_command_id')='text'))
            AND t.execution_generation=g.generation AND t.status='running'
            AND i.id=?5 AND i.instance_id=?6 AND i.phase='submitting')",
         params![
