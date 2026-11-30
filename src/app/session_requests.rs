@@ -419,6 +419,7 @@ pub(super) fn next_hold_deadline(
 pub(super) struct HoldCapacityCache {
     codex: Option<(std::time::Instant, Option<i64>)>,
     minimax: super::execution_status::SubscriptionCapacityCache,
+    antigravity: super::execution_status::SubscriptionCapacityCache,
 }
 
 impl HoldCapacityCache {
@@ -548,6 +549,17 @@ impl HoldCapacityCache {
                 };
                 Ok(matches!(
                     self.minimax.observe(&worker.worker_command).await,
+                    super::execution_status::SubscriptionCapacity::AvailableUntil(_)
+                ))
+            }
+            Some(Harness::Antigravity) => {
+                let Some((crate::interaction::ForegroundEngine::Antigravity, worker)) =
+                    config.portable_route(input.target)
+                else {
+                    return Ok(false);
+                };
+                Ok(matches!(
+                    self.antigravity.observe(&worker.worker_command).await,
                     super::execution_status::SubscriptionCapacity::AvailableUntil(_)
                 ))
             }
