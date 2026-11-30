@@ -76,6 +76,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       const now = Date.now();
       const window = {resetsAtMs:now + 60_000, usedPercent:mode === 'exhausted' ? 100 : 6};
       return respond(request.id, mode === 'missing' ? {} : {
+        subscriptionActive: mode !== 'inactive',
         usage:{observedAtMs:mode === 'stale' ? now - 300_000 : now, window, weekly:window}
       });
     }
@@ -119,7 +120,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         ? 'gateway_submission_not_recorded' : 'muse_subscription_credential_required'});
     }
     assert.deepEqual(allowed.map(row => row.sessionId), [sessionId]);
-    for (const usage of ['available', 'exhausted', 'missing', 'stale']) {
+    for (const usage of ['available', 'exhausted', 'missing', 'stale', 'inactive']) {
       const observed = await observeMuseCapacity({
         binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor',
         env: {MUSE_TEST_ACCOUNT:'accountLogin', MUSE_TEST_USAGE:usage},

@@ -88,7 +88,8 @@ export async function observeMuseCapacity(profile, signal = AbortSignal.timeout(
     if (hello.experimentalApi !== true) return null;
     const account = await host.request('account/read', {});
     if (account?.state !== 'accountLogin' || account.credentialRequired !== true) return null;
-    const { usage } = await host.request('usage/refresh', {});
+    const { subscriptionActive, usage } = await host.request('usage/refresh', {});
+    if (subscriptionActive === false) return null;
     const now = Date.now();
     if (!Number.isSafeInteger(usage?.observedAtMs)
         || usage.observedAtMs < since || usage.observedAtMs > now) return null;
