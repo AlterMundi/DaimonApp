@@ -836,6 +836,14 @@ pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -
     if !allowed {
         return Ok(false);
     }
+    receiving_binding_current_on(conn, input, writer)
+}
+
+fn receiving_binding_current_on(
+    conn: &Connection,
+    input: &Instruction,
+    writer: &str,
+) -> Result<bool> {
     Ok(input
         .target_execution
         .as_ref()
@@ -1762,7 +1770,10 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let input = &selected.instruction;
-        if !current_on(&tx, input, &self.instance_id)? {
+        // The broker has already proven its committed input. New submission
+        // authorization is not needed to collect that existing attempt. New
+        // controller operations and result routing retain their own checks.
+        if !receiving_binding_current_on(&tx, input, &self.instance_id)? {
             return Ok(false);
         }
         let adopted = tx.execute(
