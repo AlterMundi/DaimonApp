@@ -170,7 +170,7 @@ fn unavailable(engine: ForegroundEngine) -> String {
 
 /// One catalog row: the accepted names (alias first) and the efforts it lists.
 type ModelRow = (Vec<String>, Vec<String>);
-fn fable_versions(names: &[String]) -> impl Iterator<Item = &str> {
+fn fable_versions(names: &[String]) -> impl DoubleEndedIterator<Item = &str> {
     names
         .iter()
         .map(String::as_str)
@@ -187,11 +187,15 @@ fn fable_model<'a>(catalog: &'a [ModelRow], requested: &str) -> Option<&'a str> 
     if let Some(id) = catalog
         .iter()
         .filter(|(names, _)| names.first().is_some_and(|name| name == "fable"))
-        .find_map(|(names, _)| fable_versions(names).next())
+        .find_map(|(names, _)| fable_versions(names).next_back())
     {
         return Some(id);
     }
-    let mut candidates = catalog.iter().flat_map(|(names, _)| fable_versions(names));
+    // One catalog row advertises a selectable label and its resolved ID.
+    // Treat these as one model, including context variants such as [1m].
+    let mut candidates = catalog
+        .iter()
+        .filter_map(|(names, _)| fable_versions(names).next_back());
     let first = candidates.next()?;
     candidates.all(|id| id == first).then_some(first)
 }
@@ -474,6 +478,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fable_alias_resolves_one_catalog_row_with_a_context_variant() {
+        let row = (
+            vec!["claude-fable-5-2[1m]".into(), "claude-fable-5-2".into()],
+            vec![],
+        );
+        let catalog = [row.clone()];
+        assert_eq!(fable_model(&catalog, "fable"), Some("claude-fable-5-2"));
+        assert_eq!(
+            fable_model(&catalog, "claude-fable-5-2[1m]"),
+            Some("claude-fable-5-2[1m]")
+        );
+        let ambiguous = [row, (vec!["claude-fable-5-3".into()], vec![])];
+        assert_eq!(fable_model(&ambiguous, "fable"), None);
+    }
 
     #[test]
     fn model_labels_accept_ids_and_aliases_only() {
