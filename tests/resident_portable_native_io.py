@@ -69,6 +69,49 @@ class LocalCompletion(BaseHTTPRequestHandler):
             self.send_error(500)
 
 
+class GeminiCompletion(LocalCompletion):
+    model = "gemini-4-neon"
+
+    def do_GET(self):
+        record = {
+            "name": f"models/{self.model}",
+            "displayName": "Fixture Gemini Flash",
+            "supportedGenerationMethods": ["generateContent"],
+            "inputTokenLimit": 128000, "outputTokenLimit": 8192,
+        }
+        response = {"models": [record]} if self.path.split("?")[0].endswith("/models") else record
+        self.reply("application/json", json.dumps(response).encode())
+
+    def do_POST(self):
+        try:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if ":countTokens" in self.path:
+                self.reply("application/json", b'{"totalTokens":6}')
+                return
+            assert ":streamGenerateContent" in self.path or ":generateContent" in self.path, self.path
+            if ORIGINAL.encode() in body:
+                request = json.loads(body)
+                if any(part.get("text", "").startswith("You are a conversation title generator.")
+                       for part in request.get("systemInstruction", {}).get("parts", [])):
+                    self.server.title_requests += 1
+                else:
+                    self.server.originals += 1
+                    self.server.entered.set()
+                    assert self.server.release.wait(25)
+            result = {"candidates": [{"content": {"role": "model", "parts": [{"text": ANSWER}]},
+                                      "finishReason": "STOP", "index": 0}],
+                      "usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 7,
+                                        "totalTokenCount": 13},
+                      "modelVersion": self.model}
+            if ":streamGenerateContent" in self.path:
+                self.reply("text/event-stream", ("data: " + json.dumps(result) + "\n\n").encode())
+            else:
+                self.reply("application/json", json.dumps(result).encode())
+        except Exception as error:
+            self.server.failure = error
+            self.send_error(500)
+
+
 class MuseCompletion(LocalCompletion):
     # The Muse 1.4 SDK quickstart's configured-provider boundary, with the
     # final event held until the same native command has survived replacement.
@@ -158,7 +201,24 @@ def configure(journey, harness, native, endpoint):
         "matrixStatusCommand": ["/usr/bin/python3", str(status), str(status_doc)],
     }
     lines = ["#!/bin/sh"]
-    if harness == "muse":
+    if harness == "antigravity":
+        # Official API-key authentication with a private Gemini-compatible
+        # endpoint. The test HOME never accesses the user's sign-in.
+        for name, settings in (
+            ("antigravity-cli", {"modelProvider": "gemini"}),
+            ("antigravity-acp", {"auth": {"type": "gemini-api-key"}}),
+        ):
+            config = state / ".gemini" / name
+            config.mkdir(parents=True, mode=0o700)
+            (config / "settings.json").write_text(json.dumps(settings))
+        profile.pop("stateRoot")
+        profile.pop("bodyGuidanceFile")
+        profile.update(adapter="agy", home=str(state), model=GeminiCompletion.model, effort="high")
+        lines.extend([
+            "export GEMINI_API_KEY=fixture-only",
+            "export GOOGLE_GEMINI_BASE_URL=" + shlex.quote(endpoint),
+        ])
+    elif harness == "muse":
         profile = configure_muse_profile(state, wrapper, endpoint)
         # Use the non-subscription qualification profile. A disposable CLI
         # wrapper redirects only this test to the SDK's loopback provider.
@@ -196,15 +256,17 @@ def configure(journey, harness, native, endpoint):
         ])
     lines.extend([
         "printf '%s\\n' \"$$\" > " + shlex.quote(str(root / "native-pid")),
-        "exec " + shlex.quote(native) + ' "$@"',
+        "exec " + shlex.quote(native) + ' "$@" 2> ' + shlex.quote(str(root / "native-stderr")),
     ])
     wrapper.write_text("\n".join(lines) + "\n")
     wrapper.chmod(0o700)
     profile_path = root / "profile.json"
     profile_path.write_text(json.dumps(profile))
     profile_path.chmod(0o600)
-    worker = ROOT / ("adapters/muse/gateway-worker.mjs" if harness == "muse"
-                     else f"adapters/acp/{harness}-gateway-worker.mjs")
+    worker = ROOT / {
+        "muse": "adapters/muse/gateway-worker.mjs",
+        "antigravity": "adapters/acp/gateway-worker.mjs",
+    }.get(harness, f"adapters/acp/{harness}-gateway-worker.mjs")
     transport = ["/usr/bin/python3", str(status), str(status_doc)]
     section = f"interaction.{harness}_foreground"
     config = journey.config.read_text()
@@ -212,6 +274,7 @@ def configure(journey, harness, native, endpoint):
     journey.config.write_text(config.replace("topic_id=7\n", f'topic_id=7\nharness="{harness}"\n') + f"""
 [{section}]
 interaction_direct=true
+agy_cli={json.dumps(harness == "antigravity")}
 worker_command={json.dumps([str(node), str(worker), "--profile", str(profile_path)])}
 [{section}.transport]
 command={json.dumps(transport)}
@@ -226,7 +289,8 @@ state_root={json.dumps(str(directory))}
 
 def qualify(binary, harness, native):
     journey = Warm(binary)
-    provider = ThreadingHTTPServer(("127.0.0.1", 0), MuseCompletion if harness == "muse" else LocalCompletion)
+    handler = {"muse": MuseCompletion, "antigravity": GeminiCompletion}.get(harness, LocalCompletion)
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     provider.release = Event()
     provider.entered = Event()
     provider.originals = 0
@@ -240,11 +304,16 @@ def qualify(binary, harness, native):
         journey.prepare()
         journey.stop()
         endpoint = f"http://127.0.0.1:{provider.server_port}"
-        configure(journey, harness, native, endpoint if harness == "muse" else endpoint + "/v1")
+        configure(journey, harness, native, endpoint if harness in {"muse", "antigravity"} else endpoint + "/v1")
         journey.start()
         journey.wait_control_socket(journey.socket)
         original = journey.admit(ORIGINAL, topic=7)
-        assert provider.entered.wait(22), f"Provider did not receive the {harness} turn: {provider.failure}"
+        if not provider.entered.wait(22):
+            stderr = journey.root / "native-stderr"
+            retained = journey.row("SELECT status,native_thread_id IS NOT NULL,resident_attempt IS NOT NULL FROM turns "
+                                   "WHERE execution_harness=?", (harness,))
+            raise AssertionError(f"Provider did not receive the {harness} turn: {provider.failure}; "
+                                 f"retained={retained}; stderr={stderr.read_text()[-2400:] if stderr.exists() else ''}")
         active = ("SELECT id,native_thread_id,resident_attempt,status FROM turns "
                   "WHERE execution_harness=?")
         [(local, native_session, attempt, status)] = journey.row(active, (harness,))
@@ -269,7 +338,7 @@ def qualify(binary, harness, native):
         journey.wait(lambda: provider.failure or journey.has(ANSWER, 7), seconds=20)
         assert provider.failure is None, provider.failure
         assert provider.originals == 1, provider.originals
-        assert provider.title_requests <= (1 if harness == "minimax" else 0), provider.title_requests
+        assert provider.title_requests <= (1 if harness in {"minimax", "antigravity"} else 0), provider.title_requests
         assert journey.row(active, (harness,)) == [(local, native_session, attempt, "completed")]
         assert journey.row("SELECT count(*) FROM interaction_results WHERE local_turn=?", (local,)) == [(1,)]
         if harness == "muse":
@@ -295,5 +364,5 @@ def qualify(binary, harness, native):
 
 if __name__ == "__main__":
     binary, harness, native = sys.argv[1:]
-    assert harness in {"qwen", "minimax", "muse"}
+    assert harness in {"qwen", "minimax", "muse", "antigravity"}
     qualify(str(pathlib.Path(binary).resolve()), harness, str(pathlib.Path(native).absolute()))
