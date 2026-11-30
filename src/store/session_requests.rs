@@ -1956,7 +1956,7 @@ mod tests {
         );
         assert!(
             admitted
-                .release_session_hold(100, &request.id, now, false, false)
+                .release_session_hold(100, &request.id, now, false, false, Some(&child.id))
                 .unwrap()
                 .is_none()
         );
@@ -1985,7 +1985,7 @@ mod tests {
             let compete = || {
                 barrier.wait();
                 reopened
-                    .release_session_hold(100, &request.id, start, false, false)
+                    .release_session_hold(100, &request.id, start, false, false, Some(&child.id))
                     .unwrap()
             };
             let first = scope.spawn(compete);
@@ -2190,7 +2190,7 @@ mod tests {
         let boundary = chrono::DateTime::from_timestamp(reset, 0).unwrap();
         assert!(
             store
-                .release_session_hold(100, &call.id, boundary, false, false)
+                .release_session_hold(100, &call.id, boundary, false, false, Some(&same.id))
                 .unwrap()
                 .is_none()
         );
@@ -2201,13 +2201,29 @@ mod tests {
                     &call.id,
                     boundary - chrono::TimeDelta::seconds(1),
                     false,
-                    true
+                    true,
+                    Some(&same.id),
                 )
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            store
+                .release_session_hold(100, &call.id, boundary, false, true, Some(&original.id))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .session_hold(100, &call.id)
+                .unwrap()
+                .hold
+                .unwrap()
+                .phase,
+            HoldPhase::Held
+        );
         let released = store
-            .release_session_hold(100, &call.id, boundary, false, true)
+            .release_session_hold(100, &call.id, boundary, false, true, Some(&same.id))
             .unwrap()
             .unwrap();
         assert_eq!(released.id, same.id);
