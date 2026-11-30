@@ -1883,6 +1883,7 @@ pub(super) async fn recover_resident_turn(
     )?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
+    super::goals::continue_gateway_goal(app, input, &outcome);
     drop(wire_input);
     drop(output); // Release the collector lease before retiring the committed broker.
     if resident::release_settled(config, &input.id, &outcome)
@@ -2011,7 +2012,7 @@ pub(super) async fn run_routed_portable(
         || author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
-                Some("session_request" | "session_result" | "quota_recovery")
+                Some("session_request" | "session_result" | "quota_recovery" | "goal_continuation")
             )
         });
     let output_workspace = (engine == ForegroundEngine::Claude
@@ -2433,6 +2434,7 @@ pub(super) async fn run_routed_portable(
     notice_routed_outcome(app, input, local, human_authored, direct_original)?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
+    super::goals::continue_gateway_goal(app, input, &outcome);
     // Keep the independent broker available through canonical settlement.
     // If Gateway vanishes before that transaction, its successor still has
     // the original socket and durable terminal frames to reconcile.

@@ -1,0 +1,253 @@
+//! Gateway-run goals for portable harnesses without a native goal loop.
+//! The objective is durable per topic. After each completed turn Gateway
+//! admits one attributed continuation in the same topic until the session
+//! marks the goal complete, the paired human or a session pauses or clears
+//! it, or a Stop fence holds the topic. A continuation is new attributed
+//! work, never a replay of an earlier input.
+use super::*;
+use crate::interaction::{Instruction, SourceInput};
+use serde_json::{Value, json};
+
+pub(crate) const GOAL_CHANNEL: &str = "local-goal-continuation";
+
+impl Store {
+    pub(super) fn init_gateway_goals(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gateway_goals(
+                chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
+                id TEXT NOT NULL, objective TEXT NOT NULL, status TEXT NOT NULL,
+                parent_instruction TEXT NOT NULL, rounds INTEGER NOT NULL DEFAULT 0,
+                last_instruction TEXT, pending_dispatch INTEGER NOT NULL DEFAULT 0, detail TEXT, updated_at TEXT NOT NULL,
+                PRIMARY KEY(chat_id, thread_id));",
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn gateway_goal(&self, key: SessionKey, human: i64) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        goal_on(&conn, key, human)
+    }
+
+    /// Set or replace the objective. Returns the stored goal.
+    pub(crate) fn gateway_goal_set(
+        &self,
+        key: SessionKey,
+        human: i64,
+        objective: &str,
+        parent: &str,
+    ) -> Result<Value> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO gateway_goals(chat_id,thread_id,human_id,id,objective,status,parent_instruction,rounds,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'active',?6,0,?7)
+             ON CONFLICT(chat_id,thread_id) DO UPDATE SET human_id=?3,id=?4,objective=?5,status='active',
+               parent_instruction=?6,rounds=0,last_instruction=NULL,detail=NULL,updated_at=?7",
+            params![key.chat_id, key.thread_id, human, Uuid::now_v7().to_string(), objective, parent, Utc::now().to_rfc3339()],
+        )?;
+        goal_on(&conn, key, human)?.context("Goal not stored")
+    }
+
+    /// Change status: active (resume), paused, complete or cleared.
+    pub(crate) fn gateway_goal_status(
+        &self,
+        key: SessionKey,
+        human: i64,
+        status: &str,
+        detail: Option<&str>,
+    ) -> Result<Option<Value>> {
+        anyhow::ensure!(
+            matches!(status, "active" | "paused" | "complete" | "cleared"),
+            "Unknown goal status"
+        );
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if status == "cleared" {
+            conn.execute(
+                "DELETE FROM gateway_goals WHERE chat_id=?1 AND thread_id=?2 AND human_id=?3",
+                params![key.chat_id, key.thread_id, human],
+            )?;
+            return Ok(None);
+        }
+        conn.execute(
+            "UPDATE gateway_goals SET status=?4,detail=?5,updated_at=?6 WHERE chat_id=?1 AND thread_id=?2 AND human_id=?3",
+            params![key.chat_id, key.thread_id, human, status, detail, Utc::now().to_rfc3339()],
+        )?;
+        goal_on(&conn, key, human)
+    }
+
+    /// Admit one continuation after `prior` in the same topic while the goal
+    /// is active. `prior` supplies origin and admission epoch. Idempotent per
+    /// goal round.
+    pub(crate) fn claim_gateway_goal_continuation(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        key: SessionKey,
+        prior: &str,
+    ) -> Result<Option<Instruction>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(goal) = goal_on(&tx, key, cfg.human_id)? else {
+            return Ok(None);
+        };
+        if goal["status"] != "active"
+            || super::stopping::fenced_on(&tx, key)?
+            || super::maintenance_writer_held_on(&tx, key)?
+        {
+            return Ok(None);
+        }
+        let Some((engine, worker)) = cfg
+            .portable_route(key)
+            .filter(|(engine, _)| *engine != crate::interaction::ForegroundEngine::Claude)
+        else {
+            return Ok(None);
+        };
+        let Some(prior) = super::interaction::instruction_on(&tx, prior, cfg.human_id)? else {
+            return Ok(None);
+        };
+        let Some(epoch) = prior.admission_epoch.clone() else {
+            return Ok(None);
+        };
+        let round = goal["rounds"].as_i64().unwrap_or(0) + 1;
+        let id = goal["id"].as_str().unwrap_or_default().to_owned();
+        let origin = super::routing::source_on(&tx, &prior.id, cfg.human_id)?.origin;
+        let text = format!(
+            "[Gateway goal, round {round}] A goal set in the paired human's chain is active for this topic. Objective:\n\n{}\n\nContinue working toward it from where you are, using your history and files. When the objective is fully met, call interaction_controller operation goal with action complete. If only Nicolás can decide something, call goal with action pause and say why. Do not repeat effects that are uncertain.",
+            goal["objective"].as_str().unwrap_or_default()
+        );
+        let source = SourceInput {
+            channel: GOAL_CHANNEL.into(),
+            event_id: Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("gateway-goal:{id}:{round}").as_bytes(),
+            )
+            .to_string(),
+            update_id: None,
+            human_id: cfg.human_id,
+            target_sessions: vec![prior.target_session],
+            origin,
+            text,
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let author = json!({"kind":"goal_continuation","authorized_human":cfg.human_id,
+            "goal":id,"round":round,"goal_parent":goal["parent_instruction"],"prior_instruction":prior.id});
+        let (next, fresh) = super::interaction::admit_local_session_on(
+            &tx,
+            &source,
+            key,
+            crate::interaction::RequestRelation::Context(prior.requests.clone()),
+            &self.instance_id,
+            Some((engine, &worker.transport.source, worker.agy_cli)),
+            &epoch,
+        )?;
+        if !fresh {
+            return Ok(None);
+        }
+        crate::interaction::portable_handoff_packet(&next, &author)?;
+        tx.execute(
+            "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+            params![next.input_id, author.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE gateway_goals SET rounds=?3,last_instruction=?4,pending_dispatch=1,updated_at=?5 WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id, round, next.id, Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(Some(next))
+    }
+}
+
+impl Store {
+    /// Continuations admitted but not yet handed to the writer.
+    pub(crate) fn gateway_goals_pending(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut statement = conn.prepare(
+            "SELECT last_instruction,human_id FROM gateway_goals
+             WHERE pending_dispatch=1 AND status='active' AND last_instruction IS NOT NULL",
+        )?;
+        let rows = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn gateway_goal_dispatched(&self, instruction: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE gateway_goals SET pending_dispatch=0 WHERE last_instruction=?1",
+            [instruction],
+        )?;
+        Ok(())
+    }
+}
+
+fn goal_on(conn: &Connection, key: SessionKey, human: i64) -> Result<Option<Value>> {
+    Ok(conn
+        .query_row(
+            "SELECT id,objective,status,parent_instruction,rounds,last_instruction,detail,updated_at
+             FROM gateway_goals WHERE chat_id=?1 AND thread_id=?2 AND human_id=?3",
+            params![key.chat_id, key.thread_id, human],
+            |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"objective":r.get::<_,String>(1)?,
+                    "status":r.get::<_,String>(2)?,"parent_instruction":r.get::<_,String>(3)?,
+                    "rounds":r.get::<_,i64>(4)?,"last_instruction":r.get::<_,Option<String>>(5)?,
+                    "detail":r.get::<_,Option<String>>(6)?,"updated_at":r.get::<_,String>(7)?}))
+            },
+        )
+        .optional()?)
+}
+
+/// A continuation stays allowed only while its goal is the current active one.
+pub(super) fn continuation_allowed_on(
+    conn: &Connection,
+    input: &Instruction,
+    author: &Value,
+) -> Result<bool> {
+    if author["kind"] != "goal_continuation"
+        || author["authorized_human"].as_i64() != Some(input.human_id)
+    {
+        return Ok(false);
+    }
+    Ok(goal_on(conn, input.target, input.human_id)?
+        .is_some_and(|goal| goal["status"] == "active" && goal["id"] == author["goal"]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_goal_lifecycle_is_per_topic_and_human() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let key = SessionKey::new(-1, Some(7));
+        assert!(store.gateway_goal(key, 100).unwrap().is_none());
+        let goal = store
+            .gateway_goal_set(key, 100, "Ship it", "parent-1")
+            .unwrap();
+        assert_eq!(goal["status"], "active");
+        assert_eq!(goal["rounds"], 0);
+        assert!(store.gateway_goal(key, 101).unwrap().is_none());
+        let paused = store
+            .gateway_goal_status(key, 100, "paused", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused["status"], "paused");
+        let replaced = store
+            .gateway_goal_set(key, 100, "Ship more", "parent-2")
+            .unwrap();
+        assert_eq!(replaced["status"], "active");
+        assert_ne!(replaced["id"], goal["id"]);
+        assert!(store.gateway_goal_status(key, 100, "bogus", None).is_err());
+        assert!(store.gateway_goals_pending().unwrap().is_empty());
+        assert!(
+            store
+                .gateway_goal_status(key, 100, "cleared", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.gateway_goal(key, 100).unwrap().is_none());
+    }
+}
