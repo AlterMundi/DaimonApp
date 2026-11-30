@@ -2033,6 +2033,14 @@ pub(super) async fn run_routed_portable(
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Routed worker cancelled")),
             result = super::matrix::authenticate_foreground_body(&config.transport,&source) => result,
         }?;
+        // A session request in the paired human's chain may set, inspect or
+        // clear a Claude goal in any owned topic, including its own.
+        let session_goal = engine == ForegroundEngine::Claude
+            && routed_host_access
+            && !transcribed_original
+            && request.attachments.is_empty()
+            && author.as_ref().is_some_and(|a| a["kind"] == "session_request")
+            && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && human_authored
@@ -2045,10 +2053,12 @@ pub(super) async fn run_routed_portable(
         anyhow::ensure!(
             !crate::interaction::native_claude_goal(&request.prompt)
                 || direct_original
-                || conversation_goal,
+                || conversation_goal
+                || session_goal,
             "Direct Conversation goal no longer matches its retained selection"
         );
-        let native_goal_command = owned_goal && (direct_original || conversation_goal);
+        let native_goal_command =
+            (owned_goal && (direct_original || conversation_goal)) || session_goal;
         // A new status or clear command can address a goal that is still
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
@@ -2113,7 +2123,7 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
-        let human_original = direct_original || conversation_goal;
+        let human_original = direct_original || conversation_goal || session_goal;
         let hold_prompt = if human_authored && !native_goal_command {
             super::session_requests::hold_runtime_context(store,input.human_id,input.target)?
                 .and_then(|context| {
@@ -2208,7 +2218,11 @@ pub(super) async fn run_routed_portable(
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
                     require_recovery_context: missing_resume.is_some(),
-                    text: hold_prompt.as_deref().unwrap_or(&request.prompt),
+                    text: if session_goal {
+                        input.text.trim_end()
+                    } else {
+                        hold_prompt.as_deref().unwrap_or(&request.prompt)
+                    },
                     attachments: &request.attachments,
                     body: body.clone(),
                     cancel: &cancel,

@@ -693,7 +693,6 @@ async function main() {
       || (routedHostAccess && !routedHuman)
       || (routedHuman && first.humanOriginal)
       || (controllerSelected && !fullAccess)
-      || (nativeGoalCommand && first.humanOriginal !== true)
       || (nativeGoalCommand && (typeof first.text !== 'string' || !/^\/goal(?: |$)/.test(first.text.trimEnd())))
       || first.schema !== VERSION || first.type !== 'start'
       || typeof first.humanOriginal !== 'boolean'

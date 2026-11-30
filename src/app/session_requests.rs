@@ -24,6 +24,24 @@ struct SendArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GoalArgs {
+    action: String,
+    parent_instruction: String,
+    request_id: String,
+    selector: Option<String>,
+    condition: Option<String>,
+    hold: Option<Value>,
+}
+
+fn goal_capability() -> Value {
+    json!({"description":"Set, inspect or clear the native Claude goal of this topic or another owned Claude topic. A goal keeps the target working until its condition holds. The command runs as a fresh turn in the target, after any current turn there.",
+        "arguments":{"action":"set | status | clear","parent_instruction":"current instruction from inputs (a result turn may use its own)",
+        "request_id":"stable caller-chosen identifier","selector":"optional stable_selector; default this topic",
+        "condition":"set only: the goal condition, up to 4000 characters","hold":"optional, as in session_request"}})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CancelHold {
     request_id: String,
     original_instruction: String,
@@ -125,16 +143,39 @@ pub(super) fn tool_call(
                             && i.native_turn.as_deref() == Some(&request.native_turn)
                     }).collect())
             };
-            let args:Envelope=serde_json::from_value(request.arguments.clone())?;
+            let mut args:Envelope=serde_json::from_value(request.arguments.clone())?;
+            // Claude goals: a thin, explicit form over session_request that sends the
+            // native /goal command to the selected topic (own topic by default).
+            let goal_call = portable_local.is_some() && args.operation=="goal";
+            if goal_call {
+                let Ok(goal)=serde_json::from_value::<GoalArgs>(args.arguments.clone()) else {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"Supply action (set|status|clear), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
+                };
+                let text=match (goal.action.as_str(),goal.condition.as_deref().map(str::trim)) {
+                    ("set",Some(c)) if !c.is_empty() => format!("/goal {c}"),
+                    ("status",None) => "/goal".to_owned(),
+                    ("clear",None) => "/goal clear".to_owned(),
+                    _ => return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"set needs a non-empty condition (max 4000 characters); status and clear take none. Claude has no native pause: clear, then set again to resume."})),
+                };
+                if !crate::interaction::native_claude_goal(&text) {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,"reason":"Condition exceeds 4000 characters."}));
+                }
+                let mut send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
+                    "selector":goal.selector.unwrap_or_else(|| format!("t{}",key.thread_id)),"text":text});
+                if let Some(hold)=goal.hold { send["hold"]=hold; }
+                args=Envelope{operation:"session_request".into(),arguments:send};
+            }
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
                     .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
-            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
+            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "goal" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | crate::store::COORDINATION_GRAPH) {
                 bail!("Operation is unavailable for this work session");
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
-                    let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
+                    let mut operations=json!({"capabilities":{}, "inputs":{}, "goal":goal_capability(), "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
                     if request.harness==crate::execution::Harness::Claude {
                         operations["session_receive"]=json!({"read_only":true,"arguments":{
                             "request_id":"exact retained local request id with recorded result evidence",
@@ -160,6 +201,7 @@ pub(super) fn tool_call(
                 if request.harness != crate::execution::Harness::Claude {
                     catalog["operations"].as_object_mut().expect("operations object").remove("topic_history");
                 }
+                catalog["operations"]["goal"]=goal_capability();
                 return Ok(catalog);
             }
             match args.operation.as_str() {
@@ -283,7 +325,7 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"The selected original has no accepted receipt in this native turn. Read coordination_inputs and select the current original."}));
                     }
-                    if attributed_return {
+                    if attributed_return && !goal_call {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"An attributed result is context. Starting a new local request requires a current human original or an eligible first handoff."}));
                     }
