@@ -751,7 +751,8 @@ fn claude_goal_parent_on(
     target: SessionKey,
 ) -> Result<bool> {
     if author_on(conn, &parent.input_id)?.is_some_and(|author| author["kind"] == "session_result") {
-        return Ok(parent.target == target && paired_result_parent_on(conn, parent)?);
+        let _ = target;
+        return paired_result_parent_on(conn, parent);
     }
     let Some(root) = coordination_root_on(conn, human, parent)? else {
         return Ok(false);
@@ -1150,12 +1151,9 @@ impl Store {
         let root = if claude_goal {
             anyhow::ensure!(
                 portable_local.is_some()
-                    && !report_to_topic
-                    && hold.is_none()
                     && crate::interaction::native_claude_goal(text)
-                    && (text == "/goal" || !crate::interaction::native_claude_goal_control(text))
                     && claude_goal_parent_on(&tx, human, &p, target)?,
-                "A Claude goal requires an eligible paired parent and an immediate set or status command"
+                "A Claude goal requires an eligible paired parent and a /goal command"
             );
             coordination_root_on(&tx, human, &p)?.unwrap_or_else(|| p.clone())
         } else {
@@ -1164,7 +1162,7 @@ impl Store {
         };
         let onward = root.id != p.id;
         anyhow::ensure!(
-            !onward || (target != root.target && !report_to_topic),
+            claude_goal || !onward || (target != root.target && !report_to_topic),
             "An onward handoff cannot target its origin or publish to a topic"
         );
         // An interview receives historical evidence, not authority to resume or
@@ -2508,14 +2506,14 @@ mod tests {
         );
         assert_eq!(onward.is_ok(), paired);
         if !later && !recover_onward && update.is_none() && !cooldown {
-            let own_goal = |text, operation| {
+            let own_goal_as = |id, text, operation| {
                 store.interaction_session_request_scoped(
                     target.key,
                     100,
                     &native,
                     &delivered.id,
                     &delivered.id,
-                    "own-goal",
+                    id,
                     target.key,
                     text,
                     &Default::default(),
@@ -2526,8 +2524,13 @@ mod tests {
                     operation,
                 )
             };
+            let own_goal = |text, operation| own_goal_as("own-goal", text, operation);
             assert!(own_goal("/goal", false).is_err());
-            assert!(own_goal("/goal clear", true).is_err());
+            // A paired session may also clear its own goal.
+            assert_eq!(
+                own_goal_as("own-goal-clear", "/goal clear", true).is_ok(),
+                paired
+            );
             let selected = own_goal("/goal", true);
             assert_eq!(selected.is_ok(), paired);
             if let Ok((first, child, fresh)) = selected {

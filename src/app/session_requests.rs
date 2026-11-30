@@ -30,13 +30,17 @@ struct GoalArgs {
     request_id: String,
     selector: Option<String>,
     condition: Option<String>,
+    hold: Option<Value>,
+    #[serde(default)]
+    report_to_topic: bool,
 }
 
 fn goal_capability() -> Value {
-    json!({"description":"Set or inspect a native goal in an owned Claude topic. The command runs as a fresh turn. A result turn can only address the current topic. Clearing a goal remains a paired-human action.",
-        "arguments":{"action":"set | status","parent_instruction":"current instruction from inputs (a paired result turn may use its own)",
-        "request_id":"stable caller-chosen identifier","selector":"optional owned Claude selector; default this topic",
-        "condition":"set only: the goal condition, up to 4000 characters"}})
+    json!({"description":"Set, inspect, pause, resume or clear the native goal of this topic or any owned Claude or Codex topic, also from a result turn. A goal keeps the target working until its condition holds. Claude targets run the command as a fresh turn after the current one; Codex targets update the native thread goal.",
+        "arguments":{"action":"set | status | pause | resume | clear","parent_instruction":"an input of this turn (a result turn may use its own)",
+        "request_id":"stable caller-chosen identifier","selector":"optional stable_selector; default this topic",
+        "condition":"set only: the goal condition or objective, up to 4000 characters","hold":"optional, as in session_request (Claude targets)",
+        "report_to_topic":"optional true to show the goal command in the target topic (Claude targets)"}})
 }
 
 #[derive(Deserialize)]
@@ -147,25 +151,52 @@ pub(super) fn tool_call(
             // native /goal command to the selected topic (own topic by default).
             let goal_call = portable_local.is_some() && args.operation=="goal";
             if goal_call {
-                anyhow::ensure!(request.harness == crate::execution::Harness::Claude,
-                    "This goal operation requires the current Claude topic");
                 let Ok(goal)=serde_json::from_value::<GoalArgs>(args.arguments.clone()) else {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
-                        "reason":"Supply action (set|status), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
+                        "reason":"Supply action (set|status|pause|resume|clear), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
                 };
-                let text=match (goal.action.as_str(),goal.condition.as_deref().map(str::trim)) {
-                    ("set",Some(c)) if !c.is_empty()
-                        && !crate::interaction::native_claude_goal_control(&format!("/goal {c}"))
-                        && !["pause","resume"].iter().any(|op| c.eq_ignore_ascii_case(op)) => format!("/goal {c}"),
+                let selector=goal.selector.clone().unwrap_or_else(|| format!("t{}",key.thread_id));
+                let selected=selector.strip_prefix("/self#").or_else(||selector.strip_prefix('#')).unwrap_or(&selector);
+                let targets=if selected=="general" {vec![cfg.entry()]} else {cfg.resolve(selected)};
+                if targets.len()!=1 { return Ok(json!({"kind":"clarification_required","selector":selector,"candidates":targets,"admitted":false})); }
+                let target=targets[0];
+                let condition=goal.condition.as_deref().map(str::trim).filter(|c| !c.is_empty());
+                if !active_inputs()?.iter().any(|i| i.id==goal.parent_instruction) {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"parent_instruction must be an input of this turn; read inputs."}));
+                }
+                match super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine) {
+                    None => return super::goals::session_control(&app, target, human, &goal.action, condition).await,
+                    Some(crate::interaction::ForegroundEngine::Claude) => {}
+                    Some(_) => return Ok(json!({"kind":"goal_rejected","admitted":false,"target":target,
+                        "reason":"This topic's harness has no goal support in Gateway yet."})),
+                }
+                // Claude has no native pause: Gateway keeps the last condition it set
+                // so pause is clear and resume is set again with the same condition.
+                let saved=format!("claude_goal_condition:{}:{}",target.chat_id,target.thread_id);
+                let text=match (goal.action.as_str(),condition) {
+                    ("set",Some(c)) if !crate::interaction::native_claude_goal_control(&format!("/goal {c}"))
+                        && !["pause","resume"].iter().any(|op| c.eq_ignore_ascii_case(op)) => {
+                        app.shared.store.save_bot_state(&saved,c)?;
+                        format!("/goal {c}")
+                    }
                     ("status",None) => "/goal".to_owned(),
+                    ("clear"|"pause",None) => "/goal clear".to_owned(),
+                    ("resume",None) => match app.shared.store.bot_state_value(&saved)? {
+                        Some(c) => format!("/goal {c}"),
+                        None => return Ok(json!({"kind":"goal_rejected","admitted":false,
+                            "reason":"No condition retained for this topic; use set with the condition."})),
+                    },
                     _ => return Ok(json!({"kind":"goal_rejected","admitted":false,
-                        "reason":"Set needs a goal condition, not a command. Status takes no condition. Clearing requires the paired-human goal control."})),
+                        "reason":"set needs a goal condition; status, pause, resume and clear take none."})),
                 };
                 if !crate::interaction::native_claude_goal(&text) {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,"reason":"Condition exceeds 4000 characters."}));
                 }
-                let send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
-                    "selector":goal.selector.unwrap_or_else(|| format!("t{}",key.thread_id)),"text":text});
+                let mut send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
+                    "selector":format!("t{}",target.thread_id),"text":text});
+                if let Some(hold)=goal.hold { send["hold"]=hold; }
+                if goal.report_to_topic { send["report_to_topic"]=json!(true); }
                 args=Envelope{operation:"session_request".into(),arguments:send};
             }
             let attributed_return = portable_local.is_some()
@@ -177,8 +208,8 @@ pub(super) fn tool_call(
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
                     let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
+                    operations["goal"]=goal_capability();
                     if request.harness==crate::execution::Harness::Claude {
-                        operations["goal"]=goal_capability();
                         operations["session_receive"]=json!({"read_only":true,"arguments":{
                             "request_id":"exact retained local request id with recorded result evidence",
                             "include_requests":"optional true to include the recent inventory",
@@ -203,9 +234,7 @@ pub(super) fn tool_call(
                 if request.harness != crate::execution::Harness::Claude {
                     catalog["operations"].as_object_mut().expect("operations object").remove("topic_history");
                 }
-                if request.harness == crate::execution::Harness::Claude {
-                    catalog["operations"]["goal"]=goal_capability();
-                }
+                catalog["operations"]["goal"]=goal_capability();
                 return Ok(catalog);
             }
             match args.operation.as_str() {

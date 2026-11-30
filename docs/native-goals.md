@@ -1,11 +1,14 @@
 # Native goals in Telegram
 
-Claude topics with the scoped `goal` controller can schedule `set` or
-`status` against an owned Claude topic using a current paired parent and
-stable request ID. A paired dependency result can address its own topic.
-The command runs after the current native turn and retains session
-authorship. Admission is separate from the native goal result. The paired
-human can clear a Claude goal through the topic's direct control.
+Every portable session has the scoped `goal` controller operation (Nicolás,
+2026-11-30: topics manipulate goals without limitations). It sets, inspects,
+pauses, resumes or clears the goal of its own topic or of any owned Claude or
+Codex topic, using an input of the current turn as parent, also from a paired
+result turn. Claude targets receive the native `/goal` command as a fresh turn
+after the current one, optionally held or visible in the target topic. Claude
+has no native pause, so Gateway keeps the last condition it set: pause clears
+it and resume sets it again. Codex targets update the native thread goal like
+the topic's own `/goal`. Admission is separate from the native goal result.
 
 `/goal` inspects the selected session's native objective, status, usage and token
 budget without starting model work. Execution activity and goal state are
