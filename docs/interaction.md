@@ -92,11 +92,14 @@ PYTHON SELECTED_WORKER SELECTOR INTERPRETER RELATIVE_ENTRY [WORKER_ARGS...]
 ```
 
 Use absolute paths for the launcher, selector and interpreter. Prepare a complete
-package in a sibling version directory of the selector. Keep that directory
+package in a sibling version directory of the selector. Package the selected
+entry with its shared relative modules. For an in-tree adapter, archive the
+`adapters/` tree from its exact Git revision. Keep the release directory
 immutable while selected or in use. Pin both the command and any matching
-preflight to that selector. After checking the candidate against the serving
-Gateway's worker protocol and profile, replace the selector symlink by atomic
-rename in its parent directory. Future worker processes use the new package.
+preflight to the same selector, interpreter, entry and profile. Before replacing
+the selector, invoke that preflight against the candidate through a temporary
+sibling selector. Then replace the live selector symlink by atomic rename in
+its parent directory. Future worker processes use the new package.
 An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.

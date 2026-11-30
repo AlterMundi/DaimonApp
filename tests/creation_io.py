@@ -405,6 +405,10 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
 
         def observed_draft(self, payload):
             if payload.get('message_thread_id') == 77:
+                if payload['text'] == 'Working…':
+                    assert self.row("SELECT status FROM turns WHERE id=?", (payload['draft_id'],)) == [('running',)]
+                    (self.root / 'claude-tool-preview-observed').touch()
+                    return True
                 assert 'Claude is still working.' in payload['text'], payload
                 assert '<daimon-result>' not in payload['text'], payload
                 if 'Resumed stream.' in payload['text']:
@@ -548,6 +552,12 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         respond({'type':'steer_ready'})
     if harness == 'claude':
         assert first['progressStream'] and decision['progressStream']
+        respond({'type':'native_progress','progress':{'kind':'tool','name':'FixturePrivateTool'}})
+        preview = Path(first['workspace']) / 'claude-tool-preview-observed'
+        until = time.monotonic() + 12
+        while not preview.is_file():
+            assert time.monotonic() < until
+            time.sleep(0.03)
         respond({'type':'native_progress','progress':{'kind':'draft',
                  'text':'Claude is still working. <daimon-result>internal'}})
         cgroup = Path('/proc/self/cgroup')

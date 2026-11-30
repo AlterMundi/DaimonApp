@@ -408,6 +408,10 @@ test('Claude progress keeps tool names, child status and only the active draft',
   const child = (subtype, task_id, tool_use_id, fields = {}) => ({
     type: 'system', subtype, session_id: input.sessionId, task_id, tool_use_id, ...fields,
   });
+  const assistant = (id, text, fields = {}) => ({
+    type: 'assistant', session_id: input.sessionId, user_message_uuid: input.id,
+    parent_tool_use_id: null, message: { id, content: [{ type: 'text', text }] }, ...fields,
+  });
   const result = await runClaudeTurn(options({
     beforeSubmit: () => true,
     onProgress: async item => reported.push(item),
@@ -419,7 +423,7 @@ test('Claude progress keeps tool names, child status and only the active draft',
         assert.equal((await prompt.next()).value.uuid, input.id);
         yield stream({ type: 'message_start' }, false);
         yield stream(text('Unattributed draft.'), false);
-        yield stream({ type: 'message_start' });
+        yield stream({ type: 'message_start', message: { id: 'streamed' } });
         yield stream(text('Selected draft.'), false);
         yield stream({ type: 'content_block_start', content_block: {
           type: 'tool_use', id: 'agent-a', name: 'Agent', input: { private: 'omitted' },
@@ -432,6 +436,13 @@ test('Claude progress keeps tool names, child status and only the active draft',
         yield stream({ type: 'message_start' }, false);
         yield stream(text('Later message for the same original.'), false);
         yield stream({ type: 'message_stop' }, false);
+        yield assistant('streamed', 'Selected draft duplicate.');
+        yield assistant('full', 'Text from an attributed assistant message.');
+        yield assistant('full', 'Duplicate assistant message.');
+        yield assistant('unattributed', 'Unattributed assistant message.', { user_message_uuid: undefined });
+        yield assistant('foreign', 'Foreign assistant message.', { user_message_uuid: 'different-original' });
+        yield assistant('ambient', 'Ambient assistant message.', { ambient: true });
+        yield assistant('child', 'Child assistant message.', { parent_tool_use_id: 'child-tool' });
         yield { ...stream({ type: 'message_start' }), user_message_uuid: 'different-original' };
         yield stream(text('Different original.'), false);
         yield stream({ type: 'message_stop' }, false);
@@ -447,6 +458,7 @@ test('Claude progress keeps tool names, child status and only the active draft',
     { kind: 'subagent', status: 'started' },
     { kind: 'subagent', status: 'completed' },
     { kind: 'draft', text: 'Later message for the same original.' },
+    { kind: 'draft', text: 'Text from an attributed assistant message.' },
   ]);
   assert.equal(result.text, 'Selected final.');
 });
