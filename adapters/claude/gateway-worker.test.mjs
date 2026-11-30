@@ -180,7 +180,11 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                   : paired ? ['Bash', 'Read'] : [];
                 assert.deepEqual(options.tools, nativeCatalog
                   ? { type: 'preset', preset: 'claude_code' } : [...expectedTools, 'Skill']);
-                if (nativeCatalog) assert.equal(options.allowedTools.includes('Bash'), false);
+                if (nativeCatalog) {
+                  assert.equal(options.allowedTools.includes('Bash'), false);
+                  assert.ok(options.allowedTools.includes('Glob'));
+                  assert.ok(options.allowedTools.includes('Grep'));
+                }
                 assert.equal(options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,
                   options.env.CLAUDE_CONFIG_DIR && paired ? '1' : undefined);
                 await writeFile(${JSON.stringify(exposure)}, text, { flag: 'wx' });

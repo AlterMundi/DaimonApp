@@ -293,7 +293,9 @@ export async function runClaudeTurn({
       if (profile.sharedDmk) mcpServers.hmk = { ...mcpServers.hmk, alwaysLoad: true };
     }
     const builtins = [...hostTools, ...discoveryTools, ...(sharedSkills ? ['Skill'] : [])];
-    const allowedTools = [...(profile.nativeCatalog ? [] : [...hostTools, ...discoveryTools]),
+    // The native preset omits the dedicated file search tools on the pinned
+    // runner. Allow them explicitly without replacing its native catalog.
+    const allowedTools = [...(profile.nativeCatalog ? ['Glob', 'Grep'] : [...hostTools, ...discoveryTools]),
       ...expected.flatMap(({ name, tools }) => tools.map(tool => `mcp__${name}__${tool}`)),
     ];
     const guidance = [

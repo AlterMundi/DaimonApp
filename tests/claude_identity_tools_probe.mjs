@@ -53,7 +53,6 @@ const steps = [
   ['mcp__fixture__read', {}, 'Fixture MCP marker.'],
 ];
 if (nativeCatalog) {
-  for (const name of ['Glob', 'Grep']) steps.splice(steps.findIndex(step => step[0] === name), 1);
   steps.push(['Write', { file_path: outsideFile, content: 'Fixture outside marker.' }]);
   steps.push(['Agent', { description: 'Fixture child', prompt: childPrompt,
     subagent_type: 'general-purpose' }, 'Async agent launched successfully']);
@@ -140,7 +139,7 @@ try {
     includePartialMessages: true, model: 'claude-sonnet-4-5', settingSources: [],
     strictMcpConfig: true,
     tools: nativeCatalog ? { type: 'preset', preset: 'claude_code' } : toolNames,
-    allowedTools: nativeCatalog ? ['mcp__fixture__read'] : [...toolNames, 'mcp__fixture__read'],
+    allowedTools: nativeCatalog ? ['mcp__fixture__read', 'Glob', 'Grep'] : [...toolNames, 'mcp__fixture__read'],
     mcpServers: { fixture: { ...mcp, alwaysLoad: false } }, plugins: [{ type: 'local', path: plugin }],
     permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true,
     systemPrompt: standing + '\n\nUse the tools in the selected workspace.',
