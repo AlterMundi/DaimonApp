@@ -602,6 +602,7 @@ impl App {
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
+        backend::recover_rollout_originals(self).await;
         stopping::start_control_socket(
             self.clone(),
             #[cfg(unix)]

@@ -2040,7 +2040,10 @@ mod tests {
             review_mode: None,
             override_search_mode: None,
         };
-        let (local, _) = store.begin_routed_portable(&original, &request).unwrap();
+        let (local, _) = store
+            .begin_routed_portable(&original, &request)
+            .unwrap()
+            .unwrap();
         assert!(
             store
                 .expose_routed_portable(
@@ -2332,6 +2335,7 @@ mod tests {
                         override_search_mode: None,
                     },
                 )
+                .unwrap()
                 .unwrap()
         };
         if paired && !recover_onward {

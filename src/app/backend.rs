@@ -55,6 +55,7 @@ impl Maintenance for App {
                 }
             }
             Recovery::KnownUnsentReturns => {
+                recover_rollout_originals(self).await;
                 if workflows::recover_unsent(self).await.is_err() {
                     tracing::warn!("Known-unsent workflow return recovery remains pending");
                 }
@@ -65,5 +66,28 @@ impl Maintenance for App {
                 }
             }
         }
+    }
+}
+
+pub(super) async fn recover_rollout_originals(app: &App) {
+    let Some(cfg) = app.shared.config.interaction.as_ref() else {
+        return;
+    };
+    match app.shared.store.requeue_rollout_originals(cfg.human_id, 16) {
+        Ok(inputs) => {
+            for input in inputs {
+                if routing::dispatch(app, &input.id, cfg.human_id)
+                    .await
+                    .is_err()
+                {
+                    let _ = app
+                        .shared
+                        .store
+                        .interaction_unfinished(&input.id, cfg.human_id);
+                    tracing::warn!("Deferred portable original remains pending");
+                }
+            }
+        }
+        Err(_) => tracing::warn!("Portable rollout recovery remains pending"),
     }
 }
