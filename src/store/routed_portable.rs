@@ -2762,6 +2762,11 @@ impl Store {
                 .as_ref()
                 .is_some_and(|binding| match binding.harness {
                     Harness::Claude => true,
+                    Harness::Qwen => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true)
+                    }
                     Harness::Muse => {
                         let command = outcome["commandId"]
                             .as_str()

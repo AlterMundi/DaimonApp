@@ -1178,6 +1178,11 @@ fn submitted_worker_outcome_matches(
                         outcome["workObserved"].is_boolean()
                             && outcome["terminalObserved"].is_boolean()
                     }
+                    ForegroundEngine::Qwen => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true)
+                    }
                     ForegroundEngine::Muse => {
                         outcome["terminalObserved"] == true
                             && !outcome["nativeTurn"]

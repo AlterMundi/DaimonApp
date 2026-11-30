@@ -237,6 +237,18 @@ authentication, as documented in the
 
 ### Qwen Code topics through Gateway
 
+The [Token Plan quota patch](qwen-v0.28.7-token-plan-quota.patch) applies to
+[Qwen Code v0.28.7](https://github.com/QwenLM/qwen-code/tree/v0.28.7), commit
+`3a9baf531a8e54793de635dc3ab0e21a51c3542f`. It gives the dedicated Singapore
+Token Plan endpoint a typed ACP quota receipt for its documented
+HTTP 429 `insufficient_quota` response. The provider-qualified refusal exits
+native retry with its typed receipt intact. Ordinary rate limiting keeps its
+existing response and retry policy. The adapter preserves a reset from the
+provider's recognized UTC message when its date falls inside the stated
+window. Missing or ambiguous reset times stay unknown. Provider selection and
+credentials are unchanged. Qualify a rebuilt artifact on the chosen account
+lane before selecting it.
+
 Set `harness = "qwen"` for the selected existing topic and configure
 `[interaction.qwen_foreground]` with `interaction_direct = true` and the
 selected Qwen body's authenticated Matrix transport. Set `worker_command`
