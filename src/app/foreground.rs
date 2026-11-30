@@ -1710,8 +1710,29 @@ pub(super) async fn recover_resident_turn(
         }
     };
     drop(progress);
-    let deliveries =
-        store.finish_routed_portable(input, local, &outcome, Some(cfg.entry()), None)?;
+    let artifact_job = if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
+        selected.output_anchor.as_ref().and_then(|anchor| {
+            match super::artifact_outputs::reopen_routed_output(anchor) {
+                Ok(workspace) => routed_artifact_job(app, input, &workspace),
+                Err(error) => {
+                    tracing::warn!(%error, "Resident generated files could not be collected");
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+    let deliveries = store.finish_routed_portable(
+        input,
+        local,
+        &outcome,
+        Some(cfg.entry()),
+        artifact_job.as_ref(),
+    )?;
+    if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
+        tracing::warn!("Generated file recovery remains pending");
+    }
     if let Some(steering) = recovered_steering {
         steering.resolve(&outcome)?;
     }
@@ -1726,6 +1747,28 @@ pub(super) async fn recover_resident_turn(
         tracing::warn!("The recovered resident worker still needs retirement");
     }
     Ok(())
+}
+
+fn routed_artifact_job(
+    app: &super::App,
+    input: &crate::interaction::Instruction,
+    workspace: &super::TurnWorkspace,
+) -> Option<Value> {
+    match super::artifact_outputs::job_at_completion(workspace) {
+        Ok(Some(mut job)) => {
+            job["publish_files"] = json!(super::topic_publications::enabled(
+                &app.shared,
+                input.target,
+                input.human_id,
+            ));
+            Some(job)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%error, "Generated files remain in the turn workspace");
+            None
+        }
+    }
 }
 
 pub(super) async fn run_routed_portable(
@@ -1823,6 +1866,15 @@ pub(super) async fn run_routed_portable(
         Err(error) => {
             tracing::warn!(%error, "Generated file workspace unavailable");
             None
+        }
+    });
+    let output_anchor = output_workspace.as_ref().and_then(|workspace| {
+        match super::artifact_outputs::routed_output_anchor(workspace) {
+            Ok(anchor) => anchor,
+            Err(error) => {
+                tracing::warn!(%error, "Generated file workspace could not be retained");
+                None
+            }
         }
     });
     let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
@@ -2090,6 +2142,7 @@ pub(super) async fn run_routed_portable(
                         return Ok(false);
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
+                        output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
@@ -2165,18 +2218,7 @@ pub(super) async fn run_routed_portable(
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
         if outcome["phase"] == "completed" {
-            let publish =
-                super::topic_publications::enabled(&app.shared, input.target, input.human_id);
-            match super::artifact_outputs::job_at_completion(workspace) {
-                Ok(Some(mut job)) => {
-                    job["publish_files"] = json!(publish);
-                    artifact_job = Some(job);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "Generated files remain in the turn workspace")
-                }
-            }
+            artifact_job = routed_artifact_job(app, input, workspace);
         }
         if std::fs::remove_dir(&workspace.out_dir).is_ok() {
             let _ = std::fs::remove_dir(&workspace.root);

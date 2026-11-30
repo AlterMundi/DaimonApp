@@ -71,7 +71,9 @@ pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
-pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
+pub(crate) use routed_portable::{
+    ClaudeContextUnavailable, RoutedOutputAnchor, RoutedStartupEvidence, album_text,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
@@ -1870,6 +1872,7 @@ impl Store {
         add_column_if_missing(&conn, "turns", "execution_generation", "TEXT")?;
         add_column_if_missing(&conn, "turns", "resident_attempt", "TEXT")?;
         add_column_if_missing(&conn, "turns", "resident_output_cursor", "INTEGER")?;
+        add_column_if_missing(&conn, "turns", "resident_output_anchor", "TEXT")?;
         add_column_if_missing(&conn, "turns", "native_session_usage", "TEXT")?;
         add_column_if_missing(&conn, "original_ingress_order", "captured_at", "TEXT")?;
         add_column_if_missing(&conn, "incoming_updates", "topic_creation_id", "TEXT")?;

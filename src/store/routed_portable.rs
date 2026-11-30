@@ -1623,12 +1623,20 @@ fn acp_return_matches_on(
     )?)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct RoutedOutputAnchor {
+    pub directory: std::path::PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct ResidentRecovery {
     pub instruction: Instruction,
     pub attempt: String,
     pub cursor: u64,
     pub body: Value,
+    pub output_anchor: Option<RoutedOutputAnchor>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1712,7 +1720,8 @@ impl Store {
     pub(crate) fn resident_recoveries(&self) -> Result<Vec<ResidentRecovery>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut statement = conn.prepare(
-            "SELECT i.id,t.from_user_id,t.resident_attempt,t.resident_output_cursor,t.execution_body
+            "SELECT i.id,t.from_user_id,t.resident_attempt,t.resident_output_cursor,t.execution_body,
+                    t.resident_output_anchor
              FROM turns t JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
              WHERE t.status='running' AND t.resident_attempt IS NOT NULL AND i.phase='submitting'
                AND t.session_id=i.session_id ORDER BY t.id",
@@ -1724,10 +1733,11 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, u64>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, human, attempt, cursor, body) = row?;
+            let (id, human, attempt, cursor, body, output_anchor) = row?;
             let instruction = super::interaction::instruction_on(&conn, &id, human)?
                 .context("Resident turn's routed instruction is missing")?;
             Ok(ResidentRecovery {
@@ -1735,6 +1745,10 @@ impl Store {
                 attempt,
                 cursor,
                 body: serde_json::from_str(&body)?,
+                output_anchor: output_anchor
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
             })
         })
         .collect()
@@ -1794,6 +1808,7 @@ impl Store {
 pub(crate) struct RoutedStartupEvidence<'a> {
     pub history: Option<&'a Value>,
     pub interruption: Option<&'a Value>,
+    pub output_anchor: Option<&'a RoutedOutputAnchor>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
 }
 
@@ -2496,13 +2511,17 @@ impl Store {
                     && resident_cursor == Some(1)),
             "Invalid resident worker preparation receipt"
         );
+        let output_anchor = resident_attempt
+            .and(evidence.output_anchor)
+            .map(serde_json::to_string)
+            .transpose()?;
         let changed = tx.execute("UPDATE turns SET native_thread_id=?1,execution_native_scope=?2,execution_body=?3,
-            resident_attempt=?7,resident_output_cursor=?8
+            resident_attempt=?7,resident_output_cursor=?8,resident_output_anchor=?9
             WHERE id=?4 AND status='running' AND execution_harness=?5 AND native_thread_id IS NULL
             AND execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
             AND (?6 IS NULL OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=turns.session_id AND s.cwd=?6))",
             params![native,scope,body.to_string(),local,harness.name(),prepared["workspace"].as_str(),
-                resident_attempt,resident_cursor])?;
+                resident_attempt,resident_cursor,output_anchor])?;
         if changed != 1 {
             return Ok(false);
         }

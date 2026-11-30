@@ -104,11 +104,15 @@ receive its native acknowledgement and final coverage afterwards. Add
 acknowledgement. Add `RESIDENT_WORKER_TEST_STEER_AFTER=1` to send a second
 correction to the successor and observe a fresh Telegram draft before final
 settlement. The socket-loss case verifies the broker stays reachable until the
-canonical transaction is complete.
+canonical transaction is complete. Set `RESIDENT_WORKER_TEST_ARTIFACT=1` to
+verify a file written after restart is retained once against the original turn
+with its exact content hash. Add `RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR=1`
+to verify a replacement directory is excluded while the original turn still
+delivers its answer.
 
-Startup coverage still requires artifact and error settlement, and the six-harness restart and rollback exercise
-with the receiving adapters. Production must continue using the existing route
-until this passes.
+Startup coverage still requires error settlement and the six-harness restart
+and rollback exercise with the receiving adapters. Production must continue
+using the existing route until this passes.
 
 ## Warm-session latency
 

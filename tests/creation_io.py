@@ -388,6 +388,8 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
 
     resident = harness == 'claude' and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
     restart_resident = resident and os.environ.get('RESIDENT_WORKER_TEST_RESTART') == '1'
+    artifact = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_ARTIFACT') == '1'
+    replace_artifact_dir = artifact and os.environ.get('RESIDENT_WORKER_TEST_REPLACE_ARTIFACT_DIR') == '1'
     retry_reply = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_REPLAY_REPLY') == '1'
     recover_steer = restart_resident and os.environ.get('RESIDENT_WORKER_TEST_STEER') == '1'
     steer_ack_before = recover_steer and os.environ.get('RESIDENT_WORKER_TEST_STEER_ACK_BEFORE') == '1'
@@ -438,6 +440,11 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
             config = self.config.read_text()
             if harness == 'claude' and 'use_message_drafts=' not in config:
                 config = config.replace('[telegram]\n', '[telegram]\nuse_message_drafts=true\n')
+                self.config.write_text(config)
+            if self.routed and artifact and '[interaction.artifact_store]' not in config:
+                retained = self.root / 'retained'
+                retained.mkdir(mode=0o700)
+                config += '\n[interaction.artifact_store]\ndirectory=' + json.dumps(str(retained)) + '\n'
                 self.config.write_text(config)
             if self.routed and f'[{section}]' not in config:
                 profile = self.root / 'empty-profile.json'
@@ -544,6 +551,9 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         time.sleep(0.03)
     if callback_restart:
         callback(2)
+    if 'Write a file after Gateway restarts.' in first['text']:
+        (Path(first['outputDirectory']) / 'resumed.txt').write_bytes(b'Resident output after restart.')
+
     if resident_steer:
         if 'Acknowledge the correction before restart.' not in first['text']:
             respond({'type':'steer_accepted','ids':[correction['id']]})
@@ -823,6 +833,8 @@ timeout_seconds=5
                 prompt += ' Acknowledge the correction before restart.'
             if steer_after:
                 prompt += ' Accept a new correction after restart.'
+            if artifact:
+                prompt += ' Write a file after Gateway restarts.'
             assert j.admit(prompt, topic=77)
             if restart_resident:
                 j.wait((j.root / 'resident-draft-observed').exists)
@@ -832,6 +844,13 @@ timeout_seconds=5
                     "SELECT id,native_thread_id,resident_attempt FROM turns WHERE session_id=? AND status='running'",
                     (binding['conversation_id'],),
                 )
+                if artifact:
+                    [(anchor,)] = j.row('SELECT resident_output_anchor FROM turns WHERE id=?', (local,))
+                    anchor = json.loads(anchor)
+                    out = pathlib.Path(anchor['directory'])
+                    assert out.relative_to(j.root).parts[:2] == ('.telecodex', 'turns')
+                    assert out.name == 'out' and out.is_dir()
+                    assert (out.stat().st_dev, out.stat().st_ino) == (anchor['device'], anchor['inode'])
                 if retry_reply:
                     j.wait((j.root / 'controller-reply-held').exists)
                 [(call_id, reply)] = j.row(
@@ -853,6 +872,9 @@ timeout_seconds=5
                 predecessor = j.process.pid
                 j.stop()
                 assert pathlib.Path(f'/proc/{native}').exists()
+                if replace_artifact_dir:
+                    out.rename(out.with_name('original-output'))
+                    out.mkdir()
                 if retry_reply:
                     (j.root / 'controller-reply-handoff').touch()
                 j.start()
@@ -877,6 +899,17 @@ timeout_seconds=5
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
                          (binding['conversation_id'],)) == [('completed', 'claude')]
+            if artifact and replace_artifact_dir:
+                assert (out / 'resumed.txt').is_file()
+                assert j.row('SELECT phase FROM interaction_artifact_jobs WHERE local=?', (local,)) == []
+            elif artifact:
+                import hashlib
+                payload = b'Resident output after restart.'
+                digest = hashlib.sha256(payload).hexdigest()
+                j.wait(lambda: j.row('SELECT phase FROM interaction_artifact_jobs WHERE local=?',
+                                     (local,)) == [('done',)])
+                assert j.row('SELECT name,sha256 FROM interaction_artifacts WHERE source_local=?',
+                             (local,)) == [('resumed.txt', digest)]
             assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
             assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
             if resident:
