@@ -53,6 +53,20 @@ export async function runQwenTurn({
       return corrections.readback(request, initialized, { cwd, mcpServers, sessionId });
     },
   } : {};
+  let qualifiedSubscriptionError = false;
+  function promptQuota(error) {
+    // The pinned Qwen release attaches this payload only for its typed
+    // subscription refusal. Its ordinary ACP internal errors are free text.
+    const quota = error?.data?.subscriptionQuota;
+    if (!qualifiedSubscriptionError || error?.code !== -32603 || quota?.type !== 'subscription_quota') {
+      return undefined;
+    }
+    const reset = quota.resetAt;
+    return {
+      window: 'provider_tier',
+      ...(Number.isSafeInteger(reset) && reset > 0 && reset <= 253402300799 ? { resets_at: reset } : {}),
+    };
+  }
   let mcpDirectory;
   try {
     if (selectedCatalog) {
@@ -79,7 +93,7 @@ export async function runQwenTurn({
     }
     const result = await runAcpTurn({
       binary, args, cwd, env, text, instructions, beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn,
-      ...steering,
+      ...steering, promptQuota,
       unavailable: 'qwen_unavailable',
       openFailure: 'qwen_session_unconfirmed',
       allowLargeCommandList: true,
@@ -88,6 +102,7 @@ export async function runQwenTurn({
             || (model && initialized.agentInfo.version !== '0.28.7')) {
           throw new Error('Qualified Qwen Code ACP required');
         }
+        qualifiedSubscriptionError = initialized.agentInfo.version === '0.28.7';
         if (nativeSessionId !== undefined) {
           const sessionId = nativeSessionId;
           const loaded = await loadAcpSession(request, initialized, { cwd, mcpServers, sessionId });

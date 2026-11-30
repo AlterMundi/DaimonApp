@@ -182,7 +182,7 @@ limit, a repeated limit, a changed account, and explicit pause before reset.
 | Claude Code | One-shot recovery and same-session guards are present for selected topics. Prove the automatic arm, reset, one notice and same-session continuation together. Qualify native goal pause and resume separately. |
 | Antigravity | Native session load is qualified. Identify the structured provider refusal and the installed adapter's reset/readback evidence. |
 | Goose | Observe the selected provider's quota signal through ACP or its native side channel and qualify resumed work on the same Goose session. |
-| Qwen Code | Qualify Singapore Token Plan exhaustion and recovery with the same signed topic and OAuth selection. |
+| Qwen Code | Gateway can retain a typed subscription quota receipt from Qwen ACP 0.28.7, including reset when supplied. The selected Singapore Token Plan uses the OpenAI-compatible lane. Its installed ACP process reduces a provider 429 to a generic rate-limit error. Preserve its provider code at the native boundary and qualify fresh capacity on that lane before enabling recovery. [Qwen subscription contract](https://github.com/QwenLM/qwen-code/blob/main/docs/design/qwen-subscription.md) · [Token Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/token-plan-faq) |
 | MiniMax Code | Qualify Global Token Plan exhaustion, reset and resumed work with the original native goal/accounting. |
 | Muse Code | MSP documents `usage/read` and `usage/changed`. The selected account may omit usage. Qualify an actual terminal quota refusal and independently observable reset before scheduling recovery. [Muse Code release notes](https://dev.meta.ai/docs/muse-code/changelog) |
 
