@@ -194,6 +194,19 @@ fn checkpoint_yields_to_the_original_at_the_worker_frame_bound() {
 }
 
 #[cfg(unix)]
+fn worker_schema(engine: ForegroundEngine, acp_topic: bool) -> &'static str {
+    match engine {
+        ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
+        ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
+        ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
+        ForegroundEngine::Antigravity if acp_topic => "daimon-gateway.antigravity-turn/v2",
+        ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
+        ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
+        ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
+    }
+}
+
+#[cfg(unix)]
 pub(in crate::app) async fn execute_worker(
     command: &[String],
     engine: ForegroundEngine,
@@ -256,17 +269,7 @@ pub(in crate::app) async fn execute_worker(
         Ok(decoded)
     }
 
-    let schema = match engine {
-        ForegroundEngine::Claude => "daimon-gateway.claude-turn/v2",
-        ForegroundEngine::Goose => "daimon-gateway.goose-turn/v1",
-        ForegroundEngine::Muse => "daimon-gateway.muse-turn/v1",
-        ForegroundEngine::Antigravity if turn.acp_topic.is_some() => {
-            "daimon-gateway.antigravity-turn/v2"
-        }
-        ForegroundEngine::Qwen => "daimon-gateway.qwen-turn/v1",
-        ForegroundEngine::MiniMax => "daimon-gateway.minimax-turn/v1",
-        ForegroundEngine::Antigravity => "daimon-gateway.antigravity-turn/v1",
-    };
+    let schema = worker_schema(engine, turn.acp_topic.is_some());
     let WorkerTurn {
         id,
         session,
@@ -1320,6 +1323,165 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
         .unwrap()
         .remove("resumeUnavailableBody");
     assert_eq!(missing_resume_scope(&uncertain), None);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn recover_resident_turn(
+    app: &super::App,
+    selected: crate::store::ResidentRecovery,
+) -> Result<()> {
+    use crate::{interaction::MatrixDestination, store::MatrixAuthor};
+    let input = &selected.instruction;
+    let cfg = super::routing::profile(&app.shared)?;
+    let (engine, profile) = cfg
+        .portable_route(input.target)
+        .context("Resident route changed")?;
+    let requested = input
+        .target_execution
+        .as_ref()
+        .context("Resident execution binding missing")?;
+    let config = profile
+        .resident_worker
+        .as_ref()
+        .filter(|_| {
+            requested.harness == engine.harness()
+                && requested.body.as_ref() == Some(&profile.transport.source)
+        })
+        .context("Resident worker selection changed")?;
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &profile.transport.source
+    else {
+        anyhow::bail!("Resident recovery requires an authenticated body");
+    };
+    let source = MatrixAuthor {
+        being_ref: being_ref.clone(),
+        embodiment_id: embodiment_id.clone(),
+    };
+    let (_, receiving_body) =
+        super::matrix::authenticate_foreground_body(&profile.transport, &source).await?;
+    anyhow::ensure!(
+        receiving_body == selected.body,
+        "Resident execution identity changed"
+    );
+    let schema = worker_schema(engine, profile.agy_cli);
+    let store = &app.shared.store;
+    let local = input
+        .local_turn
+        .context("Resident result missing its local turn")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Resident result missing its native thread")?;
+    let mut output = resident::reattach_committed(
+        config,
+        &input.id,
+        &selected.attempt,
+        schema,
+        selected.cursor,
+    )
+    .await?;
+    anyhow::ensure!(
+        store.adopt_resident_recovery(&selected)?,
+        "Resident owner, target or retained cursor changed"
+    );
+    let human_authored = store
+        .interaction_author(&input.id, input.human_id)?
+        .is_none();
+    let mut progress = (engine == ForegroundEngine::Claude
+        && human_authored
+        && input.origin.message_id.is_some()
+        && !super::routing::relayed(input)
+        && input.target.chat_id > 0
+        && app.shared.config.telegram.enabled
+        && app.shared.config.telegram.use_message_drafts)
+        .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
+    let outcome = loop {
+        let frame = tokio::select! {
+            _ = app.shared.shutdown.cancelled() => return Ok(()),
+            frame = output.receive() => frame?,
+        };
+        anyhow::ensure!(
+            frame["schema"] == schema
+                && frame["inputId"] == input.id
+                && frame["sessionId"] == selected.attempt,
+            "Resident output no longer matches its admitted turn"
+        );
+        match frame["type"].as_str() {
+            Some("input_accepted") => {
+                anyhow::ensure!(
+                    frame["nativeSessionId"] == native,
+                    "Resident acceptance thread changed"
+                );
+                if store.record_routed_input_acceptance(
+                    input,
+                    local,
+                    native,
+                    Some(cfg.entry()),
+                    Some((&selected.attempt, output.cursor())),
+                )? {
+                    super::topic_publications::wake(app.shared.clone(), input.target);
+                }
+            }
+            Some("native_progress") => {
+                if let Some(progress) = progress.as_mut() {
+                    progress.receive(&frame["progress"]);
+                }
+            }
+            Some("steer_ready") => {}
+            Some("outcome") => {
+                let mut outcome = frame["outcome"]
+                    .as_object()
+                    .cloned()
+                    .context("Resident worker outcome is invalid")?;
+                anyhow::ensure!(
+                    outcome.get("sessionId").and_then(Value::as_str) == Some(native)
+                        && outcome.get("phase").and_then(Value::as_str) == Some("completed")
+                        && outcome
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)
+                        && outcome.get("cancelled").is_none()
+                        && outcome
+                            .get("steerSubmitted")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                        && (engine != ForegroundEngine::Muse
+                            || outcome
+                                .get("commandId")
+                                .and_then(Value::as_str)
+                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                                == input.native_muse_command_id
+                                && input.native_muse_command_id.is_some()),
+                    "Resident outcome needs further reconciliation"
+                );
+                output.finish().await?;
+                outcome.remove("steerResults");
+                outcome.remove("gatewayQuotaRecoveryProfile");
+                outcome.remove("resumeUnavailableBody");
+                outcome.remove("contextUnavailable");
+                outcome.insert("residentAttempt".into(), json!(selected.attempt));
+                outcome.insert("residentSchema".into(), json!(schema));
+                outcome.insert("residentOutputCursor".into(), json!(output.cursor()));
+                break Value::Object(outcome);
+            }
+            _ => anyhow::bail!("Resident callback or steer needs further reconciliation"),
+        }
+    };
+    drop(progress);
+    let deliveries =
+        store.finish_routed_portable(input, local, &outcome, Some(cfg.entry()), None)?;
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, input.human_id, deliveries);
+    drop(output); // Release the collector lease before retiring the committed broker.
+    if resident::release_settled(config, &input.id, &outcome)
+        .await
+        .is_err()
+    {
+        tracing::warn!("The recovered resident worker still needs retirement");
+    }
+    Ok(())
 }
 
 pub(super) async fn run_routed_portable(

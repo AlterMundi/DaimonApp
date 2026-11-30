@@ -78,16 +78,24 @@ The service has an independent lifetime bound. Collector shutdown detaches.
 An explicit failure while collecting can abort only its own attempt.
 
 The canonical turn records the exact resident attempt and output cursor alongside
-its submission, native acceptance and terminal settlement. The live qualification still needs
-rebinding the active attempt, checkpointing the remaining control receipts, and
-restoring the same collector at Gateway startup. Production must continue using the existing
-route until the real Gateway restart and rollback exercise passes.
+its submission, native acceptance and terminal settlement. On startup an opted-in
+receiver reserves the session worker for recovery of the original resident attempt.
+It checks the retained owner, native body, topic generation, broker binding and
+written submission decision before reading from the committed cursor. It starts no
+new upstream process. Unsupported callback, correction or terminal receipts leave
+the original available for reconciliation and retain the single-writer boundary.
 
-The synthetic Claude fixture enables the route with
-`RESIDENT_WORKER_TEST_SYSTEMD=1`. It proves a separate cgroup, a retained input
-and decision, reconnection to the same attempt after an injected socket loss,
-and one canonical final. The separate systemd broker fixture exercises
-reconnect after collector restart.
+The disposable Claude creation fixture can restart the actual Gateway while the
+synthetic native adapter remains in flight. Enable
+`RESIDENT_WORKER_TEST_SYSTEMD=1 RESIDENT_WORKER_TEST_RESTART=1` for that case.
+The fixture verifies the same worker process, one native attempt, one canonical
+result and one Telegram reply. The separate socket-loss case verifies the broker
+stays reachable until canonical settlement.
+
+Startup coverage still requires control-call and steering reconciliation,
+artifact and error settlement, and the six-harness restart and rollback exercise
+with the receiving adapters. Production must continue using the existing route
+until this passes.
 
 ## Warm-session latency
 

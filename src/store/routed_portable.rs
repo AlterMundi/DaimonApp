@@ -934,12 +934,12 @@ pub(super) fn controller_parent_on(
     )?)
 }
 
-pub(super) fn recover_on(conn: &Connection, writer: &str) -> Result<()> {
+pub(super) fn recover_on(conn: &Connection, writer: &str, recover_resident: bool) -> Result<()> {
     conn.execute(
         "UPDATE turns SET status='failed',completed_at=?2 WHERE status='running'
-        AND execution_harness<>'codex' AND id IN (SELECT json_extract(doc,'$.local_turn')
+        AND execution_harness<>'codex' AND (NOT ?3 OR resident_attempt IS NULL) AND id IN (SELECT json_extract(doc,'$.local_turn')
         FROM interaction_instructions WHERE instance_id<>?1 AND phase IN ('queued','submitting','cancelled'))",
-        params![writer, now_string()],
+        params![writer, now_string(), recover_resident],
     )?;
     conn.execute("UPDATE sessions SET busy=0 WHERE busy=1 AND id IN (
         SELECT i.session_id FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
@@ -1621,6 +1621,84 @@ fn acp_return_matches_on(
         params![call, input.human_id, input.id, native, scope, input.target_session, body, progress, harness.name()],
         |row| row.get(0),
     )?)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ResidentRecovery {
+    pub instruction: Instruction,
+    pub attempt: String,
+    pub cursor: u64,
+    pub body: Value,
+}
+
+#[cfg(target_os = "linux")]
+impl Store {
+    pub(crate) fn resident_turn_pending(&self, key: SessionKey) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON t.session_id=s.id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running' AND t.resident_attempt IS NOT NULL)",
+            params![key.chat_id, key.thread_id], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn resident_recoveries(&self) -> Result<Vec<ResidentRecovery>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut statement = conn.prepare(
+            "SELECT i.id,t.from_user_id,t.resident_attempt,t.resident_output_cursor,t.execution_body
+             FROM turns t JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
+             WHERE t.status='running' AND t.resident_attempt IS NOT NULL AND i.phase='submitting'
+               AND t.session_id=i.session_id ORDER BY t.id",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, human, attempt, cursor, body) = row?;
+            let instruction = super::interaction::instruction_on(&conn, &id, human)?
+                .context("Resident turn's routed instruction is missing")?;
+            Ok(ResidentRecovery {
+                instruction,
+                attempt,
+                cursor,
+                body: serde_json::from_str(&body)?,
+            })
+        })
+        .collect()
+    }
+
+    pub(crate) fn adopt_resident_recovery(&self, selected: &ResidentRecovery) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let input = &selected.instruction;
+        if !current_on(&tx, input, &self.instance_id)? {
+            return Ok(false);
+        }
+        let adopted = tx.execute(
+            "UPDATE interaction_instructions SET instance_id=?1
+             WHERE id=?2 AND phase='submitting' AND EXISTS(SELECT 1 FROM turns t
+                 JOIN conversation_entry_generations g ON g.session_id=t.session_id
+                 WHERE t.id=json_extract(interaction_instructions.doc,'$.local_turn')
+                   AND t.status='running' AND t.resident_attempt=?3 AND t.resident_output_cursor=?4
+                   AND t.native_thread_id=?5 AND t.execution_generation=g.generation
+                   AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='stopped_turn:'||t.id))",
+            params![
+                self.instance_id,
+                input.id,
+                selected.attempt,
+                selected.cursor,
+                input.native_thread
+            ],
+        )?;
+        tx.commit()?;
+        Ok(adopted == 1)
+    }
 }
 
 #[derive(Default)]

@@ -204,6 +204,46 @@ pub(super) async fn launch(
     attach_new(socket, attempt.to_string()).await
 }
 
+/// Claim only the retained process and verify the owner had released the
+/// original. No input frame is sent by this collector.
+pub(super) async fn reattach_committed(
+    config: &ResidentWorkerConfig,
+    input: &str,
+    attempt: &str,
+    schema: &str,
+    cursor: u64,
+) -> Result<ResidentOutput> {
+    let id = uuid::Uuid::parse_str(attempt)?;
+    let socket = config
+        .state_root
+        .join(id.simple().to_string())
+        .join("worker.sock");
+    let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
+    let mut stream = connect(&socket, &binding, cursor).await?;
+    tokio::time::timeout(ATTACH_TIMEOUT, async {
+        let decision =
+            exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
+        ensure!(
+            decision["seq"] == 2
+                && decision["status"] == "written"
+                && decision["receipt"]["type"] == "submission_decision"
+                && decision["receipt"]["committed"] == true,
+            "Resident original release was not confirmed"
+        );
+        let later = exchange(&mut stream, json!({"operation":"input_receipt","after":2})).await?;
+        ensure!(
+            later["pending"] == true,
+            "Resident control receipts require reconciliation"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(ResidentOutput {
+        broker: collect(stream, socket, binding, attempt.to_owned()),
+        cursor,
+    })
+}
+
 pub(super) async fn release_settled(
     config: &ResidentWorkerConfig,
     input_id: &str,
@@ -281,10 +321,25 @@ async fn connect(
 }
 
 async fn attach_new(socket: PathBuf, attempt: String) -> Result<(ResidentInput, ResidentOutput)> {
-    let mut stream = connect(&socket, &Value::Null, 0).await?;
+    let stream = connect(&socket, &Value::Null, 0).await?;
+    let broker = collect(stream, socket, Value::Null, attempt);
+    Ok((
+        ResidentInput {
+            broker: broker.clone(),
+            seq: 1,
+        },
+        ResidentOutput { broker, cursor: 0 },
+    ))
+}
+
+fn collect(
+    mut stream: BufReader<UnixStream>,
+    socket: PathBuf,
+    mut binding: Value,
+    attempt: String,
+) -> Broker {
     let (requests, mut queue) = mpsc::channel::<Request>(2);
     tokio::spawn(async move {
-        let mut binding = Value::Null;
         while let Some((request, response)) = queue.recv().await {
             // This task owns the wire exchange even if a caller drops its
             // receive future while steering. A later request cannot read the
@@ -330,12 +385,5 @@ async fn attach_new(socket: PathBuf, attempt: String) -> Result<(ResidentInput, 
             }
         }
     });
-    let broker = Broker(requests);
-    Ok((
-        ResidentInput {
-            broker: broker.clone(),
-            seq: 1,
-        },
-        ResidentOutput { broker, cursor: 0 },
-    ))
+    Broker(requests)
 }

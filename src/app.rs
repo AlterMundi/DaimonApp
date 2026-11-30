@@ -408,6 +408,10 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
             external_bot_id,
+            config
+                .interaction
+                .as_ref()
+                .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled),
         )?;
         // A configured cold entry needs only owned metadata, never a priming turn.
         if let Some(profile) = &config.interaction {
@@ -566,6 +570,19 @@ impl App {
     }
 
     async fn start_gateway(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled)
+        {
+            for recovery in self.shared.store.resident_recoveries()? {
+                self.worker_for_start(recovery.instruction.target, Some(recovery))
+                    .await?;
+            }
+        }
         artifact_outputs::recover(self.shared.clone())?;
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
@@ -3265,6 +3282,15 @@ impl App {
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
+        self.worker_for_start(key, None).await
+    }
+
+    async fn worker_for_start(
+        &self,
+        key: SessionKey,
+        #[cfg(target_os = "linux")] recovery: Option<crate::store::ResidentRecovery>,
+        #[cfg(not(target_os = "linux"))] _recovery: Option<()>,
+    ) -> Result<SessionWorkerHandle> {
         let mut workers = self.workers.lock().await;
         if let Some(existing) = workers.get(&key).cloned() {
             return Ok(existing);
@@ -3283,6 +3309,21 @@ impl App {
         let shared = self.shared.clone();
         let workers = Arc::downgrade(&self.workers);
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(recovery) = recovery
+                && let Some(recovery_workers) = workers.upgrade()
+            {
+                let recovery_app = App {
+                    shared: shared.clone(),
+                    workers: recovery_workers,
+                };
+                if foreground::recover_resident_turn(&recovery_app, recovery)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("Resident turn is retained for reconciliation");
+                }
+            }
             let mut pending = std::collections::VecDeque::new();
             loop {
                 let turn = match pending.pop_front() {

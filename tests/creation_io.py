@@ -387,6 +387,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
     from warm_controller_io import Warm
 
     resident = harness == 'claude' and os.environ.get('RESIDENT_WORKER_TEST_SYSTEMD') == '1'
+    restart_resident = resident and os.environ.get('RESIDENT_WORKER_TEST_RESTART') == '1'
 
     class EmptyCreation(Warm):
         routed_source_topics = (1, 7, 8, 77)
@@ -407,6 +408,9 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                         "SELECT json_extract(doc,'$.native_input_accepted') FROM interaction_instructions "
                         "WHERE json_extract(doc,'$.local_turn')=?", (payload['draft_id'],),
                     ) == [(1,)]
+                if restart_resident:
+                    (self.root / 'resident-draft-observed').touch()
+                    return True
                 release = self.root / 'release-telegram-ingress-fixture'
                 if resident:
                     import sqlite3
@@ -447,6 +451,7 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                 worker = self.root / 'paired-portable-worker.py'
                 worker.write_text('''
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -491,7 +496,10 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         assert first['progressStream'] and decision['progressStream']
         respond({'type':'native_progress','progress':{'kind':'draft',
                  'text':'Claude is still working. <daimon-result>internal'}})
-        (Path(first['workspace']) / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
+        cgroup = Path('/proc/self/cgroup')
+        if cgroup.is_file():
+            (Path(first['workspace']) / 'native-cgroup').write_text(cgroup.read_text())
+        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
     marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
@@ -745,7 +753,28 @@ timeout_seconds=5
             assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
             assert j.topic_calls == 1
             assert j.admit(first_prompt + ' Hold the final for Telegram ingress projection.', topic=77)
-            j.wait((j.root / 'release-telegram-ingress-fixture').exists)
+            if restart_resident:
+                j.wait((j.root / 'resident-draft-observed').exists)
+                j.wait((j.root / 'native-pid').exists)
+                native = int((j.root / 'native-pid').read_text())
+                [(local, native_thread, attempt)] = j.row(
+                    "SELECT id,native_thread_id,resident_attempt FROM turns WHERE session_id=? AND status='running'",
+                    (binding['conversation_id'],),
+                )
+                predecessor = j.process.pid
+                j.stop()
+                assert pathlib.Path(f'/proc/{native}').exists()
+                j.start()
+                assert j.process.pid != predecessor
+                j.wait_control_socket(j.socket)
+                assert j.row(
+                    "SELECT id,native_thread_id,resident_attempt,status FROM turns WHERE session_id=?",
+                    (binding['conversation_id'],),
+                ) == [(local, native_thread, attempt, 'running')]
+                assert pathlib.Path(f'/proc/{native}').exists()
+                (j.root / 'release-telegram-ingress-fixture').touch()
+            else:
+                j.wait((j.root / 'release-telegram-ingress-fixture').exists)
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",
                          (binding['conversation_id'],)) == [('completed', 'claude')]
@@ -759,6 +788,13 @@ timeout_seconds=5
                 assert (j.root / 'collector-disconnected').exists()
                 [journal] = (j.root / 'resident').glob('*/journal.sqlite')
                 j.wait(lambda: not (journal.parent / 'worker.sock').exists())
+                assert j.row(
+                    "SELECT count(*) FROM interaction_results r JOIN turns t ON r.local_turn=t.id "
+                    "WHERE t.session_id=? AND r.body=?",
+                    (binding['conversation_id'], completion),
+                ) == [(1,)]
+                assert len([m for m, _ in j.messages
+                            if m.get('message_thread_id') == 77 and completion in m.get('text', '')]) == 1
                 [(attempt, cursor)] = j.row(
                     "SELECT resident_attempt,resident_output_cursor FROM turns WHERE session_id=?",
                     (binding['conversation_id'],),
@@ -768,7 +804,8 @@ timeout_seconds=5
                     assert db.execute("SELECT max(seq) FROM output").fetchone() == (cursor,)
                     assert db.execute("SELECT status,code FROM terminal").fetchall() == [('exited', 0)]
                     assert db.execute("SELECT count(*) FROM input WHERE status='written'").fetchone() == (2,)
-                print('PASS Gateway reconnected to the same external Claude worker after a collector connection loss')
+                print('PASS Gateway restarted and retained the same worker and turn' if restart_resident
+                      else 'PASS Gateway reconnected to the same external Claude worker after a collector connection loss')
             print('PASS Claude Code creates empty, then a later original shows a live draft before one final')
             return
         if not live_provider:

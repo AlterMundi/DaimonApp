@@ -723,6 +723,24 @@ impl InteractionConfig {
         Ok(())
     }
 
+    pub(crate) fn resident_recovery_enabled(&self) -> bool {
+        cfg!(target_os = "linux")
+            && [
+                ForegroundEngine::Claude,
+                ForegroundEngine::Goose,
+                ForegroundEngine::Muse,
+                ForegroundEngine::Qwen,
+                ForegroundEngine::MiniMax,
+                ForegroundEngine::Antigravity,
+            ]
+            .iter()
+            .any(|engine| {
+                self.foreground(*engine).is_some_and(|config| {
+                    config.interaction_direct && config.resident_worker.is_some()
+                })
+            })
+    }
+
     pub(crate) fn foreground(&self, engine: ForegroundEngine) -> Option<&ForegroundConfig> {
         match engine {
             ForegroundEngine::Claude => self.claude_foreground.as_ref(),

@@ -71,6 +71,8 @@ pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
+#[cfg(target_os = "linux")]
+pub(crate) use routed_portable::ResidentRecovery;
 pub(crate) use routed_portable::{ClaudeContextUnavailable, RoutedStartupEvidence, album_text};
 mod routing;
 mod session_requests;
@@ -290,7 +292,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn open(db_path: &Path, admin_ids: &[i64], defaults: &SessionDefaults) -> Result<Self> {
-        Self::open_with_external_bot(db_path, admin_ids, defaults, None)
+        Self::open_with_external_bot(db_path, admin_ids, defaults, None, false)
     }
 
     pub(crate) fn open_with_external_bot(
@@ -298,6 +300,7 @@ impl Store {
         admin_ids: &[i64],
         defaults: &SessionDefaults,
         external_bot_id: Option<i64>,
+        recover_resident: bool,
     ) -> Result<Self> {
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
@@ -318,7 +321,7 @@ impl Store {
         store.init_schema()?;
         store.init_tribu()?;
         store.init_interactions()?;
-        store.init_interaction()?;
+        store.init_interaction(recover_resident)?;
         store.init_artifacts()?;
         store.init_topic_publications()?;
         store.init_native_recovery()?;
@@ -367,7 +370,7 @@ impl Store {
                 params![now_string(), store.instance_id],
             )?;
         }
-        let recovered = store.recover_interrupted_turns()?;
+        let recovered = store.recover_interrupted_turns(recover_resident)?;
         store.seed_admins(admin_ids)?;
         store.audit(
             None,
@@ -487,26 +490,28 @@ impl Store {
         release_instance_lock_for(&conn, &self.instance_id)
     }
 
-    fn recover_interrupted_turns(&self) -> Result<InterruptedTurnRecovery> {
+    fn recover_interrupted_turns(&self, recover_resident: bool) -> Result<InterruptedTurnRecovery> {
         // The instance lock is already exclusively ours. Its stale threshold
         // selects ownership, not the age of work left by the departed owner.
         let now = now_string();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let locals = {
-            let mut q = tx.prepare("SELECT id FROM turns WHERE status='running'")?;
-            q.query_map([], |r| r.get::<_, i64>(0))?
+            let mut q = tx.prepare("SELECT id FROM turns WHERE status='running' AND (NOT ?1 OR resident_attempt IS NULL)")?;
+            q.query_map([recover_resident], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let interrupted_turns = tx.execute(
             "UPDATE turns SET status='failed',
              assistant_text=COALESCE(assistant_text, 'Listener restarted before local collection completed. Native execution and delivery remain unconfirmed; inspect the original before retrying.'),
-             completed_at=?1 WHERE status='running'",
-            [&now],
+             completed_at=?1 WHERE status='running' AND (NOT ?2 OR resident_attempt IS NULL)",
+            params![&now, recover_resident],
         )?;
         let busy_sessions = tx.execute(
-            "UPDATE sessions SET busy=0,updated_at=?1 WHERE busy!=0",
-            [&now],
+            "UPDATE sessions SET busy=0,updated_at=?1 WHERE busy!=0
+              AND (NOT ?2 OR NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id
+                    AND t.status='running' AND t.resident_attempt IS NOT NULL))",
+            params![&now, recover_resident],
         )?;
         for local in locals {
             heartbeat::recover_departed_collection_on(&tx, local)?;
