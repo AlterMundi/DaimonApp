@@ -41,10 +41,28 @@ pub(super) fn attach_foreground(
 }
 
 pub(super) async fn tick(app: &App) -> Result<()> {
+    collect(app, false).await
+}
+
+pub(super) async fn startup(app: &App) -> Result<()> {
+    if !app.shared.config.codex.shared_app_server {
+        return Ok(());
+    }
+    // Nexus has its own exact-turn summary recovery. The startup pass only
+    // accelerates already-bound output owned by the generic collector.
+    collect(app, true).await
+}
+
+async fn collect(app: &App, startup: bool) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     let mut selected = Vec::new();
     for _ in 0..4 {
-        let Some(row) = app.shared.store.native_collection_next()? else {
+        let next = if startup {
+            app.shared.store.startup_native_collection_next()?
+        } else {
+            app.shared.store.native_collection_next()?
+        };
+        let Some(row) = next else {
             break;
         };
         if !seen.insert(row.local) {

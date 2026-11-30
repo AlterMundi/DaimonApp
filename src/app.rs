@@ -634,11 +634,9 @@ impl App {
         let heartbeat_loop = tokio::spawn(async move {
             // Reattach retained Codex output as soon as the new Gateway owns
             // the store. The periodic maintenance loop remains its fallback.
-            crate::backend::Maintenance::recover(
-                &heartbeat_app,
-                crate::backend::Recovery::NativeOutput,
-            )
-            .await;
+            if native_recovery::startup(&heartbeat_app).await.is_err() {
+                tracing::warn!("Startup native output recovery remains pending");
+            }
             heartbeat_app.run_instance_heartbeat_loop().await;
         });
         *self
