@@ -32,6 +32,15 @@ def restart_collectors(binary):
         j.preload('native-topic-9', 'blocked')
         before = copy.deepcopy(j.goals)
         originals = dict(j.holding)
+        # The synthetic native host records the live turn before Gateway's
+        # input-acceptance receipt reaches SQLite. Wait for both sides.
+        j.wait(lambda: dict(j.row(
+            'SELECT native_thread,native_turn FROM native_input_receipts'
+        )) == originals)
+        original_updates = j.row(
+            'SELECT update_id,native_thread FROM native_input_receipts ORDER BY update_id'
+        )
+        assert len(original_updates) == 3
         starts = sum(r.get('method') == 'turn/start' for r in j.rpc)
         j.stop()
         assert j.holding == originals and j.goals == before
@@ -58,7 +67,14 @@ def restart_collectors(binary):
         assert not any(r.get('method') in ('thread/goal/set', 'thread/goal/clear', 'turn/interrupt') for r in j.rpc[checkpoint:])
         assert j.goals['native-topic-8'] == before['native-topic-8']
         assert j.goals['native-topic-9'] == before['native-topic-9']
-        assert j.row("SELECT count(*) FROM incoming_updates WHERE status='undetermined'") == [(3,)]
+        for update_id, native in original_updates:
+            # The active goal finishes on a successor physical turn. Its
+            # output does not prove completion of the original acceptance.
+            expected = 'undetermined' if native == 'native-topic-7' else 'settled'
+            assert j.row(
+                'SELECT status FROM incoming_updates WHERE update_id=?', (update_id,)
+            ) == [(expected,)]
+        assert j.row("SELECT count(*) FROM native_collections WHERE phase='transferred'") == [(2,)]
         assert j.row('SELECT count(*) FROM stop_operations') == [(0,)]
         print('PASS exact native collectors survive restart, deliver active/paused/blocked work without goal mutation, kickoff or journal replay')
     finally:
