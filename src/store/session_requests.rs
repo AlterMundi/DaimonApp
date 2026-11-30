@@ -2309,7 +2309,8 @@ mod tests {
         );
         drop(conn);
         assert!(fresh);
-        if paired && !later && !recover_onward && update.is_none() && !cooldown {
+        let restart_fixture = paired && !later && !recover_onward && update.is_none() && !cooldown;
+        if restart_fixture {
             store.conn.lock().unwrap().execute(
                 "UPDATE interaction_instructions SET instance_id='predecessor-fixture' WHERE id=?1",
                 [&delivered.id],
@@ -2391,7 +2392,12 @@ mod tests {
         let (local, host_access) = begin(&delivered);
         assert_eq!(host_access, paired);
         let native = Uuid::now_v7().to_string();
-        let prepared = json!({"native_session_id": native, "native_session_scope": "a".repeat(64)});
+        let mut prepared =
+            json!({"native_session_id": native, "native_session_scope": "a".repeat(64)});
+        if restart_fixture {
+            prepared["residentAttempt"] = json!(Uuid::now_v7());
+            prepared["residentOutputCursor"] = json!(1);
+        }
         let body = json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"});
         assert!(
             store
@@ -2405,6 +2411,42 @@ mod tests {
                 )
                 .unwrap()
         );
+        if restart_fixture {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1",
+                    [&call.id],
+                )
+                .unwrap();
+            assert!(
+                !store
+                    .interaction_session_input_allowed(&delivered.id, 100)
+                    .unwrap()
+            );
+            let mut recovery = store.resident_recoveries().unwrap().pop().unwrap();
+            assert_eq!(recovery.instruction.id, delivered.id);
+            recovery.cursor += 1;
+            assert!(!store.adopt_resident_recovery(&recovery, &[]).unwrap());
+            recovery.cursor -= 1;
+            assert!(store.adopt_resident_recovery(&recovery, &[]).unwrap());
+            assert!(
+                !store
+                    .interaction_session_input_allowed(&delivered.id, 100)
+                    .unwrap()
+            );
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_session_requests SET phase='requested' WHERE id=?1",
+                    [&call.id],
+                )
+                .unwrap();
+        }
         let early_handoff = paired && !recover_onward;
         let visible_early = || {
             store
