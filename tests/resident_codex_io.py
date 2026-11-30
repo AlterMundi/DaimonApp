@@ -50,7 +50,7 @@ class Responses(LocalCompletion):
             self.send_error(500)
 
 
-def qualify(binary, codex):
+def qualify(binary, codex, rollback=None):
     journey = Warm(binary)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Responses)
     provider.release, provider.entered = Event(), Event()
@@ -148,19 +148,23 @@ supports_websockets=false
         journey.wait(lambda: activity_observed_after(0), seconds=10)
         prior_health = json.loads((observer_state / "health.json").read_text())["updated_at"]
         observer_pid = observer.pid
-        predecessor = journey.process.pid
-        assert cgroup != Path(f"/proc/{predecessor}/cgroup").read_text()
-        journey.stop()
-        assert [(turn["id"], turn["status"]) for turn in turns()] == [(physical, "inProgress")]
-        journey.start()
-        journey.wait_control_socket(journey.socket)
-        assert journey.process.pid != predecessor and worker_pid() == native_pid
-        attached = journey.read("attach-active", "100", "7", native, physical)["result"]
-        assert attached["state"] == "attachment_queued"
-        journey.wait(lambda: journey.row(
-            "SELECT count(*) FROM bot_state WHERE key LIKE 'collector_attachment:%' "
-            "AND json_extract(value,'$.native_turn')=?", (physical,),
-        ) == [(1,)])
+        assert cgroup != Path(f"/proc/{journey.process.pid}/cgroup").read_text()
+        replacements = [rollback, binary] if rollback is not None else [binary]
+        for replacement in replacements:
+            predecessor = journey.process.pid
+            journey.stop()
+            assert [(turn["id"], turn["status"]) for turn in turns()] == [(physical, "inProgress")]
+            [(last_local,)] = journey.row("SELECT MAX(id) FROM turns")
+            journey.binary = replacement
+            journey.start()
+            journey.wait_control_socket(journey.socket)
+            assert journey.process.pid != predecessor and worker_pid() == native_pid
+            attached = journey.read("attach-active", "100", "7", native, physical)["result"]
+            assert attached["state"] == "attachment_queued"
+            journey.wait(lambda: journey.row(
+                "SELECT count(*) FROM turns t JOIN bot_state b ON b.key='collector_attachment:'||t.id "
+                "WHERE t.id>? AND json_extract(b.value,'$.native_turn')=?", (last_local, physical),
+            ) == [(1,)])
         provider.release.set()
         journey.wait(lambda: provider.failure or journey.has(ANSWER, 7), seconds=20)
         assert provider.failure is None, provider.failure
@@ -197,4 +201,6 @@ supports_websockets=false
 
 if __name__ == "__main__":
     binary, codex = sys.argv[1:]
-    qualify(str(Path(binary).resolve()), os.path.abspath(codex))
+    rollback = os.environ.get("FOREGROUND_TEST_RESIDENT_ROLLBACK")
+    qualify(str(Path(binary).resolve()), os.path.abspath(codex),
+            str(Path(rollback).resolve()) if rollback else None)

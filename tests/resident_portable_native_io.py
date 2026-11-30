@@ -287,7 +287,7 @@ state_root={json.dumps(str(directory))}
 """)
 
 
-def qualify(binary, harness, native):
+def qualify(binary, harness, native, rollback=None):
     journey = Warm(binary)
     handler = {"muse": MuseCompletion, "antigravity": GeminiCompletion}.get(harness, LocalCompletion)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -324,16 +324,19 @@ def qualify(binary, harness, native):
             assert len(command) == 1 and UUID(command[0][0])
         pid = int((journey.root / "native-pid").read_text())
         cgroup = pathlib.Path(f"/proc/{pid}/cgroup").read_text()
-        predecessor = journey.process.pid
         assert "daimon-worker-" in cgroup
-        assert cgroup != pathlib.Path(f"/proc/{predecessor}/cgroup").read_text()
-        journey.stop()
-        assert pathlib.Path(f"/proc/{pid}/cgroup").read_text() == cgroup
-        journey.start()
-        journey.wait_control_socket(journey.socket)
-        assert journey.process.pid != predecessor
-        assert journey.row(active, (harness,)) == [(local, native_session, attempt, "running")]
-        assert pathlib.Path(f"/proc/{pid}/cgroup").read_text() == cgroup
+        assert cgroup != pathlib.Path(f"/proc/{journey.process.pid}/cgroup").read_text()
+        replacements = [rollback, binary] if rollback is not None else [binary]
+        for replacement in replacements:
+            predecessor = journey.process.pid
+            journey.stop()
+            assert pathlib.Path(f"/proc/{pid}/cgroup").read_text() == cgroup
+            journey.binary = replacement
+            journey.start()
+            journey.wait_control_socket(journey.socket)
+            assert journey.process.pid != predecessor
+            assert journey.row(active, (harness,)) == [(local, native_session, attempt, "running")]
+            assert pathlib.Path(f"/proc/{pid}/cgroup").read_text() == cgroup
         provider.release.set()
         journey.wait(lambda: provider.failure or journey.has(ANSWER, 7), seconds=20)
         assert provider.failure is None, provider.failure
@@ -365,4 +368,6 @@ def qualify(binary, harness, native):
 if __name__ == "__main__":
     binary, harness, native = sys.argv[1:]
     assert harness in {"qwen", "minimax", "muse", "antigravity"}
-    qualify(str(pathlib.Path(binary).resolve()), harness, str(pathlib.Path(native).absolute()))
+    rollback = os.environ.get("FOREGROUND_TEST_RESIDENT_ROLLBACK")
+    qualify(str(pathlib.Path(binary).resolve()), harness, str(pathlib.Path(native).absolute()),
+            str(pathlib.Path(rollback).resolve()) if rollback else None)

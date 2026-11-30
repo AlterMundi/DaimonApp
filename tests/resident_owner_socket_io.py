@@ -1,15 +1,72 @@
 #!/usr/bin/env python3
 """Restart a disposable Gateway while systemd and TeleDaimon retain their sockets."""
+import importlib.util
 import json
+import os
 import re
 import socket
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
 from topic_projection_io import Projected
+
+
+def observe_alerts(journey):
+    binary = os.environ["RESIDENT_ALERTS_TEST_BINARY"]
+    source = Path(os.environ["RESIDENT_ALERTS_TEST_SOURCE"])
+    spec = importlib.util.spec_from_file_location("alerts_fixture", source / "scripts/fixture_server.py")
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    root = journey.root / "alerts"
+    root.mkdir(mode=0o700)
+    config, credentials = fixture.configuration(root)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    address = f"http://127.0.0.1:{port}"
+    config["listen"] = f"127.0.0.1:{port}"
+    config_path = root / "config.json"
+    config_path.write_text(json.dumps(config))
+    process = subprocess.Popen([binary, "serve", str(config_path)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    incident = json.loads((source / "fixtures/open.json").read_text())
+    incident.update(source_at=int(time.time()), updated_at=int(time.time()))
+    incident_path = f"/v1/incidents/{incident['producer_id']}/{incident['incident_id']}"
+
+    def request(path, *, actor="receiver", data=None, method="GET"):
+        req = urllib.request.Request(address + path, data=data, method=method, headers={
+            "Authorization": "Bearer " + credentials[actor], "Content-Type": "application/json",
+        })
+        with urllib.request.urlopen(req, timeout=2) as response:
+            return json.load(response)
+
+    def snapshot():
+        assert process.poll() is None
+        status = request("/v1/status")
+        assert status["schema"] == "daimon-alerts/v1"
+        return request(incident_path), request("/v1/deliveries")
+
+    def ready():
+        try:
+            return request("/v1/status").get("schema") == "daimon-alerts/v1"
+        except OSError:
+            return False
+
+    try:
+        journey.wait(ready, seconds=10)
+        payload = json.dumps(incident).encode()
+        assert not request(incident_path, actor="producer", data=payload, method="PUT")["idempotent"]
+        first = snapshot()
+        assert first[1]["items"], "fixture incident must have a retained delivery"
+    except BaseException:
+        process.terminate()
+        process.wait(timeout=5)
+        raise
+    return process, snapshot, first
 
 
 def qualify(binary):
@@ -54,7 +111,10 @@ def qualify(binary):
     journey.config.write_text(gateway_config.replace(
         '[telegram]\n', '[telegram]\napi_base="http://127.0.0.1:1"\n'))
 
+    alerts = None
     try:
+        if os.environ.get("RESIDENT_ALERTS_TEST_BINARY"):
+            alerts = observe_alerts(journey)
         start = subprocess.run([
             'systemd-run', '--user', '--unit=' + unit, '--collect',
             '--working-directory=' + str(journey.root),
@@ -101,6 +161,10 @@ def qualify(binary):
         assert journey.socket.stat().st_ino == owner_inode
         assert projection.stat().st_ino == projection_inode
         assert journey.row('SELECT count(*) FROM turns') == [(1,)]
+        if alerts is not None:
+            _, alerts_snapshot, previous_alerts = alerts
+            assert alerts_snapshot() == previous_alerts
+            print("PASS the same Alerts runtime returned one incident and the same retained delivery after restart")
         print('PASS systemd retained the owner socket and queued a request across a Gateway restart')
         print('PASS the same TeleDaimon process and projection socket handled the Telegram update')
     except Exception:
@@ -109,6 +173,9 @@ def qualify(binary):
         print(journal.stdout.replace('synthetic-question-token', '[redacted]'), file=sys.stderr)
         raise
     finally:
+        if alerts is not None:
+            alerts[0].terminate()
+            alerts[0].wait(timeout=5)
         try:
             journey.stop_adapter()
         finally:

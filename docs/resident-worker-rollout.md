@@ -125,8 +125,8 @@ The same systemd restart fixture covers the routed protocol for Antigravity,
 Qwen and MiniMax. Each synthetic adapter stays in the same cgroup and native
 session while the Gateway process is replaced. The fixture checks one start,
 one committed submission, the terminal output cursor and one published final.
-Receiving adapter qualification and the six-harness rollback exercise are
-still pending. Production continues to use the existing route until they pass.
+The receiving qualification below also tests the installed native clients with
+loopback providers. It remains separate from the production selection receipt.
 
 For installed Antigravity, Qwen Code, MiniMax Code and Muse, run
 `python3 -B tests/resident_portable_native_io.py PATH_TO_GATEWAY HARNESS PATH_TO_CLI`.
@@ -139,7 +139,9 @@ also retains its exact MSP command ID, using a synthetic endpoint following
 the [Muse SDK quickstart](https://meta-models.github.io/muse-code-sdk/1.4/generated/examples/quickstart-journey/).
 Antigravity uses its [documented custom Gemini endpoint](https://antigravity.google/docs/install?tab=cli).
 These fixtures use synthetic credentials and do not test production allowance
-or authenticate against provider accounts.
+or authenticate against provider accounts. Set `FOREGROUND_TEST_RESIDENT_ROLLBACK`
+to a second binary to test both directions while holding the same native turn.
+The installed Codex fixture accepts the same variable.
 
 Run `python3 -B tests/resident_codex_io.py PATH_TO_GATEWAY PATH_TO_CODEX`
 for the separately supervised Codex App Server. The loopback Responses
@@ -171,7 +173,11 @@ Run `python3 -B tests/resident_owner_socket_io.py PATH_TO_GATEWAY` with a user
 systemd manager. The disposable services prove the owner socket inode survives
 a real restart, an owner request queues while Gateway is absent, and the same
 TeleDaimon process and projection socket handle a Telegram update that arrived
-during the replacement.
+during the replacement. Set `RESIDENT_ALERTS_TEST_BINARY` to the installed
+Daimon Alerts executable and `RESIDENT_ALERTS_TEST_SOURCE` to its source checkout
+to include a disposable real Alerts instance. The owner socket fixture reads
+the same retained incident and delivery through that healthy instance after
+the Gateway process changes.
 
 ## Warm-session latency
 

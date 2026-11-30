@@ -11,11 +11,38 @@ import socket
 import sqlite3
 import stat
 import struct
+import time
+from uuid import UUID
 
 # Match the existing foreground JSONL worker frame bound.
 FRAME_BYTES = 528_384
 PROTOCOL = "daimon.resident-worker/v1"
+SETTLED_JOURNAL_RETENTION = 7 * 24 * 60 * 60
 
+
+
+def prune_settled_journals(root, now):
+    """Retire only the broker journals that a collector explicitly released."""
+    for state in root.iterdir():
+        try:
+            if len(state.name) != 32 or UUID(state.name).hex != state.name:
+                continue
+            info = state.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            marker = state / "released"
+            retained = marker.lstat()
+            if (not stat.S_ISREG(retained.st_mode) or retained.st_uid != os.getuid()
+                    or now - retained.st_mtime < SETTLED_JOURNAL_RETENTION):
+                continue
+            if {entry.name for entry in state.iterdir()} - {"journal.sqlite", "released"}:
+                continue
+            (state / "journal.sqlite").unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
+            state.rmdir()
+        except (FileNotFoundError, ValueError):
+            # Another worker may have completed the same cleanup.
+            continue
 
 def encode(document):
     return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
@@ -200,6 +227,7 @@ class ResidentWorker:
                         exit_after_reply = True
                     elif (operation == "release" and self.finished.is_set()
                           and type(request.get("after")) is int and request["after"] == self.last_cursor()):
+                        (self.state / "released").touch()
                         result = {"released": True}
                         exit_after_reply = True
                     else:
@@ -229,6 +257,7 @@ async def run(state, command, journal_bytes):
     info = state.lstat()
     if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError("private worker state required")
+    prune_settled_journals(state.parent, time.time())
     worker = ResidentWorker(state, command, journal_bytes)
     await worker.start()
     worker_socket = state / "worker.sock"
