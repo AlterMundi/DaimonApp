@@ -123,6 +123,23 @@ class ResidentWorker:
         row = self.db.execute("SELECT status FROM input WHERE seq=?", (seq,)).fetchone()
         return {"status": row[0] if row else "absent"}
 
+    def input_receipt(self, after):
+        if type(after) is not int or after < 0:
+            raise ValueError("invalid input cursor")
+        row = self.db.execute(
+            "SELECT seq,frame,status FROM input WHERE seq>? ORDER BY seq LIMIT 1", (after,),
+        ).fetchone()
+        if row is None:
+            return {"pending": True}
+        seq, raw, status = row
+        frame = json.loads(raw)
+        # The successor needs protocol decisions and correlation IDs. Prompt,
+        # correction and tool-result bodies have their own retained records.
+        keys = ("type", "id", "callId", "committed", "observeAcceptance",
+                "requireWork", "targetedInterrupt", "steering", "progressStream")
+        return {"seq": seq, "status": status,
+                "receipt": {key: frame[key] for key in keys if key in frame}}
+
     def status(self):
         return {
             "protocol": PROTOCOL,
@@ -166,6 +183,8 @@ class ResidentWorker:
                         result = self.status()
                     elif operation == "input_status":
                         result = self.inspect_input(request.get("seq"))
+                    elif operation == "input_receipt":
+                        result = self.input_receipt(request.get("after"))
                     elif operation == "input":
                         result = await self.submit(request.get("seq"), request.get("frame"))
                     elif operation == "output":

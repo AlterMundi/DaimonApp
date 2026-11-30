@@ -2486,6 +2486,7 @@ impl Store {
         local: i64,
         native: &str,
         projection_entry: Option<SessionKey>,
+        resident_position: Option<(&str, u64)>,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2505,6 +2506,18 @@ impl Store {
              AND EXISTS(SELECT 1 FROM turns WHERE id=?3 AND status='running' AND native_thread_id=?4)",
             params![input.id, self.instance_id, local, native],
         )?;
+        if let Some((attempt, cursor)) = resident_position {
+            // Commit the protocol cursor with the canonical receipt and
+            // projection. A successor cannot skip an uncommitted acceptance.
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE turns SET resident_output_cursor=?3
+                 WHERE id=?1 AND resident_attempt=?2 AND resident_output_cursor<=?3",
+                    params![local, attempt, cursor],
+                )? == 1,
+                "Resident input acceptance does not match the committed attempt"
+            );
+        }
         if changed == 1 {
             super::topic_publications::accepted_handoff_projection_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {

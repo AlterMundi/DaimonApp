@@ -714,6 +714,13 @@ pub(in crate::app) async fn execute_worker(
                     frame["nativeSessionId"].as_str() == Some(native),
                     "Native input receipt differs from the committed turn"
                 );
+                #[cfg(target_os = "linux")]
+                let resident_position = match &output {
+                    Output::Resident(output) => Some((session, output.cursor())),
+                    Output::Pipe(_) => None,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let resident_position = None;
                 // A withdrawal or reset may fence this receipt after dispatch.
                 // Keep collecting the exposed worker's outcome in that case.
                 if receipt.shared.store.record_routed_input_acceptance(
@@ -726,6 +733,7 @@ pub(in crate::app) async fn execute_worker(
                         .interaction
                         .as_ref()
                         .map(|config| config.entry()),
+                    resident_position,
                 )? {
                     super::topic_publications::wake(receipt.shared.clone(), receipt.input.target);
                 }

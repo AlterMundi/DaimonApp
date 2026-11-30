@@ -72,7 +72,7 @@ def collector(state, evidence):
             return wait_for(visible)
 
         first = evidence / "first-cursor"
-        correction = frame("steer", 2, id="same-correction")
+        correction = frame("steer", 2, id="same-correction", text="Not in the receipt view.")
         if not first.exists():
             assert request(frame("start", 1)) == {"status": "written"}
             accepted = next_event(0)
@@ -91,6 +91,10 @@ def collector(state, evidence):
         assert status["binding"] == BINDING and not status["finished"], status
         assert status["lastOutput"] >= cursor, status
         assert request({"operation": "input_status", "seq": 2}) == {"status": "written"}
+        assert request({"operation": "input_receipt", "after": 1}) == {
+            "seq": 2, "status": "written", "receipt": {"type": "steer", "id": "same-correction"},
+        }
+        assert request({"operation": "input_receipt", "after": 2}) == {"pending": True}
         assert request({"operation": "input_status", "seq": 3}) == {"status": "absent"}
         assert request(frame("steer", 2, id="different")) == {"error": "invalid_operation"}
         steer = next_event(cursor)

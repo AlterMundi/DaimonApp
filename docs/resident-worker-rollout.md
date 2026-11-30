@@ -17,8 +17,10 @@ disconnect without ending the native process or dropping its output.
   write. After a lost acknowledgement, reading the same sequence returns its
   receipt without writing again. A write with an uncertain outcome remains
   uncertain. An attaching collector can inspect the version, exact attempt and
-  retained input status without submitting a frame. A broker restart must never
-  use the same attempt to start a child.
+  retained input status without submitting a frame. The input receipt view
+  follows the existing input sequence and exposes protocol decisions and
+  correlation IDs without repeating prompt, correction or tool-result text.
+  A broker restart must never use the same attempt to start a child.
 - Adapter output is stored before it becomes visible. A succeeding collector
   reads from its committed cursor and observes the terminal state after the
   final output frame. An explicit release after terminal drainage retires the
@@ -75,7 +77,7 @@ The service has an independent lifetime bound. Collector shutdown detaches.
 An explicit failure while collecting can abort only its own attempt.
 
 The canonical turn records the exact resident attempt and output cursor alongside
-its submission and terminal settlement. The live qualification still needs
+its submission, native acceptance and terminal settlement. The live qualification still needs
 rebinding the active attempt, checkpointing the remaining control receipts, and
 restoring the same collector at Gateway startup. Production must continue using the existing
 route until the real Gateway restart and rollback exercise passes.

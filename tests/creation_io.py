@@ -397,6 +397,16 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                 assert 'Claude is still working.' in payload['text'], payload
                 assert '<daimon-result>' not in payload['text'], payload
                 assert self.row("SELECT status FROM turns WHERE id=?", (payload['draft_id'],)) == [('running',)]
+                if resident:
+                    [(attempt, cursor)] = self.row(
+                        "SELECT resident_attempt,resident_output_cursor FROM turns WHERE id=?", (payload['draft_id'],),
+                    )
+                    assert uuid.UUID(attempt)
+                    assert cursor == 2, cursor
+                    assert self.row(
+                        "SELECT json_extract(doc,'$.native_input_accepted') FROM interaction_instructions "
+                        "WHERE json_extract(doc,'$.local_turn')=?", (payload['draft_id'],),
+                    ) == [(1,)]
                 (self.root / 'release-telegram-ingress-fixture').touch()
             return True
 
