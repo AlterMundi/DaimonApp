@@ -637,7 +637,7 @@ async function main() {
     const routedHuman = first?.routedHuman === true;
     const routedHostAccess = first?.routedHostAccess === true;
     const fullAccess = first?.humanOriginal === true || routedHostAccess;
-    const progressOffered = fullAccess && !nativeGoalCommand && first?.progressStream === true;
+    const progressOffered = fullAccess && first?.progressStream === true;
     const alternates = Object.hasOwn(first ?? {}, 'resumeAlternates') ? first.resumeAlternates : [];
     const validResume = prior => closed(prior, ['sessionId', 'scope',
       ...(prior?.quotaBoundary === true ? ['quotaBoundary'] : [])])
