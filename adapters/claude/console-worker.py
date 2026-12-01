@@ -397,6 +397,10 @@ def main(path):
     selected = [start.get("resume"), *start.get("resumeAlternates", [])]
     prior = next((item for item in selected if item and cmw.canonical_uuid(item.get("sessionId"))
                   and cmw.workspace_transcript(config, workspace, item["sessionId"]).exists()), None)
+    if selected[0] and not prior:
+        outcome({"phase": "not_submitted", "reason": "claude_resume_session_missing",
+                 "resumeUnavailable": {key: selected[0][key] for key in ("sessionId", "scope")}})
+        return
     native = prior["sessionId"] if prior else start["freshNativeSessionId"]
     if prior and isinstance(prior.get("scope"), str):
         scope = prior["scope"]

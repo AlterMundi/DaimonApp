@@ -42,7 +42,6 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
-    pub require_recovery_context: bool,
     pub text: &'a str,
     pub attachments: &'a [crate::models::LocalAttachment],
     pub body: Value,
@@ -490,7 +489,6 @@ pub(in crate::app) async fn execute_worker(
         interruption,
         project_checkpoint,
         project_checkpoint_required,
-        require_recovery_context,
         text,
         attachments,
         body,
@@ -634,13 +632,6 @@ pub(in crate::app) async fn execute_worker(
             if let Some(interruption) = interruption {
                 attach_claude_context(&mut start, "interruption", interruption.clone())?;
             }
-            anyhow::ensure!(
-                !require_recovery_context
-                    || start.get("historySeed").is_some()
-                    || start.get("interruption").is_some()
-                    || start.get("projectCheckpoint").is_some(),
-                crate::store::ClaudeContextUnavailable
-            );
         }
         if let Some(topic) = &acp_topic {
             start["workspace"] = json!(topic.workspace);
@@ -1491,6 +1482,19 @@ pub(super) async fn run_portable_turn(
     let outcome = async {
         let (_, body) = observed?;
         let resume = store.prior_portable_session(input, local, &body)?;
+        if store
+            .topic_native_predecessor(local)?
+            .is_some_and(|previous| {
+                resume
+                    .as_ref()
+                    .is_none_or(|candidate| candidate.session_id != previous)
+            })
+        {
+            return Ok(
+                json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            );
+        }
+
         let standing_identity = match &app.shared.config.identity_prompt {
             Some(identity) => match store.get_session(request.session_key)? {
                 Some(session) => identity.for_claude(Some(session.id), &body)?,
@@ -1542,7 +1546,6 @@ pub(super) async fn run_portable_turn(
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
-                require_recovery_context: false,
                 text: prompt.as_deref().unwrap_or(&input.text),
                 attachments: &[],
                 body: body.clone(),
@@ -2259,6 +2262,13 @@ pub(super) async fn run_routed_portable(
         } else {
             Vec::new()
         };
+        let predecessor = store.topic_native_predecessor(local)?;
+        if engine == ForegroundEngine::Claude && let Some(previous) = predecessor.as_ref() {
+            resume.retain(|prior| &prior.session_id == previous);
+            if resume.is_empty() {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+        }
         if let Some(pinned) = &input.recovered_claude_session {
             resume.retain(|prior| &prior.session_id == pinned);
             anyhow::ensure!(
@@ -2312,6 +2322,12 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
+        if engine != ForegroundEngine::Claude
+            && let Some(previous) = predecessor.as_deref()
+            && acp_resume.as_deref().or(bounded_acp_resume.as_deref()) != Some(previous)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
         let human_original = direct_original || conversation_goal;
         let hold_prompt = if human_authored && !native_goal_command {
             super::session_requests::hold_runtime_context(store,input.human_id,input.target)?
@@ -2357,10 +2373,10 @@ pub(super) async fn run_routed_portable(
             }
             _ => None,
         };
-        let mut missing_resume: Option<(String, Value)> = None;
-        loop {
+        {
             let mut exposed = false;
             let mut quote_unavailable = false;
+            let mut session_changed = false;
             let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
@@ -2380,7 +2396,7 @@ pub(super) async fn run_routed_portable(
                 WorkerTurn {
                     id: &input.id,
                     session: &attempt,
-                    resume: if missing_resume.is_some() { &[] } else { &resume },
+                    resume: &resume,
                     acp_topic: acp_workspace.map(|workspace| AcpTopicTurn {
                         workspace,
                         native_session_id: acp_resume.as_deref(),
@@ -2408,7 +2424,6 @@ pub(super) async fn run_routed_portable(
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
-                    require_recovery_context: missing_resume.is_some(),
                     text: if session_goal {
                         input.text.trim_end()
                     } else {
@@ -2435,6 +2450,12 @@ pub(super) async fn run_routed_portable(
                     }),
                 },
                 |prepared| {
+                    if predecessor.as_deref().is_some_and(|native| {
+                        prepared["native_session_id"].as_str() != Some(native)
+                    }) {
+                        session_changed = true;
+                        return Ok(false);
+                    }
                     if cancel.is_cancelled()
                         || input.recovered_claude_session.as_ref().is_some_and(|pinned| {
                             prepared["native_session_id"].as_str() != Some(pinned.as_str())
@@ -2443,9 +2464,6 @@ pub(super) async fn run_routed_portable(
                             prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
                             || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
-                        })
-                        || missing_resume.as_ref().is_some_and(|(scope, _)| {
-                            prepared["native_session_scope"].as_str() != Some(scope.as_str())
                         })
                         || (goal_control && !resume.is_empty() && !resume.iter().any(|prior| {
                             prepared["native_session_id"].as_str() == Some(prior.session_id.as_str())
@@ -2492,40 +2510,21 @@ pub(super) async fn run_routed_portable(
                     "residentSchema":outcome["residentSchema"],
                 }));
             }
+            if session_changed {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
             if !exposed && !cancel.is_cancelled()
                 && (quote_unavailable || result.as_ref().is_err_and(|error| {
                     error.is::<crate::store::ClaudeContextUnavailable>()
                 }))
             {
-                let mut outcome = missing_resume
-                    .map(|(_, original)| original)
-                    .unwrap_or_else(|| json!({"phase":"not_submitted"}));
+                return Ok(json!({"phase":"not_submitted","contextUnavailable":true}));
+            }
+            let mut outcome = result?;
+            if !cancel.is_cancelled() && missing_resume_scope(&outcome).is_some() {
                 outcome["contextUnavailable"] = json!(true);
-                break Ok(outcome);
             }
-            if let Some((_, missing)) = missing_resume {
-                // Keep the missing-session evidence when the replacement never
-                // reached exposure. Once exposed, only its outcome may settle it.
-                break if exposed { result } else { Ok(missing) };
-            }
-            let Ok(mut outcome) = result else {
-                break result;
-            };
-            let usable_project = verified_checkpoint.as_ref().filter(|startup| startup.is_selected())
-                .map_or(project_checkpoint.is_some(), crate::store::ProjectStartup::is_verified);
-            let Some(scope) = missing_resume_scope(&outcome) else {
-                break Ok(outcome);
-            };
-            if quota_pin.is_some() || input.recovered_claude_session.is_some() {
-                break Ok(outcome);
-            }
-            if history_seed.is_none() && interruption.is_none() && !usable_project {
-                if !cancel.is_cancelled() {
-                    outcome["contextUnavailable"] = json!(true);
-                }
-                break Ok(outcome);
-            }
-            missing_resume = Some((scope.to_owned(), outcome));
+            Ok(outcome)
         }
     }.await.unwrap_or(Value::Null);
     if let Some(obj) = outcome.as_object_mut() {
@@ -2625,6 +2624,18 @@ fn notice_routed_outcome(
                 &instruction,
                 local,
             );
+        } else if human_authored
+            && instruction.local_turn == Some(local)
+            && store
+                .retained_portable_preparation_failure(&input.id, input.human_id)?
+                .as_deref()
+                == Some("topic_native_session_unavailable")
+        {
+            super::routing::notice(
+                app.shared.clone(),
+                input.origin.clone(),
+                "Your message is saved. This topic's native session could not be resumed.".into(),
+            );
         } else if human_authored && instruction.native_tool_declined {
             super::routing::notice_native_tool_declined(app.shared.clone(), &instruction, local);
         } else if human_authored
@@ -2705,7 +2716,6 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
-                require_recovery_context: false,
                 text: "Synthetic prompt",
                 attachments: &[],
                 body: json!({}),

@@ -2080,6 +2080,8 @@ impl Store {
                       AND ((i.phase='cancelled'
                             AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
                             AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id)
+                        OR (i.phase='retained_unsent'
+                            AND json_extract(i.doc,'$.preparation_failure')='claude_resume_session_missing')
                         OR (i.phase IN ('rejected','uncertain')
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
@@ -2449,6 +2451,11 @@ impl Store {
         if current.phase != Phase::Queued
             || current.local_turn != Some(local)
             || !current_on(&tx, &current, &self.instance_id)?
+        {
+            return Ok(false);
+        }
+        if crate::store::topic_native_predecessor_on(&tx, local)?
+            .is_some_and(|previous| previous != native)
         {
             return Ok(false);
         }
@@ -3095,7 +3102,9 @@ impl Store {
                     | "muse_subscription_credential_required"
                     | "muse_host_unavailable"
                     | "muse_native_session_unconfirmed"
-                    | "gateway_submission_not_recorded"),
+                    | "gateway_submission_not_recorded"
+                    | "topic_native_session_unavailable"
+                    | "claude_resume_session_missing"),
                 ) => Some(reason),
                 _ if outcome.is_null() => Some("adapter_preparation_failed"),
                 _ => None,
@@ -3965,6 +3974,36 @@ mod tests {
         store.interaction_transport(&uncertain.id, 100, local, Phase::Uncertain, None)?;
         assert!(!store.interaction_recover_telegram_owner(&uncertain.id, 100)?);
         assert!(!store.interaction_recover_telegram_owner(&first.id, 100)?);
+        let request = TurnRequest {
+            prompt: later.text.clone(),
+            ..request
+        };
+        let (next, _) = store.begin_routed_portable(&later, &request)?.unwrap();
+        // An adapter can allocate another session ID before its send fence.
+        // That ID must never receive the original in the current generation.
+        assert!(!store.expose_routed_portable(
+            &later,
+            next,
+            &owner,
+            &json!({"native_session_id":Uuid::new_v4(),"native_session_scope":"a".repeat(64)}),
+            false,
+            Default::default(),
+        )?);
+        assert_eq!(
+            store
+                .interaction_instruction(&later.id, 100)?
+                .unwrap()
+                .phase,
+            Phase::Queued
+        );
+        assert!(store.expose_routed_portable(
+            &later,
+            next,
+            &owner,
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            false,
+            Default::default(),
+        )?);
         Ok(())
     }
 
@@ -4045,6 +4084,39 @@ mod tests {
                 .as_deref(),
             Some("initial")
         );
+    }
+
+    #[test]
+    fn topic_continuity_includes_uncertain_predecessors_and_respects_explicit_generation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let owner = store
+            .ensure_session(SessionKey::new(100, Some(7)), 100, &defaults)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let turn = |harness, generation, status, native| {
+            conn.query_row(
+                "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                   execution_harness,execution_generation)
+                 VALUES (?1,100,'test',?2,'2026-11-30',?3,?4,?5) RETURNING id",
+                params![owner.id, status, native, harness, generation], |row| row.get::<_, i64>(0),
+            ).unwrap()
+        };
+        for harness in ["claude", "antigravity", "qwen", "minimax", "muse", "goose"] {
+            turn(harness, "before-reset", "completed", Some("older"));
+            turn(harness, "before-reset", "failed", Some("latest"));
+            turn(harness, "before-reset", "failed", None);
+            let local = turn(harness, "before-reset", "running", None);
+            assert_eq!(
+                topic_native_predecessor_on(&conn, local)
+                    .unwrap()
+                    .as_deref(),
+                Some("latest")
+            );
+            let renewed = turn(harness, "after-reset", "running", None);
+            assert_eq!(topic_native_predecessor_on(&conn, renewed).unwrap(), None);
+        }
     }
 
     #[test]

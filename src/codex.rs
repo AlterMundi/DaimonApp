@@ -4066,6 +4066,12 @@ impl AppServerProcess {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("app-server `{method}` response missing thread id"))?;
+        if method == "thread/resume" {
+            anyhow::ensure!(
+                session.codex_thread_id.as_deref() == Some(thread_id.as_str()),
+                "Native Codex returned a different session; the input was not submitted"
+            );
+        }
         let model = response
             .get("model")
             .and_then(Value::as_str)

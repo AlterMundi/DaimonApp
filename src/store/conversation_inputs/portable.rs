@@ -327,8 +327,7 @@ impl Store {
              JOIN conversation_inputs p ON p.local_turn=t.id
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
              WHERE t.id<current.id AND t.from_user_id=?2 AND t.execution_harness=?3
-               AND t.execution_generation=current.execution_generation AND
-                  (t.native_thread_id IS NOT NULL OR t.execution_native_scope='resume_unavailable')
+               AND t.execution_generation=current.execution_generation AND t.native_thread_id IS NOT NULL
                AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
              ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name()],
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
@@ -379,6 +378,11 @@ impl Store {
         if current.phase != "queued"
             || current.local_turn != Some(local)
             || !admitted_on(&tx, &current, &self.instance_id)?
+        {
+            return Ok(false);
+        }
+        if crate::store::topic_native_predecessor_on(&tx, local)?
+            .is_some_and(|previous| previous != session)
         {
             return Ok(false);
         }

@@ -112,6 +112,28 @@ fn record_turn_started_on(
     Ok(id)
 }
 
+// A portable topic may have one native session per harness and generation.
+fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT prior.native_thread_id FROM turns active JOIN turns prior
+           ON prior.session_id=active.session_id
+          AND prior.execution_generation=active.execution_generation
+          AND prior.execution_harness=active.execution_harness
+         WHERE active.id=?1 AND prior.id<active.id AND prior.native_thread_id IS NOT NULL
+         ORDER BY prior.id DESC LIMIT 1",
+            [local],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+impl Store {
+    pub(crate) fn topic_native_predecessor(&self, local: i64) -> Result<Option<String>> {
+        topic_native_predecessor_on(&self.conn.lock().expect("store mutex poisoned"), local)
+    }
+}
+
 fn retain_claude_session_usage_on(
     tx: &Connection,
     local: i64,

@@ -930,6 +930,13 @@ known-unsent input; `/interaction retry ID` selects retained known-unsent input
 for recovery. Other native controls remain available in their own conversation.
 These operations do not initiate coordinated global Stop.
 
+A topic keeps its native session when the next message arrives. The Gateway checks
+the session before sending input. If the selected session cannot be resumed, the
+original stays saved. An explicit `/new` rotates the topic generation and lets
+the next original establish a fresh native session. Codex also supports an
+explicit project-successor reservation for a missing rollout. A quota cut or an
+unconfirmed outcome does not authorize a new session.
+
 For a stalled direct Telegram input in an idle Claude topic, the local owner can
 select its exact journal instruction with
 `--control CONFIG input recover-retained-telegram INSTRUCTION`. Select the oldest
