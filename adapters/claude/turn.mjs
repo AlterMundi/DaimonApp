@@ -13,6 +13,7 @@ export const SKILL_NAMESPACE = 'compaii-shared';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
+const MAX_CHECKPOINT_CHARS = 3000;
 const TOOL_SEARCH_MIN_CATALOG = 10;
 
 // Operational guidance for the identity-first variant. Verify the native
@@ -262,6 +263,12 @@ export async function runClaudeTurn({
   let observedAcceptance = false;
   let observedInputStatus = false;
   let rootOutcome;
+  // A native /goal keeps one query open across its iterations. Each
+  // not-yet-met evaluation closes an iteration; its last root reply is a
+  // checkpoint the human can read before the goal ends.
+  let goalReply;
+  let goalIteration = 0;
+  let remainingCheckpoints = 64;
   let steeringReady = false;
   let steerDeadline;
   let interruptSupported = false;
@@ -489,6 +496,26 @@ export async function runClaudeTurn({
           && event.capabilities.includes('interrupt_cancel_queued_v1');
       }
       if (!dispatched || event.session_id !== input.sessionId) continue;
+      if (onProgress && !rootOutcome) {
+        if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error
+            && !event.ambient && Array.isArray(event.message?.content)) {
+          const text = event.message.content
+            .filter(block => block?.type === 'text' && typeof block.text === 'string')
+            .map(block => block.text).join('').trim();
+          if (text) goalReply = text;
+        }
+        const iterations = event.type === 'active_goal' ? event.value?.iterations : undefined;
+        // A newly set goal starts counting again.
+        if (Number.isSafeInteger(iterations) && iterations < goalIteration) goalIteration = iterations;
+        if (Number.isSafeInteger(iterations) && iterations > goalIteration) {
+          goalIteration = iterations;
+          if (goalReply && remainingCheckpoints) {
+            remainingCheckpoints--;
+            await onProgress({ kind: 'checkpoint', iteration: iterations, text: goalReply.slice(0, MAX_CHECKPOINT_CHARS) });
+          }
+          goalReply = undefined;
+        }
+      }
       if (event.type === 'rate_limit_event') {
         observedLimit = event.rate_limit_info?.status === 'rejected'
           ? limitWindow(event.rate_limit_info) : undefined;
