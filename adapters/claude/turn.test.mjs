@@ -463,6 +463,48 @@ test('Claude progress keeps tool names, child status and only the active draft',
   assert.equal(result.text, 'Selected final.');
 });
 
+test('Claude goal iterations publish their last root reply as checkpoints', async () => {
+  const reported = [];
+  const assistant = (id, text, fields = {}) => ({
+    type: 'assistant', session_id: input.sessionId, parent_tool_use_id: null,
+    message: { id, content: [{ type: 'text', text }] }, ...fields,
+  });
+  const goal = (iterations, extra = {}) => ({ type: 'active_goal', session_id: input.sessionId,
+    uuid: crypto.randomUUID(), value: iterations === null ? null
+      : { condition: 'done', iterations, set_at: 1, tokens_at_start: 0, ...extra } });
+  const result = await runClaudeTurn(options({
+    beforeSubmit: () => true,
+    onProgress: async item => { if (item.kind === 'checkpoint') reported.push(item); },
+    query: ({ prompt }) => ({
+      async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+      async mcpServerStatus() { return connected; },
+      async *[Symbol.asyncIterator]() {
+        assert.equal((await prompt.next()).value.uuid, input.id);
+        yield goal(0);
+        yield assistant('a', 'Working on step one.', { user_message_uuid: input.id });
+        yield assistant('child', 'Child text.', { parent_tool_use_id: 'tool' });
+        yield assistant('b', 'Step one done.');
+        yield goal(1, { last_reason: 'not yet' });
+        yield goal(1);
+        yield assistant('c', 'Ambient.', { ambient: true });
+        yield goal(2);
+        yield assistant('d', 'Step two done.');
+        yield goal(3);
+        yield assistant('e', 'All done.');
+        yield goal(null);
+        yield { type: 'result', session_id: input.sessionId, subtype: 'success',
+          is_error: false, user_message_uuid: input.id, result: 'All done.' };
+      },
+      close() {},
+    }),
+  }));
+  assert.equal(result.phase, 'completed');
+  assert.deepEqual(reported, [
+    { kind: 'checkpoint', iteration: 1, text: 'Step one done.' },
+    { kind: 'checkpoint', iteration: 3, text: 'Step two done.' },
+  ]);
+});
+
 test('pinned Agent SDK observes the effective MCP catalog without releasing a prompt',
   { skip: !sdkPath || !claudePath, timeout: 25_000 }, async () => {
     const { query, tool, createSdkMcpServer } = await import(pathToFileURL(sdkPath));

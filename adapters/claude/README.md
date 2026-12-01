@@ -191,6 +191,13 @@ The adapter supports native goal inspection, setting a condition and clearing
 it. It declines Gateway's `/goal pause` and `/goal resume` before native
 submission until those controls have a compatible implementation. A plain
 argument to Claude's native `/goal` command may replace the goal condition.
+A native goal keeps one turn open across its iterations. When Claude reports
+an iteration whose condition is not yet met (`active_goal`), the adapter sends
+that iteration's last root reply as a `checkpoint` progress frame. Gateway posts
+it in the Telegram topic as an ordinary message labeled with the iteration,
+at most 64 per turn and 3000 characters each. Checkpoints are progress only:
+the canonical final reply is unchanged, and a resident turn recovered after a
+Gateway replacement does not repost checkpoints it already emitted.
 Deploy and roll back the Gateway binary
 and Claude adapter together, since older workers reject the added start field.
 

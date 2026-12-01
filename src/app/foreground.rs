@@ -80,7 +80,13 @@ pub(super) struct WorkerProgress {
     drafts: tokio::sync::watch::Sender<String>,
     task: tokio::task::JoinHandle<()>,
     text: String,
+    /// Durable messages for completed iterations of a native goal.
+    checkpoints: Option<tokio::sync::mpsc::UnboundedSender<(u64, String)>>,
+    checkpoint_task: Option<tokio::task::JoinHandle<()>>,
 }
+
+const MAX_GOAL_CHECKPOINTS: usize = 64;
+const MAX_GOAL_CHECKPOINT_CHARS: usize = 3000;
 
 impl WorkerProgress {
     fn telegram(shared: &Arc<AppShared>, key: crate::models::SessionKey, local_turn: i64) -> Self {
@@ -88,6 +94,34 @@ impl WorkerProgress {
         let telegram = super::presentation::turn_telegram(shared, Some(local_turn));
         let debounce = std::time::Duration::from_millis(shared.config.edit_debounce_ms)
             .max(crate::telegram::outbound_interval_for_chat(key.chat_id));
+        let (checkpoints, mut pending) = tokio::sync::mpsc::unbounded_channel::<(u64, String)>();
+        let checkpoint_telegram = telegram.clone();
+        let checkpoint_task = tokio::spawn(async move {
+            let thread = Some(key.thread_id).filter(|thread| *thread != 0);
+            let mut sent = 0;
+            while let Some((iteration, text)) = pending.recv().await {
+                if sent == MAX_GOAL_CHECKPOINTS {
+                    break;
+                }
+                sent += 1;
+                let body = format!(
+                    "<i>Goal · iteration {iteration}</i>\n\n{}",
+                    crate::render::render_markdown_to_html(&text)
+                );
+                // A checkpoint is progress. Its failure never replaces or
+                // delays the canonical final reply.
+                if let Err(error) = checkpoint_telegram
+                    .send_message(crate::telegram::SendMessage::html(
+                        key.chat_id,
+                        thread,
+                        body,
+                    ))
+                    .await
+                {
+                    tracing::warn!(local_turn, %error, "Telegram did not accept the goal checkpoint");
+                }
+            }
+        });
         let task = tokio::spawn(async move {
             let mut delivered = false;
             while updates.changed().await.is_ok() {
@@ -128,6 +162,8 @@ impl WorkerProgress {
             drafts,
             task,
             text: String::new(),
+            checkpoints: Some(checkpoints),
+            checkpoint_task: Some(checkpoint_task),
         }
     }
 
@@ -138,6 +174,21 @@ impl WorkerProgress {
     }
 
     fn receive(&mut self, progress: &Value, publish: bool) {
+        if progress["kind"] == "checkpoint" {
+            if let (Some(iteration), Some(text), Some(checkpoints)) = (
+                progress["iteration"].as_u64(),
+                progress["text"].as_str(),
+                self.checkpoints.as_ref(),
+            ) {
+                let text: String = text.chars().take(MAX_GOAL_CHECKPOINT_CHARS).collect();
+                if publish && !text.trim().is_empty() {
+                    // The next iteration starts a fresh live preview.
+                    self.text.clear();
+                    let _ = checkpoints.send((iteration, text));
+                }
+            }
+            return;
+        }
         if matches!(progress["kind"].as_str(), Some("tool" | "subagent")) {
             if publish {
                 self.working();
@@ -174,7 +225,43 @@ impl WorkerProgress {
 impl Drop for WorkerProgress {
     fn drop(&mut self) {
         self.task.abort();
+        // Let queued checkpoints finish; closing the channel ends the task.
+        self.checkpoints.take();
+        self.checkpoint_task.take();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_goal_checkpoints_are_bounded_and_only_sent_when_published() {
+    let (drafts, _updates) = tokio::sync::watch::channel(String::new());
+    let (checkpoints, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let mut progress = WorkerProgress {
+        drafts,
+        task: tokio::spawn(std::future::pending()),
+        text: "Live preview".to_owned(),
+        checkpoints: Some(checkpoints),
+        checkpoint_task: None,
+    };
+    progress.receive(
+        &json!({"kind":"checkpoint","iteration":1,"text":"Replayed"}),
+        false,
+    );
+    progress.receive(
+        &json!({"kind":"checkpoint","iteration":2,"text":"  "}),
+        true,
+    );
+    progress.receive(&json!({"kind":"checkpoint","text":"No iteration"}), true);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(progress.text, "Live preview");
+    progress.receive(
+        &json!({"kind":"checkpoint","iteration":3,"text":"x".repeat(5000)}),
+        true,
+    );
+    let (iteration, text) = sent.try_recv().unwrap();
+    assert_eq!(iteration, 3);
+    assert_eq!(text.chars().count(), MAX_GOAL_CHECKPOINT_CHARS);
+    assert!(progress.text.is_empty());
 }
 
 #[cfg(test)]
@@ -185,6 +272,8 @@ async fn claude_progress_reconstructs_one_preview_before_receiving_new_text() {
         drafts,
         task: tokio::spawn(std::future::pending()),
         text: String::new(),
+        checkpoints: None,
+        checkpoint_task: None,
     };
     progress.working();
     assert_eq!(&*updates.borrow_and_update(), "Working…");
@@ -2290,7 +2379,7 @@ pub(super) async fn run_routed_portable(
                     steering: steering.as_mut(),
                     resident: config.resident_worker.as_ref(),
                     progress: (engine == ForegroundEngine::Claude
-                        && direct_original && routed_host_access && !native_goal_command
+                        && direct_original && routed_host_access
                         && input.target.chat_id > 0
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
