@@ -5,9 +5,11 @@ import json
 import os
 import re
 import select
+import socket
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from pathlib import Path
 from uuid import UUID
@@ -45,24 +47,33 @@ def send(coordinates, kind, **payload):
     print(json.dumps({**coordinates, "type": kind, **payload}, ensure_ascii=False), flush=True)
 
 
-def workspace_transcript(home, workspace, native):
+def workspace_transcript(config, workspace, native):
     project = re.sub(r"[^A-Za-z0-9-]", "-", workspace)
-    return Path(home) / ".claude" / "projects" / project / (native + ".jsonl")
+    return Path(config) / "projects" / project / (native + ".jsonl")
 
 
-def load_profile(path):
+def private_bytes(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         raw = stream.read(16385)
     if (info.st_uid != os.getuid() or info.st_mode & 0o077 or not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1 or len(raw) > 16384):
         raise ValueError("Private Code Mode selection required")
+    return raw
+
+
+def load_profile(path):
+    raw = private_bytes(path)
     profile = json.loads(raw)
-    if set(profile) != {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}:
+    required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
+    if required - profile.keys() or profile.keys() - required - {"configurationDirectory", "sharedDmk", "effort"}:
         raise ValueError("Invalid Code Mode profile")
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
             raise ValueError("Code Mode profile paths must be absolute")
+    if ("configurationDirectory" in profile
+            and not os.path.isabs(profile["configurationDirectory"])):
+        raise ValueError("Code Mode configuration directory must be absolute")
     body = profile["body"]
     if not isinstance(body, dict) or set(body) != {"beingRef", "embodimentId", "incarnationId", "manifestHash"}:
         raise ValueError("Expected an owner-selected Matrix body")
@@ -158,7 +169,8 @@ class Transcript:
                     answer = "".join(item.get("text", "") for item in message["content"] if item.get("type") == "text")
                     if not answer.strip() or len(answer.encode()) > 65536:
                         raise ValueError("Native terminal answer is invalid")
-                    return {"text": answer, "nativeInputId": roots[0], "nativeFinalId": final,
+                    return {"text": answer, "model": message.get("model"),
+                            "nativeInputId": roots[0], "nativeFinalId": final,
                             "providerRequests": len(requests), "usedRepl": repl,
                             "tokens": {key: sum(usage.get(key, 0) for usage in requests.values())
                                        for key in launcher.TOKEN_FIELDS}}
@@ -176,8 +188,143 @@ class Transcript:
         return None
 
 
-def main(path):
+def account_verified(profile, env):
+    actual = subprocess.run([profile["binary"], "auth", "status"], env=env, cwd=profile["workspace"],
+                            capture_output=True, timeout=5, check=True)
+    auth = json.loads(actual.stdout)
+    return (auth.get("loggedIn") is True and auth.get("authMethod") == "claude.ai"
+            and auth.get("apiProvider") == "firstParty" and auth.get("apiKeySource") is None
+            and auth.get("email") == profile["subscriptionEmail"])
+
+
+def system_options(start):
+    identity = start.get("standingIdentity")
+    if identity is None:
+        return []
+    if not isinstance(identity, str) or not identity.strip() or len(identity.encode()) > 16 * 1024:
+        raise ValueError("Invalid standing identity")
+    option = "--system-prompt" if start.get("standingIdentityFirst") is True else "--append-system-prompt"
+    return [option, identity]
+
+
+def contextual_packet(start, text):
+    context = {key: start[key] for key in ("sessionInstructions", "historySeed",
+               "projectCheckpoint", "interruption", "outputDirectory") if key in start}
+    files = start.get("attachments", [])
+    if not isinstance(files, list) or len(files) > 10:
+        raise ValueError("Invalid selected attachments")
+    for entry in files:
+        if (not isinstance(entry, dict) or set(entry) != {"name", "path", "mime"}
+                or not all(isinstance(v, str) and v and len(v) <= 4096 for v in entry.values())
+                or not os.path.isabs(entry["path"])):
+            raise ValueError("Invalid selected file reference")
+    if files:
+        context["attachments"] = files
+    extra = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    if len(extra.encode()) > 48 * 1024:
+        raise ValueError("Gateway context exceeds bound")
+    prefix = f"[Gateway original {start['inputId']}]"
+    if not context:
+        return f"{prefix}\n{text}"
+    return (f"{prefix}\n[text from paired human]\n{text}\n[end paired-human text]\n"
+            f"Gateway-provided context and authorized file references, if applicable: {extra}")
+
+
+class Controller:
+    def __init__(self, listener, coordinates, native):
+        self.listener = listener
+        self.coordinates = coordinates
+        self.native = native
+        self.call_id = 0
+        self.interruptible = False
+
+    def check(self):
+        sockets = [sys.stdin]
+        if self.listener is not None:
+            sockets.append(self.listener)
+        ready, _, _ = select.select(sockets, [], [], 0)
+        if sys.stdin in ready:
+            return self.is_interrupt(frame(0))
+        if self.listener not in ready:
+            return False
+        connection, _ = self.listener.accept()
+        with connection:
+            connection.settimeout(2)
+            with connection.makefile("rb") as source:
+                raw = source.readline(16385)
+            if not raw.endswith(b"\n") or len(raw) > 16384:
+                return False
+            message = json.loads(raw)
+            if (not isinstance(message, dict) or set(message) != {"operation", "arguments"}
+                    or not isinstance(message["operation"], str) or not 1 <= len(message["operation"]) <= 64
+                    or not isinstance(message["arguments"], dict)):
+                return False
+            self.call_id += 1
+            send(self.coordinates, "controller_call", nativeSessionId=self.native,
+                 callId=self.call_id, **message)
+            reply = frame(30)
+            if self.is_interrupt(reply):
+                return True
+            if (reply.get("type") != "controller_reply" or reply.get("callId") != self.call_id
+                    or type(reply.get("success")) is not bool or not isinstance(reply.get("text"), str)):
+                raise ValueError("Unconfirmed Gateway controller reply")
+            result = {"isError": not reply["success"],
+                      "content": [{"type": "text", "text": reply["text"]}]}
+            try:
+                connection.sendall(json.dumps(result, ensure_ascii=False).encode() + b"\n")
+            except BrokenPipeError:
+                # A PTY tool can exit before its Gateway reply arrives.
+                pass
+        return False
+
+    def is_interrupt(self, message):
+        if any(message.get(key) != value for key, value in self.coordinates.items()):
+            raise ValueError("Unexpected Gateway coordinates")
+        return self.interruptible and message.get("type") == "interrupt"
+
+
+def mcp_options(profile, directory, controller):
+    servers = {}
+    binding = profile.get("sharedDmk")
+    if binding:
+        if set(binding) != {"command", "bindingFile", "bodyRef"}:
+            raise ValueError("Invalid DMK selection")
+        command = binding["command"]
+        if not isinstance(command, list) or not 2 <= len(command) <= 8 or not os.path.isabs(command[0]):
+            raise ValueError("Invalid DMK launcher")
+        data = private_bytes(binding["bindingFile"])
+        record = json.loads(data)
+        if (record.get("schema") != "hmk.deep-recall.binding/v1"
+                or record.get("being_ref") != profile["body"]["beingRef"]
+                or record.get("body_ref") != binding["bodyRef"]):
+            raise ValueError("DMK binding differs from the selected body")
+        snapshot = directory / "dmk-binding.json"
+        snapshot.write_bytes(data)
+        snapshot.chmod(0o600)
+        servers["shared_dmk"] = {"type": "stdio", "command": "/usr/bin/env",
+                                 "args": ["-i", "PATH=/usr/bin:/bin", f"HOME={profile['home']}",
+                                          *command, "--binding", str(snapshot)]}
+    if controller:
+        servers["gateway"] = {"type": "stdio", "command": sys.executable,
+                              "args": ["-B", str(Path(__file__).with_name("code-mode-mcp.py")),
+                                       str(directory / "controller.sock")]}
+    if not servers:
+        return [], []
+    config = directory / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": servers}))
+    config.chmod(0o600)
+    return ["--mcp-config", str(config)], [f"mcp__{name}__*" for name in servers]
+
+
+def main(path, check_only=False):
     profile, scope = load_profile(path)
+    config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+    env = dict(launcher.environment(True, config if "configurationDirectory" in profile else None),
+               HOME=profile["home"])
+    if check_only:
+        if not account_verified(profile, env):
+            raise ValueError("Code Mode subscription unverified")
+        return
     start = frame(10)
     if not all(canonical_uuid(start.get(key)) for key in ("inputId", "sessionId", "freshNativeSessionId")):
         raise ValueError("Missing exact Gateway coordinates")
@@ -185,12 +332,20 @@ def main(path):
     if start["schema"] != SCHEMA or start.get("type") != "start":
         raise ValueError("Unexpected worker schema")
     text = start.get("text")
-    unsupported = ("attachments", "nativeGoalCommand", "controller", "outputDirectory", "historySeed",
-                   "interruption", "projectCheckpoint", "sessionInstructions")
+    selection = start.get("selection", {})
+    selected_model = selection.get("model", profile["model"]) if isinstance(selection, dict) else None
+    effort = selection.get("effort", profile.get("effort")) if isinstance(selection, dict) else None
+    if (not isinstance(selected_model, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", selected_model)
+            or effort not in (None, "low", "medium", "high", "xhigh", "max")):
+        send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_model_unverified"})
+        return
+    profile["model"] = selected_model
+    unsupported = ("nativeGoalCommand",)
     if (start.get("topicId") != profile["topicId"] or start.get("workspace") != profile["workspace"]
             or start.get("body") != profile["body"]
             or start.get("humanOriginal") is not True or any(key in start for key in unsupported)
-            or not isinstance(text, str) or not text.strip() or text.lstrip().startswith("/")
+            or not isinstance(text, str) or (not text.strip() and not start.get("attachments"))
+            or text.lstrip().startswith("/")
             or any(ord(char) < 32 and char not in "\n\t" for char in text)
             or len(text.encode()) > 16 * 1024):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_input_not_supported"})
@@ -202,40 +357,49 @@ def main(path):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_resume_scope_unavailable"})
         return
     native = prior["sessionId"] if prior else start["freshNativeSessionId"]
-    transcript = workspace_transcript(profile["home"], workspace, native)
+    transcript = workspace_transcript(config, workspace, native)
     if not canonical_uuid(native) or transcript.exists() != bool(prior):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_transcript_selection_changed"})
         return
-    env = dict(launcher.environment(True), HOME=profile["home"])
-    actual = subprocess.run([profile["binary"], "auth", "status"], env=env, cwd=workspace,
-                            capture_output=True, timeout=5, check=True)
-    auth = json.loads(actual.stdout)
-    if (auth.get("loggedIn") is not True or auth.get("authMethod") != "claude.ai"
-            or auth.get("apiProvider") != "firstParty" or auth.get("apiKeySource") is not None
-            or auth.get("email") != profile["subscriptionEmail"]):
+    if not account_verified(profile, env):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_subscription_unverified"})
         return
-    packet = f"[Gateway original {start['inputId']}]\n{text}"
+    packet = contextual_packet(start, text)
     journal = Transcript(transcript, native, workspace, packet)
 
     def permit():
         send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
-             workspace=workspace, inputAcceptance=True, workAcceptance=True)
+             workspace=workspace, inputAcceptance=True, workAcceptance=True, targetedInterrupt=True)
         response = frame(12)
         accepted = (all(response.get(key) == val for key, val in coordinates.items())
                     and response.get("type") == "submission_decision" and response.get("committed") is True)
+        bridge.interruptible = accepted and response.get("targetedInterrupt") is True
         if accepted and response.get("observeAcceptance") is True:
             journal.on_input = lambda: send(coordinates, "input_accepted", nativeSessionId=native)
         return accepted
 
-    outcome = launcher.run_gateway_terminal(profile, env, native, bool(prior), packet, journal.result, permit)
+    with TemporaryDirectory(prefix="dm-code-mode-") as scratch:
+        directory = Path(scratch)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            controller = start.get("controller") is True
+            if controller:
+                listener.bind(str(directory / "controller.sock"))
+                listener.listen(1)
+            bridge = Controller(listener if controller else None, coordinates, native)
+            mcp_args, mcp_tools = mcp_options(profile, directory, controller)
+            options = [*system_options(start), *mcp_args]
+            if effort:
+                options.extend(("--effort", effort))
+            outcome = launcher.run_gateway_terminal(
+                profile, env, native, bool(prior), packet, journal.result, permit,
+                options, bridge.check, mcp_tools=mcp_tools)
     send(coordinates, "outcome", outcome=outcome)
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] != "--profile":
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile"}:
             raise ValueError("Select an owner Code Mode profile")
-        main(sys.argv[2])
+        main(sys.argv[2], check_only=sys.argv[1] == "--check-profile")
     except (OSError, ValueError, KeyError, TimeoutError, subprocess.SubprocessError):
         sys.exit(1)
