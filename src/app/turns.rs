@@ -1170,7 +1170,7 @@ pub(super) async fn process_turn(
                                 if let Some(id)=interaction.as_deref() {
                                     shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Accepted,Some(&native_id))?;
                                     // A visible handoff also tells its caller topic that work started.
-                                    let _=super::topic_publications::recover(shared.clone());
+                                    let _=super::topic_publications::recover_handoffs(shared.clone());
                                 }
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,"resume_accepted",Some(turn_id),Some(&native_id))?;}
 
@@ -1592,7 +1592,7 @@ pub(super) async fn process_turn(
         }
         shared.store.set_session_busy(session.key, false)?;
         // A visible handoff may have settled with a non-success state.
-        let _ = super::topic_publications::recover(shared.clone());
+        let _ = super::topic_publications::recover_handoffs(shared.clone());
         let declaration_exists =
             fs::symlink_metadata(turn_workspace.root.join(interactions::MANIFEST)).is_ok();
         let mut declaration_retained = declaration_exists;

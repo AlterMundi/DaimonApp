@@ -1078,6 +1078,14 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn topic_handoff_targets(&self) -> Result<Vec<SessionKey>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' AND p.kind IN ('handoff_request','handoff_running','handoff_result','handoff_outcome') LIMIT 512")?;
+        Ok(query
+            .query_map([], |r| Ok(SessionKey::new(r.get(0)?, Some(r.get(1)?))))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// SQLite serializes the queue per destination, independent of its producer.
     pub fn topic_publication_claim(
         &self,
