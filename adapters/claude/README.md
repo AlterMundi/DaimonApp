@@ -81,6 +81,75 @@ outside the native stream can return to Gateway's queue. A write or execution wi
 an unconfirmed outcome retains the original without replay. This path never
 requests an immediate interrupt.
 
+### Code Mode terminal adapter candidate
+
+`code-mode-worker.py` speaks the Claude Gateway JSONL worker protocol for
+one paired-human turn on an explicitly selected topic. Its private profile
+fixes the topic, workspace, selected subscription and signed body. An optional
+`configurationDirectory` selects the same Claude configuration for auth status,
+the PTY and native transcripts. Run `--check-profile PROFILE` to verify the
+direct subscription without submitting a prompt. Complete native onboarding
+and approve the exact dedicated workspace in Claude before selecting the worker.
+It waits for the native Code Mode readiness indicator, obtains Gateway's
+submission decision, and attributes the terminal response through the exact
+native user record and its descendants. Terminal screen contents are used
+only for readiness. The native JSONL supplies the actual answer and provider
+usage. A lost terminal or an unconfirmed answer after submission stays
+uncertain.
+
+The isolated test uses a synthetic terminal and covers fresh submission,
+journal refusal and resume, including an unrelated terminal record. When
+Gateway requests acceptance evidence, the worker emits one receipt only
+after an assistant request appears below the exact retained native original.
+Run the test
+with `python3 -B adapters/claude/code-mode-worker-test.py`. The candidate
+requires a terminal-native resume scope and refuses to take over a live SDK
+session. Retained startup context, attachment references and the turn output
+directory accompany the paired-human original. The standing identity uses the
+selected system prompt option. The native terminal loads a strict MCP config
+with the per-turn Gateway controller and the selected read-only DMK binding,
+when provided. No Gateway access token is passed to Claude. The worker accepts
+an exact Gateway interrupt after negotiation. Messages arriving during a turn
+use the existing topic queue until native steering is separately qualified.
+
+The synthetic PTY qualifies the same original through the native JSONL, exact
+resume, refusal and the controller relay. Qualify real inference and the
+receiving file and MCP behavior before pointing a dedicated topic at the worker.
+Keep the SDK route selected for all other topics.
+
+### Claude as the integrating conversation
+
+Qualify Code Mode in a separate topic before changing the integrating
+conversation's connector. The Agent SDK integrating route currently exposes
+`capabilities`, `inputs`, `candidates`, `target_inputs`, `dispatch`,
+`conversation` and `conversation_part`. The last two read the attributed
+shared conversation feed. They do not independently qualify inspection of a
+selected worker's native history. Corrections use the original input and the
+receiving worker's steer or known-unsent queue contract.
+
+Compare the installed Code Mode connector against the existing integrating
+controller before selection. Use one synthetic paired original, one Codex
+worker, and one selected non-Codex worker. Keep native authentication,
+destination generation and visible receipts in the test. Cover:
+
+- General and selected-topic conversation search, quoted source readback,
+  complete canonical results, work history, and denied cross-owner reads.
+- Durable dispatch, topic creation, exact amendments, in-turn steer on
+  each capable worker, result delivery during and after a turn, and explicit
+  queued behavior on workers without steer.
+- Goal inspection and conditional create, edit, pause, resume and clear on
+  owned targets, with exact native revision, existing delegation, accounting,
+  and unsupported states. Include a Claude-owned and a Codex-owned goal.
+- Native questions and attributed answers, attachments and output artifacts,
+  pending routes, scoped interruption, and owner-selected Matrix and workflow
+  operations used by the current integrating conversation.
+- Lost acknowledgement, Gateway restart, provider quota refusal and recovery
+  on the same native session without duplicate work or duplicate output.
+
+Report capabilities separately for the integrating connector and the
+receiving adapter. Keep the existing general conversation on its selected
+route until the isolated pilot demonstrates the controls it actually uses.
+
 ### Gateway worker
 
 Launch `gateway-worker.mjs --profile <owner profile>` once for a selected
