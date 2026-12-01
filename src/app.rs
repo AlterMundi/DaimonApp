@@ -51,6 +51,7 @@ mod observer;
 mod presentation;
 #[cfg(target_os = "linux")]
 mod private_projection;
+mod topic_status;
 #[cfg(not(target_os = "linux"))]
 mod private_projection {
     use super::*;
@@ -1641,141 +1642,7 @@ impl App {
                         )
                         .await?;
                     } else {
-                        if let Some(profile) = self.shared.config.interaction.as_ref()
-                            && let Some((engine, _)) =
-                                routing::portable_topic(&self.shared, session_key)
-                        {
-                            let session = self.ensure_session(session_key, user.tg_user_id)?;
-                            let (started, queued) = self.shared.store.routed_portable_status(
-                                session.id,
-                                user.tg_user_id,
-                                engine.name(),
-                            )?;
-                            let harness = match engine {
-                                crate::interaction::ForegroundEngine::Claude => "Claude Code",
-                                crate::interaction::ForegroundEngine::Antigravity => "Antigravity",
-                                crate::interaction::ForegroundEngine::Goose => "Goose",
-                                crate::interaction::ForegroundEngine::Muse => "Muse Code",
-                                crate::interaction::ForegroundEngine::Qwen => "Qwen Code",
-                                crate::interaction::ForegroundEngine::MiniMax => "MiniMax Code",
-                            };
-                            let activity = if started.is_some() {
-                                "working on a message"
-                            } else {
-                                "idle"
-                            };
-                            let mut text =
-                                format!("{harness} is {activity}. Messages waiting: {queued}.");
-                            if let Some(started) = started
-                                .as_deref()
-                                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-                            {
-                                let age =
-                                    (chrono::Utc::now().timestamp() - started.timestamp()).max(0);
-                                text.push_str(&format!(" Elapsed: {}m {}s.", age / 60, age % 60));
-                            }
-                            let runtime =
-                                execution_status::portable_runtime(&self.shared, profile, engine)
-                                    .await
-                                    .for_topic(Some(session.id));
-                            let next = model_selection::next_turn(
-                                &self.shared,
-                                session_key,
-                                session.id,
-                                engine,
-                            )
-                            .await?;
-                            if let Some(model) = next.model.as_deref() {
-                                text.push_str(&format!("\nNext turn: {model}"));
-                                if let Some(effort) = next.effort.as_deref() {
-                                    text.push_str(&format!(" · {effort}"));
-                                }
-                                if next.model_selected || next.effort_selected {
-                                    text.push_str(" (selected in this topic)");
-                                }
-                            }
-                            if let Some(observed) =
-                                self.shared.store.last_native_model(session.id)?
-                            {
-                                text.push_str(&format!("\nLast reply came from: {observed}"));
-                            }
-                            if let Some(weekly) = runtime["weekly_available_percent"].as_f64() {
-                                text.push_str(&format!("\n{weekly:.0}% weekly left"));
-                            }
-                            if let Some(available) = runtime["session_available_percent"].as_f64() {
-                                text.push_str(&format!(
-                                    "\n{available:.0}% left in the 5-hour window"
-                                ));
-                                if let Some(reset) = runtime["session_resets_at"]
-                                    .as_i64()
-                                    .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
-                                {
-                                    text.push_str(&format!(
-                                        " · resets {} UTC",
-                                        reset.format("%H:%M")
-                                    ));
-                                }
-                            }
-                            self.send_status(message.chat.id, message.message_thread_id, &text)
-                                .await?;
-                            return Ok(());
-                        }
-                        let session = self.ensure_resolved_session(session_key, user.tg_user_id)?;
-                        let uncertain = self
-                            .shared
-                            .store
-                            .uncertain_update_ids(user.tg_user_id, session_key)?;
-                        let mut text = format_session_status(&session, &message.chat);
-                        if let Some(recovery) = self
-                            .shared
-                            .store
-                            .goal_recovery_summary_if_owned(user.tg_user_id, session_key)?
-                        {
-                            let latest = &recovery["recovery"]["latest"];
-                            if let Some(state) = latest["state"].as_str() {
-                                let enabled = recovery["recovery"]["effective_enabled"].as_bool();
-                                let availability = match enabled {
-                                    Some(true) => "enabled",
-                                    Some(false) => "disabled",
-                                    None => "availability unknown",
-                                };
-                                text.push_str(&format!(
-                                    "\n- goal recovery: {availability} · retained `{state}` · {} attempt(s)",
-                                    latest["attempts"].as_u64().unwrap_or(0)
-                                ));
-                                if state == "waiting"
-                                    && enabled == Some(true)
-                                    && let Some(due) = latest["next_attempt_at"].as_i64()
-                                {
-                                    text.push_str(&format!(
-                                        " · next check in {}s",
-                                        (due - Utc::now().timestamp()).max(0)
-                                    ));
-                                }
-                                text.push_str(" (native acknowledgment is separate from useful recovered work)");
-                            }
-                        }
-                        text.push_str(
-                            &self
-                                .shared
-                                .store
-                                .native_delivery_status(session_key, user.tg_user_id)?,
-                        );
-                        let stops = self.shared.store.stop_metadata(user.tg_user_id)?;
-                        if stops.as_array().is_some_and(|rows| !rows.is_empty()) {
-                            text.push_str(&format!("\n\nCoordinated Stop: {}", stops));
-                        }
-                        let merges = self
-                            .shared
-                            .store
-                            .merge_status(session_key, user.tg_user_id)?;
-                        if !merges.contains("No context merges in this topic.") {
-                            text.push_str(&format!("\n\n{merges}"));
-                        }
-                        if !uncertain.is_empty() {
-                            text.push_str(&format!("\n\nUnconfirmed inputs in this topic: `{uncertain:?}`. Codex may have received them; review the conversation before retrying. They will not be resent automatically."));
-                        }
-                        self.send_status(message.chat.id, message.message_thread_id, &text)
+                        self.send_topic_status(session_key, user.tg_user_id, message)
                             .await?;
                     }
                 }

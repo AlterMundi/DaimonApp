@@ -87,6 +87,15 @@ pub(super) async fn next_turn(
             .for_topic(Some(session_id)),
         None => Value::Null,
     };
+    next_turn_from_runtime(shared, key, engine, &defaults)
+}
+
+pub(super) fn next_turn_from_runtime(
+    shared: &AppShared,
+    key: SessionKey,
+    engine: ForegroundEngine,
+    defaults: &Value,
+) -> Result<NextTurn> {
     let (model, effort) = shared.store.harness_selection(key, engine.name())?;
     Ok(NextTurn {
         model_selected: model.is_some(),
@@ -113,7 +122,7 @@ pub(super) fn describe(next: &NextTurn) -> String {
     )
 }
 
-fn harness_label(engine: ForegroundEngine) -> &'static str {
+pub(super) fn harness_label(engine: ForegroundEngine) -> &'static str {
     match engine {
         ForegroundEngine::Claude => "Claude Code",
         ForegroundEngine::Antigravity => "Antigravity",

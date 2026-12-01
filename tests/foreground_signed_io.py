@@ -3021,7 +3021,7 @@ state_root={json.dumps(str(state_root))}
             journey.wait(lambda: journey.row(
                 "SELECT count(*) FROM turns WHERE execution_harness='claude' AND status='running'"
             ) == [(1,)])
-            journey.command("/status", "Claude Code is working on a message.", topic=7)
+            journey.command("/status", "State: working", topic=7)
             journey.wait(lambda: provider.failure or journey.has(ANSWER, 7), seconds=30)
             launcher.write_text(startup)
             self.assertIsNone(provider.failure)
