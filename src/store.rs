@@ -1791,6 +1791,9 @@ impl Store {
              WHERE id = ?1",
             params![turn_id, status, assistant_text, now],
         )?;
+        if status != "completed" {
+            topic_publications::handoff_turn_failed_on(conn, turn_id)?;
+        }
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
         conn.execute(
