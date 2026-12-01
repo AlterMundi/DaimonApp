@@ -81,7 +81,7 @@ test('handoff acknowledgement resumes with read-only tools and no inherited MCP 
       query({ prompt, options: native }) {
         assert.equal(native.resume, input.sessionId);
         assert.deepEqual(native.tools, ['Read', 'Glob', 'Grep']);
-        assert.deepEqual(native.allowedTools, native.tools);
+        assert.deepEqual(native.allowedTools, [...native.tools, 'StructuredOutput']);
         assert.deepEqual(native.mcpServers, {});
         assert.equal(native.plugins, undefined);
         assert.equal(native.permissionMode, 'dontAsk');
@@ -90,6 +90,7 @@ test('handoff acknowledgement resumes with read-only tools and no inherited MCP 
         return {
           async initializationResult() {
             assert.equal((await native.canUseTool('Read', { file_path: 'README.md' })).behavior, 'allow');
+            assert.equal((await native.canUseTool('StructuredOutput', { message: 'Ready.', question: null })).behavior, 'allow');
             assert.equal((await native.canUseTool('Write', { file_path: 'README.md' })).behavior, 'deny');
             assert.equal((await native.canUseTool('Bash', { command: 'touch marker' })).behavior, 'deny');
             return { claude_code_version: 'fixture-version' };

@@ -396,6 +396,8 @@ export async function runClaudeTurn({
     }
     const builtins = [...hostTools, ...discoveryTools, ...(sharedSkills ? ['Skill'] : [])];
     const acknowledgementTools = ['Read', 'Glob', 'Grep'];
+    // The SDK adds this response-only tool when outputFormat is set.
+    const acknowledgementAllowed = [...acknowledgementTools, 'StructuredOutput'];
     // The native preset omits the dedicated file search tools on the pinned
     // runner. Allow them explicitly without replacing its native catalog.
     const allowedTools = [...(profile.nativeCatalog ? ['Glob', 'Grep'] : [...hostTools, ...discoveryTools]),
@@ -479,9 +481,9 @@ export async function runClaudeTurn({
         strictMcpConfig: true,
         tools: acknowledgement ? acknowledgementTools
           : profile.nativeCatalog ? { type: 'preset', preset: 'claude_code' } : builtins,
-        allowedTools: acknowledgement ? acknowledgementTools : allowedTools,
+        allowedTools: acknowledgement ? acknowledgementAllowed : allowedTools,
         ...(acknowledgement ? {
-          canUseTool: async (name, input) => acknowledgementTools.includes(name)
+          canUseTool: async (name, input) => acknowledgementAllowed.includes(name)
             ? { behavior: 'allow', updatedInput: input }
             : { behavior: 'deny', message: 'This turn can only read the project.' },
         } : {}),
