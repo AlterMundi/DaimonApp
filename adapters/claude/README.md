@@ -798,5 +798,9 @@ DaimonApp's Reply control or Telegram's reply to the delivered message. Gateway
 records the reply's original with the question before admitting work and supplies
 the clarification under its separate human attribution in the next native turn.
 `tests/handoff_acknowledgement_io.py` covers both surfaces with a simulated
-worker, including a Gateway restart while DaimonApp awaits the reply. Qualify
-the installed SDK before enabling the flow on an owner profile.
+worker, including a Gateway restart while DaimonApp awaits the reply.
+The installed-SDK test in `turn.test.mjs` uses a loopback provider and checks
+the advertised read-only catalog, a successful file read, a rejected shell
+call, and ordinary tools restored on the same native session for work. Run it
+with the selected `CLAUDE_TEST_SDK_PATH`, `CLAUDE_TEST_BINARY` and
+`CLAUDE_TEST_CLI_VERSION` before enabling the flow on an owner profile.

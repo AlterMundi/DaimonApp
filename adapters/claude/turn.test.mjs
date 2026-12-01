@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -637,6 +639,116 @@ test('pinned Agent SDK observes the effective MCP catalog without releasing a pr
         assert.equal(launched, 0);
       }
     } finally {
+      await rm(root, { recursive: true });
+    }
+  });
+
+test('installed Claude reads during acknowledgement and restores work tools on the same native session',
+  { skip: !sdkPath || !claudePath, timeout: 40_000 }, async () => {
+    const { query, tool, createSdkMcpServer } = await import(pathToFileURL(sdkPath));
+    const root = await mkdtemp(join(tmpdir(), 'gateway-claude-acknowledgement-'));
+    const readable = join(root, 'fixture.txt');
+    const forbidden = join(root, 'must-not-write');
+    const marker = 'Synthetic checkout contents.';
+    await writeFile(readable, marker);
+    const sessionId = randomUUID();
+    const phaseTexts = ['Seed the checkout history.', 'Acknowledge this fixture.', 'Use the selected checkout.'];
+    const phaseCounts = [0, 0, 0];
+    let failure;
+    let served = 0;
+    const server = createServer(async (request, response) => {
+      try {
+        assert.equal(request.method, 'POST');
+        assert.match(request.url, /^\/v1\/messages/);
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const body = JSON.parse(Buffer.concat(chunks));
+        const messages = JSON.stringify(body.messages);
+        const phase = phaseTexts.findLastIndex(text => messages.includes(text));
+        assert(phase >= 0);
+        const tools = body.tools.map(value => value.name).sort();
+        const step = phaseCounts[phase]++;
+        let name;
+        let values;
+        let text;
+        if (phase === 0) {
+          assert(tools.includes('Bash') && tools.includes('Write') && tools.includes('mcp__matrix__daimon_status'), tools.join(', '));
+          text = 'The checkout history is seeded.';
+        } else if (phase === 1) {
+          assert(messages.includes(phaseTexts[0]));
+          assert.deepEqual(tools, ['Glob', 'Grep', 'Read', 'StructuredOutput']);
+          if (step === 0) {
+            name = 'Read';
+            values = { file_path: readable };
+          } else if (step === 1) {
+            assert(messages.includes(marker));
+            name = 'Bash';
+            values = { command: 'touch ' + JSON.stringify(forbidden) };
+          } else {
+            const blocked = body.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+              .find(block => block.type === 'tool_result' && block.tool_use_id === 'toolu_ack_1');
+            assert.equal(blocked?.is_error, true, 'An unadvertised shell call must fail');
+            name = 'StructuredOutput';
+            values = { message: 'I can review the checkout.', question: 'Which checkout?' };
+          }
+        } else {
+          assert(messages.includes(phaseTexts[0]));
+          assert(messages.includes(phaseTexts[1]));
+          assert(tools.includes('Bash') && tools.includes('Write') && tools.includes('mcp__matrix__daimon_status'), tools.join(', '));
+          assert(!tools.includes('StructuredOutput'));
+          text = 'Synthetic work completed.';
+        }
+        const events = [
+          ['message_start', { message: { id: 'msg_fixture_' + served++, type: 'message',
+            role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 } } }],
+          ['content_block_start', { index: 0, content_block: name
+            ? { type: 'tool_use', id: 'toolu_ack_' + step, name, input: {} }
+            : { type: 'text', text: '' } }],
+          ['content_block_delta', { index: 0, delta: name
+            ? { type: 'input_json_delta', partial_json: JSON.stringify(values) }
+            : { type: 'text_delta', text } }],
+          ['content_block_stop', { index: 0 }],
+          ['message_delta', { delta: { stop_reason: name ? 'tool_use' : 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 1 } }],
+          ['message_stop', {}],
+        ];
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        response.end(events.map(([type, value]) => 'event: ' + type + '\ndata: '
+          + JSON.stringify({ type, ...value }) + '\n\n').join(''));
+      } catch (error) {
+        failure ??= error;
+        response.writeHead(400).end();
+      }
+    });
+    try {
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const broker = { readStatus: async () => status,
+        server: createSdkMcpServer({ name: 'fixture', tools: [
+          tool('daimon_status', 'Synthetic read-only status', {}, () => assert.fail('Unexpected fixture MCP call')),
+        ] }) };
+      const profile = { binary: claudePath, cwd: root, cliVersion, model: 'claude-sonnet-4-5',
+        fullAccess: true, nativeCatalog: true, persistSession: true, env: {
+          PATH: '/usr/bin:/bin', HOME: root, CLAUDE_CONFIG_DIR: root,
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1',
+          ENABLE_TOOL_SEARCH: 'false',
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + server.address().port, ANTHROPIC_API_KEY: 'fixture-only',
+        } };
+      for (const [phase, text] of phaseTexts.entries()) {
+        const outcome = await runClaudeTurn(options({ query, broker, profile,
+          input: { id: randomUUID(), sessionId, text, resume: phase !== 0, handoffAcknowledgement: phase === 1 },
+          beforeSubmit: () => true, signal: AbortSignal.timeout(10_000),
+        }));
+        if (failure) throw failure;
+        assert.equal(outcome.phase, 'completed', JSON.stringify(outcome));
+        assert.equal(outcome.sessionId, sessionId);
+        if (phase === 1) assert.deepEqual(outcome.handoffAcknowledgement, { question: 'Which checkout?' });
+      }
+      assert.deepEqual(phaseCounts, [1, 3, 1]);
+      await assert.rejects(access(forbidden), { code: 'ENOENT' });
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
       await rm(root, { recursive: true });
     }
   });
