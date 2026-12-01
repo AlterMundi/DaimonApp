@@ -350,8 +350,8 @@ The preliminary acknowledgement for a cross-topic handoff has its own
 read-only tool catalog. It does not change the topic's configured permissions.
 The acknowledgement currently qualifies only through the SDK worker with
 explicit test topics in `interaction.handoff_acknowledgement_topics`. Keep this
-list empty on serving profiles while the clarification path is unfinished.
-Gateway writes the preliminary answer to the receiving conversation journal and
+list empty on serving profiles until both conversation surfaces and the receiving
+worker are qualified. Gateway writes the preliminary answer to the receiving conversation journal and
 copies it to the origin when requested. DaimonApp can read the committed message
 with Telegram disabled. A Telegram-origin request on an enabled bot waits for
 the selected Telegram receipts. Unconfirmed sends remain in the journal for
@@ -793,5 +793,8 @@ A completed acknowledgement returns its visible text and a structured
 and a non-empty string is a question that must be answered first. Invalid or
 missing structured output does not authorize the original work.
 
-This is the adapter boundary for a future Gateway handoff flow. Qualify the
-installed SDK before enabling it on an owner profile.
+A paired text reply in the receiving topic can settle the exact question using
+DaimonApp's Reply control or Telegram's reply to the delivered message. Gateway
+records the reply's original with the question before admitting work and supplies
+the clarification under its separate human attribution in the next native turn.
+Qualify the installed SDK before enabling it on an owner profile.

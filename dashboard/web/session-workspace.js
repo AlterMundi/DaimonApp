@@ -372,6 +372,8 @@
       const found=[...entries.children].find(box=>box.dataset.event===item.id);
       const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
       if(found){
+        const reply=[...found.children].find(child=>child.dataset.handoffReply);
+        if(reply)reply.hidden=!item.reply;
         const status=found.children[2];
         if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
         return;
@@ -394,6 +396,10 @@
       };
       renderText();
       box.append(caption,text);
+      if(item.handoff_acknowledgement&&item.reply&&resultId(item.reply.revision)){
+        const reply=button('Reply','Reply to the request question',()=>onReply(copy(item.reply),label));
+        reply.dataset.handoffReply="true";box.append(reply);
+      }
       if(item.local||delivery)box.append(el('p',delivery||item.status||'Sending…','reply-status'));
       if(item.timestamp){
         const time=el('time');time.dateTime=item.timestamp;

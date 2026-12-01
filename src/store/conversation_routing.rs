@@ -21,6 +21,13 @@ impl ConversationReply {
         self.source.starts_with("delivery:") || self.source.starts_with("native:")
     }
 
+    pub(super) fn handoff_question(&self) -> Option<i64> {
+        let id = self.source.strip_prefix("handoff-ack:")?;
+        let publication = id.parse::<i64>().ok()?;
+        (!self.context_only && publication > 0 && publication.to_string() == id)
+            .then_some(publication)
+    }
+
     pub(super) fn validate_context(&self) -> Result<()> {
         let question = self
             .source
@@ -58,7 +65,7 @@ impl ConversationReply {
                 .source
                 .strip_prefix("session:")
                 .is_some_and(|id| session_parts(id).is_ok());
-        if !(question || delivery || native || destination)
+        if !(question || delivery || native || destination || self.handoff_question().is_some())
             || self.revision.len() != 64
             || !self
                 .revision
@@ -297,6 +304,22 @@ pub(super) fn reply_on(
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         bail!("Invalid reply source revision");
+    }
+    if let Some(publication) = reply.handoff_question() {
+        let selected = super::session_requests::acknowledgements::clarification_binding_on(
+            conn,
+            human,
+            publication,
+            Some(&reply.revision),
+        )?
+        .context("Selected handoff question is unavailable")?;
+        return Ok(ConversationFocus {
+            target: selected.target,
+            session: selected.session,
+            native: Some(selected.native),
+            retired: false,
+            requests: vec![],
+        });
     }
     if reply.source.starts_with("session:") {
         reply.validate_context()?;

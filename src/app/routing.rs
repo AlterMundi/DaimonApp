@@ -426,6 +426,24 @@ pub(super) async fn handle_portable_topic(
         origin,
         text: text.to_owned(),
     };
+    if !with_files {
+        match app
+            .shared
+            .store
+            .telegram_handoff_clarification(&source, key)?
+        {
+            crate::store::ClarificationReceipt::Saved => {
+                app.shared.handoff_ready.notify_one();
+                return Ok(());
+            }
+            crate::store::ClarificationReceipt::Closed => {
+                notice(app.shared.clone(), source.origin,
+                    "That question is no longer awaiting a reply. Send a new message to continue here.".into());
+                return Ok(());
+            }
+            crate::store::ClarificationReceipt::Unrelated => {}
+        }
+    }
     let (instruction, fresh) = app.shared.store.interaction_admit_portable_topic(
         &source,
         key,
@@ -1364,12 +1382,11 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
         .as_ref()
         .is_some_and(|binding| binding.harness.is_portable())
     {
-        return crate::interaction::portable_handoff_packet(
-            i,
-            author
-                .as_ref()
-                .context("Attributed portable handoff has no author")?,
-        );
+        let mut author = author.context("Attributed portable handoff has no author")?;
+        if let Some(answer) = shared.store.handoff_clarification(&i.id, i.human_id)? {
+            author["paired_human_clarification"] = answer;
+        }
+        return crate::interaction::portable_handoff_packet(i, &author);
     }
     let original = shared
         .store

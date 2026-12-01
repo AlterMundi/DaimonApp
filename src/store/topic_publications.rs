@@ -1063,7 +1063,14 @@ impl Store {
         let acknowledgements = format!(
             "CREATE VIEW visible_handoff_acknowledgements AS
              SELECT p.id,p.source,p.session_id,p.human_id,p.body,t.completed_at,
-               audience.generation,audience.wait_for_telegram,p.phase
+               audience.generation,audience.wait_for_telegram,p.phase,
+               EXISTS(SELECT 1 FROM interaction_session_requests call
+                 JOIN interaction_handoff_acknowledgements a ON a.instruction=call.target_instruction
+                 JOIN interaction_instructions i ON i.id=a.instruction
+                 WHERE call.id=p.source AND i.session_id=p.session_id
+                   AND a.question IS NOT NULL AND i.phase='retained_unsent'
+                   AND NOT EXISTS(SELECT 1 FROM interaction_handoff_clarifications answer
+                     WHERE answer.instruction=a.instruction)) AS clarification_pending
              FROM topic_publications p
              JOIN turns t ON t.id=p.local_turn
              JOIN sessions s ON s.id=p.session_id

@@ -283,7 +283,7 @@ def read_handoff_acknowledgements(db, session, human):
         WHERE type='view' AND name='visible_handoff_acknowledgements'""").fetchone()
     if view is None:
         return []
-    rows = db.execute("""SELECT id, generation, body, completed_at
+    rows = db.execute("""SELECT id, generation, body, completed_at, clarification_pending
         FROM visible_handoff_acknowledgements
         WHERE session_id=? AND human_id=? ORDER BY id DESC LIMIT 16""", (session, human))
     return [
@@ -294,8 +294,12 @@ def read_handoff_acknowledgements(db, session, human):
             'text': text,
             'timestamp': completed,
             'handoff_acknowledgement': True,
+            **({'reply': {
+                'source': f'handoff-ack:{publication}',
+                'revision': hashlib.sha256(f'handoff-ack:{publication}:{generation}'.encode()).hexdigest(),
+            }} if pending else {}),
         }
-        for publication, generation, text, completed in reversed(rows.fetchall())
+        for publication, generation, text, completed, pending in reversed(rows.fetchall())
     ]
 
 

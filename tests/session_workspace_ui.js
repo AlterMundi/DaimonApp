@@ -62,7 +62,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     view_available:true,fresh:true,execution:'working',runtime:{harness:'antigravity'}
   }:row));
   readOnly.acknowledgements([{id:'ack',kind:'message',role:'assistant',text:'I can work on it.',
-    timestamp:'2026-11-05T00:00:00Z',handoff_acknowledgement:true}]);
+    timestamp:'2026-11-05T00:00:00Z',handoff_acknowledgement:true,reply:{source:'handoff-ack:12',revision:'c'.repeat(64)}}]);
   await readOnly.control.refresh('binding');
   readOnly.byText('Portable work').click();await tick();
   assert.equal(readOnly.timeline.hidden,true);
@@ -73,6 +73,8 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   assert.equal(acknowledgement.className,'session-message reply');
   assert.equal(acknowledgement.dataset.pending,undefined);
   assert(acknowledgement.textContent.includes('I can work on it.'));
+  readOnly.byLabel('Reply to the request question').click();
+  assert.equal(readOnly.replies.at(-1).ref.source,'handoff-ack:12');
   assert.equal(readOnly.control.canSend(),false);
   assert.throws(()=>readOnly.control.capture());
   readOnly.byLabel('Back to the conversation').click();

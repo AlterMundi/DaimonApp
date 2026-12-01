@@ -4195,12 +4195,58 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ack["completed"], Value::Null);
+        use sha2::{Digest, Sha256};
+        let (publication, generation): (i64, String) = store.conn.lock().unwrap().query_row(
+            "SELECT id,generation FROM visible_handoff_acknowledgements
+             WHERE session_id=?1 AND clarification_pending=1",
+            [target.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let source = format!("handoff-ack:{publication}");
+        let revision = format!("{:x}", Sha256::digest(format!("{source}:{generation}")));
+        let capture = |id: &str, revision: &str, paired: bool| {
+            store.conversation_input_capture_files(
+                100,
+                caller.key,
+                store.conversation_request_binding(100, caller.key)?["binding"]
+                    .as_str()
+                    .unwrap(),
+                id,
+                "Use the project checkout.",
+                Some(crate::store::ConversationReply {
+                    source: source.clone(),
+                    revision: revision.into(),
+                    context_only: false,
+                }),
+                None,
+                None,
+                vec![],
+                paired,
+            )
+        };
+        let answer = Uuid::new_v4().to_string();
+        assert!(capture(&answer, &"a".repeat(64), true).is_err());
+        assert!(capture(&answer, &revision, false).is_err());
+        let (saved, fresh) = capture(&answer, &revision, true)?;
+        assert!(fresh);
+        assert_eq!(saved.phase, "answered");
+        assert!(!capture(&answer, &revision, true)?.1);
+        assert!(capture(&Uuid::new_v4().to_string(), &revision, true).is_err());
+        assert_eq!(
+            store.handoff_clarification(&first.id, 100)?,
+            Some(json!({
+                "channel":"conversation", "original":answer, "text":"Use the project checkout."
+            }))
+        );
+        assert!(store.handoff_clarification(&first.id, 101)?.is_none());
+
         let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
-        assert_eq!(inputs.len(), 2);
-        assert_eq!(inputs[1].id, app.id);
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[1].id, ready.id);
+        assert_eq!(inputs[2].id, app.id);
         let work = &inputs[0];
-        assert_eq!(work.id, ready.id);
-        assert_eq!(work.text, ready.text);
+        assert_eq!(work.id, first.id);
+        assert_eq!(work.text, first.text);
         assert!(work.local_turn.is_none());
         assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
         assert!(
