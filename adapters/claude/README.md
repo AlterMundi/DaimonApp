@@ -350,10 +350,12 @@ The preliminary acknowledgement for a cross-topic handoff has its own
 read-only tool catalog. It does not change the topic's configured permissions.
 The acknowledgement currently qualifies only through the SDK worker with
 explicit test topics in `interaction.handoff_acknowledgement_topics`. Keep this
-list empty on serving profiles while clarification and release to the work turn
-are unfinished. The preliminary answer uses the normal Telegram publication
-journal in the receiving topic, with a copy in the origin when requested.
-Unconfirmed sends remain in the journal without an automatic retry.
+list empty on serving profiles while the clarification path is unfinished.
+Gateway writes the preliminary answer to the receiving conversation journal and
+copies it to the origin when requested. DaimonApp can read the committed message
+with Telegram disabled. A Telegram-origin request on an enabled bot waits for
+the selected Telegram receipts. Unconfirmed sends remain in the journal for
+inspection.
 
 Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude

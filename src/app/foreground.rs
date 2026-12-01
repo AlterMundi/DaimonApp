@@ -2635,7 +2635,12 @@ pub(super) async fn run_routed_portable(
         }
     }
     if handoff_acknowledgement {
-        store.finish_routed_handoff_acknowledgement(input, local, &outcome)?;
+        let wait_for_telegram = app.shared.config.telegram.enabled
+            && author
+                .as_ref()
+                .and_then(|value| value["human_parent"]["channel"].as_str())
+                .is_some_and(|channel| channel.starts_with("telegram:"));
+        store.finish_routed_handoff_acknowledgement(input, local, &outcome, wait_for_telegram)?;
         return super::topic_publications::recover_handoffs(app.shared.clone());
     }
     let mut artifact_job = None;

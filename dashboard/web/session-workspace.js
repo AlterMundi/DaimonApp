@@ -380,6 +380,8 @@
       const messageStyle=ordinary?'session-message reply'+(item.role==='user'?' human-message':''):'session-message';
       const box=el('article',undefined,messageStyle);box.dataset.event=item.id;box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);
       if(item.pending)box.dataset.pending="true";
+      if(item.handoff_acknowledgement)box.dataset.handoffAcknowledgement="true";
+      if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
       const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
       const caption=el(ordinary?'h3':'h4',label);
@@ -417,7 +419,9 @@
       }
       if(prepend)entries.insertBefore(box,entries.children[0]||null);
       else if(item.pending)entries.append(box);
-      else entries.insertBefore(box,[...entries.children].find(value=>value.dataset.pending)||null);
+      else entries.insertBefore(box,[...entries.children].find(value=>value.dataset.pending ||
+        (item.timestamp && value.dataset.timestamp > item.timestamp &&
+         (item.handoff_acknowledgement || value.dataset.handoffAcknowledgement)))||null);
       if(ordinary&&resultId(item.result_revision)){
         box.dataset.resultRevision=item.result_revision;
         resultObserver?.observe(box);
@@ -425,7 +429,7 @@
     }
     function trimHistory(backward,keep){
       const size=box=>Math.max(box.textContent.length,Number(box.dataset.characters)||0);
-      const messages=[...entries.children].filter(box=>!box.dataset.pending);
+      const messages=[...entries.children].filter(box=>!box.dataset.pending&&!box.dataset.handoffAcknowledgement);
       let characters=messages.reduce((sum,box)=>sum+size(box),0);
       while(messages.length>240 || characters>4*1024*1024){
         const box=backward?messages.pop():messages.shift();
@@ -457,6 +461,13 @@
         // history and can be read again with its existing cursors.
         trimHistory(direction==='before');
         if(direction!=='before'&&!technical){
+          if(Array.isArray(result.handoff_acknowledgements)){
+            const messages=result.handoff_acknowledgements.slice(0,16)
+              .filter(item=>item.kind==='message'&&item.role==='assistant'&&item.handoff_acknowledgement===true);
+            const visible=new Set(messages.map(item=>item.id));
+            for(const box of [...entries.children])if(box.dataset.handoffAcknowledgement&&!visible.has(box.dataset.event))box.remove();
+            for(const item of messages)appendItem(item);
+          }
           for(const item of result.items)if(item.role==='user')localSubmissions.delete(item.input_id);
           const pending=Array.isArray(result.pending_items)
             ?result.pending_items.slice(0,8).filter(item=>item.pending===true&&

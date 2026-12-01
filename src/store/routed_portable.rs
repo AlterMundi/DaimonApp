@@ -2826,6 +2826,7 @@ impl Store {
         input: &Instruction,
         local: i64,
         outcome: &Value,
+        wait_for_telegram: bool,
     ) -> Result<()> {
         use super::session_requests::acknowledgements;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -2880,7 +2881,12 @@ impl Store {
         if answered {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
             super::retain_native_model_on(&tx, local, outcome)?;
-            super::topic_publications::handoff_acknowledgement_on(&tx, input, local)?;
+            super::topic_publications::handoff_acknowledgement_on(
+                &tx,
+                input,
+                local,
+                wait_for_telegram,
+            )?;
         }
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS(

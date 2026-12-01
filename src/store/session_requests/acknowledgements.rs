@@ -137,13 +137,13 @@ const READY: &str = "
       AND t.native_thread_id=a.native_session AND t.status='completed'
       AND t.execution_generation=g.generation AND t.execution_native_scope IS NOT NULL
       AND EXISTS(
-          SELECT 1 FROM topic_publications p WHERE p.kind='handoff_acknowledgement'
-            AND p.source=call.id AND p.local_turn=a.local_turn AND p.human_id=call.human_id
-            AND p.session_id=i.session_id AND p.phase='sent')
+          SELECT 1 FROM visible_handoff_acknowledgements p
+          WHERE p.source=call.id AND p.human_id=call.human_id AND p.session_id=i.session_id
+            AND (p.wait_for_telegram=0 OR p.phase='sent'))
       AND (json_extract(call.doc,'$.report_to_topic') IS NOT 1 OR EXISTS(
-          SELECT 1 FROM topic_publications p WHERE p.kind='handoff_acknowledgement'
-            AND p.source=call.id AND p.local_turn=a.local_turn AND p.human_id=call.human_id
-            AND p.session_id=caller.id AND p.phase='sent'))";
+          SELECT 1 FROM visible_handoff_acknowledgements p
+          WHERE p.source=call.id AND p.human_id=call.human_id AND p.session_id=caller.id
+            AND (p.wait_for_telegram=0 OR p.phase='sent')))";
 
 pub(crate) fn work_pin_on(
     conn: &Connection,

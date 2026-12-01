@@ -531,7 +531,7 @@ class Provider:
         path=Path(row['rollout_path']).resolve()
         if not path.is_relative_to((self.native_home/'sessions').resolve()):
             raise ProviderUnavailable('Selected history is outside the native root')
-        from .session_view import read
+        from .session_view import read, read_handoff_acknowledgements
         meta=path.stat()
         with closing(readonly(self.receiver['db_path'])) as db:
             db.execute('BEGIN')
@@ -546,6 +546,8 @@ class Provider:
                 return tuple(row) if row else None
             value=read(path,selected['codex_thread_id'],expected_file=(meta.st_dev,meta.st_ino),
                 routed_original=routed_original,**window)
+            if window.get('event') is None and window.get('before') is None:
+                value['handoff_acknowledgements']=read_handoff_acknowledgements(db, selected['id'], self.human)
         self.assert_binding()
         current=next((r for r in self.bindings() if self.identity(r)==ident),None)
         if current is None or self.identity(current)!=self.identity(selected) or not self.authorized(self.human):

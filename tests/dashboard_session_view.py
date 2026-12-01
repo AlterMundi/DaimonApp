@@ -232,6 +232,19 @@ class PortableHistory(unittest.TestCase):
                              ['Human 1','First','Human 5','Last'])
             self.assertEqual([item['text'] for item in page['pending_items']], ['Human 7'])
             self.assertEqual(page['pending_items'][0]['input_id'],'input7')
+            db.executescript("""
+                CREATE TABLE fixture_handoff_acknowledgements(id,generation,body,completed_at,session_id,human_id);
+                CREATE VIEW visible_handoff_acknowledgements AS SELECT * FROM fixture_handoff_acknowledgements;
+                INSERT INTO fixture_handoff_acknowledgements VALUES
+                  (5,'generation','Acknowledged in the app','when',20,10),
+                  (6,'generation','Private acknowledgement','when',21,10),
+                  (7,'generation','Other owner','when',20,11);
+            """)
+            acknowledged = read_portable(db,20,10,'claude')['handoff_acknowledgements']
+            self.assertEqual([(item['text'],item['role'],item['kind']) for item in acknowledged],
+                             [('Acknowledged in the app','assistant','message')])
+            self.assertNotIn('pending',acknowledged[0])
+
             # This revision is Gateway's digest of the selected conversation binding.
             binding = hashlib.sha256(b'[10,{"chat_id":100,"thread_id":7},20,"generation"]').hexdigest()
             for sequence, phase, target, origin, internal in (

@@ -163,6 +163,9 @@ const HANDOFF_ACK_SCOPE: &str = r#"(p.kind='handoff_acknowledgement'
         AND a.phase='answered' AND a.local_turn=t.id AND t.session_id=target.id
         AND t.status='completed' AND t.native_thread_id=a.native_session
         AND t.execution_generation=g.generation AND target.chat_id=call.caller_chat
+        AND EXISTS(SELECT 1 FROM interaction_handoff_acknowledgement_audience audience
+          JOIN conversation_entry_generations destination ON destination.session_id=s.id
+          WHERE audience.publication=p.id AND audience.generation=destination.generation)
         AND (s.id=target.id OR (json_extract(call.doc,'$.report_to_topic')=1
           AND s.chat_id=call.caller_chat AND s.thread_id=call.caller_topic))
         AND json_extract(call.doc,'$.epoch')=coalesce(epoch.value,'initial')
@@ -174,6 +177,7 @@ pub(super) fn handoff_acknowledgement_on(
     conn: &Connection,
     input: &crate::interaction::Instruction,
     local: i64,
+    wait_for_telegram: bool,
 ) -> Result<()> {
     conn.execute(
         &format!(
@@ -196,6 +200,16 @@ pub(super) fn handoff_acknowledgement_on(
              ORDER BY s.id<>target.id"
         ),
         params![input.id, input.human_id, local, input.target_session],
+    )?;
+    conn.execute(
+        "INSERT INTO interaction_handoff_acknowledgement_audience(publication,generation,wait_for_telegram)
+         SELECT p.id,g.generation,?4 FROM topic_publications p
+         JOIN interaction_session_requests call ON call.id=p.source
+         JOIN conversation_entry_generations g ON g.session_id=p.session_id
+         WHERE p.kind='handoff_acknowledgement' AND call.target_instruction=?1
+           AND p.human_id=?2 AND p.local_turn=?3
+         ON CONFLICT(publication) DO NOTHING",
+        params![input.id, input.human_id, local, wait_for_telegram],
     )?;
     Ok(())
 }
@@ -992,6 +1006,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS topic_publications(id INTEGER PRIMARY KEY AUTOINCREMENT,local_turn INTEGER NOT NULL REFERENCES turns(id),session_id INTEGER NOT NULL REFERENCES sessions(id),human_id INTEGER NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,instance_id TEXT NOT NULL,UNIQUE(kind,source,session_id));
             CREATE INDEX IF NOT EXISTS topic_publications_pending ON topic_publications(session_id,phase,id);
             CREATE TABLE IF NOT EXISTS topic_publication_parts(publication INTEGER NOT NULL REFERENCES topic_publications(id),part INTEGER NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,message_id INTEGER,PRIMARY KEY(publication,part));")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS interaction_handoff_acknowledgement_audience (
+                publication INTEGER PRIMARY KEY REFERENCES topic_publications(id) ON DELETE CASCADE,
+                generation TEXT NOT NULL,
+                wait_for_telegram INTEGER NOT NULL CHECK(wait_for_telegram IN (0,1))
+            );",
+        )?;
         conn.execute_batch("CREATE INDEX IF NOT EXISTS topic_publication_control_feed ON topic_publications(session_id,id) WHERE kind IN ('control','task_control');")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS direct_topic_turns(local_turn INTEGER PRIMARY KEY REFERENCES topic_projection_turns(local_turn));")?;
         conn.execute("UPDATE topic_publications SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts p WHERE p.publication=topic_publications.id AND p.phase IN ('sending','uncertain')) THEN 'uncertain' ELSE 'ready' END WHERE phase='publishing' AND instance_id!=?",[&self.instance_id])?;
@@ -1039,9 +1060,23 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=parent.id)
                AND {REPORT_PARENT_SCOPE} AND {REPORT_PARENT_CURRENT}",
         );
+        let acknowledgements = format!(
+            "CREATE VIEW visible_handoff_acknowledgements AS
+             SELECT p.id,p.source,p.session_id,p.human_id,p.body,t.completed_at,
+               audience.generation,audience.wait_for_telegram,p.phase
+             FROM topic_publications p
+             JOIN turns t ON t.id=p.local_turn
+             JOIN sessions s ON s.id=p.session_id
+             JOIN users u ON u.tg_user_id=p.human_id
+             JOIN interaction_handoff_acknowledgement_audience audience ON audience.publication=p.id
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=audience.generation
+             WHERE u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id
+               AND {HANDOFF_ACK_SCOPE}"
+        );
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         for (name, definition) in [
+            ("visible_handoff_acknowledgements", acknowledgements),
             ("visible_portable_report_requests", definition),
             ("visible_portable_handoff_inputs", early),
         ] {

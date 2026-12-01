@@ -277,6 +277,28 @@ def portable_binding(db, session, human, harness):
     return generation[0], hashlib.sha256(json.dumps([session, human, harness, generation[0]]).encode()).hexdigest()
 
 
+def read_handoff_acknowledgements(db, session, human):
+    """Recent attributed assistant messages from the Gateway publication journal."""
+    view = db.execute("""SELECT 1 FROM sqlite_schema
+        WHERE type='view' AND name='visible_handoff_acknowledgements'""").fetchone()
+    if view is None:
+        return []
+    rows = db.execute("""SELECT id, generation, body, completed_at
+        FROM visible_handoff_acknowledgements
+        WHERE session_id=? AND human_id=? ORDER BY id DESC LIMIT 16""", (session, human))
+    return [
+        {
+            'id': f'handoff-ack:{generation}:{publication}',
+            'kind': 'message',
+            'role': 'assistant',
+            'text': text,
+            'timestamp': completed,
+            'handoff_acknowledgement': True,
+        }
+        for publication, generation, text, completed in reversed(rows.fetchall())
+    ]
+
+
 def read_portable(db, session, human, harness, *, technical=False, revision=None,
                   before=None, after=None, event=None, text_offset=0, scan=False):
     """Project accepted human exchanges from the owning Gateway journal."""
@@ -434,7 +456,10 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     earlier = db.execute(f'SELECT 1 {source} AND r.rowid*2<? LIMIT 1', (*scope, first)).fetchone()
     newer = db.execute(f'SELECT 1 {source} AND r.rowid*2+1>=? LIMIT 1', (*scope, following)).fetchone()
     return {'schema':'daimon.session-view/v1', 'revision':identity, 'technical':technical,
-            'items':list(items), 'pending_items':pending_items, 'links_input_ids':not technical, 'before':first, 'after':following, 'has_earlier':bool(earlier),
+            'items':list(items), 'pending_items':pending_items,
+            'handoff_acknowledgements':read_handoff_acknowledgements(db, session, human)
+                if event is None and before is None else [],
+            'links_input_ids':not technical, 'before':first, 'after':following, 'has_earlier':bool(earlier),
             'more':bool(newer), 'before_scan':False, 'after_scan':False, 'skipped_records':0,
             'role_meaning':'Human originals, selected attributed handoffs and retained assistant responses.',
             'source_meaning':'Read-only portable conversation history.'}

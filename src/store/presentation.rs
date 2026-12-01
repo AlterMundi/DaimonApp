@@ -650,6 +650,26 @@ impl Store {
             vec![]
         };
         let mut items = Vec::new();
+        // This lane has its own immutable message identities. It never advances
+        // a native or delivery cursor or represents a completed request.
+        if !before || (after_delivery == 0 && after_native == 0) {
+            let mut query = conn.prepare(
+                "SELECT id FROM visible_handoff_acknowledgements
+                 WHERE session_id=?1 AND human_id=?2 ORDER BY id DESC LIMIT 16",
+            )?;
+            let rows = query
+                .query_map(params![session, human], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in rows {
+                if let Some(mut source) =
+                    source_on(&conn, human, entry, &format!("handoff-ack:{id}"))?
+                {
+                    source["sequence"] = json!(id);
+                    preview(&mut source);
+                    items.push(source);
+                }
+            }
+        }
         for (sequence, id) in publications.iter().take(8) {
             if let Some(mut source) =
                 source_on(&conn, human, entry, &format!("matrix-publication:{id}"))?
@@ -894,7 +914,30 @@ fn source_with_project_lineage(
     project: Option<SessionKey>,
 ) -> Result<Option<Value>> {
     let (entry_session, mut entry_native) = entry_on(conn, human, entry)?;
-    let mut source = if let Some(publication) = id.strip_prefix("matrix-publication:") {
+    let mut source = if let Some(publication) = id
+        .strip_prefix("handoff-ack:")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+    {
+        let found = conn
+            .query_row(
+                "SELECT body,completed_at FROM visible_handoff_acknowledgements
+             WHERE id=?1 AND session_id=?2 AND human_id=?3",
+                params![publication, entry_session, human],
+                |row| {
+                    Ok(json!({
+                        "id":id, "kind":"integrator_handoff_acknowledgement",
+                        "text":row.get::<_, String>(0)?, "observed_at":row.get::<_, String>(1)?,
+                        "target":Value::Null, "current":true, "native_binding_current":true,
+                    }))
+                },
+            )
+            .optional()?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        found
+    } else if let Some(publication) = id.strip_prefix("matrix-publication:") {
         let Some(source) = super::matrix::publication::source_on(conn, human, entry, publication)?
         else {
             return Ok(None);

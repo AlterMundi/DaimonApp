@@ -3989,7 +3989,7 @@ mod tests {
         );
         let outcome = json!({"phase":"completed","sessionId":native,"text":"I will read the project.",
             "handoffAcknowledgement":{"question":"Which workspace?"}});
-        store.finish_routed_handoff_acknowledgement(&first, local, &outcome)?;
+        store.finish_routed_handoff_acknowledgement(&first, local, &outcome, true)?;
         let observed =
             serde_json::to_value(store.handoff_acknowledgement(&first.id, 100)?.unwrap())?;
         assert_eq!(observed["phase"], "answered");
@@ -4005,7 +4005,7 @@ mod tests {
         assert!(store.handoff_acknowledgement(&first.id, 101)?.is_none());
         assert!(
             store
-                .finish_routed_handoff_acknowledgement(&first, local, &outcome)
+                .finish_routed_handoff_acknowledgement(&first, local, &outcome, true)
                 .is_err()
         );
 
@@ -4053,7 +4053,7 @@ mod tests {
         )?);
         let mut no_question = outcome.clone();
         no_question["handoffAcknowledgement"]["question"] = Value::Null;
-        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &no_question)?;
+        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &no_question, true)?;
         assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
         assert_eq!(send(target.key.thread_id)?.len(), 1);
         assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
@@ -4074,7 +4074,7 @@ mod tests {
                 ..Default::default()
             }
         )?);
-        store.finish_routed_handoff_acknowledgement(&private, local, &outcome)?;
+        store.finish_routed_handoff_acknowledgement(&private, local, &no_question, true)?;
         // Leave the destination's private acknowledgement exposed but without
         // a Telegram receipt. The other topic must never get a copy.
         let attempted = store.topic_publication_claim(target.key, 100)?.unwrap();
@@ -4088,6 +4088,50 @@ mod tests {
         assert!(store.topic_publication_reserve(attempted.id, 0)?);
         assert!(send(caller.key.thread_id)?.is_empty());
 
+        let (_, app, _) = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "no-telegram-work",
+            target.key,
+            "Read without Telegram.",
+            &Default::default(),
+            None,
+            Some(&profile),
+            Some(true),
+            None,
+            false,
+        )?;
+        let (app_ack, _) = store
+            .begin_routed_portable_mode(&app, &work_request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &app,
+            app_ack,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            },
+        )?);
+        let mut app_outcome = no_question.clone();
+        app_outcome["text"] = json!("I can read this from the app.");
+        store.finish_routed_handoff_acknowledgement(&app, app_ack, &app_outcome, false)?;
+        {
+            let conn = store.conn.lock().unwrap();
+            let published: i64 = conn.query_row(
+                "SELECT count(*) FROM visible_handoff_acknowledgements
+                 WHERE body LIKE '%I can read this from the app.%' AND phase='ready'
+                 AND wait_for_telegram=0",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(published, 2);
+        }
         let (second, request) = admission("wait-for-native-proof", "Read the notes.", false)?;
         let (local, _) = store
             .begin_routed_portable_mode(&second, &request, true)?
@@ -4125,15 +4169,35 @@ mod tests {
             )?,
             "uncertain"
         );
+        let app_publications: i64 = conn.query_row(
+            "SELECT count(*) FROM visible_handoff_acknowledgements
+             WHERE wait_for_telegram=0 AND phase='ready'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(app_publications, 2);
         drop(conn);
-        assert!(store.topic_publication_claim(target.key, 100)?.is_none());
-        assert!(store.topic_publication_claim(caller.key, 100)?.is_none());
         let observed =
             serde_json::to_value(store.handoff_acknowledgement(&second.id, 100)?.unwrap())?;
         assert_eq!(observed["phase"], "uncertain");
 
+        let entry_page = store.interaction_presentation_list(100, caller.key, 0, 0)?;
+        let ack = entry_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| {
+                source["kind"] == "integrator_handoff_acknowledgement"
+                    && source["preview"]
+                        .as_str()
+                        .unwrap()
+                        .contains("I can read this from the app.")
+            })
+            .unwrap();
+        assert_eq!(ack["completed"], Value::Null);
         let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
-        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[1].id, app.id);
         let work = &inputs[0];
         assert_eq!(work.id, ready.id);
         assert_eq!(work.text, ready.text);
