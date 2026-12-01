@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -38,7 +38,8 @@ function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, co
     .digest('hex');
 }
 
-const CONSOLE_TOPICS = join(process.env.HOME ?? '/nonexistent', '.config/dm-claude-console/topics.json');
+// Resident workers start with an empty environment; resolve home from passwd.
+const CONSOLE_TOPICS = join(homedir(), '.config/dm-claude-console/topics.json');
 
 /** Owner-selected console profile for this topic, or undefined. */
 async function consoleSelection(topicId) {
