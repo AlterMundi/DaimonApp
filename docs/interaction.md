@@ -1719,6 +1719,16 @@ signals into the same receipts and enforces its own packet limits. An adapter
 without early incorporation evidence can publish after a canonical result
 settles if it supports selected reports. The current portable adapter
 qualification for selected reports is Claude.
+For the Codex acknowledgement receiver, run
+`python3 -B tests/native_handoff_permissions_io.py CODEX_BINARY` with the
+selected App Server binary. The isolated provider verifies that
+`turn/startBoundedIfIdle` advertises only the selected read tool, rejects a
+shell call and refuses to start again while the exact turn is active. The
+next ordinary turn resumes the same history and restores the configured tools.
+This fixture covers the native tool boundary. Gateway must still bind its
+read-only callback and validate configured lifecycle hooks before enabling
+the Codex acknowledgement route.
+
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted
 instruction and queues the attributed handoff for the selected destination
