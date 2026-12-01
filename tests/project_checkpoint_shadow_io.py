@@ -299,12 +299,20 @@ def select_project(journey, *, paginate=False, ssh_checkout=None):
 def run(binary, *, ssh_checkout=None):
     journey = CanonicalRouting(binary)
     try:
+        # Seed the fixture through its embedded synthetic Telegram peer. The
+        # actual receiving test below selects the requested Gateway entrypoint
+        # with Telegram disabled.
+        if Path(binary).name == "daimon-gateway":
+            seed = journey.root / "telecodex"
+            seed.symlink_to(binary)
+            journey.binary = str(seed)
         journey.start()
         for topic in (1, 7, 8):
             journey.admit("Seed the owned native context.", topic=topic)
             journey.wait(lambda: journey.has("Initial goal turn delivered.", topic))
             journey.idle()
         journey.stop()
+        journey.binary = binary
         root = journey.root / "topic-folders"
         root.mkdir(mode=0o700)
         config = journey.config.read_text().replace(
@@ -313,6 +321,8 @@ def run(binary, *, ssh_checkout=None):
             1,
         )
         config = config.replace("[telegram]\n", "[telegram]\nenabled=false\n", 1)
+        config = "".join(line for line in config.splitlines(keepends=True)
+                         if not line.startswith("bot_token_file="))
         journey.config.write_text(config + journey.target_config)
         journey.start()
         journey.wait_control_socket(journey.socket)
