@@ -39,6 +39,18 @@ pub(super) fn recover(shared: Arc<AppShared>) -> Result<()> {
     Ok(())
 }
 
+/// Wake only topics with pending handoff notices. A handoff event must not
+/// drain unrelated publications at that moment.
+pub(super) fn recover_handoffs(shared: Arc<AppShared>) -> Result<()> {
+    if !shared.config.telegram.enabled {
+        return Ok(());
+    }
+    for key in shared.store.topic_handoff_targets()? {
+        wake(shared.clone(), key);
+    }
+    Ok(())
+}
+
 pub(super) fn wake(shared: Arc<AppShared>, key: SessionKey) {
     if !shared.config.telegram.enabled {
         return;

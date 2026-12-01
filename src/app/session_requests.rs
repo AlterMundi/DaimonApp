@@ -332,7 +332,7 @@ pub(super) fn tool_call(
                     );
                     let returned = app.shared.store.settle_session_hold(human, &args.request_id,
                         chrono::Utc::now(), false, Some(&args.original_instruction), &cfg)?;
-                    let _ = super::topic_publications::recover(app.shared.clone());
+                    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
                     if let Some(instruction) = returned.as_ref() {
                         super::routing::dispatch(&app, &instruction.id, human).await?;
                     }
@@ -370,7 +370,7 @@ pub(super) fn tool_call(
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
                     if call.report_to_topic {
-                        let _ = super::topic_publications::recover(app.shared.clone());
+                        let _ = super::topic_publications::recover_handoffs(app.shared.clone());
                     }
                     let error=if fresh && call.hold.is_none() {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
                     let instruction=app.shared.store.interaction_instruction(&i.id,human)?.map(|current|json!({
@@ -574,7 +574,7 @@ pub(super) async fn run_due_holds(
             processed += 1;
             let settled =
                 store.settle_session_hold(human, &selected.id, now, true, None, &config)?;
-            let _ = super::topic_publications::recover(app.shared.clone());
+            let _ = super::topic_publications::recover_handoffs(app.shared.clone());
             settled
         } else {
             let quota = selected.hold.as_ref().and_then(|hold| hold.quota.as_ref());
@@ -620,7 +620,7 @@ pub(super) async fn owner_hold(app: &App, human: i64, raw: &str) -> Result<Value
         ["cancel", id] => {
             let returned =
                 store.settle_session_hold(human, id, chrono::Utc::now(), false, None, &cfg)?;
-            let _ = super::topic_publications::recover(app.shared.clone());
+            let _ = super::topic_publications::recover_handoffs(app.shared.clone());
             if let Some(instruction) = returned.as_ref() {
                 super::routing::dispatch(app, &instruction.id, human).await?;
             }
@@ -645,7 +645,7 @@ pub(super) fn returned(
             .interaction_session_return_scoped(&delivery.id, human, &config)?;
     if returned.is_some() {
         // A visible Codex handoff may have queued its result notices.
-        let _ = super::topic_publications::recover(app.shared.clone());
+        let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     }
     if let Some(i) = returned {
         tokio::spawn(async move {
