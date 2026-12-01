@@ -1145,6 +1145,9 @@ pub struct Instruction {
     pub native_input_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) native_muse_command_id: Option<uuid::Uuid>,
+    /// Owner recovery must resume this Claude session before exposing the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovered_claude_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

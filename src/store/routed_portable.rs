@@ -3854,6 +3854,121 @@ mod tests {
     }
 
     #[test]
+    fn owner_recovers_an_idle_claude_queue_on_its_completed_native_session() -> Result<()> {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "2490f942-7224-4221-8985-1219a0ae42f8";
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+            [json!({"id":123}).to_string()],
+        )?;
+        let admit = |update: i64| -> Result<Instruction> {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update),
+                },
+                text: format!("Source {update}"),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                [format!("stop_input_epoch:{update}")],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )?;
+            drop(conn);
+            Ok(store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Claude, &worker.transport.source, false),
+                    None,
+                )?
+                .0)
+        };
+        let first = admit(41)?;
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: first.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        assert!(store.expose_routed_portable(
+            &first,
+            local,
+            &owner,
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            false,
+            Default::default()
+        )?);
+        let later = admit(42)?;
+        store.interaction_transport(&later.id, 100, local, Phase::Steering, None)?;
+        store.interaction_transport(&later.id, 100, local, Phase::Rejected, None)?;
+        assert!(store.interaction_requeue_rejected(&later.id, 100)?);
+        store.interaction_unfinished(&later.id, 100)?;
+        assert!(!store.interaction_recover_telegram_owner(&later.id, 100)?);
+        store.finish_routed_portable(
+            &first,
+            local,
+            &json!({"phase":"completed","sessionId":native,"text":"Fixture reply"}),
+            None,
+            None,
+        )?;
+        assert!(!store.interaction_recover_telegram_owner(&later.id, 101)?);
+        assert!(store.interaction_recover_telegram_owner(&later.id, 100)?);
+        let queued = admit(43)?;
+        assert!(store.interaction_recover_telegram_owner(&queued.id, 100)?);
+        for input in [&later, &queued] {
+            let retained = store.interaction_instruction(&input.id, 100)?.unwrap();
+            assert_eq!(retained.phase, Phase::Queued);
+            assert_eq!(retained.recovered_claude_session.as_deref(), Some(native));
+            assert!(retained.local_turn.is_none() && retained.native_turn.is_none());
+        }
+        let uncertain = admit(44)?;
+        store.interaction_transport(&uncertain.id, 100, local, Phase::Steering, None)?;
+        store.interaction_transport(&uncertain.id, 100, local, Phase::Uncertain, None)?;
+        assert!(!store.interaction_recover_telegram_owner(&uncertain.id, 100)?);
+        assert!(!store.interaction_recover_telegram_owner(&first.id, 100)?);
+        Ok(())
+    }
+
+    #[test]
     fn settled_telegram_input_is_valid_only_for_its_exact_native_parent() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();

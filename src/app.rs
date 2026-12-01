@@ -3423,7 +3423,12 @@ impl App {
                             })
                         })
                 {
-                    continue; // A pending copy may already have joined a native turn.
+                    // A pending copy may already have joined a native turn. If
+                    // instead it left a reservation with no turn, release it.
+                    if let Some(id) = turn.interaction.as_deref() {
+                        routing::release_unstarted(&app, key, id, turn.request.from_user_id, &tx);
+                    }
+                    continue;
                 }
                 // A routed capacity wait must not occupy the native writer's
                 // input queue. A later ordinary input can start that writer;
