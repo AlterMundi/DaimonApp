@@ -367,6 +367,17 @@ def idle_now(console):
     return not console.working()
 
 
+def correction_outcome(value, submitted):
+    if value["phase"] == "interrupted" and submitted:
+        # The console cannot attest which queued pastes Escape discarded.
+        return {"phase": "uncertain", "sessionId": value["sessionId"],
+                "reason": "console_interrupted_with_corrections",
+                "steerSubmitted": list(submitted)}
+    if value["phase"] in ("completed", "interrupted", "uncertain"):
+        return {**value, "steerSubmitted": list(submitted)}
+    return value
+
+
 def main(path):
     profile, scope = load_profile(path)
     config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
@@ -380,8 +391,14 @@ def main(path):
     if start["schema"] != SCHEMA or start.get("type") != "start":
         raise ValueError("Unexpected worker schema")
 
+    submitted_steers = []
+    answered_steers = []
+
     def outcome(value):
-        cmw.send(coordinates, "outcome", outcome=value)
+        if value["phase"] == "completed" and answered_steers:
+            cmw.send(coordinates, "steer_result", ids=answered_steers, text=None)
+        cmw.send(coordinates, "outcome",
+                 outcome=correction_outcome(value, submitted_steers))
 
     text = start.get("text")
     selection = start.get("selection") if isinstance(start.get("selection"), dict) else {}
@@ -486,10 +503,17 @@ def main(path):
                     interrupted_at = time.monotonic()
                 elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
                     sid = message.get("id")
-                    if cmw.canonical_uuid(sid) and isinstance(message.get("text"), str):
+                    if (cmw.canonical_uuid(sid) and sid not in submitted_steers
+                            and isinstance(message.get("text"), str)):
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
                         pending_steers[steer_packet] = sid
-                        console.paste(steer_packet)
+                        # A failed paste may still have crossed the PTY boundary.
+                        submitted_steers.append(sid)
+                        try:
+                            console.paste(steer_packet)
+                        except (OSError, subprocess.SubprocessError):
+                            return outcome({"phase": "uncertain", "sessionId": native,
+                                            "reason": "console_correction_write_unconfirmed"})
             if listener is not None and listener in ready:
                 bridge.serve()
             for row in journal.poll():
@@ -517,6 +541,10 @@ def main(path):
                     body = text_of(row).strip()
                     if body:
                         last_text = body
+                        answered_steers = []
+                        if (row.get("requestId") and
+                                (row.get("message") or {}).get("stop_reason") == "end_turn"):
+                            answered_steers = [sid for sid in submitted_steers if sid in accepted_steers]
                         if progress:
                             cmw.send(coordinates, "native_progress",
                                      progress={"kind": "draft", "text": body[:512]})
