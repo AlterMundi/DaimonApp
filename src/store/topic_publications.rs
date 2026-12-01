@@ -1059,11 +1059,20 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(local) = local else {
-            return Ok(false);
-        };
-        enqueue_on(&conn, local, "notice", &format!("console:{source}"), text)?;
-        Ok(true)
+        if let Some(local) = local {
+            enqueue_on(&conn, local, "notice", &format!("console:{source}"), text)?;
+            return Ok(true);
+        }
+        // Topics whose turns are never projected (session requests, results)
+        // anchor the notice to their latest turn directly.
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT t.id,t.session_id,?3,'notice',?4,?5,'ready',''
+             FROM turns t JOIN sessions s ON s.id=t.session_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 ORDER BY t.id DESC LIMIT 1",
+            params![key.chat_id, key.thread_id, human, format!("console:{source}"), text],
+        )?;
+        Ok(inserted > 0)
     }
 
     pub fn topic_publication_notice(&self, local: i64, text: &str) -> Result<()> {
