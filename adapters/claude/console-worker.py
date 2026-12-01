@@ -391,7 +391,9 @@ def main(path):
     packet = text.strip() if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
-    if console.running_session() != native:
+    unit_active = subprocess.run(["systemctl", "--user", "is-active", console.name], env=systemd_env(),
+                                 capture_output=True, text=True, timeout=10).stdout.strip() == "active"
+    if console.running_session() != native or not unit_active:
         trust_workspace(config, workspace)
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
         console.start(command, workspace, env)
@@ -479,13 +481,16 @@ def main(path):
                 prompt = prompt_of(row)
                 if prompt is not None:
                     command_name = packet.split()[0] if command_turn else None
-                    if prompt == packet or (command_turn and (prompt.strip().startswith(packet)
+                    marker = f"[Gateway original {start['inputId']}]"
+                    if prompt.lstrip().startswith(marker) or prompt == packet or (command_turn and (prompt.strip().startswith(packet)
                                             or f"<command-name>{command_name}</command-name>" in prompt)):
                         if not root_seen and observe:
                             cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                         root_seen = True
-                    elif prompt in pending_steers and pending_steers[prompt] not in accepted_steers:
-                        sid = pending_steers[prompt]
+                    elif (steer_id := next((sid for text_, sid in pending_steers.items()
+                                            if prompt.lstrip().startswith(text_.split("\n", 1)[0])), None)) \
+                            and steer_id not in accepted_steers:
+                        sid = steer_id
                         accepted_steers.add(sid)
                         cmw.send(coordinates, "steer_accepted", ids=[sid])
                     elif root_seen and prompt.startswith("Stop hook feedback") and last_text and progress:
