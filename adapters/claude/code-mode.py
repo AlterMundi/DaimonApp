@@ -24,13 +24,16 @@ MODE_ON = "Code Mode (experimental) is on"
 TERMINAL_CONTROL = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def environment(code_mode):
-    return {
+def environment(code_mode, config_directory=None):
+    env = {
         "HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
         "TERM": os.environ.get("TERM") if os.environ.get("TERM") not in (None, "dumb") else "xterm-256color",
         "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1" if code_mode else "0",
         "DISABLE_AUTOUPDATER": "1",
     }
+    if config_directory is not None:
+        env["CLAUDE_CONFIG_DIR"] = config_directory
+    return env
 
 
 def summarize(path, expected, mode):
@@ -79,10 +82,11 @@ def summarize(path, expected, mode):
     return None
 
 
-def measure(binary, model, root, prompt, expected, code_mode):
+def measure(binary, model, root, prompt, expected, code_mode, config_directory=None):
     session = str(uuid.uuid4())
     project = re.sub(r"[^A-Za-z0-9-]", "-", str(root))
-    transcript = Path.home() / ".claude" / "projects" / project / f"{session}.jsonl"
+    config = Path(config_directory) if config_directory else Path.home() / ".claude"
+    transcript = config / "projects" / project / f"{session}.jsonl"
     tools = "REPL,Read" if code_mode else "Read"
     command = [binary, "--session-id", session, "--model", model,
                "--setting-sources", "", "--strict-mcp-config",
@@ -91,11 +95,12 @@ def measure(binary, model, root, prompt, expected, code_mode):
     if child == 0:
         os.chdir(root)
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
-        os.execve(binary, command, environment(code_mode))
+        os.execve(binary, command, environment(code_mode, config_directory))
 
     start = None
     prompt_ready = None
     screen = ""
+    accepted_theme = False
     accepted_trust = False
     accepted_mode = False
     evidence = None
@@ -126,7 +131,11 @@ def measure(binary, model, root, prompt, expected, code_mode):
             visible = re.sub(r"\s+", "", TERMINAL_CONTROL.sub("", screen))
             if code_mode and "Startingwiththeordinarytools" in visible:
                 raise ValueError("Native CLI declined Code Mode before submission")
-            if not accepted_trust and "Yes,Itrustthisfolder" in visible:
+            if not accepted_theme and "Choosethetextstyle" in visible:
+                os.write(terminal, b"\r")
+                accepted_theme = True
+                screen = ""
+            elif not accepted_trust and "Yes,Itrustthisfolder" in visible:
                 # This directory contains only fixtures created by this script.
                 os.write(terminal, b"\x1b[B\r")
                 accepted_trust = True
@@ -162,13 +171,15 @@ def measure(binary, model, root, prompt, expected, code_mode):
             transcript.unlink(missing_ok=True)
 
 
-def run_gateway_terminal(profile, env, native, resume, packet, result, permit):
+def run_gateway_terminal(profile, env, native, resume, packet, result, permit,
+                         options=(), controls=None, mcp_tools=()):
     """Authorize submission only after the native Code Mode UI is ready."""
     binary = profile["binary"]
     command = [binary, "--resume" if resume else "--session-id", native, "--model", profile["model"],
                "--setting-sources", "", "--strict-mcp-config",
-               "--tools", "REPL,Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
-               "--permission-mode", "dontAsk"]
+               "--tools", "REPL,Read,Glob,Grep,Edit,Write", "--allowedTools",
+               ",".join(("Read", "Glob", "Grep", "Edit", "Write", *mcp_tools)),
+               "--permission-mode", "dontAsk", *options]
     if not sys.platform.startswith("linux"):
         raise ValueError("Code Mode worker requires Linux parent-death cleanup")
     parent_pid = os.getpid()
@@ -183,7 +194,9 @@ def run_gateway_terminal(profile, env, native, resume, packet, result, permit):
         os.execve(binary, command, env)
     exposed = False
     confirmed = False
+    interrupted = False
     screen = ""
+    reason = "code_mode_native_not_ready"
     deadline = time.monotonic() + 45
     try:
         while time.monotonic() < deadline:
@@ -201,9 +214,20 @@ def run_gateway_terminal(profile, env, native, resume, packet, result, permit):
                 evidence = result()
                 if evidence:
                     return {"phase": "completed", "sessionId": native, **evidence}
+                if controls is not None and not interrupted and controls():
+                    os.write(terminal, b"\x1b")
+                    interrupted = True
+                    deadline = min(deadline, time.monotonic() + 5)
                 continue
             visible = re.sub(r"\s+", "", TERMINAL_CONTROL.sub("", screen))
-            if "Yes,Itrustthisfolder" in visible or "Startingwiththeordinarytools" in visible:
+            if "Choosethetextstyle" in visible or "Selectloginmethod:" in visible:
+                reason = "code_mode_native_onboarding_required"
+                break
+            if "Yes,Itrustthisfolder" in visible:
+                reason = "code_mode_workspace_trust_required"
+                break
+            if "Startingwiththeordinarytools" in visible:
+                reason = "code_mode_native_unavailable"
                 break
             if not confirmed and "Yes,turnonCodeMode" in visible:
                 os.write(terminal, b"\x1b[B\r")
@@ -233,8 +257,10 @@ def run_gateway_terminal(profile, env, native, resume, packet, result, permit):
                 os.waitpid(child, 0)
                 break
             time.sleep(.05)
+    if interrupted:
+        return {"phase": "interrupted", "sessionId": native, "cancelled": []}
     return ({"phase": "uncertain", "sessionId": native, "reason": "code_mode_native_result_unconfirmed"}
-            if exposed else {"phase": "not_submitted", "reason": "code_mode_native_not_ready"})
+            if exposed else {"phase": "not_submitted", "reason": reason})
 
 
 def compare(binary, model, pairs):
