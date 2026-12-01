@@ -24,15 +24,26 @@ def transcript():
         return None
 
 
+def load_cursor(path):
+    """The cursor belongs to one transcript; another transcript starts at its end."""
+    try:
+        saved = json.loads(cursor_file.read_text())
+        if isinstance(saved, dict) and saved.get("path") == str(path):
+            return int(saved["offset"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    return path.stat().st_size if path and path.exists() else 0
+
+
 def main():
     path = transcript()
-    offset = int(cursor_file.read_text()) if cursor_file.exists() else (path.stat().st_size if path and path.exists() else 0)
+    offset = load_cursor(path)
     current = path
     while True:
         time.sleep(2)
         path = transcript()
         if path != current:
-            current, offset = path, (path.stat().st_size if path and path.exists() else 0)
+            current, offset = path, load_cursor(path)
         if not path or not path.exists():
             continue
         try:
@@ -43,6 +54,8 @@ def main():
         with open(path, "rb") as stream:
             stream.seek(offset)
             raw = stream.read(8 * 1024 * 1024)
+        if offset > path.stat().st_size:
+            offset = path.stat().st_size
         end = raw.rfind(b"\n") + 1
         if not end:
             continue
@@ -64,7 +77,7 @@ def main():
             subprocess.run([gateway, "--control", config, "topics", "console-output",
                             chat, thread, row["uuid"], body], capture_output=True, timeout=30)
         offset += end
-        cursor_file.write_text(str(offset))
+        cursor_file.write_text(json.dumps({"path": str(path), "offset": offset}))
 
 
 main()

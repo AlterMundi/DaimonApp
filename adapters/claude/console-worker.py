@@ -344,6 +344,25 @@ def events_since(state, offset):
     return rows, offset + end
 
 
+def ensure_forwarder(console, profile):
+    """Keep one forwarder window running this release's forwarder."""
+    forward = profile.get("forward")
+    if not isinstance(forward, dict):
+        return
+    script = str(Path(__file__).with_name("console-forwarder.py"))
+    windows = console.tmux("list-windows", "-t", "main", "-F", "#{window_name} #{pane_start_command}",
+                           check=False, capture=True).stdout
+    current = [line for line in windows.splitlines() if line.startswith("forwarder ")]
+    if current and script in current[0]:
+        return
+    if current:
+        console.tmux("kill-window", "-t", "main:forwarder", check=False)
+    console.tmux("new-window", "-d", "-t", "main", "-n", "forwarder",
+                 " ".join(shlex.quote(str(part)) for part in [
+                     sys.executable, "-B", script, console.state, forward["chat"], forward["thread"],
+                     forward["gateway"], forward["config"]]))
+
+
 def idle_now(console):
     return not console.working()
 
@@ -398,13 +417,6 @@ def main(path):
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
         console.start(command, workspace, env)
         console.session_file().write_text(native)
-        forward = profile.get("forward")
-        if isinstance(forward, dict):
-            console.tmux("new-window", "-d", "-t", "main", "-n", "forwarder",
-                         " ".join(shlex.quote(str(part)) for part in [
-                             sys.executable, "-B", Path(__file__).with_name("console-forwarder.py"),
-                             console.state, forward["chat"], forward["thread"],
-                             forward["gateway"], forward["config"]]))
         try:
             console.ready()
         except ValueError as error:
@@ -412,6 +424,7 @@ def main(path):
             outcome({"phase": "not_submitted", "reason": "console_" + re.sub(r"\W+", "_", str(error).lower())})
             return
 
+    ensure_forwarder(console, profile)
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.
     full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
