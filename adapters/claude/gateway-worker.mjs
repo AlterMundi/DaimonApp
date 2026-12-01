@@ -38,6 +38,38 @@ function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, co
     .digest('hex');
 }
 
+const CONSOLE_TOPICS = join(process.env.HOME ?? '/nonexistent', '.config/dm-claude-console/topics.json');
+
+/** Owner-selected console profile for this topic, or undefined. */
+async function consoleSelection(topicId) {
+  if (typeof topicId !== 'string') return undefined;
+  let selected;
+  try {
+    selected = JSON.parse(await privateBytes(CONSOLE_TOPICS, 16 * 1024));
+  } catch {
+    return undefined;
+  }
+  const path = selected?.[topicId];
+  return typeof path === 'string' && isAbsolute(path) ? path : undefined;
+}
+
+/** Hand this turn to console-worker.py: replay the start frame, then pipe both ways. */
+async function runConsole(profilePath, first, input) {
+  const child = spawn('/usr/bin/python3', ['-B', join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'),
+    '--profile', profilePath], { stdio: ['pipe', 'pipe', 'inherit'] });
+  child.stdin.write(JSON.stringify(first) + '\n');
+  child.stdout.pipe(process.stdout);
+  const forward = (async () => {
+    try {
+      for await (const frame of input) child.stdin.write(JSON.stringify(frame) + '\n');
+    } catch { /* Gateway closed its side */ }
+    child.stdin.end();
+  })();
+  const [code] = await once(child, 'exit');
+  void forward;
+  process.exitCode = code ?? 1;
+}
+
 async function ownerProfile(path) {
   const value = JSON.parse(await privateBytes(path, 16 * 1024));
   const subscription = Object.hasOwn(value ?? {}, 'subscriptionEmail');
@@ -596,6 +628,12 @@ async function main() {
   try {
     let profile = await ownerProfile(path);
     const first = (await input.next()).value;
+    // Topics selected for the persistent interactive console run there.
+    const consoleProfile = await consoleSelection(first?.topicId);
+    if (consoleProfile) {
+      clearTimeout(timeout);
+      return await runConsole(consoleProfile, first, input);
+    }
     const subscriptionRequired = first?.subscriptionRequired === true;
     const controllerSelected = first?.controller === true;
     const nativeGoalCommand = first?.nativeGoalCommand === true;
