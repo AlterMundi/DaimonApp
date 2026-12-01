@@ -35,7 +35,7 @@ def load_profile(path):
     profile = json.loads(raw)
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
     optional = {"configurationDirectory", "sharedDmk", "effort", "codeMode", "forward",
-                "sharedSkillsDirectory", "matrixFoundation"}
+                "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
     for key in ("binary", "home", "workspace"):
@@ -273,8 +273,25 @@ def mcp_config(profile, state, controller):
                                    *binding["command"], "--binding", str(snapshot)]}
     foundation = profile.get("matrixFoundation")
     if isinstance(foundation, dict) and isinstance(foundation.get("command"), list):
-        servers["matrix"] = {"type": "stdio", "command": foundation["command"][0],
-                             "args": foundation["command"][1:]}
+        servers["matrix_foundation"] = {"type": "stdio", "command": foundation["command"][0],
+                                        "args": foundation["command"][1:]}
+    messaging = profile.get("matrixMessaging")
+    if isinstance(messaging, dict) and isinstance(messaging.get("connection"), str):
+        command = json.loads(cmw.private_bytes(messaging["connection"]))["command"]
+        if (not isinstance(command, list) or len(command) != 6
+                or command[1:5] != ["-I", "-m", "daimon_matrix.agent_chat", "--binding"]):
+            raise ValueError("Invalid Matrix messaging connection")
+        servers["matrix_chat"] = {"type": "stdio", "command": "/usr/bin/env",
+                                  "args": ["-i", "PATH=/usr/bin:/bin", f"HOME={profile['home']}",
+                                           command[0], *command[1:5], command[5], "mcp",
+                                           *(["--object-tool-schemas"] if messaging.get("objectToolSchemas") else [])]}
+    status_command = profile.get("matrixStatusCommand")
+    if isinstance(status_command, list):
+        status_config = state / "matrix-status.json"
+        status_config.write_text(json.dumps({"command": status_command, "body": profile["body"]}))
+        status_config.chmod(0o600)
+        servers["matrix"] = {"type": "stdio", "command": sys.executable,
+                             "args": ["-B", str(Path(__file__).with_name("console-status-mcp.py")), str(status_config)]}
     if controller:
         servers["gateway"] = {"type": "stdio", "command": sys.executable,
                               "args": ["-B", str(Path(__file__).with_name("code-mode-mcp.py")),
