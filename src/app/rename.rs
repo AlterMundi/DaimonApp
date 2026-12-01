@@ -38,7 +38,11 @@ pub(super) async fn sync_native_title(shared: &AppShared, key: SessionKey) -> Re
 
 /// Rename a topic's Gateway session, native session and Telegram topic.
 /// Shared by the human `/rename` command and the session controller.
-pub(super) async fn apply(shared: &AppShared, key: SessionKey, title: &str) -> Result<serde_json::Value> {
+pub(super) async fn apply(
+    shared: &AppShared,
+    key: SessionKey,
+    title: &str,
+) -> Result<serde_json::Value> {
     let title = validate_title(title)?;
     shared.store.set_explicit_session_title(key, title)?;
     let native = if routing::portable_topic(shared, key).is_some() {

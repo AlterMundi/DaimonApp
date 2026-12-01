@@ -253,7 +253,7 @@ mod tests {
         });
         assert!(
             store
-                .expose_portable_turn(&input, claude, &serde_json::json!({}), &prepared)
+                .expose_portable_turn(&input, claude, &serde_json::json!({}), &prepared, None)
                 .unwrap()
         );
         assert_eq!(latest()[0].phase, "sending");
