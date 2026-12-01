@@ -97,6 +97,20 @@ def select_project(journey, *, paginate=False, ssh_checkout=None):
         adopted = journey.read("topics", "workspace", "adopt", "7", str(topic))["result"]
     assert adopted["folder_ready"], adopted
     folder = Path(adopted["conversation_folder"])
+    if paginate:
+        checkout = folder / "Active project"
+        checkout.mkdir()
+        topic_workspace("workspace-foreign-cwd", {
+            "action": "set_cwd", "path": str(checkout), "topic": 8,
+        }, ok=False)
+        topic_workspace("workspace-relative", {"action": "set_cwd", "path": "."}, ok=False)
+        selected = topic_workspace("workspace-select", {
+            "action": "set_cwd", "path": str(checkout),
+        })
+        assert selected["working_directory"] == str(checkout)
+        assert selected["conversation_folder"] == str(folder)
+        assert execution() == [(before[0][0], before[0][1], str(checkout), before[0][3])]
+        assert topic_workspace("workspace-readback", {"action": "status"}) == selected
     def prepare_checkout(name, project, repository=None):
         checkout = folder / name
         checkout.mkdir()

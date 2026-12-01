@@ -75,8 +75,8 @@ fn request_read_capability() -> Value {
 
 pub(super) fn topic_workspace_capability() -> Value {
     json!({
-        "arguments":{"action":"status or adopt"},
-        "description":"Read this topic's permanent project folder and working directory, or allocate its permanent folder using the owner's configured workspace root. Available from this topic on any conversation surface. Adoption preserves the active native session and execution directory."
+        "arguments":{"action":"status, adopt or set_cwd","path":"set_cwd only: absolute path to an existing project directory"},
+        "description":"Read this topic's permanent project folder and working directory, or allocate its permanent folder using the owner's configured workspace root. Use set_cwd to select the working directory for subsequent turns. Available from this topic on any conversation surface. An active turn keeps its current directory and native session."
     })
 }
 
@@ -94,6 +94,7 @@ async fn topic_workspace(
     enum Command {
         Status {},
         Adopt {},
+        SetCwd { path: String },
     }
     let command = serde_json::from_value::<Command>(arguments)?;
     tokio::task::spawn_blocking(move || {
@@ -106,17 +107,22 @@ async fn topic_workspace(
             &closed,
             crate::store::ProjectShadowCommand::Workspace,
         )?;
-        let expected = match command {
-            Command::Status {} => None,
+        if let Command::Status {} = &command {
+            return super::creation::workspace_for_topic(&app, key, human, None);
+        }
+        let session = store
+            .get_session(key)?
+            .context("Topic session is unavailable")?;
+        anyhow::ensure!(!closed.is_cancelled(), "Workspace invocation closed");
+        match command {
+            Command::Status {} => unreachable!(),
             Command::Adopt {} => {
-                let session = store
-                    .get_session(key)?
-                    .context("Topic session is unavailable")?;
-                anyhow::ensure!(!closed.is_cancelled(), "Workspace invocation closed");
-                Some(session.id)
+                super::creation::workspace_for_topic(&app, key, human, Some(session.id))
             }
-        };
-        super::creation::workspace_for_topic(&app, key, human, expected)
+            Command::SetCwd { path } => {
+                super::creation::set_topic_cwd(&app, key, human, session.id, &path)
+            }
+        }
     })
     .await?
 }
