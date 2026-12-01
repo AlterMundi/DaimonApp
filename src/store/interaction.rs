@@ -605,6 +605,17 @@ pub(super) fn transport_on(
     if phase == P::Accepted {
         super::topic_publications::accepted_on(tx, &instruction)?;
     }
+    if old != phase {
+        let outcome = match phase {
+            P::Rejected => Some("failed"),
+            P::Uncertain => Some("uncertain"),
+            P::Cancelled => Some("canceled"),
+            _ => None,
+        };
+        if let Some(state) = outcome {
+            super::topic_publications::handoff_outcome_on(tx, &instruction, state)?;
+        }
+    }
     Ok(instruction)
 }
 

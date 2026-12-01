@@ -494,6 +494,11 @@ impl Store {
             params![id, serde_json::to_string(&request)?],
         )?;
         let returned = persist_hold_return_on(&tx, &mut request, &self.instance_id, config)?;
+        super::super::topic_publications::handoff_outcome_on(
+            &tx,
+            &child,
+            if expiration { "expired" } else { "canceled" },
+        )?;
         tx.commit()?;
         Ok(returned)
     }

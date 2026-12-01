@@ -784,12 +784,32 @@ impl InteractionConfig {
     }
 
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
-        self.portable_route(key).is_some_and(|(engine, config)| {
-            engine != ForegroundEngine::Muse
-                && engine
-                    .attributed_handoff_text_limit(config.agy_cli)
-                    .is_some()
-        })
+        self.codex_visible_handoff(key)
+            || self.portable_route(key).is_some_and(|(engine, config)| {
+                engine != ForegroundEngine::Muse
+                    && engine
+                        .attributed_handoff_text_limit(config.agy_cli)
+                        .is_some()
+            })
+    }
+
+    /// A Codex-served destination in this chat reports a visible handoff
+    /// through Gateway topic notices instead of a portable adapter report.
+    /// Its native progress stays private; the notices carry the request,
+    /// its state and the canonical completed result.
+    pub(crate) fn codex_visible_handoff(&self, key: SessionKey) -> bool {
+        use crate::execution::Harness;
+        if key.chat_id != self.chat_id {
+            return false;
+        }
+        match self
+            .targets
+            .iter()
+            .find(|target| target.topic_id == key.thread_id)
+        {
+            Some(target) => matches!(target.harness, None | Some(Harness::Codex)),
+            None => key == self.entry(),
+        }
     }
 
     pub fn target(&self, topic: i64) -> Option<SessionKey> {

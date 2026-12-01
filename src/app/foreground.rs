@@ -916,6 +916,8 @@ pub(in crate::app) async fn execute_worker(
                     resident_position,
                 )? {
                     super::topic_publications::wake(receipt.shared.clone(), receipt.input.target);
+                    // A visible handoff also tells its caller topic that work started.
+                    let _ = super::topic_publications::recover_handoffs(receipt.shared.clone());
                 }
                 observe_acceptance = false;
                 frame = Value::Null;
@@ -1776,6 +1778,7 @@ pub(super) async fn recover_resident_turn(
                     Some((&selected.attempt, output.cursor())),
                 )? {
                     super::topic_publications::wake(app.shared.clone(), input.target);
+                    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
                 }
             }
             Some("native_progress") => {
@@ -1957,6 +1960,8 @@ pub(super) async fn recover_resident_turn(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    // A visible handoff may have settled with a non-success state.
+    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
         tracing::warn!("Generated file recovery remains pending");
     }
@@ -2514,6 +2519,8 @@ pub(super) async fn run_routed_portable(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    // A visible handoff may have settled with a non-success state.
+    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
         tracing::warn!("Generated file recovery remains pending");
     }

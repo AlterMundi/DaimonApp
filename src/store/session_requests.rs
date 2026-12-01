@@ -1126,8 +1126,20 @@ impl Store {
         closed: &tokio_util::sync::CancellationToken,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         self.interaction_session_request_scoped(
-            caller, human, native, turn, parent, client, target, text, closed, None, None, false,
-            None, false,
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            text,
+            closed,
+            None,
+            None,
+            Some(false),
+            None,
+            false,
         )
     }
 
@@ -1145,7 +1157,7 @@ impl Store {
         closed: &tokio_util::sync::CancellationToken,
         portable_local: Option<i64>,
         config: Option<&crate::interaction::InteractionConfig>,
-        report_to_topic: bool,
+        report_to_topic: Option<bool>,
         hold: Option<HoldSpec>,
         claude_goal: bool,
     ) -> Result<(SessionRequest, Instruction, bool)> {
@@ -1215,7 +1227,7 @@ impl Store {
         };
         let onward = root.id != p.id;
         anyhow::ensure!(
-            claude_goal || !onward || (target != root.target && !report_to_topic),
+            claude_goal || !onward || (target != root.target && report_to_topic != Some(true)),
             "An onward handoff cannot target its origin or publish to a topic"
         );
         // An interview receives historical evidence, not authority to resume or
@@ -1277,14 +1289,30 @@ impl Store {
                 "The selected portable handoff requires a paired human original"
             );
         }
-        if report_to_topic {
-            anyhow::ensure!(
-                config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
+        // A handoff between two topics of the paired human is visible by
+        // default when the destination supports it (Codex-served or a portable
+        // adapter with selected reports). `report_to_topic: false` remains a
+        // private opt-out.
+        let requested_report = report_to_topic;
+        let report_to_topic = match requested_report {
+            Some(true) => {
+                anyhow::ensure!(
+                    config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
+                        && caller.chat_id == target.chat_id
+                        && paired_original_on(&tx, &p, &original)?,
+                    "A selected topic report requires a paired local request and a supported receiving adapter"
+                );
+                true
+            }
+            Some(false) => false,
+            None => {
+                !claude_goal
+                    && !onward
+                    && config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
                     && caller.chat_id == target.chat_id
-                    && paired_original_on(&tx, &p, &original)?,
-                "A selected topic report requires a paired local request and a supported receiving adapter"
-            );
-        }
+                    && paired_original_on(&tx, &p, &original)?
+            }
+        };
         let id = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!(
@@ -1343,7 +1371,7 @@ impl Store {
                     .as_ref()
                     .unwrap_or(&call.target_instruction)
                     != &i.id
-                || call.report_to_topic != report_to_topic
+                || requested_report.is_some_and(|report| report != call.report_to_topic)
                 || author_on(&tx, &i.input_id)?.is_some_and(|a| a["claude_goal"] == true)
                     != claude_goal
                 || call
@@ -1439,6 +1467,10 @@ impl Store {
                 serde_json::to_string(&call)?
             ],
         )?;
+        if report_to_topic {
+            // A portable destination shows the request through its own report.
+            super::topic_publications::handoff_admitted_on(&tx, &call, route.is_none())?;
+        }
         if closed.is_cancelled() {
             return Err(anyhow!("Local request closed before commit"));
         }
@@ -1842,6 +1874,9 @@ impl Store {
                 "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
                 params![call.id, serde_json::to_string(&call)?],
             )?;
+            if call.report_to_topic {
+                super::topic_publications::handoff_result_on(&tx, &call, &result_id)?;
+            }
         }
         if closed.is_some_and(|c| c.is_cancelled()) {
             return Err(anyhow!(
@@ -1967,7 +2002,7 @@ mod tests {
                 &Default::default(),
                 None,
                 None,
-                false,
+                Some(false),
                 Some(hold),
                 false,
             )
@@ -2073,7 +2108,7 @@ mod tests {
                     &Default::default(),
                     None,
                     Some(&config),
-                    false,
+                    Some(false),
                     None,
                     false,
                 )
@@ -2312,7 +2347,7 @@ mod tests {
                 &Default::default(),
                 None,
                 Some(&profile),
-                report_to_topic,
+                Some(report_to_topic),
                 None,
                 false,
             )
@@ -2360,6 +2395,17 @@ mod tests {
         );
         drop(conn);
         assert!(fresh);
+        // A portable destination keeps its own report for the destination
+        // side; the selected handoff adds only the caller-topic notice.
+        assert_eq!(
+            handoff_kinds(&store, caller.id),
+            if paired {
+                vec!["handoff_request"]
+            } else {
+                vec![]
+            }
+        );
+        assert!(handoff_kinds(&store, target.id).is_empty());
         let restart_fixture = paired && !later && !recover_onward && update.is_none() && !cooldown;
         if restart_fixture {
             store.conn.lock().unwrap().execute(
@@ -2538,6 +2584,11 @@ mod tests {
             assert!(observed.native_input_accepted);
             assert_eq!(observed.phase, P::Submitting);
             assert_eq!(visible_early(), 1);
+            assert_eq!(
+                handoff_kinds(&store, caller.id),
+                ["handoff_request", "handoff_running"]
+            );
+            assert!(handoff_kinds(&store, target.id).is_empty());
             assert!(
                 !store
                     .record_routed_input_acceptance(&delivered, local, &native, None, None)
@@ -2620,7 +2671,7 @@ mod tests {
             &Default::default(),
             Some(local),
             Some(&profile),
-            false,
+            Some(false),
             None,
             false,
         );
@@ -2639,7 +2690,7 @@ mod tests {
                     &Default::default(),
                     Some(local),
                     Some(&profile),
-                    false,
+                    Some(false),
                     None,
                     operation,
                 )
@@ -3556,6 +3607,619 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A paired Conversation original in the caller topic with the parent
+    /// turn accepted, plus a profile where t8 is Codex-served and t10 Claude.
+    fn paired_codex_handoff_fixture(
+        store: &Store,
+    ) -> (
+        SessionRecord,
+        SessionRecord,
+        Instruction,
+        crate::interaction::InteractionConfig,
+    ) {
+        let caller = setup(store, 7);
+        let target = setup(store, 8);
+        let event = Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                caller.key,
+                &binding,
+                &event,
+                "Human task",
+                None,
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: None,
+                    },
+                    text: "Human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, "initial")
+            .unwrap();
+        accept(store, &caller, &instruction, "parent-turn");
+        let profile = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"SysOps"},{"topic_id":8,"name":"DMK"},
+                {"topic_id":10,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let instruction = store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap();
+        (caller, target, instruction, profile)
+    }
+
+    fn handoff_kinds(store: &Store, session: i64) -> Vec<String> {
+        let conn = store.conn.lock().unwrap();
+        let mut query = conn
+            .prepare(
+                "SELECT kind FROM topic_publications
+                 WHERE session_id=?1 AND kind LIKE 'handoff_%' ORDER BY id",
+            )
+            .unwrap();
+        query
+            .query_map([session], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn handoff_notices(store: &Store) -> Vec<(i64, String, String)> {
+        let conn = store.conn.lock().unwrap();
+        let mut query = conn
+            .prepare(
+                "SELECT s.thread_id,p.kind,p.body FROM topic_publications p
+                 JOIN sessions s ON s.id=p.session_id WHERE p.kind LIKE 'handoff_%' ORDER BY p.id",
+            )
+            .unwrap();
+        query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Claim each ready publication in a topic as the drain would and mark
+    /// it sent. Invalid ones are retired by the claim and never returned.
+    fn drain_topic(store: &Store, topic: i64) -> Vec<(String, String)> {
+        let mut sent = Vec::new();
+        while let Some(p) = store
+            .topic_publication_claim(SessionKey::new(100, Some(topic)), 100)
+            .unwrap()
+        {
+            let parts = store
+                .topic_publication_parts(p.id, std::slice::from_ref(&p.body))
+                .unwrap();
+            assert_eq!(parts.len(), 1);
+            // The per-part send reservation applies the same scope again.
+            assert!(store.topic_publication_reserve(p.id, 0).unwrap());
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE topic_publications SET phase='sent' WHERE id=?1",
+                    [p.id],
+                )
+                .unwrap();
+            sent.push((p.kind, p.body));
+        }
+        sent
+    }
+
+    #[test]
+    fn visible_handoff_terminal_outcomes_post_only_their_state_in_both_topics() {
+        use crate::interaction::session_hold::HoldStart;
+        use chrono::TimeDelta;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let send = |id: &str, hold: Option<HoldSpec>| {
+            store
+                .interaction_session_request_scoped(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    id,
+                    target.key,
+                    "Private helper detail",
+                    &Default::default(),
+                    None,
+                    Some(&profile),
+                    None,
+                    hold,
+                    false,
+                )
+                .unwrap()
+        };
+        let outcomes = |store: &Store| -> Vec<(i64, String)> {
+            handoff_notices(store)
+                .into_iter()
+                .filter(|(_, kind, _)| kind == "handoff_outcome")
+                .map(|(topic, _, body)| (topic, body))
+                .collect()
+        };
+        let started = |child: &Instruction| {
+            let local = store
+                .record_turn_started(
+                    target.id,
+                    &TurnRequest {
+                        session_key: target.key,
+                        from_user_id: 100,
+                        prompt: child.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap();
+            store
+                .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
+                .unwrap();
+            store
+                .interaction_transport(&child.id, 100, local, P::Submitting, None)
+                .unwrap();
+            local
+        };
+
+        // Rejected before work: failed.
+        let (_, rejected, _) = send("rejected", None);
+        let local = started(&rejected);
+        store
+            .interaction_transport(&rejected.id, 100, local, P::Rejected, None)
+            .unwrap();
+        store.record_turn_finished(local, "failed", None).unwrap();
+        assert_eq!(
+            outcomes(&store),
+            vec![
+                (
+                    7,
+                    "✕ Request to #t8 · failed without a completed result".into()
+                ),
+                (
+                    8,
+                    "✕ Request from #t7 · failed without a completed result".into()
+                ),
+            ]
+        );
+        for topic in [7, 8] {
+            assert_eq!(
+                drain_topic(&store, topic).last().unwrap().0,
+                "handoff_outcome"
+            );
+        }
+
+        // Unknown submission: uncertain.
+        let (_, uncertain, _) = send("uncertain", None);
+        let local = started(&uncertain);
+        store
+            .interaction_transport(&uncertain.id, 100, local, P::Uncertain, None)
+            .unwrap();
+        assert!(
+            outcomes(&store)[2]
+                .1
+                .ends_with("will not be replayed automatically")
+        );
+        assert_eq!(outcomes(&store).len(), 4);
+
+        // Accepted, then the native turn failed.
+        let (_, failed, _) = send("failed", None);
+        let local = accept(&store, &target, &failed, "failed-turn");
+        assert_eq!(outcomes(&store).len(), 4);
+        store.record_turn_finished(local, "failed", None).unwrap();
+        assert_eq!(outcomes(&store).len(), 6);
+
+        // A rejected input that is requeued is no longer terminal: its notice
+        // is retired at claim time instead of reporting a false failure.
+        let (_, requeued, _) = send("requeued", None);
+        let local = started(&requeued);
+        store
+            .interaction_transport(&requeued.id, 100, local, P::Rejected, None)
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1",
+                [&requeued.id],
+            )
+            .unwrap();
+        assert_eq!(outcomes(&store).len(), 8);
+
+        // Hold cancellation and expiration.
+        let now = Utc::now();
+        let hold = || HoldSpec {
+            start: HoldStart::Single(HoldCondition::Time {
+                not_before: now + TimeDelta::minutes(30),
+            }),
+            expires_at: now + TimeDelta::hours(1),
+        };
+        send("canceled", Some(hold()));
+        send("expired", Some(hold()));
+        assert!(
+            handoff_notices(&store)
+                .iter()
+                .any(|(_, _, body)| body.contains("held until its start condition"))
+        );
+        let by_client = |client: &str| {
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("local-session-request:{}:{}:{client}", caller.id, parent.id).as_bytes(),
+            )
+            .to_string()
+        };
+        store
+            .settle_session_hold(100, &by_client("canceled"), now, false, None, &profile)
+            .unwrap();
+        store
+            .settle_session_hold(
+                100,
+                &by_client("expired"),
+                now + TimeDelta::hours(2),
+                true,
+                None,
+                &profile,
+            )
+            .unwrap();
+        let bodies: Vec<String> = outcomes(&store).into_iter().map(|(_, body)| body).collect();
+        assert_eq!(bodies.len(), 12);
+        assert!(bodies[8].ends_with("canceled before it started"));
+        assert!(bodies[10].ends_with("expired before it started"));
+        assert!(bodies.iter().all(|body| !body.contains("helper detail")));
+
+        let sent7: Vec<_> = drain_topic(&store, 7)
+            .into_iter()
+            .filter(|(kind, _)| kind == "handoff_outcome")
+            .collect();
+        // uncertain, failed, canceled and expired; the requeued one is retired.
+        assert_eq!(sent7.len(), 4);
+        let sent8: Vec<_> = drain_topic(&store, 8)
+            .into_iter()
+            .filter(|(kind, _)| kind == "handoff_outcome")
+            .collect();
+        assert_eq!(sent8.len(), 4);
+    }
+
+    #[test]
+    fn portable_handoff_result_is_announced_only_in_the_caller_topic() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let (call, child, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "result",
+                target.key,
+                "Scoped request",
+                &Default::default(),
+                None,
+                Some(&profile),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(call.report_to_topic);
+        // Stand in for a portable worker turn: its report owns the destination.
+        let delivery = {
+            let helper_turn = format!("helper-turn-{}", child.id);
+            let local = accept(&store, &target, &child, &helper_turn);
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                    [local],
+                )
+                .unwrap();
+            let text = format!(
+                "Portable answer\n<daimon-result>{}</daimon-result>",
+                json!({"requests":child.requests,"covered":[child.id],"completed":child.requests})
+            );
+            store
+                .interaction_record_result(
+                    &child.id,
+                    100,
+                    local,
+                    target.codex_thread_id.as_deref().unwrap(),
+                    &helper_turn,
+                    "answer",
+                    &text,
+                    true,
+                )
+                .unwrap()
+                .remove(0)
+        };
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_some()
+        );
+        let results: Vec<_> = handoff_notices(&store)
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "handoff_result")
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 7);
+        assert!(
+            results[0]
+                .2
+                .starts_with("← Result from #t8\n\nPortable answer")
+        );
+    }
+
+    #[test]
+    fn codex_target_handoff_is_visible_in_both_topics_by_default() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        assert!(profile.supports_visible_handoff(target.key));
+        assert!(profile.codex_visible_handoff(target.key));
+        assert!(!profile.codex_visible_handoff(SessionKey::new(100, Some(10))));
+        assert!(!profile.codex_visible_handoff(SessionKey::new(200, Some(8))));
+        let labels = store.interaction_target_labels(&profile).unwrap();
+        assert_eq!(labels[1]["visible_handoff"], true);
+        let send = |id: &str, report: Option<bool>| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                target.key,
+                "Check the DMK index",
+                &Default::default(),
+                None,
+                Some(&profile),
+                report,
+                None,
+                false,
+            )
+        };
+        // An explicit opt-out stays private and queues no notice.
+        let (private, _, _) = send("private", Some(false)).unwrap();
+        assert!(!private.report_to_topic);
+        assert!(handoff_notices(&store).is_empty());
+
+        let (call, child, fresh) = send("visible", None).unwrap();
+        assert!(fresh && call.report_to_topic);
+        // Reusing the same request without the flag keeps its identity.
+        assert!(!send("visible", None).unwrap().2);
+        assert!(send("visible", Some(false)).is_err());
+        assert_eq!(
+            handoff_notices(&store),
+            vec![
+                (
+                    7,
+                    "handoff_request".into(),
+                    "→ Request to #t8 · queued\n\nCheck the DMK index".into()
+                ),
+                (
+                    8,
+                    "handoff_request".into(),
+                    "← Request from #t7 · queued\n\nCheck the DMK index".into()
+                ),
+            ]
+        );
+        assert_eq!(drain_topic(&store, 7).len(), 1);
+        assert_eq!(drain_topic(&store, 8).len(), 1);
+
+        let delivery = result(&store, &target, &child);
+        let running: Vec<_> = handoff_notices(&store)
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "handoff_running")
+            .collect();
+        assert_eq!(running.len(), 2);
+        assert!(running[0].2.contains("#t8 started the request · running"));
+        assert!(running[1].2.contains("request from #t7 · running"));
+        // The result is published only after the canonical completed return.
+        assert_eq!(drain_topic(&store, 7)[0].0, "handoff_running");
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_some()
+        );
+        let caller_sent = drain_topic(&store, 7);
+        assert_eq!(caller_sent.len(), 1);
+        assert_eq!(caller_sent[0].0, "handoff_result");
+        assert!(
+            caller_sent[0]
+                .1
+                .starts_with("← Result from #t8\n\nSelected dependency answer")
+        );
+        let target_sent = drain_topic(&store, 8);
+        assert_eq!(
+            target_sent
+                .iter()
+                .map(|(kind, _)| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["handoff_running", "handoff_result"]
+        );
+        assert!(target_sent[1].1.starts_with("→ Result for #t7\n\n"));
+        // The internal return keeps its private audience: no native or input
+        // projection of the helper turn reaches either topic.
+        let conn = store.conn.lock().unwrap();
+        let other: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM topic_publications WHERE kind NOT LIKE 'handoff_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other, 0);
+    }
+
+    #[test]
+    fn handoff_notices_stay_private_to_the_owner_and_portable_targets_announce_only_the_caller() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store =
+            Store::open(file.path(), &[100, 101], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        // A topic owned by another participant cannot receive a request at all.
+        let foreign = SessionKey::new(100, Some(9));
+        store
+            .ensure_session(foreign, 101, &super::super::tests::defaults())
+            .unwrap();
+        store.set_session_codex_thread(foreign, "native-9").unwrap();
+        let send = |id: &str, to: SessionKey, report: Option<bool>| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                to,
+                "Scoped request",
+                &Default::default(),
+                None,
+                Some(&profile),
+                report,
+                None,
+                false,
+            )
+        };
+        assert!(send("foreign", foreign, None).is_err());
+        assert!(send("foreign-visible", foreign, Some(true)).is_err());
+        assert!(handoff_notices(&store).is_empty());
+        // A portable destination is also visible by default, but its own
+        // report owns the destination side: only the caller is announced.
+        let portable = store
+            .ensure_session(
+                SessionKey::new(100, Some(10)),
+                100,
+                &super::super::tests::defaults(),
+            )
+            .unwrap();
+        let (call, _, _) = send("portable", portable.key, None).unwrap();
+        assert!(call.report_to_topic);
+        assert_eq!(handoff_kinds(&store, caller.id), ["handoff_request"]);
+        assert!(handoff_kinds(&store, portable.id).is_empty());
+        let (call, _, _) = send("portable-private", portable.key, Some(false)).unwrap();
+        assert!(!call.report_to_topic);
+        assert_eq!(handoff_kinds(&store, caller.id).len(), 1);
+        assert!(drain_topic(&store, 7).len() == 1);
+        // The owned Codex destination becomes visible by default.
+        let (call, _, _) = send("visible", target.key, None).unwrap();
+        assert!(call.report_to_topic);
+        assert_eq!(handoff_notices(&store).len(), 3);
+        // If the target topic changes owner before delivery, its notice is
+        // retired at claim time and never reaches the other participant.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET creator_user_id=101 WHERE id=?1",
+                [target.id],
+            )
+            .unwrap();
+        assert!(drain_topic(&store, 8).is_empty());
+        assert!(
+            store
+                .topic_publication_claim(SessionKey::new(100, Some(8)), 101)
+                .unwrap()
+                .is_none()
+        );
+        let phase: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT p.phase FROM topic_publications p WHERE p.session_id=?1",
+                [target.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "retired");
+        // The request no longer has an owned destination, so its caller
+        // notice is fenced as well instead of announcing a foreign topic.
+        assert!(drain_topic(&store, 7).is_empty());
+    }
+
+    #[test]
+    fn unpaired_parent_keeps_a_codex_handoff_private() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let helper = setup(&store, 8);
+        let parent = parent(&store, &caller);
+        let profile = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":8,"name":"DMK"}]
+        }))
+        .unwrap();
+        let send = |id: &str, report: Option<bool>| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                helper.key,
+                "Scoped request",
+                &Default::default(),
+                None,
+                Some(&profile),
+                report,
+                None,
+                false,
+            )
+        };
+        assert!(send("explicit", Some(true)).is_err());
+        let (call, _, _) = send("default", None).unwrap();
+        assert!(!call.report_to_topic);
+        assert!(handoff_notices(&store).is_empty());
     }
 
     #[test]

@@ -1784,7 +1784,7 @@ mod tests {
         let labels = store.interaction_target_labels(&discovered).unwrap();
         assert_eq!(
             labels[4],
-            json!({"name":"t8","display_name":"Two Words","stable_selector":"t8"})
+            json!({"name":"t8","display_name":"Two Words","stable_selector":"t8","visible_handoff":true})
         );
         store
             .observe_topic(
