@@ -53,6 +53,21 @@ def select_project(journey, *, paginate=False, ssh_checkout=None):
         journey.wait(lambda: len(journey.instructions(thread)) == number
                      and journey.instructions(thread)[-1][1] == "accepted")
 
+    def shadow(thread, ident, args, *, ok=True, operation="project_checkpoint_shadow"):
+        native, = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=?", (thread,))[0]
+        journey.wait(lambda: native in journey.workers)
+        send = next(send for selected, send in journey.clients.values() if selected == native)
+        call = f"route-shadow-{ident}"
+        send({"id": call, "method": "item/tool/call", "params": {
+            "threadId": native, "turnId": journey.workers[native], "callId": call,
+            "tool": "interaction_controller",
+            "arguments": {"operation": operation, "arguments": args},
+        }})
+        journey.wait(lambda: call in journey.tool_results)
+        result = journey.tool_results[call]
+        assert result["success"] is ok, result
+        return json.loads(result["contentItems"][0]["text"]) if ok else None
+
     topic, = journey.row("SELECT id FROM sessions WHERE thread_id=7")[0]
     if paginate:
         dispatch(1, "Alpha", 7, "Record the selected revision.")
@@ -63,11 +78,23 @@ def select_project(journey, *, paginate=False, ssh_checkout=None):
             )
         before = execution()
         assert len(before) == 1 and before[0][1] and before[0][3] == 1
-    adopted = journey.read("topics", "workspace", "adopt", "7", str(topic))["result"]
     if paginate:
+        def topic_workspace(ident, args, *, ok=True):
+            return shadow(7, ident, args, ok=ok, operation="topic_workspace")
+
+        capabilities = shadow(7, "workspace-capabilities", {}, operation="capabilities")
+        assert "topic_workspace" in capabilities["operations"]
+        status = topic_workspace("workspace-before", {"action": "status"})
+        assert status["session_id"] == topic and not status["folder_ready"]
+        topic_workspace("workspace-other", {"action": "adopt", "topic": 8}, ok=False)
+        assert journey.row("SELECT topic_folder FROM sessions WHERE thread_id=8") == [(None,)]
+        adopted = topic_workspace("workspace-adopt", {"action": "adopt"})
+        assert topic_workspace("workspace-repeat", {"action": "adopt"}) == adopted
         assert execution() == before
         assert adopted["working_directory"] == before[0][2]
         assert len(journey.instructions(7)) == 1
+    else:
+        adopted = journey.read("topics", "workspace", "adopt", "7", str(topic))["result"]
     assert adopted["folder_ready"], adopted
     folder = Path(adopted["conversation_folder"])
     def prepare_checkout(name, project, repository=None):
@@ -110,21 +137,6 @@ def select_project(journey, *, paginate=False, ssh_checkout=None):
         other_links.extend((f"extra-{n}", prepare_checkout(f"extra-{n}", str(uuid.uuid4())))
                            for n in range(7))
     binding = journey.read("presentation", "list", "0", "0")["result"]["binding"]
-
-    def shadow(thread, ident, args, *, ok=True):
-        native, = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=?", (thread,))[0]
-        journey.wait(lambda: native in journey.workers)
-        send = next(send for selected, send in journey.clients.values() if selected == native)
-        call = f"route-shadow-{ident}"
-        send({"id": call, "method": "item/tool/call", "params": {
-            "threadId": native, "turnId": journey.workers[native], "callId": call,
-            "tool": "interaction_controller",
-            "arguments": {"operation": "project_checkpoint_shadow", "arguments": args},
-        }})
-        journey.wait(lambda: call in journey.tool_results)
-        result = journey.tool_results[call]
-        assert result["success"] is ok, result
-        return json.loads(result["contentItems"][0]["text"]) if ok else None
 
     if not paginate:
         dispatch(1, "Alpha", 7, "Record the selected revision.")
@@ -300,6 +312,7 @@ def run(binary, *, ssh_checkout=None):
             f"[interaction]\ntopic_workspace_root={json.dumps(str(root))}\n",
             1,
         )
+        config = config.replace("[telegram]\n", "[telegram]\nenabled=false\n", 1)
         journey.config.write_text(config + journey.target_config)
         journey.start()
         journey.wait_control_socket(journey.socket)
