@@ -484,13 +484,14 @@ def main(path):
                 if prompt is not None:
                     command_name = packet.split()[0] if command_turn else None
                     marker = f"[Gateway original {start['inputId']}]"
-                    if prompt.lstrip().startswith(marker) or prompt == packet or (command_turn and (prompt.strip().startswith(packet)
+                    # Long pastes are stored wrapped in <pasted_content>; match the marker anywhere.
+                    if marker in prompt or prompt == packet or (command_turn and (prompt.strip().startswith(packet)
                                             or f"<command-name>{command_name}</command-name>" in prompt)):
                         if not root_seen and observe:
                             cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                         root_seen = True
                     elif (steer_id := next((sid for text_, sid in pending_steers.items()
-                                            if prompt.lstrip().startswith(text_.split("\n", 1)[0])), None)) \
+                                            if text_.split("\n", 1)[0] in prompt), None)) \
                             and steer_id not in accepted_steers:
                         sid = steer_id
                         accepted_steers.add(sid)
