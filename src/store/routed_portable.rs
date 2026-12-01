@@ -2734,6 +2734,7 @@ impl Store {
         }
         if changed == 1 {
             super::topic_publications::accepted_handoff_projection_on(&tx, input, local)?;
+            super::topic_publications::handoff_running_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {
                 super::topic_publications::accepted_portable_original_on(&tx, input, local, entry)?;
             }
@@ -3171,6 +3172,7 @@ impl Store {
             [local],
         )?;
         super::topic_publications::completed_handoff_projection_on(&tx, input, local, &deliveries)?;
+        super::topic_publications::handoff_turn_failed_on(&tx, local)?;
         if let Some(entry) = projection_entry {
             for original in exchange_inputs {
                 super::topic_publications::portable_exchange_on(&tx, &original, local, entry)?;
