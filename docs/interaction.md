@@ -1559,6 +1559,11 @@ Worker `capabilities` pairs each target's display title with its stable
 selector. Use the selector in the tool call, including for titles with spaces.
 For ordinary coordination, including sending an existing report to another
 topic for its work, omit `report_to_topic`. This works across harnesses.
+A request to a Codex-served topic is visible by default when it comes from a
+paired human original and both topics belong to that human; see
+[visible Codex handoffs](#visible-codex-handoffs). Set `report_to_topic: false`
+to keep such a request private. Other destinations stay private when the flag
+is omitted.
 If Gateway returns `topic_report_destination_unsupported` with
 `admitted: false` for an intended internal handoff, correct the call in the
 same turn with the original request ID and omit that flag.
@@ -1715,6 +1720,36 @@ freezes its own destinations, and an attributed request can still use the
 active direct receipt.
 Telegram revalidates corrections and authorization before each attempted part.
 An uncertain send is left in its original queue record.
+
+### Visible Codex handoffs
+
+A Codex-served destination has no portable adapter report, so Gateway
+announces its visible handoff through the existing `topic_publications`
+queue. The default applies when `report_to_topic` is omitted, the caller's
+parent is a paired human original (an authenticated Conversation original
+or an exact Telegram receipt, never a Tribu or session-authored source), the
+request is not an onward helper chain and caller and destination are owned
+by the paired human in the same chat. Otherwise the request stays private.
+An explicit `true` keeps its existing refusal when these conditions fail; an
+explicit `false` is a private opt-out. Reusing a request ID without the flag
+keeps its retained choice.
+
+| When | Caller topic | Destination topic |
+| --- | --- | --- |
+| Admission (same transaction) | `→ Request to #dest · queued` (or held) and the request text | `← Request from #caller · queued` and the request text |
+| Destination native acceptance | `▶ #dest started the request · running` | `▶ Working on the request from #caller · running` |
+| Completed canonical return | `← Result from #dest` and the canonical result | `→ Result for #caller` and the canonical result |
+
+Notices use kinds `handoff_request`, `handoff_running` and `handoff_result`,
+one per request and topic. Before each claim and each attempted part, the
+store rechecks the retained request, `report_to_topic`, both topic owners,
+the admission generation, withdrawal and, for results, the completed return.
+A failed check retires the notice. The destination's native progress, drafts
+and internal return keep their private audience; only these notices are
+published. They are not subject to the `telegram_projection` presentation
+selection, but still require Telegram to be enabled. Bodies are plain text
+rendered through the existing escaped Markdown projection. Progress-only,
+failed, canceled or expired outcomes publish no result notice.
 
 A local dependency is a single level: another session's request or result cannot
 serve as a human parent. An accepted original human instruction can authorize at
