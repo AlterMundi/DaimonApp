@@ -36,6 +36,47 @@ pub(super) async fn sync_native_title(shared: &AppShared, key: SessionKey) -> Re
     bail!("A newer rename is pending; retry /rename with the current name.")
 }
 
+/// Rename a topic's Gateway session, native session and Telegram topic.
+/// Shared by the human `/rename` command and the session controller.
+pub(super) async fn apply(shared: &AppShared, key: SessionKey, title: &str) -> Result<serde_json::Value> {
+    let title = validate_title(title)?;
+    shared.store.set_explicit_session_title(key, title)?;
+    let native = if routing::portable_topic(shared, key).is_some() {
+        "saved"
+    } else {
+        match sync_native_title(shared, key).await {
+            Ok(true) => "renamed",
+            Ok(false) => "pending_first_start",
+            Err(_) => "unconfirmed",
+        }
+    };
+    let topic = if key.thread_id > 0 {
+        match shared
+            .telegram
+            .edit_forum_topic(key.chat_id, key.thread_id, title)
+            .await
+        {
+            Ok(true) => "renamed",
+            Err(error) if is_forum_topic_not_modified(&error) => "unchanged",
+            _ => "unconfirmed",
+        }
+    } else {
+        "none"
+    };
+    if matches!(topic, "renamed" | "unchanged")
+        && shared.store.explicit_session_title(key)?.as_deref() == Some(title)
+    {
+        shared.store.observe_topic(
+            key,
+            Some(title),
+            None,
+            None,
+            serde_json::json!({"kind":"rename_receipt","source":"session_controller"}),
+        )?;
+    }
+    Ok(serde_json::json!({"kind":"rename","title":title,"native":native,"telegram_topic":topic}))
+}
+
 impl App {
     pub(super) async fn rename_session(
         &self,
