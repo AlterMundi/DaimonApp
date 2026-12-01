@@ -23,7 +23,14 @@ fn safe_label(value: &Value) -> Option<&str> {
     })
 }
 
+pub(super) struct ClaudeSubscriptionStatus {
+    pub account: String,
+    pub expires: Option<i64>,
+    pub state: Option<&'static str>,
+}
+
 pub(super) struct PortableRuntime {
+    pub subscription: Option<ClaudeSubscriptionStatus>,
     status: Value,
     topic_models: Vec<(i64, String, String)>,
 }
@@ -296,6 +303,7 @@ pub(super) async fn portable_runtime(
     engine: ForegroundEngine,
 ) -> PortableRuntime {
     let mut runtime = PortableRuntime {
+        subscription: None,
         status: json!({"harness":engine.name(),"model":null,"effort":null}),
         topic_models: Vec::new(),
     };
@@ -332,10 +340,30 @@ pub(super) async fn portable_runtime(
     {
         runtime.read_topic_models(&profile);
     }
-    if profile["subscriptionEmail"].as_str().is_none() {
+    let Some(subscription) = safe_label(&profile["subscriptionEmail"]) else {
+        return runtime;
+    };
+    let mut subscription = ClaudeSubscriptionStatus {
+        account: subscription.to_owned(),
+        expires: profile["subscriptionExpiresAt"].as_i64(),
+        state: None,
+    };
+    if subscription
+        .expires
+        .is_some_and(|time| time <= Utc::now().timestamp())
+    {
+        subscription.state = Some("expired");
+        runtime.subscription = Some(subscription);
         return runtime;
     }
     let observed = observe_claude(shared, command, index, fingerprint(command, &bytes)).await;
+    subscription.state = match observed["subscriptionState"].as_str() {
+        Some("verified") => Some("verified"),
+        Some("unverified") => Some("unverified"),
+        Some("expired") => Some("expired"),
+        _ => None,
+    };
+    runtime.subscription = Some(subscription);
     if let Some(model) = safe_label(&observed["model"]).filter(|model| model.starts_with("claude-"))
     {
         runtime.status["model"] = json!(model);
@@ -631,6 +659,7 @@ mod tests {
     #[test]
     fn only_the_bound_topic_displays_its_configured_claude_model() {
         let mut runtime = PortableRuntime {
+            subscription: None,
             status: json!({"model":"claude-opus-5-5","effort":"medium","weekly_available_percent":50}),
             topic_models: Vec::new(),
         };

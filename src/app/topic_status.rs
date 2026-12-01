@@ -18,6 +18,7 @@ struct Execution {
     context: Option<String>,
     short_quota: Option<String>,
     weekly_quota: Option<String>,
+    subscription: Option<String>,
     goal: Option<String>,
 }
 
@@ -39,6 +40,7 @@ impl Execution {
             ("Context used", self.context.as_deref()),
             ("Session quota", self.short_quota.as_deref()),
             ("Weekly quota", self.weekly_quota.as_deref()),
+            ("Claude subscription", self.subscription.as_deref()),
             ("Current activity", activity),
             ("Goal", self.goal.as_deref()),
         ] {
@@ -82,6 +84,20 @@ fn portable_quota(runtime: &Value, window: &str) -> Option<String> {
         runtime[format!("{window}_available_percent")].as_f64(),
         runtime[format!("{window}_resets_at")].as_i64(),
     )
+}
+
+fn portable_subscription(status: &execution_status::ClaudeSubscriptionStatus) -> String {
+    let mut label = format!("{} · {}", status.account, status.state.unwrap_or(UNKNOWN));
+    if let Some(expiry) = status
+        .expires
+        .and_then(|time| DateTime::from_timestamp(time, 0))
+    {
+        label.push_str(&format!(
+            " · expires {} UTC",
+            expiry.format("%Y-%m-%d %H:%M")
+        ));
+    }
+    label
 }
 
 fn describe_goal(status: Option<&str>, objective: Option<&str>) -> Option<String> {
@@ -146,9 +162,9 @@ impl App {
                 .await;
         }
         let (session, harness, mut text, details) = if let Some((profile, engine)) = portable {
-            let runtime = execution_status::portable_runtime(&self.shared, profile, engine)
-                .await
-                .for_topic(Some(session.id));
+            let runtime = execution_status::portable_runtime(&self.shared, profile, engine).await;
+            let subscription = runtime.subscription.as_ref().map(portable_subscription);
+            let runtime = runtime.for_topic(Some(session.id));
             let next =
                 model_selection::next_turn_from_runtime(&self.shared, key, engine, &runtime)?;
             let (started, queued) =
@@ -178,6 +194,7 @@ impl App {
                 observed_model,
                 short_quota: portable_quota(&runtime, "session"),
                 weekly_quota: portable_quota(&runtime, "weekly"),
+                subscription,
                 goal,
                 ..Execution::default()
             };
@@ -261,6 +278,7 @@ impl App {
                     .as_ref()
                     .and_then(|r| r.secondary.as_ref())
                     .and_then(codex_quota),
+                subscription: None,
                 goal,
             };
             let heading = format_session_status(&session, &message.chat);

@@ -312,11 +312,24 @@ Select one authentication mode in the owner profile:
 
 - For a private Claude Code subscription, set `subscriptionEmail` to the exact
   email shown by the already signed-in native CLI. The worker uses the selected
-  home's default Claude Code configuration. Its auth probe checks that the
-  first-party Claude account matches and has no reported API key source. The
-  native CLI manages its own login using the same home in the probe and turn.
-  The launched SDK session must also identify the same subscription account
-  before Gateway can record and release the original.
+  home's default Claude Code configuration unless the profile sets an absolute
+  `configurationDirectory`. An explicit directory must be owned by the worker,
+  private (mode `0700`), and resolved without aliases. Log in as the worker user
+  with `CLAUDE_CONFIG_DIR="$directory" claude auth login --claudeai --email "$email"`
+  and use the same CLI and directory to run `claude auth status`. The worker
+  checks the first-party identity and absence of any API key source, then asks
+  the launched SDK session to identify the same subscription before Gateway
+  releases the original. `--observe-subscription PROFILE` checks that binding
+  without starting inference. It also checks that the same executable sees no
+  login in an empty config directory, so a wrapper that overrides
+  `CLAUDE_CONFIG_DIR` cannot qualify an isolated profile. It returns only the
+  verification state.
+- An optional `subscriptionExpiresAt` on a subscription profile is the exclusive
+  UTC Unix timestamp of its expiry. A worker past that boundary admits no new
+  input using that profile. A running native turn retains its original account.
+  The expiry is visible in Telegram `/status`. An isolated directory changes the
+  native resume scope. Verify continuity before moving a profile that owns
+  existing native threads or deferred quota receipts.
 - For explicitly selected Console use, set `apiKeyFile` and
   `configurationDirectory` to absolute paths. Store the authorized key in an
   owner-readable regular file with no group or other permissions. The first-party
