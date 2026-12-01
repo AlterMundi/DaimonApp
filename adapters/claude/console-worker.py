@@ -146,8 +146,10 @@ class Console:
             if time.monotonic() > deadline:
                 raise ValueError("Console server did not start")
             time.sleep(.2)
-        launch = " ".join(shlex.quote(part) for part in
-                          ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *command])
+        inner = " ".join(shlex.quote(part) for part in
+                         ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *command])
+        # Keep the pane after an unexpected exit so the reason is visible.
+        launch = "/bin/sh -c " + shlex.quote(inner + "; echo CLAUDE_EXITED=$?; sleep 300")
         self.tmux("new-session", "-d", "-s", "main", "-x", "160", "-y", "45", "-c", workspace, launch)
 
     def paste(self, text):
@@ -167,6 +169,9 @@ class Console:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             visible = re.sub(r"\s+", "", self.screen())
+            if "CLAUDE_EXITED=" in visible:
+                (self.state / "last-screen.txt").write_text(self.screen())
+                raise ValueError("Console exited")
             if "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
                 self.key("Down")
                 time.sleep(.3)
@@ -228,11 +233,29 @@ def prompt_of(row):
     return None
 
 
+def trust_workspace(config, workspace):
+    """Accept the folder-trust dialog in the owner's config before launch."""
+    path = Path(config) / ".claude.json"
+    try:
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return
+    project = data.setdefault("projects", {}).setdefault(workspace, {})
+    if project.get("hasTrustDialogAccepted") is True:
+        return
+    project["hasTrustDialogAccepted"] = True
+    temp = path.with_name(path.name + ".console-tmp")
+    temp.write_text(json.dumps(data, indent=2))
+    temp.chmod(0o600)
+    os.replace(temp, path)
+
+
 def hooks_settings(state):
     hook = [sys.executable, "-B", str(Path(__file__).with_name("console-hook.py")), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
-    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry}}
+    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
+            "skipDangerousModePermissionPrompt": True}
 
 
 def launch_command(profile, native, resume, state, start, controller):
@@ -369,6 +392,7 @@ def main(path):
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
     if console.running_session() != native:
+        trust_workspace(config, workspace)
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
         console.start(command, workspace, env)
         console.session_file().write_text(native)
@@ -487,6 +511,9 @@ def main(path):
                 console.key("Escape")
                 return outcome({"phase": "completed", "sessionId": native, "text": body[:65000] or "(no output)"})
             events, event_offset = events_since(console.state, event_offset)
+            if os.environ.get("CONSOLE_DEBUG"):
+                print(json.dumps({"root": root_seen, "stop": stop_seen_at, "text": bool(last_text),
+                                  "offset": journal.offset, "events": len(events)}), file=sys.stderr, flush=True)
             if any(e.get("hook_event_name") == "Stop" and e.get("session_id") == native for e in events):
                 stop_seen_at = time.monotonic()
             idle = not console.working()
