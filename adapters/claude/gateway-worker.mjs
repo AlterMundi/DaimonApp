@@ -817,15 +817,18 @@ async function main() {
       const executable = await access(command, constants.X_OK).then(() => true, () => false);
       if (executable) sharedDmkWriter = command;
     }
+    // The acknowledgement presents no controller to the SDK. Use the
+    // ordinary routed worker's scope so the two turns share native history.
+    const scopeController = controllerSelected || handoffAcknowledgement;
     const scopeInputs = [profile, binding ?? '', skillScopeRevision(profile, skills), foundation,
-      hostTools, fullAccess, controllerSelected, sessionInstructions];
+      hostTools, fullAccess, scopeController, sessionInstructions];
     const continuityScope = turnScope(...scopeInputs);
     const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
     const previous = [first.resume, ...alternates].find(prior =>
       prior?.scope === continuityScope || prior?.scope === activeScope);
-    if (handoffAcknowledgement && first.resume && !previous) {
+    if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
         phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
       } }, stop.signal);
@@ -851,7 +854,7 @@ async function main() {
       return current.bodyGuidanceFile === profile.bodyGuidanceFile && currentGuidance === guidance
         && inventory.revision === skills.revision
         && currentMessaging?.objectToolSchemas === messaging?.objectToolSchemas
-        && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, controllerSelected, sessionInstructions, currentMessaging) === activeScope
+        && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, scopeController, sessionInstructions, currentMessaging) === activeScope
         && (!currentFoundation || await probeFoundation(currentFoundation.server, expectedBody, current.cwd, stop.signal));
     }
     const broker = createMatrixStatusBroker({

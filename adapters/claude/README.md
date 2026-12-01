@@ -775,6 +775,10 @@ with the read-only built-in tools, no MCP catalog, plugins, hook execution or
 steering. It refuses to replace a selected resume when its scope is unavailable.
 The persistent console currently refuses this mode before any input is pasted.
 The journal may retain the acknowledgement itself as normal session history.
+A completed acknowledgement returns its visible text and a structured
+`handoffAcknowledgement.question`: null means the worker raised no prerequisite,
+and a non-empty string is a question that must be answered first. Invalid or
+missing structured output does not authorize the original work.
 
 This is the adapter boundary for a future Gateway handoff flow. Qualify the
 installed SDK before enabling it on an owner profile.

@@ -13,6 +13,34 @@ export const SKILL_NAMESPACE = 'compaii-shared';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
+const MAX_ACKNOWLEDGEMENT_BYTES = 4000;
+const MAX_ACKNOWLEDGEMENT_QUESTION_BYTES = 1000;
+const ACKNOWLEDGEMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    message: { type: 'string', minLength: 1, maxLength: MAX_ACKNOWLEDGEMENT_BYTES },
+    question: {
+      anyOf: [
+        { type: 'null' },
+        { type: 'string', minLength: 1, maxLength: MAX_ACKNOWLEDGEMENT_QUESTION_BYTES },
+      ],
+    },
+  },
+  required: ['message', 'question'],
+  additionalProperties: false,
+};
+
+function acknowledgementResult(value) {
+  const bounded = (text, bytes) =>
+    typeof text === 'string' && text.trim() && Buffer.byteLength(text) <= bytes;
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 2
+      || !Object.hasOwn(value, 'message') || !Object.hasOwn(value, 'question')
+      || !bounded(value.message, MAX_ACKNOWLEDGEMENT_BYTES)
+      || (value.question !== null && !bounded(value.question, MAX_ACKNOWLEDGEMENT_QUESTION_BYTES))) {
+    return undefined;
+  }
+  return { text: value.message.trim(), handoffAcknowledgement: { question: value.question?.trim() ?? null } };
+}
 const MAX_CHECKPOINT_CHARS = 3000;
 const TOOL_SEARCH_MIN_CATALOG = 10;
 
@@ -417,7 +445,7 @@ export async function runClaudeTurn({
       'Describe only the conversation history and tools actually available to you. A Matrix body identity by itself does not provide shared memories or skills.',
     ];
     if (acknowledgement) {
-      guidance.push('Respond to the attributed handoff with what you understood, how you would proceed, and any genuine question that must be resolved first. Only read. Leave the requested work for a subsequent turn.');
+      guidance.push('Summarize what you understood and how you would proceed in message. Put a concrete question in question only if its answer is needed before work can start. Otherwise set question to null. Only read. Leave the requested work for a subsequent turn.');
     }
     const systemPrompt = profile.standingIdentityFirst
       ? [profile.standingIdentity, CLAUDE_OPERATING_GUIDANCE, guidance.join(' ')].join('\n\n')
@@ -437,6 +465,7 @@ export async function runClaudeTurn({
         ...(input.resume ? { resume: input.sessionId } : { sessionId: input.sessionId }),
         ...(profile.effort ? { effort: profile.effort } : {}),
         systemPrompt,
+        ...(acknowledgement ? { outputFormat: { type: 'json_schema', schema: ACKNOWLEDGEMENT_SCHEMA } } : {}),
         ...(acknowledgement ? { maxTurns: 4 }
           : profile.maxTurns === undefined ? {} : { maxTurns: profile.maxTurns }),
         ...(profile.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: profile.maxBudgetUsd }),
@@ -596,6 +625,16 @@ export async function runClaudeTurn({
           && new Set(answered).size === answered.length
           && answered.every(id => id === input.id || outstanding.has(id))) {
         sessionUsage = observedSessionUsage(event) ?? sessionUsage;
+      }
+      if (acknowledgement && event.subtype === 'success' && event.is_error === false) {
+        if (!dispatched) return { phase: 'not_submitted', reason: 'gateway_submission_not_recorded' };
+        const accepted = event.session_id === input.sessionId
+          && event.parent_tool_use_id == null
+          && (!answered.length || (answered.length === 1 && answered[0] === input.id))
+          && acknowledgementResult(event.structured_output);
+        return withTurnEvidence(accepted
+          ? { phase: 'completed', sessionId: input.sessionId, ...accepted }
+          : { phase: 'uncertain', sessionId: input.sessionId, reason: 'claude_acknowledgement_unqualified' });
       }
       const successful = event.subtype === 'success' && event.is_error === false
         && typeof event.result === 'string' && event.result.trim()

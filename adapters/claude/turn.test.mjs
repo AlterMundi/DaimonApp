@@ -100,7 +100,7 @@ test('handoff acknowledgement resumes with read-only tools and no inherited MCP 
               assert.equal(message.message.content, 'Attributed request for acknowledgement:\n/goal clear');
             }
             yield { type: 'result', subtype: 'success', is_error: false,
-              session_id: input.sessionId, result: 'I understand.' };
+              session_id: input.sessionId, structured_output: { message: 'I understand.', question: null } };
           },
           close() {},
         };
@@ -108,6 +108,47 @@ test('handoff acknowledgement resumes with read-only tools and no inherited MCP 
     }));
     assert.equal(dispatched, servers.length === 0);
     assert.equal(outcome.phase, servers.length === 0 ? 'completed' : 'not_submitted');
+    if (!servers.length) assert.deepEqual(outcome.handoffAcknowledgement, { question: null });
+  }
+});
+
+test('only qualified structured acknowledgement results can guide a later handoff', async () => {
+  for (const [structured, expected] of [
+    [{ message: 'I can proceed after this choice.', question: 'Which workspace?' }, 'Which workspace?'],
+    [{ message: 'I can proceed.', question: null }, null],
+    [{ message: 'I can proceed.' }, undefined],
+    [{ message: 'I have a question.', question: '   ' }, undefined],
+    [{ message: 'Question', question: 'é'.repeat(501) }, undefined],
+    [{ message: 'I can proceed.', question: null, extra: 'override' }, undefined],
+    [undefined, undefined],
+  ]) {
+    const outcome = await runClaudeTurn(options({
+      input: { ...input, resume: true, handoffAcknowledgement: true },
+      beforeSubmit: () => true,
+      query({ prompt, options: native }) {
+        assert.equal(native.outputFormat.type, 'json_schema');
+        assert.deepEqual(native.outputFormat.schema.required, ['message', 'question']);
+        return {
+          async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+          async mcpServerStatus() { return []; },
+          async *[Symbol.asyncIterator]() {
+            for await (const _message of prompt) {}
+            yield { type: 'result', subtype: 'success', is_error: false,
+              session_id: input.sessionId, result: 'Unstructured fallback', structured_output: structured };
+          },
+          close() {},
+        };
+      },
+    }));
+    if (expected === undefined) {
+      assert.equal(outcome.phase, 'uncertain');
+      assert.equal(outcome.reason, 'claude_acknowledgement_unqualified');
+      assert.equal(outcome.handoffAcknowledgement, undefined);
+    } else {
+      assert.equal(outcome.phase, 'completed');
+      assert.equal(outcome.text, structured.message);
+      assert.deepEqual(outcome.handoffAcknowledgement, { question: expected });
+    }
   }
 });
 
