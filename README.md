@@ -149,7 +149,7 @@ High-level flow:
 | `/default [prompt]` | Select native Default mode for the next turn; optionally queue a prompt |
 | `/questions` | Reopen your pending native questions in this topic |
 | `/icon` | Choose this topic's icon from Telegram's paginated emoji catalog |
-| `/status` | Show the current Telegram session, selected Codex session, and runtime settings |
+| `/status` | Show the topic’s harness, execution, goal and delivery status |
 | `/goal [objective\|clear\|edit [objective]\|pause\|resume]` | Manage the selected native goal and its continuation |
 | `/rename <new name>` | Rename the current Codex session and Telegram topic together |
 | `/stop` | Stop the active turn |
@@ -396,7 +396,7 @@ task run CONFIG=telecodex.toml
 - `/login` starts Codex device authentication in headless mode and sends a clickable auth link plus the one-time code inline in the message.
 - If the device-code endpoint returns `429 Too Many Requests`, the bot reports that in chat and applies a short local backoff before the next `/login` attempt.
 - After `/logout`, the bot stays responsive and keeps suggesting `/login` instead of going silent.
-- `/status` is handled by Telecodex itself and shows the current Telegram session, selected Codex session, and runtime settings.
+- `/status` shows the topic’s harness, workspace, next and observed settings, context and quota when reported, goal, current public activity and delivery status. Codex topics also show their native binding and Codex-specific settings.
 - If Codex is not logged in, Telecodex does not run turns and does not forward Codex-native slash commands; it asks the user to authenticate first.
 - If a live prompt clearly asks for fresh information like "today", "latest", or "news", Telecodex can automatically switch that turn to live search.
 

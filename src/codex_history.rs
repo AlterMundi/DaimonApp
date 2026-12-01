@@ -35,6 +35,8 @@ pub struct CodexThreadRuntimeSummary {
     pub approval_policy: Option<String>,
     pub sandbox_mode: Option<String>,
     pub activity_state: Option<CodexThreadActivityState>,
+    pub last_input_tokens: Option<u64>,
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,10 +606,17 @@ fn read_rollout_runtime(path: &Path) -> Result<Option<CodexThreadRuntimeSummary>
                         .get("sandbox_policy")
                         .or_else(|| payload.get("sandboxPolicy"))
                         .and_then(sandbox_mode_from_value),
-                    activity_state: None,
+                    ..CodexThreadRuntimeSummary::default()
                 });
             }
             Some("event_msg") => {
+                if value["payload"]["type"] == "token_count"
+                    && let Some(runtime) = runtime.as_mut()
+                    && let Some(info) = value.pointer("/payload/info").filter(|v| v.is_object())
+                {
+                    runtime.last_input_tokens = info["last_token_usage"]["input_tokens"].as_u64();
+                    runtime.context_window = info["model_context_window"].as_u64();
+                }
                 if let Some((turn_id, state)) = activity_state_from_event_value(&value) {
                     activity_by_turn.insert(turn_id.clone(), state);
                     latest_turn_id = Some(turn_id);

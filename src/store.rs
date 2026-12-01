@@ -1475,13 +1475,22 @@ impl Store {
     }
 
     /// The model reported by the native reply of this session's latest turn that has one.
-    pub fn last_native_model(&self, session_id: i64) -> Result<Option<String>> {
+    pub(crate) fn last_native_model(
+        &self,
+        session_id: i64,
+        human: i64,
+        harness: &str,
+    ) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn
             .query_row(
-                "SELECT native_model FROM turns WHERE session_id=?1 AND native_model IS NOT NULL
-                 ORDER BY id DESC LIMIT 1",
-                params![session_id],
+                "SELECT t.native_model FROM turns t JOIN sessions s ON s.id=t.session_id
+                 LEFT JOIN conversation_entry_generations g ON g.session_id=s.id
+                 WHERE t.session_id=?1 AND s.creator_user_id=?2 AND t.from_user_id=?2
+                   AND t.execution_harness=?3 AND t.native_model IS NOT NULL
+                   AND t.execution_generation=g.generation
+                 ORDER BY t.id DESC LIMIT 1",
+                params![session_id, human, harness],
                 |row| row.get(0),
             )
             .optional()?)
@@ -2334,7 +2343,9 @@ mod tests {
         let session = store.ensure_session(key, 100, &defaults()).unwrap();
         let conn = store.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO turns(session_id, from_user_id, prompt, status, native_thread_id, started_at) VALUES (?1, 100, 'p', 'running', 'native-1', '2026-11-30T00:00:00Z')",
+            "INSERT INTO turns(session_id, from_user_id, prompt, status, native_thread_id, started_at, execution_harness, execution_generation)
+             SELECT ?1, 100, 'p', 'running', 'native-1', '2026-11-30T00:00:00Z', 'claude', generation
+             FROM conversation_entry_generations WHERE session_id=?1",
             params![session.id],
         )
         .unwrap();
@@ -2351,8 +2362,32 @@ mod tests {
         }
         drop(conn);
         assert_eq!(
-            store.last_native_model(session.id).unwrap().as_deref(),
+            store
+                .last_native_model(session.id, 100, "claude")
+                .unwrap()
+                .as_deref(),
             Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            store.last_native_model(session.id, 100, "codex").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.last_native_model(session.id, 101, "claude").unwrap(),
+            None
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversation_entry_generations SET generation='next' WHERE session_id=?1",
+                [session.id],
+            )
+            .unwrap();
+        assert_eq!(
+            store.last_native_model(session.id, 100, "claude").unwrap(),
+            None
         );
     }
 

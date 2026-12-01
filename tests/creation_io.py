@@ -1140,7 +1140,7 @@ timeout_seconds=5
         first = json.loads(j.instructions(77)[0][2])
         assert first['target_execution']['harness'] == harness
         j.admit('/status', topic=77)
-        j.wait(lambda: j.has(f'{label} is ', 77))
+        j.wait(lambda: j.has(f'Harness: {label}', 77) and j.has('Working directory:', 77))
         assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
         j.wait(lambda: j.has(completion, 77), seconds=155)
         if not live_provider:

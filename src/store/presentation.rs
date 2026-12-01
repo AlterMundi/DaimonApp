@@ -30,6 +30,71 @@ const NATIVE_VISIBILITY: &str = "t.execution_harness='codex' AND t.from_user_id=
               AND NOT EXISTS(SELECT 1 FROM interaction_results r WHERE r.native_thread=m.native_thread
                   AND r.native_turn=m.native_turn AND r.item_id=m.item_id)))))";
 
+impl Store {
+    pub(crate) fn topic_status_activity(
+        &self,
+        session: i64,
+        human: i64,
+        harness: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let candidate: Option<(i64, String)> = conn
+            .query_row(
+                &format!(
+                    "SELECT t.id,substr(m.text,1,240) FROM interaction_native_messages m
+                JOIN turns t ON t.id=m.local_turn AND t.native_thread_id=m.native_thread
+                JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                LEFT JOIN conversation_entry_generations g ON g.session_id=s.id
+                WHERE s.id=?1 AND s.creator_user_id=?2 AND t.execution_harness=?3
+                  AND (t.execution_generation=g.generation OR (t.execution_generation IS NULL
+                    AND ?3='codex' AND t.native_thread_id=s.codex_thread_id AND s.force_fresh_thread=0))
+                  AND t.status='running' AND t.completed_at IS NULL AND m.phase='commentary'
+                  AND NOT ({ONLY_INTERNAL_HANDOFF})
+                  AND NOT COALESCE(m.internal_handoff,0)
+                  AND EXISTS (SELECT 1 FROM users u WHERE u.tg_user_id=?2 AND u.allowed=1)
+                ORDER BY m.rowid DESC LIMIT 1"
+                ),
+                params![session, human, harness],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match candidate {
+            Some((local, text)) if super::workflows::native_visible_on(&conn, local)? => {
+                Ok(Some(text))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn topic_status_deliveries(
+        &self,
+        session: i64,
+        human: i64,
+        key: SessionKey,
+    ) -> Result<(i64, i64, i64, i64)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (pending, uncertain, rejected) = conn.query_row(
+            "SELECT COALESCE(SUM(phase IN ('reserved','preparing','sending')),0),
+                    COALESCE(SUM(phase='uncertain'),0),COALESCE(SUM(phase='rejected'),0)
+             FROM interaction_public_deliveries
+             WHERE human_id=?1 AND json_extract(doc,'$.origin.chat_id')=?2
+               AND json_extract(doc,'$.origin.thread_id')=?3",
+            params![human, key.chat_id, key.thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let uncertain_inputs = conn.query_row(
+            "SELECT count(*) FROM interaction_instructions i
+               JOIN interaction_sources src ON src.id=i.input_id
+             WHERE i.session_id=?1 AND i.phase='uncertain' AND src.human_id=?2
+               AND src.origin_chat=?3 AND src.origin_thread=?4
+               AND src.channel LIKE 'telegram:%'
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=i.input_id)",
+            params![session,human,key.chat_id,key.thread_id], |r| r.get(0)
+        )?;
+        Ok((pending, uncertain, rejected, uncertain_inputs))
+    }
+}
+
 fn companion_hint_key(native: &str, physical: &str) -> String {
     format!(
         "interaction-companion:{}",
