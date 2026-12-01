@@ -1575,7 +1575,9 @@ pub(super) async fn run_portable_turn(
     }
     .await
     .ok();
-    let deliveries = store.finish_portable_turn(input, local, &outcome.unwrap_or(Value::Null))?;
+    let outcome = outcome.unwrap_or(Value::Null);
+    log_topic_continuation_failure(local, engine, &outcome);
+    let deliveries = store.finish_portable_turn(input, local, &outcome)?;
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
 }
@@ -2557,6 +2559,7 @@ pub(super) async fn run_routed_portable(
             let _ = std::fs::remove_dir(&workspace.root);
         }
     }
+    log_topic_continuation_failure(local, engine, &outcome);
     let deliveries = store.finish_routed_portable(
         input,
         local,
@@ -2593,6 +2596,21 @@ pub(super) async fn run_routed_portable(
     Ok(())
 }
 
+fn log_topic_continuation_failure(local_turn: i64, engine: ForegroundEngine, outcome: &Value) {
+    if outcome["phase"] == "not_submitted"
+        && let Some(reason) = outcome["reason"]
+            .as_str()
+            .filter(|reason| super::routing::is_native_session_unavailable(reason))
+    {
+        tracing::warn!(
+            local_turn,
+            harness = engine.harness().name(),
+            reason,
+            "Topic session could not be resumed; input was not submitted"
+        );
+    }
+}
+
 fn notice_routed_outcome(
     app: &super::App,
     input: &crate::interaction::Instruction,
@@ -2605,6 +2623,18 @@ fn notice_routed_outcome(
         && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
     {
         if human_authored
+            && instruction.local_turn == Some(local)
+            && store
+                .retained_portable_preparation_failure(&input.id, input.human_id)?
+                .as_deref()
+                .is_some_and(super::routing::is_native_session_unavailable)
+        {
+            super::routing::notice_native_session_unavailable(
+                app.shared.clone(),
+                &instruction,
+                local,
+            );
+        } else if human_authored
             && instruction.context_unavailable
             && instruction.phase == crate::interaction::TransportPhase::RetainedUnsent
         {
@@ -2623,18 +2653,6 @@ fn notice_routed_outcome(
                 app.shared.clone(),
                 &instruction,
                 local,
-            );
-        } else if human_authored
-            && instruction.local_turn == Some(local)
-            && store
-                .retained_portable_preparation_failure(&input.id, input.human_id)?
-                .as_deref()
-                == Some("topic_native_session_unavailable")
-        {
-            super::routing::notice(
-                app.shared.clone(),
-                input.origin.clone(),
-                "Your message is saved. This topic's native session could not be resumed.".into(),
             );
         } else if human_authored && instruction.native_tool_declined {
             super::routing::notice_native_tool_declined(app.shared.clone(), &instruction, local);

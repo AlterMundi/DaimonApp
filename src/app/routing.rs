@@ -508,6 +508,7 @@ pub(super) fn notice(shared: Arc<AppShared>, origin: ReturnRoute, text: String) 
 
 enum NoticeFailure {
     Context(i64),
+    NativeSession(i64),
     GoalControl(i64),
     NativeTool(i64),
 }
@@ -535,6 +536,31 @@ pub(super) fn notice_context_unavailable(
             human,
             phase: P::RetainedUnsent,
             failure: Some(NoticeFailure::Context(local_turn)),
+        }),
+    );
+}
+
+pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "topic_native_session_unavailable" | "claude_resume_session_missing"
+    )
+}
+
+pub(super) fn notice_native_session_unavailable(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    local_turn: i64,
+) {
+    notice_when(
+        shared,
+        input.origin.clone(),
+        "Your message is saved. This topic's session could not be resumed. To start a fresh session, use /new in the affected topic and send a short handoff with what you want to continue.".into(),
+        Some(ExpectedNotice {
+            instruction: input.id.clone(),
+            human: input.human_id,
+            phase: P::RetainedUnsent,
+            failure: Some(NoticeFailure::NativeSession(local_turn)),
         }),
     );
 }
@@ -618,12 +644,28 @@ fn notice_when(
                         return Ok(None);
                     };
                     if let Some(expected) = &expected
+                        && matches!(expected.failure, Some(NoticeFailure::NativeSession(_)))
+                        && !shared
+                            .store
+                            .retained_portable_preparation_failure(
+                                &expected.instruction,
+                                expected.human,
+                            )?
+                            .as_deref()
+                            .is_some_and(is_native_session_unavailable)
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(expected) = &expected
                         && !shared
                             .store
                             .interaction_instruction(&expected.instruction, expected.human)?
                             .is_some_and(|i| {
                                 i.phase == expected.phase
                                     && match expected.failure {
+                                        Some(NoticeFailure::NativeSession(turn)) => {
+                                            i.local_turn == Some(turn)
+                                        }
                                         Some(NoticeFailure::Context(turn)) => {
                                             i.context_unavailable && i.local_turn == Some(turn)
                                         }

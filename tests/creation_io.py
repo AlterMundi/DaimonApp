@@ -517,7 +517,18 @@ session = resume or first['sessionId']
 if harness == 'claude':
     assert first['subscriptionRequired'] is True
     session = resume['sessionId'] if resume else first['freshNativeSessionId']
-    if first['text'] in ('Fable first', 'Fable last', 'Standing profile'):
+    if first['text'] == 'Continue the missing session.':
+        assert resume and resume['sessionId'] == session
+        print(json.dumps({**correlation,'type':'outcome','outcome':{
+            'phase':'not_submitted','reason':'claude_resume_session_missing',
+            'resumeUnavailable':{'sessionId':session,'scope':resume['scope']},
+        }}), flush=True)
+        sys.exit(0)
+    if first['text'] == 'Handoff for the fresh session.':
+        assert resume is None
+        completion = 'Fresh session received the handoff.'
+        (Path(first['workspace']) / 'fresh-native-session').write_text(session)
+    elif first['text'] in ('Fable first', 'Fable last', 'Standing profile'):
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
         completion = f'Fixture ran {expected_model} for {first["text"]}'
@@ -926,6 +937,39 @@ timeout_seconds=5
                 ) == [(3, 1)]
                 assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
                 assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+                from select import select
+                [(old_native, old_generation)] = j.row(
+                    "SELECT native_thread_id,execution_generation FROM turns WHERE session_id=? AND status='completed' ORDER BY id DESC LIMIT 1",
+                    (binding['conversation_id'],),
+                )
+                missing = j.admit('Continue the missing session.', topic=77)
+                j.wait(lambda: j.has("session could not be resumed", 77) and j.has("/new in the affected topic", 77))
+                pending = (
+                    "SELECT i.phase,json_extract(i.doc,'$.preparation_failure'),t.native_thread_id "
+                    "FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id "
+                    "JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') WHERE s.update_id=?"
+                )
+                assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
+                assert not (j.root / 'fresh-native-session').exists()
+                ready, _, _ = select([j.process.stdout, j.process.stderr], [], [], 1)
+                assert ready, 'Missing operator diagnostic'
+                logs = b''.join(os.read(stream.fileno(), 16384) for stream in ready).decode(errors='replace')
+                assert 'claude_resume_session_missing' in logs and 'input was not submitted' in logs, logs
+
+                j.admit('/new', topic=77)
+                j.wait(lambda: j.has('The next message will start a fresh session', 77))
+                assert not (j.root / 'fresh-native-session').exists()
+                j.admit('Handoff for the fresh session.', topic=77)
+                j.wait(lambda: j.has('Fresh session received the handoff.', 77))
+                [(new_native, new_generation)] = j.row(
+                    "SELECT native_thread_id,execution_generation FROM turns "
+                    "WHERE session_id=? AND status='completed' AND native_thread_id<>?",
+                    (binding['conversation_id'], old_native),
+                )
+                assert new_native and new_native == (j.root / 'fresh-native-session').read_text()
+                assert new_generation != old_generation
+                assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
+                print('PASS missing Claude session retains the original, explains /new, logs the reason, and starts fresh only on the later handoff')
                 print('PASS Claude Code creates empty and restores Opus medium after two Fable turns on one native thread')
                 return
             prompt = first_prompt + ' Hold the final for Telegram ingress projection.'

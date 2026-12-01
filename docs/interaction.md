@@ -933,7 +933,11 @@ These operations do not initiate coordinated global Stop.
 A topic keeps its native session when the next message arrives. The Gateway checks
 the session before sending input. If the selected session cannot be resumed, the
 original stays saved. An explicit `/new` rotates the topic generation and lets
-the next original establish a fresh native session. Codex also supports an
+the next original establish a fresh native session. Gateway keeps the history it already retained for the
+topic. Send a short handoff to give the fresh session the context it needs.
+The original with the resume failure is never sent to the replacement
+automatically. The Gateway logs the failed continuation reason and local turn.
+Codex also supports an
 explicit project-successor reservation for a missing rollout. A quota cut or an
 unconfirmed outcome does not authorize a new session.
 
