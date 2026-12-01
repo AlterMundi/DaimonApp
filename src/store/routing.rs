@@ -1039,6 +1039,35 @@ impl Store {
         Ok(true)
     }
 
+    /// Like `interaction_unfinished`, but only while the input is still bound
+    /// to `local`. A rejected steer requeued concurrently has no turn and must
+    /// stay queued for the next turn.
+    pub fn interaction_unfinished_for_turn(&self, id: &str, human: i64, local: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND input_id IN (SELECT id FROM interaction_sources WHERE human_id=?2) AND phase IN ('queued','submitting','steering') AND json_extract(doc,'$.local_turn')=?3",params![id,human,local])?;
+        Ok(())
+    }
+
+    /// Queued originals older than `age_secs` in topics with no running turn
+    /// and not busy, oldest first per topic: (instruction id, human).
+    pub fn interaction_stalled_queued(&self, age_secs: i64) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT i.id, s.human_id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id
+             JOIN sessions t ON t.id=i.session_id
+             WHERE i.phase='queued' AND t.busy=0
+             AND julianday('now') - julianday(s.created_at) > ?1/86400.0
+             AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.session_id=i.session_id AND r.status='running')
+             AND NOT EXISTS (SELECT 1 FROM interaction_instructions o WHERE o.session_id=i.session_id
+                 AND o.phase='queued' AND o.sequence < i.sequence)
+             LIMIT 64",
+        )?;
+        Ok(stmt
+            .query_map(params![age_secs], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn interaction_unfinished(&self, id: &str, human: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute("UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND input_id IN (SELECT id FROM interaction_sources WHERE human_id=?2) AND phase IN ('queued','submitting','steering')",params![id,human])?;

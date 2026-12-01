@@ -462,6 +462,7 @@ fn admit_selected_with_origin_on(
         native_turn: None,
         native_input_accepted: false,
         native_muse_command_id: None,
+        recovered_claude_session: None,
         codex_recovery_refusal: None,
         codex_successor_reservation: None,
     };
@@ -730,8 +731,15 @@ pub(super) fn recover_on(
     telegram_recovery: Option<TelegramRecovery>,
 ) -> Result<bool> {
     use crate::interaction::{Instruction, TransportPhase};
-    let doc:Option<String>=conn.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1 AND i.phase='retained_unsent'",params![id,human],|r|r.get(0)).optional()?;
-    let Some(doc) = doc else {
+    let owner_recovery = matches!(telegram_recovery, Some(TelegramRecovery::OwnerSocket));
+    let row: Option<(String, String)> = conn.query_row(
+        "SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+         JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id
+         WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1
+         AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued' AND t.busy=0))",
+        params![id,human,owner_recovery],|r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let Some((doc, phase)) = row else {
         return Ok(false);
     };
     let mut instruction: Instruction = serde_json::from_str(&doc)?;
@@ -766,8 +774,9 @@ pub(super) fn recover_on(
                     // the provider exposure boundary.
                     if source.origin.chat_id != instruction.target.chat_id
                         || source.origin.thread_id != instruction.target.thread_id
-                        || instruction.native_thread.is_some()
+                        || instruction.local_turn.is_some()
                         || instruction.native_turn.is_some()
+                        || instruction.native_muse_command_id.is_some()
                         || instruction.native_input_accepted
                         || conn.query_row(
                             "SELECT EXISTS(SELECT 1 FROM native_input_receipts WHERE update_id=?1)",
@@ -775,6 +784,48 @@ pub(super) fn recover_on(
                             |row| row.get::<_, bool>(0),
                         )?
                     {
+                        return Ok(false);
+                    }
+                    // A definite steering rejection clears both turn IDs
+                    // but can retain the preceding session. Pin that writer.
+                    if instruction
+                        .target_execution
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+                    {
+                        let previous: Option<String> = conn
+                            .query_row(
+                                "SELECT t.native_thread_id FROM turns t
+                             JOIN sessions s ON s.id=t.session_id AND s.busy=0
+                             JOIN conversation_entry_generations g ON g.session_id=t.session_id
+                             WHERE t.id=(SELECT MAX(id) FROM turns WHERE session_id=?1)
+                               AND t.from_user_id=?2 AND t.execution_harness='claude'
+                               AND t.execution_generation=g.generation
+                               AND t.status='completed' AND t.native_thread_id IS NOT NULL
+                               AND EXISTS(SELECT 1 FROM interaction_instructions i
+                                 WHERE i.session_id=t.session_id AND i.phase='accepted'
+                                 AND json_extract(i.doc,'$.local_turn')=t.id
+                                 AND json_extract(i.doc,'$.native_thread')=t.native_thread_id)",
+                                params![instruction.target_session, human],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if instruction
+                            .native_thread
+                            .as_ref()
+                            .is_some_and(|native| previous.as_ref() != Some(native))
+                            || instruction
+                                .recovered_claude_session
+                                .as_ref()
+                                .is_some_and(|native| previous.as_ref() != Some(native))
+                        {
+                            return Ok(false);
+                        }
+                        instruction.recovered_claude_session = previous;
+                    } else if instruction.native_thread.is_some() {
+                        return Ok(false);
+                    }
+                    if phase == "queued" && instruction.recovered_claude_session.is_none() {
                         return Ok(false);
                     }
                 }
