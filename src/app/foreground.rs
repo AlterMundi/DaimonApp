@@ -2157,7 +2157,10 @@ pub(super) async fn run_routed_portable(
         );
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
-    let handoff_acknowledgement = super::routing::handoff_acknowledgement_configured(&cfg, input)
+    let acknowledgement_work_pin =
+        store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
+    let handoff_acknowledgement = acknowledgement_work_pin.is_none()
+        && super::routing::handoff_acknowledgement_configured(&cfg, input)
         && author
             .as_ref()
             .is_some_and(super::routing::handoff_acknowledgement_author);
@@ -2340,6 +2343,12 @@ pub(super) async fn run_routed_portable(
         let predecessor = store.topic_native_predecessor(local)?;
         if engine == ForegroundEngine::Claude && let Some(previous) = predecessor.as_ref() {
             resume.retain(|prior| &prior.session_id == previous);
+            if resume.is_empty() {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+        }
+        if let Some((pinned, scope)) = &acknowledgement_work_pin {
+            resume.retain(|prior| &prior.session_id == pinned && &prior.scope == scope);
             if resume.is_empty() {
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
             }

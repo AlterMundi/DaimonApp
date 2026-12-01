@@ -173,6 +173,9 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
             }
         }
         shared.store.topic_publication_finish(publication.id)?;
+        if publication.kind == "handoff_acknowledgement" {
+            shared.handoff_ready.notify_one();
+        }
     }
     Ok(())
 }

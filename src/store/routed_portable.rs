@@ -1935,7 +1935,16 @@ impl Store {
                 && current_on(&tx, &current, &self.instance_id)?,
             "Routed input retired before native preparation"
         );
-        if super::session_requests::acknowledgements::blocks_work_on(&tx, &current.id)? {
+        let acknowledged = super::session_requests::acknowledgements::exists_on(&tx, &current.id)?;
+        if acknowledged
+            && (handoff_acknowledgement
+                || super::session_requests::acknowledgements::work_pin_on(
+                    &tx,
+                    &current.id,
+                    current.human_id,
+                )?
+                .is_none())
+        {
             return Ok(None);
         }
         if super::portable_rollout::defer_on(&tx, &self.instance_id, &current)? {
@@ -2592,8 +2601,17 @@ impl Store {
             tx.commit()?;
             return Ok(true);
         }
-        if super::session_requests::acknowledgements::blocks_work_on(&tx, &input.id)? {
-            return Ok(false);
+        if super::session_requests::acknowledgements::exists_on(&tx, &input.id)? {
+            let pin = super::session_requests::acknowledgements::work_pin_on(
+                &tx,
+                &input.id,
+                input.human_id,
+            )?;
+            if !pin.is_some_and(|(session, pinned_scope)| {
+                session == native && scope.as_deref() == Some(pinned_scope.as_str())
+            }) {
+                return Ok(false);
+            }
         }
         super::interaction::transport_on(
             &tx,

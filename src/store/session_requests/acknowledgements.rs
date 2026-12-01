@@ -117,12 +117,49 @@ pub(super) fn recover_on(conn: &Connection, writer: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn blocks_work_on(conn: &Connection, instruction: &str) -> Result<bool> {
+pub(crate) fn exists_on(conn: &Connection, instruction: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM interaction_handoff_acknowledgements WHERE instruction=?1)",
         [instruction],
         |row| row.get(0),
     )?)
+}
+
+const READY: &str = "
+    FROM interaction_handoff_acknowledgements a
+    JOIN interaction_session_requests call ON call.target_instruction=a.instruction
+    JOIN interaction_instructions i ON i.id=a.instruction
+    JOIN turns t ON t.id=a.local_turn AND t.session_id=i.session_id
+    JOIN conversation_entry_generations g ON g.session_id=t.session_id
+    JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+      AND caller.creator_user_id=call.human_id
+    WHERE a.phase='answered' AND a.question IS NULL AND call.phase='requested'
+      AND t.native_thread_id=a.native_session AND t.status='completed'
+      AND t.execution_generation=g.generation AND t.execution_native_scope IS NOT NULL
+      AND EXISTS(
+          SELECT 1 FROM topic_publications p WHERE p.kind='handoff_acknowledgement'
+            AND p.source=call.id AND p.local_turn=a.local_turn AND p.human_id=call.human_id
+            AND p.session_id=i.session_id AND p.phase='sent')
+      AND (json_extract(call.doc,'$.report_to_topic') IS NOT 1 OR EXISTS(
+          SELECT 1 FROM topic_publications p WHERE p.kind='handoff_acknowledgement'
+            AND p.source=call.id AND p.local_turn=a.local_turn AND p.human_id=call.human_id
+            AND p.session_id=caller.id AND p.phase='sent'))";
+
+pub(crate) fn work_pin_on(
+    conn: &Connection,
+    instruction: &str,
+    human: i64,
+) -> Result<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT a.native_session,t.execution_native_scope {READY}
+                  AND a.instruction=?1 AND call.human_id=?2"
+            ),
+            params![instruction, human],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 pub(crate) fn finish_attempt_on(
@@ -167,6 +204,88 @@ fn observation_on(
 }
 
 impl Store {
+    pub(crate) fn handoff_acknowledgement_work_pin(
+        &self,
+        instruction: &str,
+        human: i64,
+    ) -> Result<Option<(String, String)>> {
+        work_pin_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            instruction,
+            human,
+        )
+    }
+
+    pub(crate) fn requeue_acknowledged_handoffs(
+        &self,
+        human: i64,
+        busy_topics: &[i64],
+    ) -> Result<Vec<Instruction>> {
+        use crate::interaction::TransportPhase;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ready = {
+            let mut query = tx.prepare(&format!(
+                "SELECT a.instruction,a.local_turn,a.native_session,call.caller_chat,call.caller_topic
+                 {READY}
+                 AND call.human_id=?1 AND i.phase='retained_unsent'
+                 AND json_extract(i.doc,'$.local_turn')=a.local_turn
+                 AND NOT EXISTS(SELECT 1 FROM sessions target
+                    JOIN json_each(?2) busy ON busy.value=target.thread_id
+                    WHERE target.id=i.session_id)
+                 AND NOT EXISTS(SELECT 1 FROM turns active WHERE active.session_id=i.session_id
+                    AND active.status='running')
+                 ORDER BY a.local_turn LIMIT 16"))?;
+            query
+                .query_map(params![human, serde_json::to_string(busy_topics)?], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut admitted = Vec::new();
+        for (id, acknowledgement, native, chat, topic) in ready {
+            let caller = crate::models::SessionKey::new(chat, Some(topic));
+            let Some(mut input) = super::super::interaction::instruction_on(&tx, &id, human)?
+            else {
+                continue;
+            };
+            if input.phase != TransportPhase::RetainedUnsent
+                || input.local_turn != Some(acknowledgement)
+                || input.native_thread.as_deref() != Some(native.as_str())
+                || input.native_turn.is_some()
+                || super::super::stopping::fenced_on(&tx, caller)?
+                || super::super::maintenance_writer_held_on(&tx, caller)?
+                || !super::super::routed_portable::current_on(&tx, &input, &self.instance_id)?
+            {
+                continue;
+            }
+            input.phase = TransportPhase::Queued;
+            input.local_turn = None;
+            input.native_thread = None;
+            let changed = tx.execute(
+                "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3
+                 WHERE id=?1 AND phase='retained_unsent' AND json_extract(doc,'$.local_turn')=?4",
+                params![
+                    id,
+                    serde_json::to_string(&input)?,
+                    self.instance_id,
+                    acknowledgement
+                ],
+            )?;
+            if changed == 1 {
+                admitted.push(input);
+            }
+        }
+        tx.commit()?;
+        Ok(admitted)
+    }
+
     pub(crate) fn handoff_acknowledgement(
         &self,
         instruction: &str,

@@ -4034,6 +4034,31 @@ mod tests {
         assert!(send(target.key.thread_id)?.is_empty());
         assert!(send(caller.key.thread_id)?.is_empty());
 
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+
+        let (ready, work_request) = admission("ready-to-work", "Read the project.", true)?;
+        let (ready_ack, _) = store
+            .begin_routed_portable_mode(&ready, &work_request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &ready,
+            ready_ack,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        let mut no_question = outcome.clone();
+        no_question["handoffAcknowledgement"]["question"] = Value::Null;
+        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &no_question)?;
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert_eq!(send(target.key.thread_id)?.len(), 1);
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert_eq!(send(caller.key.thread_id)?.len(), 1);
+
         let (private, request) = admission("private-ack", "Read only the draft.", false)?;
         let (local, _) = store
             .begin_routed_portable_mode(&private, &request, true)?
@@ -4084,7 +4109,7 @@ mod tests {
         drop(store);
         let store = Store::open(path, &[100], &defaults)?;
         let conn = store.conn.lock().unwrap();
-        assert!(acknowledgements::blocks_work_on(&conn, &second.id)?);
+        assert!(acknowledgements::exists_on(&conn, &second.id)?);
         assert!(!acknowledgements::submit_on(
             &conn,
             &second.id,
@@ -4106,6 +4131,42 @@ mod tests {
         let observed =
             serde_json::to_value(store.handoff_acknowledgement(&second.id, 100)?.unwrap())?;
         assert_eq!(observed["phase"], "uncertain");
+
+        let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
+        assert_eq!(inputs.len(), 1);
+        let work = &inputs[0];
+        assert_eq!(work.id, ready.id);
+        assert_eq!(work.text, ready.text);
+        assert!(work.local_turn.is_none());
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert!(
+            store
+                .begin_routed_portable_mode(work, &work_request, true)?
+                .is_none()
+        );
+        let (local, _) = store.begin_routed_portable(work, &work_request)?.unwrap();
+        assert_ne!(local, ready_ack);
+        let wrong_scope = json!({"native_session_id":native,"native_session_scope":"b".repeat(64)});
+        assert!(!store.expose_routed_portable(
+            work,
+            local,
+            &json!({}),
+            &wrong_scope,
+            true,
+            Default::default(),
+        )?);
+        assert!(store.expose_routed_portable(
+            work,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            Default::default(),
+        )?);
+        let submitted = store.interaction_instruction(&work.id, 100)?.unwrap();
+        assert_eq!(submitted.phase, P::Submitting);
+        assert_eq!(submitted.native_thread.as_deref(), Some(native.as_str()));
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
         Ok(())
     }
 

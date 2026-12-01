@@ -1588,6 +1588,24 @@ fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnS
     }
 }
 
+pub(super) fn acknowledged_handoffs(
+    shared: &AppShared,
+    chat: i64,
+    human: i64,
+) -> Result<Vec<Instruction>> {
+    // A completed preliminary turn releases its in-memory reservation before
+    // the same instruction can be handed back to the native writer.
+    let runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    let busy_topics: Vec<i64> = runs
+        .keys()
+        .filter(|key| key.chat_id == chat)
+        .map(|key| key.thread_id)
+        .collect();
+    shared
+        .store
+        .requeue_acknowledged_handoffs(human, &busy_topics)
+}
+
 pub(super) fn dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
     dispatch_admission_allowed(shared, i, false)
 }
@@ -2311,6 +2329,20 @@ pub(super) fn finish_execution(
                 }
             }
         }
+    }
+    if app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|config| {
+            config.chat_id == key.chat_id
+                && config
+                    .handoff_acknowledgement_topics
+                    .contains(&key.thread_id)
+        })
+    {
+        app.shared.handoff_ready.notify_one();
     }
     if let Some(error) = error
         && !reported_root

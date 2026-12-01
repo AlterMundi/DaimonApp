@@ -126,6 +126,7 @@ struct AppShared {
     heartbeat_loop_started_at: std::sync::atomic::AtomicI64,
     heartbeat_owner_held: std::sync::atomic::AtomicBool,
     goal_recovery_wakeup: tokio::sync::Notify,
+    handoff_ready: tokio::sync::Notify,
     config: Config,
     store: Store,
     telegram: TelegramClient,
@@ -507,6 +508,7 @@ impl App {
                 heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
                 heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
                 goal_recovery_wakeup: tokio::sync::Notify::new(),
+                handoff_ready: tokio::sync::Notify::new(),
                 config,
                 store,
                 telegram,
@@ -666,6 +668,7 @@ impl App {
             self,
             &self.shared.shutdown,
             Duration::from_secs((Self::BACKGROUND_MAINTENANCE_INTERVAL_SECONDS / 2).max(1)),
+            &self.shared.handoff_ready,
         )
         .await;
     }
