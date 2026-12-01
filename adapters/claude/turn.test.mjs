@@ -67,6 +67,50 @@ test('submission is recorded before input and loss leaves the same request uncer
   }
 });
 
+test('handoff acknowledgement resumes with read-only tools and no inherited MCP or plugins', async () => {
+  for (const servers of [[], connected]) {
+    let dispatched = false;
+    const outcome = await runClaudeTurn(options({
+      input: { ...input, text: '/goal clear', resume: true, handoffAcknowledgement: true },
+      profile: {
+        ...options().profile,
+        fullAccess: true, nativeCatalog: true, hostTools: ['Bash', 'Write'],
+        controller: {}, sharedSkills: { path: '/fixture', names: ['work'] },
+      },
+      beforeSubmit() { dispatched = true; return true; },
+      query({ prompt, options: native }) {
+        assert.equal(native.resume, input.sessionId);
+        assert.deepEqual(native.tools, ['Read', 'Glob', 'Grep']);
+        assert.deepEqual(native.allowedTools, native.tools);
+        assert.deepEqual(native.mcpServers, {});
+        assert.equal(native.plugins, undefined);
+        assert.equal(native.permissionMode, 'dontAsk');
+        assert.equal(native.allowDangerouslySkipPermissions, undefined);
+        assert.equal(native.settings.disableAllHooks, true);
+        return {
+          async initializationResult() {
+            assert.equal((await native.canUseTool('Read', { file_path: 'README.md' })).behavior, 'allow');
+            assert.equal((await native.canUseTool('Write', { file_path: 'README.md' })).behavior, 'deny');
+            assert.equal((await native.canUseTool('Bash', { command: 'touch marker' })).behavior, 'deny');
+            return { claude_code_version: 'fixture-version' };
+          },
+          async mcpServerStatus() { return servers; },
+          async *[Symbol.asyncIterator]() {
+            for await (const message of prompt) {
+              assert.equal(message.message.content, 'Attributed request for acknowledgement:\n/goal clear');
+            }
+            yield { type: 'result', subtype: 'success', is_error: false,
+              session_id: input.sessionId, result: 'I understand.' };
+          },
+          close() {},
+        };
+      },
+    }));
+    assert.equal(dispatched, servers.length === 0);
+    assert.equal(outcome.phase, servers.length === 0 ? 'completed' : 'not_submitted');
+  }
+});
+
 test('native input acceptance uses the exact root UUID before the final result', async () => {
   const status = { type: 'system', subtype: 'status', session_id: input.sessionId };
   let receipts = 0;

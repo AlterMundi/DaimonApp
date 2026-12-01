@@ -764,3 +764,17 @@ return during that activation and save Fable as the standing model. An explicit
 ordinary model selection supersedes the activation. An explicit effort change
 keeps its effect after the return. These controls do not change the account or
 request a new native session. Existing profile selections are not migrated.
+
+
+### Read-only handoff acknowledgement
+
+The SDK worker accepts an attributed start with `handoffAcknowledgement: true`.
+It advertises the restriction in preparation and requires the same marker in
+the Gateway's committed decision. The turn uses the selected native session
+with the read-only built-in tools, no MCP catalog, plugins, hook execution or
+steering. It refuses to replace a selected resume when its scope is unavailable.
+The persistent console currently refuses this mode before any input is pasted.
+The journal may retain the acknowledgement itself as normal session history.
+
+This is the adapter boundary for a future Gateway handoff flow. Qualify the
+installed SDK before enabling it on an owner profile.

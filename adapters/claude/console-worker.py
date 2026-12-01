@@ -383,6 +383,10 @@ def main(path):
     def outcome(value):
         cmw.send(coordinates, "outcome", outcome=value)
 
+    if "handoffAcknowledgement" in start:
+        outcome({"phase": "not_submitted", "reason": "console_acknowledgement_read_only_unavailable"})
+        return
+
     text = start.get("text")
     selection = start.get("selection") if isinstance(start.get("selection"), dict) else {}
     profile["model"] = selection.get("model", profile["model"])

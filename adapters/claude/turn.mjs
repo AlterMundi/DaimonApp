@@ -226,9 +226,13 @@ export async function runClaudeTurn({
       await onProgress(progress);
     }
   }
+  const acknowledgement = input.handoffAcknowledgement === true;
+  if (acknowledgement && (input.nativeGoalCommand || input.attachments?.length)) {
+    return { phase: 'not_submitted', reason: 'claude_acknowledgement_input_not_supported' };
+  }
   let content = input.attachments?.length
     ? [...(input.text ? [{ type: 'text', text: input.text }] : []), ...await attachmentBlocks(input.attachments)]
-    : input.text;
+    : acknowledgement ? 'Attributed request for acknowledgement:\n' + input.text : input.text;
   const quotaBoundaryContext = 'Gateway resume context. An earlier input ended at a quota boundary. It remains historical context. Follow the current input and do not repeat prior operations based solely on that earlier input.';
   const quotaInputContext = input.quotaBoundary && !input.nativeGoalCommand;
   if (input.historySeed || input.interruption || input.projectCheckpoint || quotaInputContext) {
@@ -288,7 +292,7 @@ export async function runClaudeTurn({
   const submitted = new Set();
   const outstanding = new Set();
   const acceptedInRoot = new Set();
-  const steerEnabled = () => !!steering && steering.enabled?.() !== false;
+  const steerEnabled = () => !acknowledgement && !!steering && steering.enabled?.() !== false;
   let sessionUsage;
   let nativeModel;
   const withTurnEvidence = outcome => ({
@@ -307,7 +311,7 @@ export async function runClaudeTurn({
     if (await beforeSubmit(input.id, input.sessionId) !== true) return;
     dispatched = true;
     if (abortController.signal.aborted) return;
-    if (profile.fullAccess && profile.maxBudgetUsd === undefined) clearTimeout(timer);
+    if (profile.fullAccess && !acknowledgement && profile.maxBudgetUsd === undefined) clearTimeout(timer);
     yield {
       type: 'user', uuid: input.id, session_id: input.sessionId, parent_tool_use_id: null,
       ...(input.nativeGoalCommand ? { origin: { kind: 'human' } } : { client_composed: true }),
@@ -363,6 +367,7 @@ export async function runClaudeTurn({
       if (profile.sharedDmk) mcpServers.hmk = { ...mcpServers.hmk, alwaysLoad: true };
     }
     const builtins = [...hostTools, ...discoveryTools, ...(sharedSkills ? ['Skill'] : [])];
+    const acknowledgementTools = ['Read', 'Glob', 'Grep'];
     // The native preset omits the dedicated file search tools on the pinned
     // runner. Allow them explicitly without replacing its native catalog.
     const allowedTools = [...(profile.nativeCatalog ? ['Glob', 'Grep'] : [...hostTools, ...discoveryTools]),
@@ -411,6 +416,9 @@ export async function runClaudeTurn({
       ] : []),
       'Describe only the conversation history and tools actually available to you. A Matrix body identity by itself does not provide shared memories or skills.',
     ];
+    if (acknowledgement) {
+      guidance.push('Respond to the attributed handoff with what you understood, how you would proceed, and any genuine question that must be resolved first. Only read. Leave the requested work for a subsequent turn.');
+    }
     const systemPrompt = profile.standingIdentityFirst
       ? [profile.standingIdentity, CLAUDE_OPERATING_GUIDANCE, guidance.join(' ')].join('\n\n')
       : { type: 'preset', preset: 'claude_code', snapshot: false,
@@ -429,18 +437,27 @@ export async function runClaudeTurn({
         ...(input.resume ? { resume: input.sessionId } : { sessionId: input.sessionId }),
         ...(profile.effort ? { effort: profile.effort } : {}),
         systemPrompt,
-        ...(profile.maxTurns === undefined ? {} : { maxTurns: profile.maxTurns }),
+        ...(acknowledgement ? { maxTurns: 4 }
+          : profile.maxTurns === undefined ? {} : { maxTurns: profile.maxTurns }),
         ...(profile.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: profile.maxBudgetUsd }),
         settingSources: [],
         settings: {
           autoMemoryEnabled: false, autoDreamEnabled: false,
-          ...(profile.fullAccess ? { sandbox: { enabled: false } } : {}),
+          ...(acknowledgement ? { disableAllHooks: true } : {}),
+          ...(profile.fullAccess && !acknowledgement ? { sandbox: { enabled: false } } : {}),
         },
-        ...(sharedSkills ? { plugins: [{ type: 'local', path: sharedSkills.path }], skills: sharedSkills.names } : {}),
+        ...(sharedSkills && !acknowledgement ? { plugins: [{ type: 'local', path: sharedSkills.path }], skills: sharedSkills.names } : {}),
         strictMcpConfig: true,
-        tools: profile.nativeCatalog ? { type: 'preset', preset: 'claude_code' } : builtins,
-        allowedTools, mcpServers,
-        ...(profile.fullAccess
+        tools: acknowledgement ? acknowledgementTools
+          : profile.nativeCatalog ? { type: 'preset', preset: 'claude_code' } : builtins,
+        allowedTools: acknowledgement ? acknowledgementTools : allowedTools,
+        ...(acknowledgement ? {
+          canUseTool: async (name, input) => acknowledgementTools.includes(name)
+            ? { behavior: 'allow', updatedInput: input }
+            : { behavior: 'deny', message: 'This turn can only read the project.' },
+        } : {}),
+        mcpServers: acknowledgement ? {} : mcpServers,
+        ...(profile.fullAccess && !acknowledgement
           ? { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true }
           : { permissionMode: 'dontAsk' }),
         permissionPrompts: 'none', persistSession: profile.persistSession === true,
@@ -457,10 +474,10 @@ export async function runClaudeTurn({
         return { phase: 'not_submitted', reason: 'claude_subscription_auth_unverified' };
       }
     }
-    if (!await connectedCatalog(native, expected, abortController.signal)) {
+    if (!await connectedCatalog(native, acknowledgement ? [] : expected, abortController.signal)) {
       return { phase: 'not_submitted', reason: 'claude_catalog_mismatch' };
     }
-    if (input.nativeGoalCommand || sharedSkills) {
+    if (!acknowledgement && (input.nativeGoalCommand || sharedSkills)) {
       const commands = (await native.supportedCommands()).map(command => command.name);
       if (input.nativeGoalCommand && !commands.some(name => /^\/?goal$/.test(name))) {
         return { phase: 'not_submitted', reason: 'claude_goal_command_unavailable' };
