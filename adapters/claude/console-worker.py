@@ -457,6 +457,7 @@ def main(path):
     last_text = ""
     stop_seen_at = None
     interrupted = False
+    interrupted_at = 0.0
     deadline = time.monotonic() + 6 * 3600
     try:
         while time.monotonic() < deadline:
@@ -469,6 +470,7 @@ def main(path):
                 if message.get("type") == "interrupt" and interruptible:
                     console.key("Escape")
                     interrupted = True
+                    interrupted_at = time.monotonic()
                 elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
                     sid = message.get("id")
                     if cmw.canonical_uuid(sid) and isinstance(message.get("text"), str):
@@ -522,9 +524,14 @@ def main(path):
             if os.environ.get("CONSOLE_DEBUG"):
                 print(json.dumps({"root": root_seen, "stop": stop_seen_at, "text": bool(last_text),
                                   "offset": journal.offset, "events": len(events)}), file=sys.stderr, flush=True)
-            if any(e.get("hook_event_name") == "Stop" and e.get("session_id") == native for e in events):
-                stop_seen_at = time.monotonic()
-            idle = not console.working()
+            for event in events:
+                if event.get("hook_event_name") == "Stop":
+                    stop_seen_at = time.monotonic()
+                elif event.get("hook_event_name") == "UserPromptSubmit" and root_seen:
+                    stop_seen_at = None
+            # Turn end comes from the Stop hook and a quiet transcript, not the
+            # screen: side panels can keep a busy marker visible.
+            idle = stop_seen_at is not None or (command_turn and not console.working())
             if root_seen and (stop_seen_at or command_turn) and idle:
                 settle = (time.monotonic() - stop_seen_at) if stop_seen_at else 3
                 if settle >= 3 and last_text:
@@ -532,7 +539,7 @@ def main(path):
                         return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
                     return outcome({"phase": "completed", "sessionId": native,
                                     "text": last_text[:65000]})
-            if interrupted and idle and root_seen and not last_text:
+            if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
                 return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
             if not console.server_alive():
                 return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
