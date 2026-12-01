@@ -338,7 +338,8 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         const flags = decision === 'selection-undeclared' ? ['--topic-models-v1']
           : ['--topic-models-v1', '--session-selection-v1'];
         const worker = spawn(process.execPath, [executable, '--profile', selection, ...flags], {
-          env: {},
+          // Keep the fixture's numeric topic IDs out of the owner's console selection.
+          env: { HOME: root },
           stdio: ['pipe', 'pipe', 'ignore'],
         });
         const exited = once(worker, 'close');

@@ -121,6 +121,13 @@ independent worker exit without a native outcome. Gateway releases the running
 slot and retains the input as uncertain without resubmitting it. Losing only
 the collector connection remains a separate recoverable condition.
 
+For the persistent Claude console, run
+`python3 -B adapters/claude/console-worker-test.py`. A terminal outcome lists
+corrections that crossed the console paste boundary. The console attaches a
+correction to the final answer only after the native transcript records the
+correction and a subsequent provider-backed terminal assistant message.
+An unconfirmed paste or interrupt remains uncertain.
+
 The same systemd restart fixture covers the routed protocol for Antigravity,
 Qwen and MiniMax. Each synthetic adapter stays in the same cgroup and native
 session while the Gateway process is replaced. The fixture checks one start,
