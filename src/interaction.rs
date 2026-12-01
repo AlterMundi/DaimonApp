@@ -56,6 +56,9 @@ pub struct InteractionConfig {
     /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
     #[serde(default)]
     pub claude_quota_resume_topics: Vec<i64>,
+    /// Explicit disposable qualification scopes for read-only handoff turns.
+    #[serde(default)]
+    pub handoff_acknowledgement_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -1352,6 +1355,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,

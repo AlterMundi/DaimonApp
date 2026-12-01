@@ -2156,10 +2156,26 @@ pub(super) async fn run_routed_portable(
             "Selected topic worker workspace changed"
         );
     }
-    let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
+    let author = store.interaction_author(&input.id, input.human_id)?;
+    let handoff_acknowledgement = super::routing::handoff_acknowledgement_configured(&cfg, input)
+        && author
+            .as_ref()
+            .is_some_and(super::routing::handoff_acknowledgement_author);
+    let acknowledgement_id = handoff_acknowledgement.then(|| {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("handoff-acknowledgement:{}", input.id).as_bytes(),
+        )
+        .to_string()
+    });
+    let begun = if handoff_acknowledgement {
+        store.begin_routed_portable_mode(input, request, true)?
+    } else {
+        store.begin_routed_portable(input, request)?
+    };
+    let Some((local, routed_host_access)) = begun else {
         return Ok(());
     };
-    let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
     let direct_original =
         human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input);
@@ -2232,7 +2248,8 @@ pub(super) async fn run_routed_portable(
                 Some("session_request" | "session_result")
             )
         });
-    let mut steering = (routed_host_access
+    let mut steering = (!handoff_acknowledgement
+        && routed_host_access
         && ((engine == ForegroundEngine::Claude && (human_authored || quota_context.is_some()))
             || (acp_steering && (human_authored || attributed_steer_root))))
         .then(|| {
@@ -2435,7 +2452,7 @@ pub(super) async fn run_routed_portable(
             let mut exposed = false;
             let mut quote_unavailable = false;
             let mut session_changed = false;
-            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
+            let controller = (!handoff_acknowledgement && (engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
                     key: input.target,
@@ -2452,7 +2469,7 @@ pub(super) async fn run_routed_portable(
                 &config.worker_command,
                 engine,
                 WorkerTurn {
-                    id: &input.id,
+                    id: acknowledgement_id.as_deref().unwrap_or(&input.id),
                     session: &attempt,
                     resume: &resume,
                     acp_topic: acp_workspace.map(|workspace| AcpTopicTurn {
@@ -2463,7 +2480,7 @@ pub(super) async fn run_routed_portable(
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
                     native_goal_command,
-                    handoff_acknowledgement: false,
+                    handoff_acknowledgement,
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
@@ -2494,14 +2511,14 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    resident: config.resident_worker.as_ref(),
+                    resident: config.resident_worker.as_ref().filter(|_| !handoff_acknowledgement),
                     progress: (engine == ForegroundEngine::Claude
                         && direct_original && routed_host_access
                         && input.target.chat_id > 0
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                    acceptance: (!handoff_acknowledgement && (engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
@@ -2542,6 +2559,7 @@ pub(super) async fn run_routed_portable(
                         return Ok(false);
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
+                        handoff_acknowledgement,
                         output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
                         model_activation,
@@ -2606,6 +2624,9 @@ pub(super) async fn run_routed_portable(
         {
             obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
         }
+    }
+    if handoff_acknowledgement {
+        return store.finish_routed_handoff_acknowledgement(input, local, &outcome);
     }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {

@@ -344,7 +344,16 @@ uses `permissionMode: 'bypassPermissions'` with
 `allowDangerouslySkipPermissions: true` and Bash sandboxing disabled. The
 paired subscription uses the full native Claude Code tool preset unless
 `hostTools` explicitly selects a subset. The separate API-key worker keeps its
-existing subprocess credential protections and restricted catalog. Startup remains bounded. After the Gateway records submission,
+existing subprocess credential protections and restricted catalog.
+
+The preliminary acknowledgement for a cross-topic handoff has its own
+read-only tool catalog. It does not change the topic's configured permissions.
+The acknowledgement currently qualifies only through the SDK worker with
+explicit test topics in `interaction.handoff_acknowledgement_topics`. Keep this
+list empty on serving profiles while publication, clarification and release to
+the work turn are unfinished.
+
+Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
 returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers

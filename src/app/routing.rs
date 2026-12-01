@@ -1532,11 +1532,37 @@ pub(super) fn suspend_resident_recovery(shared: &AppShared, key: SessionKey, roo
     }
 }
 
+pub(super) fn handoff_acknowledgement_configured(
+    config: &crate::interaction::InteractionConfig,
+    input: &Instruction,
+) -> bool {
+    input.target.chat_id == config.chat_id
+        && config
+            .handoff_acknowledgement_topics
+            .contains(&input.target.thread_id)
+        && input
+            .target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+}
+
+pub(super) fn handoff_acknowledgement_author(author: &serde_json::Value) -> bool {
+    author["kind"] == "session_request" && author["claude_goal"] != true
+}
+
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
+    let needs_acknowledgement = shared.config.interaction.as_ref().is_some_and(|config| {
+        handoff_acknowledgement_configured(config, i)
+            && match shared.store.interaction_author(&i.id, i.human_id) {
+                Ok(author) => author.as_ref().is_some_and(handoff_acknowledgement_author),
+                Err(_) => true,
+            }
+    });
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
         if let Some(run) = runs.get_mut(&i.target) {
             if let Some(active) = &run.active
+                && !needs_acknowledgement
                 && active.harness
                     == i.target_execution
                         .as_ref()

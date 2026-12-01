@@ -5,6 +5,7 @@ use crate::interaction::{InputReference, Instruction, RequestRelation, SourceInp
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) mod acknowledgements;
 pub(super) mod holds;
 
 pub(crate) const MAX_LOCAL_SESSION_DEPENDENCIES: i64 = 16;
@@ -905,12 +906,17 @@ pub(super) fn withdraw_local_requests_on(conn: &Connection, caller: SessionKey) 
 
 impl Store {
     pub(super) fn init_session_requests(&self) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute_batch(
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS interaction_session_requests(id TEXT PRIMARY KEY,human_id INTEGER NOT NULL,caller_chat INTEGER NOT NULL,caller_topic INTEGER NOT NULL,parent_instruction TEXT NOT NULL,target_instruction TEXT NOT NULL UNIQUE,phase TEXT NOT NULL,doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS interaction_session_authors(input_id TEXT PRIMARY KEY REFERENCES interaction_sources(id),doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS interaction_session_withdrawals(parent_instruction TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS interaction_direct_parents(instruction TEXT PRIMARY KEY REFERENCES interaction_instructions(id) ON DELETE CASCADE);"
         )?;
+        acknowledgements::init_on(&tx)?;
+        acknowledgements::recover_on(&tx, &self.instance_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3919,6 +3925,122 @@ mod tests {
             .filter(|(kind, _)| kind == "handoff_outcome")
             .collect();
         assert_eq!(sent8.len(), 4);
+    }
+
+    #[test]
+    fn handoff_acknowledgement_keeps_the_original_unsent_and_fences_work() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let target = setup(&store, 10);
+        let admission = |name, text| -> Result<(Instruction, TurnRequest)> {
+            let (_, input, _) = store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                name,
+                target.key,
+                text,
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(true),
+                None,
+                false,
+            )?;
+            let request = TurnRequest {
+                session_key: target.key,
+                from_user_id: 100,
+                prompt: input.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            Ok((input, request))
+        };
+        let (first, request) = admission("ask-before-work", "Summarize the project.")?;
+        let (local, paired) = store
+            .begin_routed_portable_mode(&first, &request, true)?
+            .unwrap();
+        assert!(paired);
+        let native = Uuid::new_v4().to_string();
+        let prepared = json!({"native_session_id":native,"native_session_scope":"a".repeat(64)});
+        assert!(store.expose_routed_portable(
+            &first,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        assert_eq!(
+            store
+                .interaction_instruction(&first.id, 100)?
+                .unwrap()
+                .phase,
+            P::Queued
+        );
+        let outcome = json!({"phase":"completed","sessionId":native,"text":"I will read the project.",
+            "handoffAcknowledgement":{"question":"Which workspace?"}});
+        store.finish_routed_handoff_acknowledgement(&first, local, &outcome)?;
+        let observed =
+            serde_json::to_value(store.handoff_acknowledgement(&first.id, 100)?.unwrap())?;
+        assert_eq!(observed["phase"], "answered");
+        assert_eq!(observed["native_session"], native);
+        assert_eq!(observed["question"], "Which workspace?");
+        assert_eq!(
+            store
+                .interaction_instruction(&first.id, 100)?
+                .unwrap()
+                .phase,
+            P::RetainedUnsent
+        );
+        assert!(store.handoff_acknowledgement(&first.id, 101)?.is_none());
+        assert!(
+            store
+                .finish_routed_handoff_acknowledgement(&first, local, &outcome)
+                .is_err()
+        );
+
+        let (second, request) = admission("wait-for-native-proof", "Read the notes.")?;
+        let (local, _) = store
+            .begin_routed_portable_mode(&second, &request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &second,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        // The next writer may inspect the durable record, but cannot claim the
+        // submitted acknowledgement again or convert it into work.
+        let conn = store.conn.lock().unwrap();
+        acknowledgements::recover_on(&conn, "successor-writer")?;
+        assert!(acknowledgements::blocks_work_on(&conn, &second.id)?);
+        assert!(!acknowledgements::submit_on(
+            &conn,
+            &second.id,
+            local,
+            "successor-writer",
+            &native
+        )?);
+        drop(conn);
+        let observed =
+            serde_json::to_value(store.handoff_acknowledgement(&second.id, 100)?.unwrap())?;
+        assert_eq!(observed["phase"], "uncertain");
+        Ok(())
     }
 
     #[test]
