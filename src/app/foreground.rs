@@ -85,6 +85,7 @@ pub(super) struct WorkerProgress {
     checkpoint_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+const MAX_DRAFT_CHARS: usize = 640;
 const MAX_GOAL_CHECKPOINTS: usize = 64;
 const MAX_GOAL_CHECKPOINT_CHARS: usize = 3000;
 
@@ -200,10 +201,19 @@ impl WorkerProgress {
         }
         if let Some(delta) = progress["text"].as_str().filter(|text| text.len() <= 2048) {
             // Bound the escaped Telegram payload and keep only one latest
-            // snapshot for a slow transport.
-            let remaining = 640_usize.saturating_sub(self.text.chars().count());
-            self.text.extend(delta.chars().take(remaining));
-            if publish && remaining != 0 {
+            // snapshot for a slow transport. A long reply rolls: the preview
+            // shows its latest text instead of freezing at the first bytes.
+            self.text.push_str(delta);
+            let count = self.text.chars().count();
+            if count > MAX_DRAFT_CHARS {
+                let tail: String = self
+                    .text
+                    .chars()
+                    .skip(count - (MAX_DRAFT_CHARS - 1))
+                    .collect();
+                self.text = format!("…{tail}");
+            }
+            if publish {
                 self.publish_text();
             }
         }
@@ -229,6 +239,25 @@ impl Drop for WorkerProgress {
         self.checkpoints.take();
         self.checkpoint_task.take();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_long_draft_rolls_to_its_latest_text() {
+    let (drafts, mut updates) = tokio::sync::watch::channel(String::new());
+    let mut progress = WorkerProgress {
+        drafts,
+        task: tokio::spawn(std::future::pending()),
+        text: String::new(),
+        checkpoints: None,
+        checkpoint_task: None,
+    };
+    progress.receive(&json!({"kind":"draft","text":"a".repeat(600)}), true);
+    progress.receive(&json!({"kind":"draft","text":"b".repeat(100)}), true);
+    let shown = updates.borrow_and_update().clone();
+    assert_eq!(shown.chars().count(), MAX_DRAFT_CHARS);
+    assert!(shown.starts_with('…'));
+    assert!(shown.ends_with(&"b".repeat(100)));
 }
 
 #[cfg(test)]
