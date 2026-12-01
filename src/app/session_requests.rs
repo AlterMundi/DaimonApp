@@ -235,6 +235,7 @@ pub(super) fn tool_call(
                     let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
                     operations["goal"]=goal_capability();
                     if request.harness==crate::execution::Harness::Claude {
+                        operations["goal"]=goal_capability();
                         operations["session_receive"]=json!({"read_only":true,"arguments":{
                             "request_id":"exact retained local request id with recorded result evidence",
                             "include_requests":"optional true to include the recent inventory",
