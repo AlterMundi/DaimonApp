@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Exercise preliminary handoff, explicit clarification and native continuation."""
+import json
+from pathlib import Path
+import sys
+import uuid
+
+from conversation_routing_io import CanonicalRouting
+
+BEING = "dm:being:v1:" + "A" * 43
+BODY = "embodiment:fixture"
+QUESTION = "Which checkout should I use?"
+CLARIFICATION = "Use the project checkout."
+WORKER = r"""
+import json
+import pathlib
+import sys
+
+packet = json.loads(sys.stdin.readline())
+ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
+ack = packet.get("handoffAcknowledgement") is True
+previous = packet.get("resume")
+native = previous["sessionId"] if previous else packet["freshNativeSessionId"]
+prepared = dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                workspace=packet["workspace"])
+if ack:
+    assert previous is None and "controller" not in packet
+    prepared["handoffAcknowledgement"] = True
+else:
+    prepared["inputAcceptance"] = True
+    assert previous and "paired_human_clarification" in packet["text"]
+    assert "Use the project checkout." in packet["text"]
+print(json.dumps(prepared), flush=True)
+decision = json.loads(sys.stdin.readline())
+assert decision["committed"] and decision.get("handoffAcknowledgement", False) == ack
+with pathlib.Path(sys.argv[1]).open("a") as output:
+    output.write(json.dumps({"ack":ack,"input":packet["inputId"],"native":native,
+                             "text":packet["text"]}) + "\n")
+if ack:
+    outcome = dict(phase="completed", sessionId=native, text="I can review the project.",
+                   handoffAcknowledgement={"question":"Which checkout should I use?"})
+else:
+    if decision.get("observeAcceptance"):
+        print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
+    requests = json.loads(next(line.split(": ",1)[1] for line in packet["text"].splitlines()
+                       if line.startswith("Addressed requests: ")))
+    claim = {"requests": requests, "completed": requests, "covered": [packet["inputId"]]}
+    outcome = dict(phase="completed", sessionId=native,
+                   text="Synthetic work finished.\n<daimon-result>" + json.dumps(claim) + "</daimon-result>")
+print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
+"""
+
+
+def run(binary, *, telegram):
+    journey = CanonicalRouting(binary)
+    try:
+        journey.start()
+        for topic in (1, 7, 8):
+            journey.admit("Seed the synthetic topic.", topic=topic)
+            journey.wait(lambda: journey.has("Initial goal turn delivered.", topic))
+            journey.idle()
+        journey.stop()
+        worker = journey.root / "ack-worker.py"
+        worker.write_text(WORKER)
+        log = journey.root / "ack-exposures.jsonl"
+        host = journey.root / "ack-host.py"
+        host.write_text("import json,sys\nassert sys.argv[1:] == ['--body-status']\nprint(" +
+                        repr(json.dumps({"schema": "dm.runtime.status/v1", "integrity": "ok",
+                             "being_ref": BEING, "manifest_hash": "a" * 64,
+                             "local_origin": {"embodiment_id": BODY, "incarnation_id": "fixture"}})) + ")\n")
+        config = journey.config.read_text().replace(
+            "[interaction]\n",
+            "[interaction]\nhandoff_acknowledgement_topics=[7]\n"
+            "telegram_projection=true\ntelegram_entry_projection=true\n", 1)
+        if not telegram:
+            config = config.replace("[telegram]\n", "[telegram]\nenabled=false\n", 1)
+        config += journey.target_config.replace('name="Alpha"', 'name="Alpha"\nharness="claude"')
+        config += f"""
+[interaction.claude_foreground]
+worker_command={json.dumps([sys.executable, str(worker), str(log)])}
+interaction_direct=true
+[interaction.claude_foreground.transport]
+command={json.dumps([sys.executable, str(host)])}
+source={{kind="body",being_ref="{BEING}",embodiment_id="{BODY}"}}
+timeout_seconds=5
+"""
+        journey.config.write_text(config)
+        journey.routing = True
+        journey.allow_local_dependencies = True
+        journey.start()
+        journey.wait_control_socket(journey.socket)
+        binding = journey.read("presentation", "list", "0", "0")["result"]["binding"]
+        original = str(uuid.uuid4())
+        journey.read("input", "submit-human", json.dumps({"id": original, "binding": binding,
+                     "text": "Ask Alpha to review this project."}))
+        journey.wait(lambda: journey.row("SELECT phase FROM conversation_inputs WHERE id=?",
+                                        (original,)) == [("accepted",)])
+        result = journey.call("route-ack-caller", "dispatch", {
+            "input_ref": original, "destinations": [{"selector": "Beta", "relation": "new", "requests": []}],
+        })
+        assert result["results"][0]["new_admission"], result
+        journey.wait(lambda: journey.instructions(8) and journey.instructions(8)[0][1] == "accepted")
+        beta, = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=8")[0]
+        caller = next(send for selected, send in journey.clients.values() if selected == beta)
+
+        def call(ident, op, args):
+            caller({"id": ident, "method": "item/tool/call", "params": {
+                "threadId": beta, "turnId": journey.workers[beta], "callId": ident,
+                "tool": "interaction_controller", "arguments": {"operation": op, "arguments": args},
+            }})
+            journey.wait(lambda: ident in journey.tool_results)
+            result = journey.tool_results[ident]
+            assert result["success"], result
+            return json.loads(result["contentItems"][0]["text"])
+
+        parent, = [item for item in call("route-ack-parent", "coordination_inputs", {})["inputs"]
+                   if item["eligible_coordination_parent"]]
+        admission = call("route-ack-admit", "session_request", {
+            "parent_instruction": parent["instruction"], "request_id": "clarification-fixture",
+            "selector": "Alpha", "text": "Review the fixture project.", "report_to_topic": True,
+        })
+        instruction = admission["instruction"]["id"]
+        journey.wait(lambda: journey.row("SELECT phase FROM interaction_handoff_acknowledgements "
+                                        "WHERE instruction=?", (instruction,)) == [("answered",)])
+        assert journey.row("SELECT phase FROM interaction_instructions WHERE id=?", (instruction,)) == [
+            ("retained_unsent",)]
+        assert len(log.read_text().splitlines()) == 1
+        if telegram:
+            journey.wait(lambda: journey.has(QUESTION, 7) and journey.has(QUESTION, 8))
+            reply = next(message["message_id"] for message, _ in journey.messages
+                         if message.get("message_thread_id") == 7 and QUESTION in message["text"])
+            journey.admit(CLARIFICATION, topic=7, reply=reply)
+        else:
+            import sqlite3
+            from dashboard.session_view import read_handoff_acknowledgements
+
+            journey.stop()
+            journey.start()
+            journey.wait_control_socket(journey.socket)
+            assert len(log.read_text().splitlines()) == 1
+            session, = journey.row("SELECT id FROM sessions WHERE thread_id=7")[0]
+            with sqlite3.connect(journey.root / "state.sqlite") as db:
+                prompt, = read_handoff_acknowledgements(db, session, 100)
+            answer = json.dumps({"id": str(uuid.uuid4()), "binding": binding,
+                                 "text": CLARIFICATION, "reply": prompt["reply"]})
+            journey.read("input", "submit-human", answer)
+            journey.read("input", "submit-human", answer)
+        journey.wait(lambda: len(log.read_text().splitlines()) == 2)
+        prepare, work = map(json.loads, log.read_text().splitlines())
+        assert prepare["ack"] and not work["ack"] and prepare["native"] == work["native"]
+        assert prepare["input"] != work["input"] == instruction
+        journey.wait(lambda: journey.row("SELECT phase FROM interaction_instructions WHERE id=?",
+                                        (instruction,)) == [("accepted",)])
+        journey.wait(lambda: journey.row(
+            """SELECT count(*) FROM interaction_results r
+               JOIN turns t ON t.id=r.local_turn
+               JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
+               WHERE i.id=? AND t.status='completed' AND r.body LIKE 'Synthetic work finished.%'""",
+            (instruction,),) == [(1,)])
+        assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
+                           (instruction,)) == [(1,)]
+        assert len(log.read_text().splitlines()) == 2
+        print(f"PASS {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
+              "paired reply settled the exact question, original ran once on the same native session.")
+    finally:
+        journey.close()
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    binary = str(Path(sys.argv[1]).resolve())
+    run(binary, telegram=False)
+    run(binary, telegram=True)

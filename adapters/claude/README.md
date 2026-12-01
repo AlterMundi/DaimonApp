@@ -797,4 +797,6 @@ A paired text reply in the receiving topic can settle the exact question using
 DaimonApp's Reply control or Telegram's reply to the delivered message. Gateway
 records the reply's original with the question before admitting work and supplies
 the clarification under its separate human attribution in the next native turn.
-Qualify the installed SDK before enabling it on an owner profile.
+`tests/handoff_acknowledgement_io.py` covers both surfaces with a simulated
+worker, including a Gateway restart while DaimonApp awaits the reply. Qualify
+the installed SDK before enabling the flow on an owner profile.
