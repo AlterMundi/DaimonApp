@@ -2393,7 +2393,9 @@ pub(super) async fn run_routed_portable(
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
                     standing_identity: standing_identity.as_ref(),
-                    topic_id: (engine == ForegroundEngine::Claude && routed_host_access
+                    // Every Claude turn names its topic, so a worker can keep one
+                    // native session per topic (for example the persistent console).
+                    topic_id: (engine == ForegroundEngine::Claude
                         && config.worker_command.iter().any(|arg| arg == "--topic-models-v1"))
                         .then_some(session.id),
                     selection: turn_selection.as_ref(),
