@@ -914,7 +914,11 @@ pub(super) fn controller_parent_on(
         || parent.native_thread.as_deref() != Some(native)
         || !matches!(
             harness,
-            Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Claude
+                | Harness::Antigravity
+                | Harness::Qwen
+                | Harness::MiniMax
+                | Harness::Muse
         )
         || (harness != Harness::Claude
             && (!parent.native_input_accepted || !paired_host_access_on(conn, parent)?))
@@ -931,7 +935,9 @@ pub(super) fn controller_parent_on(
          WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3
            AND u.allowed=1 AND t.native_thread_id=?4 AND t.execution_harness=?7
            AND (?7='claude' OR (?7='antigravity' AND t.execution_native_scope LIKE 'agy-cli/%')
-                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%')))
+                OR (?7 IN ('qwen','minimax') AND t.execution_native_scope LIKE (?7||'-acp/%'))
+                OR (?7='muse' AND t.execution_native_scope LIKE 'muse-msp/%'
+                    AND json_type(i.doc,'$.native_muse_command_id')='text'))
            AND t.execution_generation=g.generation AND t.status='running'
            AND i.id=?5 AND i.instance_id=?6 AND i.phase='submitting')",
         params![
@@ -1602,9 +1608,9 @@ fn acp_return_matches_on(
     anyhow::ensure!(
         matches!(
             harness,
-            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         ),
-        "The selected harness has no ACP return contract"
+        "The selected harness has no scoped worker return contract"
     );
     let call = author["local_request"]
         .as_str()
@@ -2462,7 +2468,7 @@ impl Store {
         }
         if matches!(
             harness,
-            Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            Harness::Antigravity | Harness::Qwen | Harness::MiniMax | Harness::Muse
         ) && let Some(author) = super::session_requests::author_on(&tx, &current.input_id)?
             && author["kind"] == "session_result"
             && !acp_return_matches_on(
@@ -3720,6 +3726,7 @@ mod tests {
         let limit = crate::interaction::SubscriptionLimit {
             window: Some("seven_day".into()),
             resets_at: Some(reset),
+            work_observed: None,
         };
         let conn = store.conn.lock().unwrap();
         conn.execute(
@@ -4550,6 +4557,17 @@ mod tests {
 
     #[test]
     fn agy_continuation_stays_in_its_topic_workspace_generation_and_incarnation() {
+        portable_return_stays_in_its_topic_workspace_generation_and_incarnation(
+            Harness::Antigravity,
+        );
+    }
+
+    #[test]
+    fn muse_continuation_stays_in_its_topic_workspace_generation_and_incarnation() {
+        portable_return_stays_in_its_topic_workspace_generation_and_incarnation(Harness::Muse);
+    }
+
+    fn portable_return_stays_in_its_topic_workspace_generation_and_incarnation(harness: Harness) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
         let store = Store::open(file.path(), &[100], &defaults).unwrap();
@@ -4561,15 +4579,15 @@ mod tests {
             .unwrap();
         let body = json!({"beingRef":"being","embodimentId":"body","incarnationId":"current"});
         let retired = json!({"beingRef":"being","embodimentId":"body","incarnationId":"retired"});
-        let scope = acp_scope(Harness::Antigravity, "/workspace/topic", None).unwrap();
+        let scope = acp_scope(harness, "/workspace/topic", None).unwrap();
         let record = |session: i64, generation: &str, scope: Option<&str>, identity: &Value| {
             let native = Uuid::new_v4().to_string();
             let conn = store.conn.lock().unwrap();
             let local = conn.query_row(
                 "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
                      execution_harness,execution_generation,execution_native_scope,execution_body)
-                 VALUES (?1,100,'fixture','completed','2026-11-28',?2,'antigravity',?3,?4,?5) RETURNING id",
-                params![session,&native,generation,scope,identity.to_string()], |r| r.get::<_, i64>(0),
+                 VALUES (?1,100,'fixture','completed','2026-11-28',?2,?6,?3,?4,?5) RETURNING id",
+                params![session,&native,generation,scope,identity.to_string(),harness.name()], |r| r.get::<_, i64>(0),
             ).unwrap();
             (local, native)
         };
@@ -4581,13 +4599,13 @@ mod tests {
         let (local, _) = record(topic.id, "current", None, &body);
         assert_eq!(
             store
-                .routed_acp_session(local, Harness::Antigravity, &body, "/workspace/topic", None)
+                .routed_acp_session(local, harness, &body, "/workspace/topic", None)
                 .unwrap(),
             Some(expected.clone())
         );
         assert_eq!(
             store
-                .routed_acp_session(local, Harness::Antigravity, &body, "/workspace/moved", None)
+                .routed_acp_session(local, harness, &body, "/workspace/moved", None)
                 .unwrap(),
             None
         );
@@ -4622,13 +4640,7 @@ mod tests {
         let (next_turn, next_native) = record(topic.id, &next_generation, None, &body);
         assert_eq!(
             store
-                .routed_acp_session(
-                    next_turn,
-                    Harness::Antigravity,
-                    &body,
-                    "/workspace/topic",
-                    None
-                )
+                .routed_acp_session(next_turn, harness, &body, "/workspace/topic", None)
                 .unwrap(),
             None
         );
@@ -4648,13 +4660,7 @@ mod tests {
         }
         assert_eq!(
             store
-                .routed_acp_session(
-                    after_next,
-                    Harness::Antigravity,
-                    &body,
-                    "/workspace/topic",
-                    None
-                )
+                .routed_acp_session(after_next, harness, &body, "/workspace/topic", None)
                 .unwrap(),
             Some(next_native)
         );
@@ -4710,7 +4716,7 @@ mod tests {
         parent.local_turn = Some(requesting_turn);
         parent.native_thread = Some(expected.clone());
         parent.target_execution = Some(crate::execution::ExecutionBinding {
-            harness: Harness::Antigravity,
+            harness,
             native_session: None,
             body: Some(crate::interaction::MatrixDestination::Body {
                 being_ref: "being".into(),
@@ -4729,7 +4735,7 @@ mod tests {
         assert!(!matches(None, &scope, &body));
         assert!(!matches(Some("other"), &scope, &body));
         assert!(!matches(Some(&expected), &scope, &retired));
-        let moved = acp_scope(Harness::Antigravity, "/workspace/moved", None).unwrap();
+        let moved = acp_scope(harness, "/workspace/moved", None).unwrap();
         assert!(!matches(Some(&expected), &moved, &body));
         conn.execute(
             "UPDATE conversation_entry_generations SET generation='new' WHERE session_id=?1",

@@ -649,6 +649,9 @@ pub(in crate::app) async fn execute_worker(
                 start["storeId"] = json!(store_id);
             }
         }
+        if engine == ForegroundEngine::Muse && controller.is_some() && acceptance.is_some() {
+            start["controller"] = json!(true);
+        }
         if let Some(profile) = selected_profile {
             anyhow::ensure!(
                 engine.harness() == profile.harness,
@@ -2289,13 +2292,13 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
-        if config.agy_cli
+        if (config.agy_cli || engine == ForegroundEngine::Muse)
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
         {
             anyhow::ensure!(
                 store.routed_acp_return_matches(input, author, acp_resume.as_deref(), workspace, &body)?,
-                "Antigravity return cannot resume its requesting native session"
+                "Portable return cannot resume its requesting native session"
             );
         }
         let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
@@ -2361,7 +2364,9 @@ pub(super) async fn run_routed_portable(
         loop {
             let mut exposed = false;
             let mut quote_unavailable = false;
-            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
+            let muse_controller = engine == ForegroundEngine::Muse
+                && config.worker_command.iter().any(|arg| arg == "--controller-v1");
+            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp || muse_controller) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
                     key: input.target,
@@ -2427,8 +2432,8 @@ pub(super) async fn run_routed_portable(
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
-                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
+                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp || muse_controller)
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp || muse_controller) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
                         shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),
