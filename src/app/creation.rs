@@ -901,7 +901,30 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         _ => bail!("Expected topics workspace status TOPIC or adopt TOPIC SESSION_ID"),
     };
     anyhow::ensure!(topic > 0, "A specific topic is required");
-    let key = SessionKey::new(cfg.chat_id, Some(topic));
+    workspace_for_topic(
+        app,
+        SessionKey::new(cfg.chat_id, Some(topic)),
+        human,
+        expected,
+    )
+}
+
+pub(super) fn workspace_for_topic(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    expected: Option<i64>,
+) -> Result<Value> {
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(
+        cfg.human_id == human && cfg.chat_id == key.chat_id && key.thread_id > 0,
+        "Topic workspace owner mismatch"
+    );
     let store = &app.shared.store;
     store.conversation_request_binding(human, key)?;
     let current = store
@@ -926,7 +949,7 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
     let folder_ready = claim.as_ref().is_some_and(|(path, marker)| {
         workspace_marker_matches(path, marker).is_ok_and(|matches| matches)
     });
-    Ok(json!({"topic":topic,"session_id":session.id,
+    Ok(json!({"topic":key.thread_id,"session_id":session.id,
         "conversation_folder":claim.map(|(path,_)| path),
         "folder_ready":folder_ready,"working_directory":session.cwd}))
 }
