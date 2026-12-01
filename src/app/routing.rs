@@ -1590,7 +1590,18 @@ pub(super) async fn recover_retained_telegram(
     );
     let recovered = store.interaction_recover_telegram_owner(id, human)?;
     if recovered {
-        if let Err(error) = dispatch(app, id, human).await {
+        let recovered = store
+            .interaction_instruction(id, human)?
+            .context("Selected recovery unavailable")?;
+        let result = if recovered.recovered_claude_session.is_some() {
+            // Wake the existing serialized writer directly. Its ordinary
+            // claim guards absorb duplicate mailbox entries without letting
+            // a stale routing reservation swallow the wake.
+            enqueue_root(app, &recovered).await
+        } else {
+            dispatch(app, id, human).await
+        };
+        if let Err(error) = result {
             store.interaction_unfinished(id, human)?;
             return Err(error);
         }

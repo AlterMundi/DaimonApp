@@ -930,6 +930,16 @@ known-unsent input; `/interaction retry ID` selects retained known-unsent input
 for recovery. Other native controls remain available in their own conversation.
 These operations do not initiate coordinated global Stop.
 
+For a stalled direct Telegram input in an idle Claude topic, the local owner can
+select its exact journal instruction with
+`--control CONFIG input recover-retained-telegram INSTRUCTION`. Select the oldest
+eligible original. The operation accepts queued and retained-unsent inputs when the
+current topic generation has a completed, accepted Claude session. It retains the
+original, wakes the existing topic worker, and requires that exact native session
+at submission. Inputs with native acceptance or uncertain exposure cannot be
+recovered this way. Check native acceptance before selecting the next original.
+Queue admission and Telegram delivery have separate receipts.
+
 The existing owner executions share writer coordination so actual integrator work can reach a busy native session. Ordinary starts through goal, merge and Nexus controls do not consume the integrator capacity quota. A routed
 instruction joins that actual local execution; it does not wait behind an
 unregistered native start. Native acceptance is matched to the individual

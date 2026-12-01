@@ -2245,7 +2245,7 @@ pub(super) async fn run_routed_portable(
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
         let explicit_quota_scope = quota_pin.and_then(|quota| quota["pinned_native_scope"].as_str());
-        let resume = if let Some(scope) = explicit_quota_scope {
+        let mut resume = if let Some(scope) = explicit_quota_scope {
             let quota = quota_pin.context("Missing quota continuation")?;
             anyhow::ensure!(engine == ForegroundEngine::Claude && crate::store::valid_claude_scope(scope),
                 "Invalid pinned Claude scope");
@@ -2259,6 +2259,13 @@ pub(super) async fn run_routed_portable(
         } else {
             Vec::new()
         };
+        if let Some(pinned) = &input.recovered_claude_session {
+            resume.retain(|prior| &prior.session_id == pinned);
+            anyhow::ensure!(
+                engine == ForegroundEngine::Claude && !resume.is_empty(),
+                "The recovered Telegram original no longer has its selected Claude session"
+            );
+        }
         if let Some(quota)=quota_pin {
             let pinned=quota["pinned_native_session"].as_str();
             anyhow::ensure!(
@@ -2427,6 +2434,9 @@ pub(super) async fn run_routed_portable(
                 },
                 |prepared| {
                     if cancel.is_cancelled()
+                        || input.recovered_claude_session.as_ref().is_some_and(|pinned| {
+                            prepared["native_session_id"].as_str() != Some(pinned.as_str())
+                        })
                         || quota_pin.is_some_and(|quota| {
                             prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
@@ -2504,7 +2514,7 @@ pub(super) async fn run_routed_portable(
             let Some(scope) = missing_resume_scope(&outcome) else {
                 break Ok(outcome);
             };
-            if quota_pin.is_some() {
+            if quota_pin.is_some() || input.recovered_claude_session.is_some() {
                 break Ok(outcome);
             }
             if history_seed.is_none() && interruption.is_none() && !usable_project {
