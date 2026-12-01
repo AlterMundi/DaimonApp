@@ -17,8 +17,9 @@ struct SendArgs {
     request_id: String,
     selector: String,
     text: String,
-    #[serde(default)]
-    report_to_topic: bool,
+    /// Omitted: visible for an eligible Codex-served destination, otherwise
+    /// private. `false` is an explicit private opt-out.
+    report_to_topic: Option<bool>,
     hold: Option<crate::interaction::session_hold::HoldSpec>,
 }
 
@@ -226,7 +227,7 @@ pub(super) fn tool_call(
                     "topic_history":{"arguments":{"query":"short phrase or distinctive words from earlier work in this topic"},"description":"Read up to three verified exchanges from this topic for a paired human's current question. No native turn or external lookup."},
                     "session_request":{"arguments":{"parent_instruction":"current retained human instruction or first attributed handoff from inputs",
                         "request_id":"stable caller-chosen identifier", "selector":"stable_selector from targets, or general for our general conversation (display_name is a label)",
-                        "text":"bounded session-authored request under the current human instruction", "hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}
+                        "text":"bounded session-authored request under the current human instruction", "hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for the default: a Codex-served destination owned by the paired human shows the request, its state and the completed result in both topics; other destinations stay private. true when the paired human requests a visible handoff to a supported portable destination. false keeps this request private"}}
                 },"targets":app.shared.store.interaction_target_labels(&cfg)?,
                    "general":"Our general conversation on this Gateway. Same-being local coordination.",
                    "policy":"Use the current human instruction or its first attributed handoff to coordinate onward within the same request budget. Inspect admission and continue; do not replay uncertain effects."});
@@ -244,7 +245,7 @@ pub(super) fn tool_call(
                     Ok(serde_json::to_value(graph)?)
                 }
 
-                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for private coordination. true when the paired human requests a visible handoff and completed answer in a compatible destination"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["session_holds"]=json!({"arguments":{"before":"optional next_before cursor"}});capabilities["operations"]["session_request_cancel"]=json!({"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
+                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for the default: a Codex-served destination owned by the paired human shows the request, its state and the completed result in both topics; other destinations stay private. true when the paired human requests a visible handoff to a supported portable destination. false keeps this request private"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["session_holds"]=json!({"arguments":{"before":"optional next_before cursor"}});capabilities["operations"]["session_request_cancel"]=json!({"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}Ok(capabilities)},
                 "workflow_result"=>super::workflows::tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "publish_tasks"|"human_tasks"|"human_task"|"withdraw_task"=>super::interactions::live_task_tool(&app,key,human,&request,&args.operation,args.arguments,&closed).await,
                 "companion_hint"=>super::presentation::companion_hint(&app,key,human,&request,args.arguments,&closed).await,
@@ -344,7 +345,7 @@ pub(super) fn tool_call(
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
-                    if args.report_to_topic
+                    if args.report_to_topic == Some(true)
                         && !cfg.supports_visible_handoff(targets[0])
                     {
                         return Ok(json!({"kind":"topic_report_destination_unsupported","admitted":false,
@@ -366,6 +367,9 @@ pub(super) fn tool_call(
                         &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?;
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
+                    }
+                    if call.report_to_topic {
+                        let _ = super::topic_publications::recover(app.shared.clone());
                     }
                     let error=if fresh && call.hold.is_none() {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
                     let instruction=app.shared.store.interaction_instruction(&i.id,human)?.map(|current|json!({
@@ -630,11 +634,15 @@ pub(super) fn returned(
         return Ok(());
     };
     let config = app.shared.store.interaction_profile(config)?;
-    if let Some(i) =
+    let returned =
         app.shared
             .store
-            .interaction_session_return_scoped(&delivery.id, human, &config)?
-    {
+            .interaction_session_return_scoped(&delivery.id, human, &config)?;
+    if returned.is_some() {
+        // A visible Codex handoff may have queued its result notices.
+        let _ = super::topic_publications::recover(app.shared.clone());
+    }
+    if let Some(i) = returned {
         tokio::spawn(async move {
             let _ = super::routing::dispatch(&app, &i.id, human).await;
         });
