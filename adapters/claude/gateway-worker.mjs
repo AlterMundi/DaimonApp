@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -38,7 +38,8 @@ function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, co
     .digest('hex');
 }
 
-const CONSOLE_TOPICS = join(process.env.HOME ?? '/nonexistent', '.config/dm-claude-console/topics.json');
+// Resident workers start with an empty environment; resolve home from passwd.
+const CONSOLE_TOPICS = join(homedir(), '.config/dm-claude-console/topics.json');
 
 /** Owner-selected console profile for this topic, or undefined. */
 async function consoleSelection(topicId) {
@@ -639,7 +640,10 @@ async function main() {
     const nativeGoalCommand = first?.nativeGoalCommand === true;
     const sessionInstructions = first?.sessionInstructions;
     const workspace = first?.workspace;
-    const topicId = first?.topicId;
+    // Gateway names the topic on every Claude turn; only full-access turns in
+    // a workspace use it for topic model selection here.
+    const namedTopic = first?.topicId;
+    const topicId = first?.humanOriginal === true || first?.routedHostAccess === true ? namedTopic : undefined;
     const selection = first?.selection;
     const outputDirectory = first?.outputDirectory;
     const historySeed = first?.historySeed;
@@ -693,7 +697,7 @@ async function main() {
       ...(standingIdentity === undefined ? [] : ['standingIdentity']),
       ...(standingIdentityFirst ? ['standingIdentityFirst'] : []),
       ...(workspace === undefined ? [] : ['workspace']),
-      ...(topicId === undefined ? [] : ['topicId']),
+      ...(namedTopic === undefined ? [] : ['topicId']),
       ...(selection === undefined ? [] : ['selection']),
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
@@ -706,8 +710,8 @@ async function main() {
         || Buffer.byteLength(standingIdentity) > 8 * 1024))
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
-      || (topicId !== undefined && (!topicSelection || !fullAccess || workspace === undefined
-        || typeof topicId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(topicId)))
+      || (namedTopic !== undefined && (typeof namedTopic !== 'string' || !/^[1-9][0-9]{0,18}$/.test(namedTopic)))
+      || (topicId !== undefined && (!topicSelection || workspace === undefined))
       || (selection !== undefined && (!sessionSelection || !validSelection(selection)))
       || (outputDirectory !== undefined && (!fullAccess || nativeGoalCommand
         || typeof workspace !== 'string' || typeof outputDirectory !== 'string'

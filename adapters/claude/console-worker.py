@@ -146,8 +146,10 @@ class Console:
             if time.monotonic() > deadline:
                 raise ValueError("Console server did not start")
             time.sleep(.2)
-        launch = " ".join(shlex.quote(part) for part in
-                          ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *command])
+        inner = " ".join(shlex.quote(part) for part in
+                         ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *command])
+        # Keep the pane after an unexpected exit so the reason is visible.
+        launch = "/bin/sh -c " + shlex.quote(inner + "; echo CLAUDE_EXITED=$?; sleep 300")
         self.tmux("new-session", "-d", "-s", "main", "-x", "160", "-y", "45", "-c", workspace, launch)
 
     def paste(self, text):
@@ -167,6 +169,9 @@ class Console:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             visible = re.sub(r"\s+", "", self.screen())
+            if "CLAUDE_EXITED=" in visible:
+                (self.state / "last-screen.txt").write_text(self.screen())
+                raise ValueError("Console exited")
             if "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
                 self.key("Down")
                 time.sleep(.3)
@@ -228,11 +233,29 @@ def prompt_of(row):
     return None
 
 
+def trust_workspace(config, workspace):
+    """Accept the folder-trust dialog in the owner's config before launch."""
+    path = Path(config) / ".claude.json"
+    try:
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return
+    project = data.setdefault("projects", {}).setdefault(workspace, {})
+    if project.get("hasTrustDialogAccepted") is True:
+        return
+    project["hasTrustDialogAccepted"] = True
+    temp = path.with_name(path.name + ".console-tmp")
+    temp.write_text(json.dumps(data, indent=2))
+    temp.chmod(0o600)
+    os.replace(temp, path)
+
+
 def hooks_settings(state):
     hook = [sys.executable, "-B", str(Path(__file__).with_name("console-hook.py")), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
-    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry}}
+    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
+            "skipDangerousModePermissionPrompt": True}
 
 
 def launch_command(profile, native, resume, state, start, controller):
@@ -368,7 +391,10 @@ def main(path):
     packet = text.strip() if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
-    if console.running_session() != native:
+    unit_active = subprocess.run(["systemctl", "--user", "is-active", console.name], env=systemd_env(),
+                                 capture_output=True, text=True, timeout=10).stdout.strip() == "active"
+    if console.running_session() != native or not unit_active:
+        trust_workspace(config, workspace)
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
         console.start(command, workspace, env)
         console.session_file().write_text(native)
@@ -387,10 +413,13 @@ def main(path):
             return
 
     progress_offered = start.get("progressStream") is True
+    # Offer exactly what the SDK worker would for this kind of turn.
+    full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
     cmw.send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
-             workspace=workspace, inputAcceptance=True, workAcceptance=True,
-             steering=True, targetedInterrupt=True,
-             **({"progressStream": True} if progress_offered else {}))
+             inputAcceptance=True, workAcceptance=True,
+             **({"progressStream": True} if progress_offered and full_access else {}),
+             **({"workspace": start["workspace"]} if "workspace" in start else {}),
+             **({"steering": True, "targetedInterrupt": True} if full_access else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):
@@ -428,6 +457,7 @@ def main(path):
     last_text = ""
     stop_seen_at = None
     interrupted = False
+    interrupted_at = 0.0
     deadline = time.monotonic() + 6 * 3600
     try:
         while time.monotonic() < deadline:
@@ -440,6 +470,7 @@ def main(path):
                 if message.get("type") == "interrupt" and interruptible:
                     console.key("Escape")
                     interrupted = True
+                    interrupted_at = time.monotonic()
                 elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
                     sid = message.get("id")
                     if cmw.canonical_uuid(sid) and isinstance(message.get("text"), str):
@@ -452,13 +483,17 @@ def main(path):
                 prompt = prompt_of(row)
                 if prompt is not None:
                     command_name = packet.split()[0] if command_turn else None
-                    if prompt == packet or (command_turn and (prompt.strip().startswith(packet)
+                    marker = f"[Gateway original {start['inputId']}]"
+                    # Long pastes are stored wrapped in <pasted_content>; match the marker anywhere.
+                    if marker in prompt or prompt == packet or (command_turn and (prompt.strip().startswith(packet)
                                             or f"<command-name>{command_name}</command-name>" in prompt)):
                         if not root_seen and observe:
                             cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                         root_seen = True
-                    elif prompt in pending_steers and pending_steers[prompt] not in accepted_steers:
-                        sid = pending_steers[prompt]
+                    elif (steer_id := next((sid for text_, sid in pending_steers.items()
+                                            if text_.split("\n", 1)[0] in prompt), None)) \
+                            and steer_id not in accepted_steers:
+                        sid = steer_id
                         accepted_steers.add(sid)
                         cmw.send(coordinates, "steer_accepted", ids=[sid])
                     elif root_seen and prompt.startswith("Stop hook feedback") and last_text and progress:
@@ -487,9 +522,17 @@ def main(path):
                 console.key("Escape")
                 return outcome({"phase": "completed", "sessionId": native, "text": body[:65000] or "(no output)"})
             events, event_offset = events_since(console.state, event_offset)
-            if any(e.get("hook_event_name") == "Stop" and e.get("session_id") == native for e in events):
-                stop_seen_at = time.monotonic()
-            idle = not console.working()
+            if os.environ.get("CONSOLE_DEBUG"):
+                print(json.dumps({"root": root_seen, "stop": stop_seen_at, "text": bool(last_text),
+                                  "offset": journal.offset, "events": len(events)}), file=sys.stderr, flush=True)
+            for event in events:
+                if event.get("hook_event_name") == "Stop":
+                    stop_seen_at = time.monotonic()
+                elif event.get("hook_event_name") == "UserPromptSubmit" and root_seen:
+                    stop_seen_at = None
+            # Turn end comes from the Stop hook and a quiet transcript, not the
+            # screen: side panels can keep a busy marker visible.
+            idle = stop_seen_at is not None or (command_turn and not console.working())
             if root_seen and (stop_seen_at or command_turn) and idle:
                 settle = (time.monotonic() - stop_seen_at) if stop_seen_at else 3
                 if settle >= 3 and last_text:
@@ -497,7 +540,7 @@ def main(path):
                         return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
                     return outcome({"phase": "completed", "sessionId": native,
                                     "text": last_text[:65000]})
-            if interrupted and idle and root_seen and not last_text:
+            if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
                 return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
             if not console.server_alive():
                 return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
