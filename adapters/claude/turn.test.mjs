@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { runClaudeTurn } from './turn.mjs';
 
@@ -643,8 +645,9 @@ test('pinned Agent SDK observes the effective MCP catalog without releasing a pr
     }
   });
 
-test('installed Claude reads during acknowledgement and restores work tools on the same native session',
-  { skip: !sdkPath || !claudePath, timeout: 40_000 }, async () => {
+for (const adapter of ['SDK', 'Code Mode']) {
+  test(`installed Claude ${adapter} reads during acknowledgement and restores work tools on the same native session`,
+    { skip: !sdkPath || !claudePath, timeout: 40_000 }, async () => {
     const { query, tool, createSdkMcpServer } = await import(pathToFileURL(sdkPath));
     const root = await mkdtemp(join(tmpdir(), 'gateway-claude-acknowledgement-'));
     const readable = join(root, 'fixture.txt');
@@ -735,10 +738,27 @@ test('installed Claude reads during acknowledgement and restores work tools on t
           ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + server.address().port, ANTHROPIC_API_KEY: 'fixture-only',
         } };
       for (const [phase, text] of phaseTexts.entries()) {
-        const outcome = await runClaudeTurn(options({ query, broker, profile,
-          input: { id: randomUUID(), sessionId, text, resume: phase !== 0, handoffAcknowledgement: phase === 1 },
-          beforeSubmit: () => true, signal: AbortSignal.timeout(10_000),
-        }));
+        let outcome;
+        if (phase === 1 && adapter === 'Code Mode') {
+          const worker = fileURLToPath(new URL('./code-mode-worker.py', import.meta.url));
+          const fixture = [
+            'import importlib.util, json, sys',
+            'spec = importlib.util.spec_from_file_location("worker", sys.argv[1])',
+            'worker = importlib.util.module_from_spec(spec)',
+            'spec.loader.exec_module(worker)',
+            'print(json.dumps(worker.run_acknowledgement(*json.loads(sys.argv[2]))))',
+          ].join('\n');
+          const selected = { binary: claudePath, workspace: root, model: profile.model };
+          const { stdout } = await promisify(execFile)('/usr/bin/python3',
+            ['-B', '-c', fixture, worker, JSON.stringify([selected, profile.env, sessionId, true, text, []])],
+            { timeout: 12_000 });
+          outcome = JSON.parse(stdout);
+        } else {
+          outcome = await runClaudeTurn(options({ query, broker, profile,
+            input: { id: randomUUID(), sessionId, text, resume: phase !== 0, handoffAcknowledgement: phase === 1 },
+            beforeSubmit: () => true, signal: AbortSignal.timeout(10_000),
+          }));
+        }
         if (failure) throw failure;
         assert.equal(outcome.phase, 'completed', JSON.stringify(outcome));
         assert.equal(outcome.sessionId, sessionId);
@@ -752,6 +772,7 @@ test('installed Claude reads during acknowledgement and restores work tools on t
       await rm(root, { recursive: true });
     }
   });
+}
 
 test('Claude sends steer on the existing input stream and correlates the native result by UUID', async () => {
   const steer = { id: 'c230ad35-1c37-4b03-b60f-44d2f0fc58bf', text: 'Adjust the current work.' };

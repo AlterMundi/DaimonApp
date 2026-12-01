@@ -84,11 +84,14 @@ requests an immediate interrupt.
 ### Code Mode terminal adapter candidate
 
 `code-mode-worker.py` speaks the Claude Gateway JSONL worker protocol for
-one paired-human turn on an explicitly selected topic. Its private profile
+one paired-human or authorized attributed turn on an explicitly selected topic.
+Its private profile
 fixes the topic, workspace, selected subscription and signed body. An optional
 `configurationDirectory` selects the same Claude configuration for auth status,
 the PTY and native transcripts. Run `--check-profile PROFILE` to verify the
-direct subscription without submitting a prompt. Complete native onboarding
+direct subscription without submitting a prompt. In the Gateway command,
+append `--topic-models-v1` to include the owned topic identifier and optionally
+`--session-selection-v1` to accept the selected model and effort. Complete native onboarding
 and approve the exact dedicated workspace in Claude before selecting the worker.
 It waits for the native Code Mode readiness indicator, obtains Gateway's
 submission decision, and attributes the terminal response through the exact
@@ -786,7 +789,11 @@ It advertises the restriction in preparation and requires the same marker in
 the Gateway's committed decision. The turn uses the selected native session
 with the read-only built-in tools, no MCP catalog, plugins, hook execution or
 steering. It refuses to replace a selected resume when its scope is unavailable.
-The persistent console currently refuses this mode before any input is pasted.
+The one-turn Code Mode adapter uses a bounded Claude CLI invocation with
+Read, Glob and Grep for the acknowledgement. It resumes the same transcript,
+checks the result's native ID, and leaves the work to the regular Code Mode
+terminal launcher. The persistent console currently refuses this mode before
+any input is pasted.
 The journal may retain the acknowledgement itself as normal session history.
 A completed acknowledgement returns its visible text and a structured
 `handoffAcknowledgement.question`: null means the worker raised no prerequisite,
@@ -799,8 +806,10 @@ records the reply's original with the question before admitting work and supplie
 the clarification under its separate human attribution in the next native turn.
 `tests/handoff_acknowledgement_io.py` covers both surfaces with a simulated
 worker, including a Gateway restart while DaimonApp awaits the reply.
-The installed-SDK test in `turn.test.mjs` uses a loopback provider and checks
+The installed-CLI tests in `turn.test.mjs` use a loopback provider and check
 the advertised read-only catalog, a successful file read, a rejected shell
-call, and ordinary tools restored on the same native session for work. Run it
+call and subsequent access to the same native history with ordinary tools.
+The Code Mode pipe fixture additionally checks the exact Gateway permit and
+the resume into the Code Mode terminal launcher. Run the installed-CLI tests
 with the selected `CLAUDE_TEST_SDK_PATH`, `CLAUDE_TEST_BINARY` and
 `CLAUDE_TEST_CLI_VERSION` before enabling the flow on an owner profile.

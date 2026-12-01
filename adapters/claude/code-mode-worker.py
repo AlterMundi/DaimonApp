@@ -224,9 +224,10 @@ def contextual_packet(start, text):
     if len(extra.encode()) > 48 * 1024:
         raise ValueError("Gateway context exceeds bound")
     prefix = f"[Gateway original {start['inputId']}]"
-    if not context:
+    author = "paired-human text" if start.get("humanOriginal") is True else "attributed session context"
+    if not context and start.get("humanOriginal") is True:
         return f"{prefix}\n{text}"
-    return (f"{prefix}\n[text from paired human]\n{text}\n[end paired-human text]\n"
+    return (f"{prefix}\n[{author}]\n{text}\n[end {author}]\n"
             f"Gateway-provided context and authorized file references, if applicable: {extra}")
 
 
@@ -316,6 +317,61 @@ def mcp_options(profile, directory, controller):
     return ["--mcp-config", str(config)], [f"mcp__{name}__*" for name in servers]
 
 
+def run_acknowledgement(profile, env, native, resume, packet, options):
+    """Use the same CLI transcript with a separate, read-only tool catalogue."""
+    response_schema = {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "message": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "question": {"type": ["string", "null"], "minLength": 1, "maxLength": 1000},
+        },
+        "required": ["message", "question"],
+    }
+    command = [
+        profile["binary"], "--print", "--output-format", "json",
+        "--resume" if resume else "--session-id", native,
+        "--model", profile["model"], "--setting-sources", "",
+        "--settings", '{"disableAllHooks":true}', "--strict-mcp-config",
+        "--disable-slash-commands", "--no-chrome",
+        "--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep,StructuredOutput",
+        "--permission-mode", "dontAsk", "--max-turns", "8",
+        "--json-schema", json.dumps(response_schema),
+        *options,
+    ]
+    uncertain = {"phase": "uncertain", "sessionId": native, "reason": "code_mode_acknowledgement_unqualified"}
+    try:
+        child = subprocess.run(command, input=packet, cwd=profile["workspace"],
+                               env={**env, "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"},
+                               text=True, encoding="utf-8", stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=60, check=True)
+        if len(child.stdout.encode()) > LIMIT:
+            return uncertain
+        result = json.loads(child.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return uncertain
+    if (not isinstance(result, dict) or result.get("type") != "result"
+            or result.get("subtype") != "success" or result.get("is_error") is not False
+            or result.get("session_id") != native):
+        return uncertain
+    response = result.get("structured_output")
+    if not isinstance(response, dict) or set(response) != {"message", "question"}:
+        return uncertain
+    message, question = response["message"], response["question"]
+    if (not isinstance(message, str) or not message.strip() or len(message.encode()) > 4000
+            or (question is not None and (not isinstance(question, str)
+                or not question.strip() or len(question.encode()) > 1000))):
+        return uncertain
+    outcome = {"phase": "completed", "sessionId": native, "text": message.strip(),
+               "handoffAcknowledgement": {"question": question.strip() if question else None}}
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        tokens = {key: usage[key] for key in launcher.TOKEN_FIELDS
+                  if type(usage.get(key)) is int and usage[key] >= 0}
+        if tokens:
+            outcome["tokens"] = tokens
+    return outcome
+
+
 def main(path, check_only=False):
     profile, scope = load_profile(path)
     config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
@@ -340,10 +396,14 @@ def main(path, check_only=False):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_model_unverified"})
         return
     profile["model"] = selected_model
-    unsupported = ("nativeGoalCommand",)
+    acknowledgement = start.get("handoffAcknowledgement") is True
+    attributed = start.get("routedHuman") is True and start.get("routedHostAccess") is True
     if (start.get("topicId") != profile["topicId"] or start.get("workspace") != profile["workspace"]
             or start.get("body") != profile["body"]
-            or start.get("humanOriginal") is not True or any(key in start for key in unsupported)
+            or (start.get("humanOriginal") is not True and not attributed)
+            or ("handoffAcknowledgement" in start and (not acknowledgement or not attributed
+                or start.get("humanOriginal") is not False or "controller" in start))
+            or "nativeGoalCommand" in start
             or not isinstance(text, str) or (not text.strip() and not start.get("attachments"))
             or text.lstrip().startswith("/")
             or any(ord(char) < 32 and char not in "\n\t" for char in text)
@@ -365,6 +425,21 @@ def main(path, check_only=False):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_subscription_unverified"})
         return
     packet = contextual_packet(start, text)
+    if acknowledgement:
+        options = system_options(start)
+        if effort:
+            options.extend(("--effort", effort))
+        send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
+             workspace=workspace, handoffAcknowledgement=True)
+        response = frame(12)
+        allowed = (all(response.get(key) == val for key, val in coordinates.items())
+                   and response.get("type") == "submission_decision"
+                   and response.get("committed") is True
+                   and response.get("handoffAcknowledgement") is True)
+        outcome = (run_acknowledgement(profile, env, native, bool(prior), packet, options)
+                   if allowed else {"phase": "not_submitted", "reason": "gateway_submission_not_recorded"})
+        send(coordinates, "outcome", outcome=outcome)
+        return
     journal = Transcript(transcript, native, workspace, packet)
 
     def permit():
@@ -398,8 +473,13 @@ def main(path, check_only=False):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile"}:
+        if len(sys.argv) < 3 or sys.argv[1] not in {"--profile", "--check-profile"}:
             raise ValueError("Select an owner Code Mode profile")
+        flags = sys.argv[3:]
+        if (len(flags) != len(set(flags))
+                or set(flags) - {"--topic-models-v1", "--session-selection-v1"}
+                or (sys.argv[1] == "--check-profile" and flags)):
+            raise ValueError("Invalid Code Mode worker flags")
         main(sys.argv[2], check_only=sys.argv[1] == "--check-profile")
     except (OSError, ValueError, KeyError, TimeoutError, subprocess.SubprocessError):
         sys.exit(1)

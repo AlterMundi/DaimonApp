@@ -204,6 +204,7 @@ jobs:
         run: |
           node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
+          python3 -B adapters/claude/code-mode-worker-test.py
       - run: cargo test --locked --no-default-features
       - run: cargo build --locked --release --no-default-features
       # Build retention is separate from subsequent journey qualification.

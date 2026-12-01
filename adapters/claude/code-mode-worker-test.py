@@ -21,6 +21,28 @@ if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps(dict(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty",
                           email="fixture@example.invalid")))
     raise SystemExit
+if "--print" in sys.argv:
+    assert os.environ["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == "0"
+    assert not any(flag in sys.argv for flag in ("--mcp-config", "--dangerously-skip-permissions"))
+    assert "--disable-slash-commands" in sys.argv and "--no-chrome" in sys.argv
+    assert sys.argv[sys.argv.index("--tools") + 1] == "Read,Glob,Grep"
+    assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["disableAllHooks"]
+    flag = "--resume" if "--resume" in sys.argv else "--session-id"
+    native = sys.argv[sys.argv.index(flag) + 1]
+    text = sys.stdin.read()
+    assert "[attributed session context]" in text and "Fixture only" in text
+    workspace = os.getcwd()
+    project = re.sub(r"[^A-Za-z0-9-]", "-", workspace)
+    path = Path.home() / ".claude" / "projects" / project / (native + ".jsonl")
+    assert path.exists() == (flag == "--resume")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as out:
+        out.write(json.dumps(dict(sessionId=native, cwd=workspace, type="user",
+                                  message={"role":"user","content":text})) + "\n")
+    print(json.dumps(dict(type="result", subtype="success", is_error=False, session_id=native,
+                          structured_output=dict(message="I can inspect the fixture.", question=None),
+                          usage={"input_tokens":2, "output_tokens":3})))
+    raise SystemExit
 native = sys.argv[2]
 workspace = os.getcwd()
 project = re.sub(r"[^A-Za-z0-9-]", "-", workspace)
@@ -86,6 +108,53 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_acknowledgement_requires_exact_permission_and_work_resumes(self):
+        with TemporaryDirectory(prefix="code-mode-handoff-fixture-") as root:
+            base = Path(root)
+            shim = base / "fake-claude"
+            shim.write_text("#!/usr/bin/python3\n" + FIXTURE)
+            shim.chmod(0o700)
+            body = {"beingRef": "fixture", "embodimentId": "fixture-body",
+                    "incarnationId": "fixture-incarnation", "manifestHash": "0" * 64}
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({"binary": str(shim), "home": root, "workspace": root,
+                "topicId": "17", "model": "fixture", "subscriptionEmail": "fixture@example.invalid", "body": body}))
+            profile.chmod(0o600)
+
+            def invoke(resume=None, *, acknowledgement=False, attestation=False):
+                with subprocess.Popen(["/usr/bin/python3", "-B", str(WORKER), "--profile", str(profile),
+                                       "--topic-models-v1", "--session-selection-v1"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
+                    coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                    packet = dict(**coordinates, type="start", freshNativeSessionId=str(uuid4()),
+                                  text="Fixture only", humanOriginal=False, routedHuman=True,
+                                  routedHostAccess=True, body=body, workspace=root, topicId="17", resume=resume)
+                    if acknowledgement:
+                        packet["handoffAcknowledgement"] = True
+                    send(child, packet)
+                    prepared = read(child)
+                    self.assertEqual(prepared["type"], "prepare_submission")
+                    self.assertIs(prepared.get("handoffAcknowledgement", False), acknowledgement)
+                    decision = dict(**coordinates, type="submission_decision", committed=True)
+                    if attestation:
+                        decision["handoffAcknowledgement"] = True
+                    send(child, decision)
+                    result = read(child)["outcome"]
+                    self.assertEqual(child.wait(timeout=4), 0)
+                    return prepared, result
+
+            _, refused = invoke(acknowledgement=True)
+            self.assertEqual(refused["phase"], "not_submitted")
+            self.assertFalse((base / ".claude" / "projects").exists())
+            prepared, acknowledged = invoke(acknowledgement=True, attestation=True)
+            self.assertEqual(acknowledged["handoffAcknowledgement"], {"question": None})
+            self.assertEqual(acknowledged["tokens"], {"input_tokens": 2, "output_tokens": 3})
+            native = prepared["nativeSessionId"]
+            self.assertEqual(acknowledged["sessionId"], native)
+            _, finished = invoke(resume={"sessionId": native, "scope": prepared["sessionScope"]})
+            self.assertEqual(finished["sessionId"], native)
+            self.assertEqual(finished["text"], "Receipt verified")
+
     def test_exact_fresh_resume_and_refusal(self):
         with TemporaryDirectory(prefix="code-mode-pty-fixture-") as root:
             base = Path(root)
