@@ -41,8 +41,13 @@ function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, co
 async function ownerProfile(path) {
   const value = JSON.parse(await privateBytes(path, 16 * 1024));
   const subscription = Object.hasOwn(value ?? {}, 'subscriptionEmail');
-  const authFields = subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
-  const paths = subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
+  const isolated = subscription && Object.hasOwn(value, 'configurationDirectory');
+  const expiring = subscription && Object.hasOwn(value, 'subscriptionExpiresAt');
+  const authFields = subscription ? ['subscriptionEmail',
+    ...(isolated ? ['configurationDirectory'] : []),
+    ...(expiring ? ['subscriptionExpiresAt'] : [])] : ['configurationDirectory', 'apiKeyFile'];
+  const paths = subscription && !isolated ? [] : [value?.configurationDirectory];
+  if (!subscription) paths.push(value?.apiKeyFile);
   const effort = Object.hasOwn(value ?? {}, 'effort') ? ['effort'] : [];
   const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
   const validEffort = effort => ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
@@ -91,6 +96,8 @@ async function ownerProfile(path) {
         || !isAbsolute(value.hostToolDirectory) || /[:\0\r\n]/.test(value.hostToolDirectory)))
       || (subscription && (typeof value.subscriptionEmail !== 'string'
         || value.subscriptionEmail.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(value.subscriptionEmail)))
+      || (expiring && (!Number.isSafeInteger(value.subscriptionExpiresAt)
+        || value.subscriptionExpiresAt <= 0 || value.subscriptionExpiresAt > 253402300799))
       || (guidance.length > 0 && (typeof value.bodyGuidanceFile !== 'string'
         || !isAbsolute(value.bodyGuidanceFile)))
       || (effort.length > 0 && !validEffort(value.effort))
@@ -366,26 +373,64 @@ async function sharedSkillPlugin(root, names, directory) {
   return { path, names };
 }
 
+function subscriptionExpired(profile) {
+  return profile.subscriptionExpiresAt !== undefined && Date.now() >= profile.subscriptionExpiresAt * 1000;
+}
+
+async function isolatedSubscriptionDirectory(directory) {
+  if (await realpath(directory) !== directory) throw new Error('Selected Claude configuration directory is an alias');
+  const info = await stat(directory);
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+    throw new Error('Selected Claude configuration directory must be private and owned by the worker');
+  }
+  return directory;
+}
+
+async function claudeAuth(profile, env, signal) {
+  const { stdout } = await exec(profile.binary, ['auth', 'status'], {
+    cwd: profile.cwd, env, signal, timeout: 5000, maxBuffer: 8192,
+  }).catch(error => {
+    // Claude status exits 1 and still returns a structured logged-out result.
+    if (error.code !== 1 || typeof error.stdout !== 'string'
+        || JSON.parse(error.stdout).loggedIn !== false) throw error;
+    return error;
+  });
+  return JSON.parse(stdout);
+}
+
+async function verifyConfigSelector(profile, env, signal) {
+  if (!profile.configurationDirectory) return;
+  const empty = await mkdtemp(join(tmpdir(), 'daimon-claude-auth-check-'));
+  try {
+    const auth = await claudeAuth(profile, { ...env, CLAUDE_CONFIG_DIR: empty }, signal);
+    if (auth.loggedIn !== false) throw new Error('Native Claude executable ignored its config selector');
+  } finally {
+    await rm(empty, { recursive: true, force: true });
+  }
+}
+
 async function providerEnvironment(profile, signal) {
   const env = {
     PATH: '/usr/bin:/bin', HOME: profile.home, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
+  if (subscriptionExpired(profile)) throw new Error('Selected Claude subscription expired');
+  if (profile.subscriptionEmail && profile.configurationDirectory) {
+    env.CLAUDE_CONFIG_DIR = await isolatedSubscriptionDirectory(profile.configurationDirectory);
+  }
   if (profile.apiKeyFile) {
     const key = (await privateBytes(profile.apiKeyFile, 4096)).toString('utf8').trim();
     if (!/^[!-~]+$/.test(key)) throw new Error('Invalid provider credential');
     env.ANTHROPIC_API_KEY = key;
     env.CLAUDE_CONFIG_DIR = profile.configurationDirectory;
   }
-  const { stdout } = await exec(profile.binary, ['auth', 'status'], {
-    cwd: profile.cwd, env, signal, timeout: 5000, maxBuffer: 8192,
-  });
-  const auth = JSON.parse(stdout);
+  const auth = await claudeAuth(profile, env, signal);
   const selected = profile.subscriptionEmail
     ? auth.authMethod === 'claude.ai' && auth.email === profile.subscriptionEmail && auth.apiKeySource == null
     : auth.authMethod === 'api_key' && auth.apiKeySource === 'ANTHROPIC_API_KEY';
   if (auth.loggedIn !== true || auth.apiProvider !== 'firstParty' || !selected) {
     throw new Error('Selected Claude authentication unavailable');
   }
+  if (profile.subscriptionEmail) await verifyConfigSelector(profile, env, signal);
   return env;
 }
 
@@ -415,11 +460,27 @@ function selectedProfile(profile, selection) {
   };
 }
 
+async function observeSubscription(path) {
+  const profile = await ownerProfile(path);
+  if (!profile.subscriptionEmail) return { state: 'not_subscription' };
+  if (subscriptionExpired(profile)) return { state: 'expired' };
+  try {
+    const signal = AbortSignal.timeout(9000);
+    await providerEnvironment(profile, signal);
+    return { state: 'verified' };
+  } catch {
+    return { state: 'unverified' };
+  }
+}
+
 async function observeRuntime(path, topicId) {
   const profile = topicProfile(await ownerProfile(path), topicId);
   if (!profile.subscriptionEmail) return {};
+  if (subscriptionExpired(profile)) return { subscriptionState: 'expired' };
   const deadline = AbortSignal.timeout(10000);
-  const env = await providerEnvironment(profile, deadline);
+  const env = await providerEnvironment(profile, deadline)
+    .catch(() => undefined);
+  if (!env) return { subscriptionState: 'unverified' };
   // The SDK suppresses account-limit retrieval under this option. The
   // observer explicitly reads /usage and does not submit model work.
   delete env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
@@ -469,7 +530,7 @@ async function observeRuntime(path, topicId) {
       }
       if (event.type === 'result') {
         if (event.subtype === 'success' && event.is_error === false && event.local_command === 'usage'
-            && event.duration_api_ms === 0) return { model, weekly, session };
+            && event.duration_api_ms === 0) return { model, weekly, session, subscriptionState: 'verified' };
         return {};
       }
     }
@@ -556,6 +617,10 @@ async function main() {
     if (!(await stat(profile.cwd)).isDirectory() || !(await stat(profile.home)).isDirectory()) {
       throw new Error('Invalid Claude profile directories');
     }
+    if (profile.subscriptionEmail && profile.configurationDirectory && !subscriptionExpired(profile)) {
+      const signal = AbortSignal.timeout(9000);
+      await providerEnvironment(profile, signal);
+    }
     const sdk = await import(pathToFileURL(profile.sdk));
     if (![sdk.query, sdk.createSdkMcpServer, sdk.tool].every(value => typeof value === 'function')) {
       throw new Error('Required Claude SDK exports are missing');
@@ -568,6 +633,10 @@ async function main() {
   }
   if (flag === '--observe-models' && extra.length === 0) {
     process.stdout.write(JSON.stringify(await observeModels(path)) + '\n');
+    return;
+  }
+  if (flag === '--observe-subscription' && extra.length === 0) {
+    process.stdout.write(JSON.stringify(await observeSubscription(path)) + '\n');
     return;
   }
   if (flag === '--observe-runtime' && extra.length <= 1) {
@@ -742,7 +811,8 @@ async function main() {
     } catch {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
         outcome: { phase: 'not_submitted', reason: profile.subscriptionEmail
-          ? 'claude_subscription_auth_unverified' : 'claude_api_auth_unverified' },
+          ? (subscriptionExpired(profile) ? 'claude_subscription_expired' : 'claude_subscription_auth_unverified')
+          : 'claude_api_auth_unverified' },
       }, stop.signal);
       return;
     }
@@ -783,7 +853,7 @@ async function main() {
     const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
-      if (subscriptionRequired && !current.subscriptionEmail) return false;
+      if ((subscriptionRequired && !current.subscriptionEmail) || subscriptionExpired(current)) return false;
       if (workspace !== undefined) {
         if (current.cwd !== profileCwd
           || await directoryIdentity(workspace).catch(() => undefined) !== selectedDirectory) return false;
