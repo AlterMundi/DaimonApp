@@ -411,10 +411,13 @@ def main(path):
             return
 
     progress_offered = start.get("progressStream") is True
+    # Offer exactly what the SDK worker would for this kind of turn.
+    full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
     cmw.send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
-             workspace=workspace, inputAcceptance=True, workAcceptance=True,
-             steering=True, targetedInterrupt=True,
-             **({"progressStream": True} if progress_offered else {}))
+             inputAcceptance=True, workAcceptance=True,
+             **({"progressStream": True} if progress_offered and full_access else {}),
+             **({"workspace": start["workspace"]} if "workspace" in start else {}),
+             **({"steering": True, "targetedInterrupt": True} if full_access else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):
