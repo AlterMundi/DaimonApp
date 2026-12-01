@@ -966,15 +966,31 @@ pub(in crate::store) fn owner_window_retry_on(
 /// originals, authoring/delivery receipts and native turns stay in their owning
 /// journals. The persistent inbox frontier prevents replay after retirement.
 fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+    // Pending entries normally hold retirement. At capacity they cannot: a
+    // pending retry needs a check, and a full queue refuses every check. Then
+    // retire only resolved entries and keep the pending ones.
+    let at_capacity = p.native_returns.len() + 1 >= metadata_limits(conn, p)?.0;
     if !super::resources::continuous_on(conn, p.session, p.human)?
         || super::executions::unresolved_on(conn, p.human, p.entry)?
-        || pending(p)
+        || (pending(p) && !at_capacity)
     {
         return Ok(());
     }
     let mut completed = Vec::new();
     for (i, r) in p.native_returns.iter().enumerate() {
-        if r.reported_revision.as_deref() != r.envelope["revision"].as_str() {
+        // At capacity, terminal outcomes that were never reported retire too
+        // (oldest first, the newest are kept below); otherwise they fill the
+        // queue for good. The error log records that this happened.
+        let terminal_unreported = matches!(
+            r.phase.as_str(),
+            "accepted_terminal_unreviewed"
+                | "attention_failed"
+                | "attention_interrupted"
+                | "retired_unsent"
+        );
+        if r.reported_revision.as_deref() != r.envelope["revision"].as_str()
+            && !(at_capacity && terminal_unreported)
+        {
             continue;
         }
         if matches!(
@@ -983,6 +999,7 @@ fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
                 | "accepted_terminal_unreviewed"
                 | "attention_failed"
                 | "attention_interrupted"
+                | "retired_unsent"
         ) {
             completed.push(i);
             continue;
@@ -999,6 +1016,13 @@ fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
     // outcomes remain intact; normal reviewed work rotates indefinitely.
     let pinned = p.native_returns.len() - completed.len();
     let reviewed_to_keep = 8.min((metadata_limits(conn, p)?.0 - 1).saturating_sub(pinned));
+    if at_capacity {
+        tracing::error!(
+            returns = p.native_returns.len(),
+            retiring = completed.len().saturating_sub(reviewed_to_keep),
+            "Heartbeat queue at capacity; retiring oldest terminal entries"
+        );
+    }
     for i in completed.into_iter().rev().skip(reviewed_to_keep) {
         p.native_returns.remove(i);
     }
@@ -1137,6 +1161,14 @@ impl Store {
             || p.seen.len() >= 256
             || p.native_returns.len() >= metadata_limits(&tx, &p)?.0
         {
+            if p.seen.len() >= 256 || p.native_returns.len() >= metadata_limits(&tx, &p)?.0 {
+                // Capacity must never stop attention silently.
+                tracing::error!(
+                    seen = p.seen.len(),
+                    returns = p.native_returns.len(),
+                    "Heartbeat stopped at metadata capacity"
+                );
+            }
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
@@ -2230,6 +2262,30 @@ mod inbox_tests {
                 originals[(i - 1) as usize]["message_id"].as_str().unwrap()
             )));
         }
+        // At capacity a pending retry cannot run, so it must not hold the
+        // resolved entries that fill the queue.
+        let template = p.native_returns[0].clone();
+        p.native_returns.clear();
+        for i in 0..127 {
+            let local = 2000 + i;
+            super::super::executions::save(&conn, local, &json!({"phase":"terminal"})).unwrap();
+            let mut r = template.clone();
+            r.id = format!("full:{i}");
+            r.local = Some(local);
+            p.native_returns.push(r);
+        }
+        for r in p.native_returns.iter_mut().skip(60) {
+            r.reported_revision = None;
+            r.phase = "accepted_terminal_unreviewed".into();
+            r.local = None;
+        }
+        p.native_returns[0].reported_revision = None;
+        p.native_returns[0].phase = "retained_unsent".into();
+        p.native_returns[0].local = None;
+        compact_resolved_on(&conn, &mut p).unwrap();
+        assert_eq!(p.native_returns.len(), 9);
+        assert_eq!(p.native_returns[0].id, "full:0");
+        p.native_returns.truncate(1);
         save(&conn, &p).unwrap();
         drop(conn);
         assert_eq!(selection(&s, e, &source).after, 14);
