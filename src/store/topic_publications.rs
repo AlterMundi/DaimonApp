@@ -150,6 +150,56 @@ const CODEX_HANDOFF_SCOPE: &str = r#"(p.kind IN ('handoff_request','handoff_runn
         AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
           WHERE w.parent_instruction=call.parent_instruction)))"#;
 
+// A preliminary answer always belongs in the receiving topic. An opted-in
+// handoff also sends a copy to its retained originating topic.
+const HANDOFF_ACK_SCOPE: &str = r#"(p.kind='handoff_acknowledgement'
+    AND EXISTS(SELECT 1 FROM interaction_handoff_acknowledgements a
+      JOIN interaction_session_requests call ON call.target_instruction=a.instruction
+      JOIN interaction_instructions i ON i.id=a.instruction
+      JOIN sessions target ON target.id=i.session_id AND target.creator_user_id=call.human_id
+      JOIN conversation_entry_generations g ON g.session_id=target.id
+      LEFT JOIN bot_state epoch ON epoch.key='stop_admission_epoch:'||call.human_id
+      WHERE call.id=p.source AND call.human_id=p.human_id
+        AND a.phase='answered' AND a.local_turn=t.id AND t.session_id=target.id
+        AND t.status='completed' AND t.native_thread_id=a.native_session
+        AND t.execution_generation=g.generation AND target.chat_id=call.caller_chat
+        AND (s.id=target.id OR (json_extract(call.doc,'$.report_to_topic')=1
+          AND s.chat_id=call.caller_chat AND s.thread_id=call.caller_topic))
+        AND json_extract(call.doc,'$.epoch')=coalesce(epoch.value,'initial')
+        AND call.phase IN ('requested','returned')
+        AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+          WHERE w.parent_instruction=call.parent_instruction)))"#;
+
+pub(super) fn handoff_acknowledgement_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT a.local_turn,s.id,call.human_id,'handoff_acknowledgement',call.id,
+               CASE WHEN s.id=target.id THEN '← Response to request from '||{CALLER_LABEL}
+                 ELSE '→ Response from '||{TARGET_LABEL} END
+               ||char(10)||char(10)||a.message
+               ||CASE WHEN a.question IS NULL THEN '' ELSE char(10)||char(10)||a.question END,
+               'ready',''
+             FROM interaction_handoff_acknowledgements a
+             JOIN interaction_session_requests call ON call.target_instruction=a.instruction
+             JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+               AND caller.creator_user_id=call.human_id
+             JOIN sessions target ON target.id=?4 AND target.creator_user_id=call.human_id
+               AND target.chat_id=caller.chat_id
+             JOIN sessions s ON s.id=target.id OR
+               (s.id=caller.id AND json_extract(call.doc,'$.report_to_topic')=1)
+             WHERE a.instruction=?1 AND call.human_id=?2 AND a.local_turn=?3 AND a.phase='answered'
+             ORDER BY s.id<>target.id"
+        ),
+        params![input.id, input.human_id, local, input.target_session],
+    )?;
+    Ok(())
+}
+
 // Shared selection for the handoff notices of one retained request.
 const CODEX_HANDOFF_ROWS: &str = "FROM interaction_session_requests call
     JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
@@ -1117,7 +1167,7 @@ impl Store {
 
     pub fn topic_handoff_targets(&self) -> Result<Vec<SessionKey>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' AND p.kind IN ('handoff_request','handoff_running','handoff_result','handoff_outcome') LIMIT 512")?;
+        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' AND p.kind IN ('handoff_request','handoff_running','handoff_result','handoff_outcome','handoff_acknowledgement') LIMIT 512")?;
         Ok(query
             .query_map([], |r| Ok(SessionKey::new(r.get(0)?, Some(r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()?)
@@ -1153,7 +1203,7 @@ impl Store {
             return Ok(None);
         }
         loop {
-            let row:Option<(i64,String,bool,String,String,i64,bool)>=tx.query_row(&format!("SELECT p.id,p.body,COALESCE((u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original','claude_quota_notice','handoff_request','handoff_running','handoff_result','handoff_outcome') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR {CODEX_HANDOFF_SCOPE} OR {PORTABLE_ACCEPTED_ORIGINAL_SCOPE} OR {CLAUDE_QUOTA_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))))),0),p.kind,p.source,p.local_turn,(p.kind='claude_quota_notice' OR (p.kind NOT IN ('control','task_control','entry_progress','entry_input') AND EXISTS(SELECT 1 FROM direct_topic_turns pt WHERE pt.local_turn=p.local_turn))) FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN turns t ON t.id=p.local_turn JOIN users u ON u.tg_user_id=p.human_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3 AND p.phase='ready' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND (p.kind='artifact')=?4 ORDER BY p.id LIMIT 1"),params![key.chat_id,key.thread_id,human,files],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+            let row:Option<(i64,String,bool,String,String,i64,bool)>=tx.query_row(&format!("SELECT p.id,p.body,COALESCE((u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original','claude_quota_notice','handoff_request','handoff_running','handoff_result','handoff_outcome','handoff_acknowledgement') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR {CODEX_HANDOFF_SCOPE} OR {HANDOFF_ACK_SCOPE} OR {PORTABLE_ACCEPTED_ORIGINAL_SCOPE} OR {CLAUDE_QUOTA_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))))),0),p.kind,p.source,p.local_turn,(p.kind='claude_quota_notice' OR (p.kind NOT IN ('control','task_control','entry_progress','entry_input') AND EXISTS(SELECT 1 FROM direct_topic_turns pt WHERE pt.local_turn=p.local_turn))) FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN turns t ON t.id=p.local_turn JOIN users u ON u.tg_user_id=p.human_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3 AND p.phase='ready' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND (p.kind='artifact')=?4 ORDER BY p.id LIMIT 1"),params![key.chat_id,key.thread_id,human,files],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
             let Some((id, body, valid, kind, source, local_turn, direct)) = row else {
                 tx.commit()?;
                 return Ok(None);
@@ -1298,7 +1348,7 @@ impl Store {
         }
         let report_scope =
             PORTABLE_REPORT_SCOPE.replace("{REPORT_PARENT_SCOPE}", REPORT_PARENT_SCOPE);
-        let changed = tx.execute(&format!("UPDATE topic_publication_parts SET phase='sending' WHERE publication=?1 AND part=?2 AND phase='ready' AND EXISTS(SELECT 1 FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.id=?1 AND p.phase='publishing' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND p.instance_id=?3 AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original','claude_quota_notice','handoff_request','handoff_running','handoff_result','handoff_outcome') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR {CODEX_HANDOFF_SCOPE} OR {PORTABLE_ACCEPTED_ORIGINAL_SCOPE} OR {CLAUDE_QUOTA_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now')))))"),params![id,part,&self.instance_id])?==1;
+        let changed = tx.execute(&format!("UPDATE topic_publication_parts SET phase='sending' WHERE publication=?1 AND part=?2 AND phase='ready' AND EXISTS(SELECT 1 FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.id=?1 AND p.phase='publishing' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND p.instance_id=?3 AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original','claude_quota_notice','handoff_request','handoff_running','handoff_result','handoff_outcome','handoff_acknowledgement') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR {CODEX_HANDOFF_SCOPE} OR {HANDOFF_ACK_SCOPE} OR {PORTABLE_ACCEPTED_ORIGINAL_SCOPE} OR {CLAUDE_QUOTA_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now')))))"),params![id,part,&self.instance_id])?==1;
         tx.commit()?;
         Ok(changed)
     }

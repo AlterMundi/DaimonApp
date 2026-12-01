@@ -2859,6 +2859,11 @@ impl Store {
             params![local, if answered { "completed" } else { "failed" },
                 outcome["text"].as_str().filter(|_| answered), now_string()],
         )?;
+        if answered {
+            super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            super::retain_native_model_on(&tx, local, outcome)?;
+            super::topic_publications::handoff_acknowledgement_on(&tx, input, local)?;
+        }
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS(
                 SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",

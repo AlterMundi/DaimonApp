@@ -3934,7 +3934,7 @@ mod tests {
         let store = Store::open(file.path(), &[100], &defaults)?;
         let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
         let target = setup(&store, 10);
-        let admission = |name, text| -> Result<(Instruction, TurnRequest)> {
+        let admission = |name, text, visible| -> Result<(Instruction, TurnRequest)> {
             let (_, input, _) = store.interaction_session_request_scoped(
                 caller.key,
                 100,
@@ -3947,7 +3947,7 @@ mod tests {
                 &Default::default(),
                 None,
                 Some(&profile),
-                Some(true),
+                Some(visible),
                 None,
                 false,
             )?;
@@ -3962,7 +3962,7 @@ mod tests {
             };
             Ok((input, request))
         };
-        let (first, request) = admission("ask-before-work", "Summarize the project.")?;
+        let (first, request) = admission("ask-before-work", "Summarize the project.", true)?;
         let (local, paired) = store
             .begin_routed_portable_mode(&first, &request, true)?
             .unwrap();
@@ -4009,7 +4009,61 @@ mod tests {
                 .is_err()
         );
 
-        let (second, request) = admission("wait-for-native-proof", "Read the notes.")?;
+        let send = |topic| -> Result<Vec<(String, bool)>> {
+            let mut seen = vec![];
+            let key = SessionKey::new(100, Some(topic));
+            while let Some(p) = store.topic_publication_claim(key, 100)? {
+                let parts = store.topic_publication_parts(p.id, std::slice::from_ref(&p.body))?;
+                assert_eq!(parts.len(), 1);
+                assert!(store.topic_publication_reserve(p.id, 0)?);
+                store.topic_publication_receipt(p.id, 0, Some(1000 + p.id), false)?;
+                store.topic_publication_finish(p.id)?;
+                if p.kind == "handoff_acknowledgement" {
+                    seen.push((p.body, p.direct));
+                }
+            }
+            Ok(seen)
+        };
+        let destination = send(target.key.thread_id)?;
+        assert_eq!(destination.len(), 1);
+        assert!(destination[0].0.starts_with("← Response to request from #"));
+        assert!(destination[0].0.ends_with("Which workspace?"));
+        let origin = send(caller.key.thread_id)?;
+        assert_eq!(origin.len(), 1);
+        assert!(origin[0].0.starts_with("→ Response from #"));
+        assert!(send(target.key.thread_id)?.is_empty());
+        assert!(send(caller.key.thread_id)?.is_empty());
+
+        let (private, request) = admission("private-ack", "Read only the draft.", false)?;
+        let (local, _) = store
+            .begin_routed_portable_mode(&private, &request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &private,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        store.finish_routed_handoff_acknowledgement(&private, local, &outcome)?;
+        // Leave the destination's private acknowledgement exposed but without
+        // a Telegram receipt. The other topic must never get a copy.
+        let attempted = store.topic_publication_claim(target.key, 100)?.unwrap();
+        assert_eq!(attempted.kind, "handoff_acknowledgement");
+        assert_eq!(
+            store
+                .topic_publication_parts(attempted.id, std::slice::from_ref(&attempted.body))?
+                .len(),
+            1,
+        );
+        assert!(store.topic_publication_reserve(attempted.id, 0)?);
+        assert!(send(caller.key.thread_id)?.is_empty());
+
+        let (second, request) = admission("wait-for-native-proof", "Read the notes.", false)?;
         let (local, _) = store
             .begin_routed_portable_mode(&second, &request, true)?
             .unwrap();
@@ -4026,17 +4080,29 @@ mod tests {
         )?);
         // The next writer may inspect the durable record, but cannot claim the
         // submitted acknowledgement again or convert it into work.
+        let path = file.path();
+        drop(store);
+        let store = Store::open(path, &[100], &defaults)?;
         let conn = store.conn.lock().unwrap();
-        acknowledgements::recover_on(&conn, "successor-writer")?;
         assert!(acknowledgements::blocks_work_on(&conn, &second.id)?);
         assert!(!acknowledgements::submit_on(
             &conn,
             &second.id,
             local,
-            "successor-writer",
+            &store.instance_id,
             &native
         )?);
+        assert_eq!(
+            conn.query_row(
+                "SELECT phase FROM topic_publications WHERE id=?1",
+                [attempted.id],
+                |row| row.get::<_, String>(0)
+            )?,
+            "uncertain"
+        );
         drop(conn);
+        assert!(store.topic_publication_claim(target.key, 100)?.is_none());
+        assert!(store.topic_publication_claim(caller.key, 100)?.is_none());
         let observed =
             serde_json::to_value(store.handoff_acknowledgement(&second.id, 100)?.unwrap())?;
         assert_eq!(observed["phase"], "uncertain");

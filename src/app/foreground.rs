@@ -2626,7 +2626,8 @@ pub(super) async fn run_routed_portable(
         }
     }
     if handoff_acknowledgement {
-        return store.finish_routed_handoff_acknowledgement(input, local, &outcome);
+        store.finish_routed_handoff_acknowledgement(input, local, &outcome)?;
+        return super::topic_publications::recover_handoffs(app.shared.clone());
     }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {

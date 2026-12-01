@@ -25,7 +25,11 @@ pub(super) fn enabled(shared: &AppShared, key: SessionKey, human: i64) -> bool {
 pub(super) fn handoff_notice(kind: &str) -> bool {
     matches!(
         kind,
-        "handoff_request" | "handoff_running" | "handoff_result" | "handoff_outcome"
+        "handoff_request"
+            | "handoff_running"
+            | "handoff_result"
+            | "handoff_outcome"
+            | "handoff_acknowledgement"
     )
 }
 
