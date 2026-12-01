@@ -35,6 +35,7 @@ class ConsoleReceipt(unittest.TestCase):
                          observeAcceptance=True),
                     dict(coordinates, type="steer", id=correction, text="Correction"),
                 ]
+                frames_start = frames[0].copy()
                 sent = []
 
                 class FixtureConsole:
@@ -55,16 +56,20 @@ class ConsoleReceipt(unittest.TestCase):
 
                     def paste(self, text):
                         marker = f"[Gateway original {correction}]"
-                        if text.startswith(marker):
-                            with transcript.open("a") as out:
+                        with transcript.open("a") as out:
+                            if text.startswith(marker):
                                 if accepted:
-                                    out.write(json.dumps({"type": "user",
-                                        "message": {"content": text}}) + "\n")
-                                out.write(json.dumps({"type": "assistant", "requestId": "measured",
-                                    "message": {"content": "Final reply", "stop_reason": "end_turn"}}) + "\n")
-                        else:
-                            transcript.write_text(json.dumps({"type": "user",
-                                "message": {"content": f"[Gateway original {original}]"}}) + "\n")
+                                    # Interactive Claude records an in-turn correction at
+                                    # its tool boundary as a queued_command attachment.
+                                    out.write(json.dumps({"type": "attachment", "attachment": {
+                                        "type": "queued_command", "prompt": text}}) + "\n")
+                            else:
+                                out.write(json.dumps({"type": "user",
+                                    "message": {"content": f"<pasted_content>{text}</pasted_content>"}}) + "\n")
+                                if not text.endswith("Next original"):
+                                    return
+                            out.write(json.dumps({"type": "assistant", "requestId": "measured",
+                                "message": {"content": "Final reply", "stop_reason": "end_turn"}}) + "\n")
 
                 ticks = iter(range(0, 100, 4))
                 with (
@@ -74,17 +79,36 @@ class ConsoleReceipt(unittest.TestCase):
                     patch.object(worker.cmw, "workspace_transcript", return_value=transcript),
                     patch.object(worker.cmw, "account_verified",
                                  side_effect=lambda _p, env: env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == "1"),
-                    patch.object(worker.cmw, "frame", side_effect=frames),
+                    patch.object(worker.cmw, "frame", side_effect=lambda _: frames.pop(0)),
                     patch.object(worker.cmw, "send",
                                  side_effect=lambda _c, kind, **fields: sent.append((kind, fields))),
                     patch.object(worker.subprocess, "run") as run,
-                    patch.object(worker.select, "select", return_value=([sys.stdin], [], [])),
-                    patch.object(worker, "events_since",
-                                 side_effect=[([], 0), ([{"hook_event_name": "Stop"}], 1)]),
+                    patch.object(worker.select, "select",
+                                 side_effect=lambda *_: ([sys.stdin] if frames else [], [], [])),
+                    patch.object(worker, "events_since", side_effect=[
+                        ([], 0), ([{"hook_event_name": "Stop"}], 1),
+                        ([], 1), ([{"hook_event_name": "Stop"}], 2),
+                    ]),
                     patch.object(worker.time, "monotonic", side_effect=lambda: next(ticks)),
                 ):
                     run.return_value.stdout = "active"
                     worker.main(root / "profile.json")
+                    first_receipts = sent[:]
+                    if accepted:
+                        next_coordinates = dict(coordinates, inputId=str(uuid4()), sessionId=str(uuid4()))
+                        # The next start fresh-ID differs; the accepted native resume must win.
+                        frames.extend([
+                            dict(frames_start, **next_coordinates) | {"text": "Next original"},
+                            dict(next_coordinates, type="submission_decision", committed=True,
+                                 steering=True, observeAcceptance=True),
+                        ])
+                        sent.clear()
+                        worker.main(root / "profile.json")
+                        self.assertEqual(sent[0][0], "prepare_submission")
+                        self.assertEqual(sent[0][1]["nativeSessionId"], native)
+                        self.assertEqual(sent[-1][1]["outcome"]["sessionId"], native)
+                        self.assertEqual(sent[-1][1]["outcome"]["steerSubmitted"], [])
+                sent = first_receipts
                 self.assertEqual(sent[-1], ("outcome", {"outcome": {
                     "phase": "completed", "sessionId": native, "text": "Final reply",
                     "steerSubmitted": [correction]}}))
