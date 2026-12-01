@@ -157,6 +157,10 @@ def standalone_destination(binary,mixed=False):
         j.stop()
         j.socket = j.root / 'owner.sock'
         text = j.config.read_text().replace('[telegram]\n', '[telegram]\nenabled=false\n')
+        workspace_root = j.root / 'conversation-folders'
+        workspace_root.mkdir(mode=0o700)
+        text = text.replace('[interaction]\n',
+                            '[interaction]\ntopic_workspace_root=' + json.dumps(str(workspace_root)) + '\n', 1)
         text = '\n'.join(line for line in text.splitlines() if not line.startswith('bot_token_file='))
         j.config.write_text(text + '\n[[interaction.targets]]\nname="Existing"\ntopic_id=76\n'
                             + '\n[session_control]\nhuman_id=100\nsocket_path=' + json.dumps(str(j.socket)) + '\n')
@@ -177,6 +181,12 @@ def standalone_destination(binary,mixed=False):
         assert j.row('SELECT count(*) FROM sessions WHERE thread_id=76') == [(0,)]
         assert j.row('SELECT count(*) FROM interaction_enrollments') == [(1,)]
         assert json.loads(j.instructions(77)[0][2])['text'] == j.source_text
+        workspace = owner('topics', 'workspace', 'status', '77')
+        assert workspace['folder_ready']
+        folder = pathlib.Path(workspace['conversation_folder'])
+        assert folder.parent == workspace_root.resolve() and folder.is_dir()
+        assert workspace['working_directory'] == str(folder)
+        assert j.row('SELECT count(*) FROM sessions WHERE cwd=?', (str(folder),)) == [(1,)]
         if mixed:
             j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
             assert j.instructions(7)[0][0]==j.prior_instruction
@@ -472,6 +482,10 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                 config += '\n[interaction.artifact_store]\ndirectory=' + json.dumps(str(retained)) + '\n'
                 self.config.write_text(config)
             if self.routed and f'[{section}]' not in config:
+                workspace_root = self.root / 'conversation-folders'
+                workspace_root.mkdir(mode=0o700)
+                config = config.replace('[interaction]\n',
+                            '[interaction]\ntopic_workspace_root=' + json.dumps(str(workspace_root)) + '\n', 1)
                 profile = self.root / 'empty-profile.json'
                 selected_profile = {'adapter': 'agy', 'model': 'gemini-4-neon',
                                     'effort': 'medium', 'cwd': str(self.root)}
@@ -891,6 +905,10 @@ timeout_seconds=5
         assert created['operation']['instructions'] == []
         binding = created['binding']
         assert {k: binding[k] for k in selected} == selected and binding['native_session'] is None
+        workspace = j.read('topics', 'workspace', 'status', '77')['result']
+        assert workspace['folder_ready']
+        assert pathlib.Path(workspace['conversation_folder']).parent == j.root / 'conversation-folders'
+        assert pathlib.Path(workspace['working_directory']) == j.root
         assert j.row('SELECT id,codex_thread_id,force_fresh_thread FROM sessions WHERE thread_id=77') == [
             (binding['conversation_id'], None, 1)]
         assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]

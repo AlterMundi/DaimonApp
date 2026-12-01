@@ -1,5 +1,11 @@
 # Integration requirements
 
+Shared conversation features must work in DaimonApp with Telegram disabled.
+Keep ownership, admission and durable state in the Gateway. Telegram-specific
+rendering and receipts belong in TeleDaimon or its projection adapter. Qualify
+shared changes through the native Conversation entry and through Telegram when
+the Telegram presentation changes.
+
 Hosted Conversation surfaces reuse the canonical shell/composer and one original
 writer. Follow docs/conversation-surface.md: exact configured parent/frame/actor/
 binding/visit/channel, no private payload in postMessage, same ID allocated before

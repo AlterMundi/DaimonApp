@@ -1322,6 +1322,28 @@ impl Store {
         Ok(changed == 1)
     }
 
+    pub(crate) fn set_owned_topic_cwd(
+        &self,
+        key: SessionKey,
+        human: i64,
+        session: i64,
+        cwd: &Path,
+    ) -> Result<()> {
+        let cwd = cwd.to_str().context("Topic directory is not UTF-8")?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        validate_workspace_adoption_on(&tx, key, human, session)?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE sessions SET cwd=?2, updated_at=?3 WHERE id=?1",
+                params![session, cwd, now_string()],
+            )? == 1,
+            "Topic session changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
         self.update_session_field(
             key,

@@ -1416,19 +1416,27 @@ receipts. A previous binary can read the additive database schema but cannot
 recover those receipts.
 
 Existing topics, deliberate native forks and explicitly imported projects keep
-their workspaces. Use the topic workspace control such as Telegram `/cd` to
-select a project checkout when needed. The earlier
+their workspaces. Select the existing project checkout from the topic controller
+when a project already has a working tree. The earlier
 `interaction.independent_topic_workspace` remains a shared fallback for profiles
 with no per-topic root and for retained intents that already selected it.
 
-To attach a permanent folder to an existing owned topic, use the local owner
-socket. Read `topics workspace status TOPIC`, then pass its exact session ID to
-`topics workspace adopt TOPIC SESSION_ID`. Adoption reuses the recorded folder
-on retry while preserving the current working directory and native history.
-This folder-only operation can run during an active turn. Stop, maintenance
-and unfinished creation holds still apply.
-Verify the returned folder and directory before separately selecting a new
-execution directory with the ordinary workspace control.
+From the topic's active controller, call `topic_workspace` with
+`{"action":"status"}` to inspect its permanent folder and execution directory,
+or `{"action":"adopt"}` to allocate its permanent folder. This uses the owned
+topic and the configured workspace root on any conversation surface, including
+DaimonApp. Adoption reuses the recorded folder on retry and preserves the
+current execution directory and native history. Stop, maintenance and unfinished
+creation holds apply. The local operator can use `topics workspace status TOPIC`
+and `topics workspace adopt TOPIC SESSION_ID` through the same writer.
+Use `topic_workspace` with `{"action":"set_cwd","path":"/absolute/project"}`
+to select an existing checkout for subsequent turns without moving any files,
+rotating native history or changing the directory of an active turn. The
+equivalent local control is `topics workspace set-cwd TOPIC SESSION_ID PATH`.
+A worker profile that requires a fixed directory rejects a different checkout.
+An explicitly selected empty topic profile still gets its own permanent
+conversation folder when a root is configured, while its worker starts from
+the profile's configured directory.
 
 During an active paired-human turn in a Claude work topic, discover
 `topic_history` through the local Gateway controller. It searches earlier
