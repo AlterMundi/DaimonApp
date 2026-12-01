@@ -1218,8 +1218,15 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     let turn = store
         .record_turn_started(stored.id, &sample_turn_request(key))
         .unwrap();
+    let project = checkout.path().join("Project Checkout");
+    std::fs::create_dir(&project).unwrap();
+    let set_cwd = format!("set-cwd 13 {} {}", stored.id, project.display());
+    let stale_cwd = format!("set-cwd 13 1000 {}", project.display());
+    assert!(creation::workspace_owner_command(&app, 101, &set_cwd).is_err());
+    assert!(creation::workspace_owner_command(&app, 100, &stale_cwd).is_err());
     let hold = "native_writer_hold:100:13";
     store.save_bot_state(hold, "fixture-hold").unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &set_cwd).is_err());
     assert!(creation::workspace_owner_command(&app, 100, &selected).is_err());
     assert!(store.topic_folder(key, 100).unwrap().is_none());
     store.take_bot_state(hold).unwrap();
@@ -1253,6 +1260,26 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     assert_eq!(
         creation::workspace_owner_command(&app, 100, &selected).unwrap(),
         adopted
+    );
+
+    let selected_cwd = creation::workspace_owner_command(&app, 100, &set_cwd).unwrap();
+    assert_eq!(
+        selected_cwd["working_directory"],
+        serde_json::json!(project.canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_cwd["conversation_folder"],
+        adopted["conversation_folder"]
+    );
+    assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
+    assert_eq!(
+        store
+            .get_session(key)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("older-native-thread")
     );
 
     let interrupted = SessionKey::new(100, Some(14));
