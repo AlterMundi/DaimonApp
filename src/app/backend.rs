@@ -56,6 +56,7 @@ impl Maintenance for App {
             }
             Recovery::KnownUnsentReturns => {
                 recover_rollout_originals(self).await;
+                routing::recover_stalled_queue(self).await;
                 if workflows::recover_unsent(self).await.is_err() {
                     tracing::warn!("Known-unsent workflow return recovery remains pending");
                 }

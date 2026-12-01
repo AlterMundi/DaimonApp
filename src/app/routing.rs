@@ -2046,7 +2046,11 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         .ok()
                         .flatten();
                     if let Some(next) = next {
-                        if !dispatch_allowed(&app.shared, &next).unwrap_or(false) {
+                        // Turn cleanup may have settled it meanwhile; only a
+                        // still-queued input may reserve the topic again.
+                        if next.phase != P::Queued
+                            || !dispatch_allowed(&app.shared, &next).unwrap_or(false)
+                        {
                             return;
                         }
                         let (waiting, newer) = {
@@ -2212,7 +2216,10 @@ pub(super) fn finish_execution(
                 .interaction_turn_inputs(active.turn_id, human)
         {
             for i in inputs {
-                let _ = app.shared.store.interaction_unfinished(&i.id, human);
+                let _ =
+                    app.shared
+                        .store
+                        .interaction_unfinished_for_turn(&i.id, human, active.turn_id);
                 if let Some(error) = error {
                     failure(app.shared.clone(), &i.id, human, error);
                     reported_root |= i.id == root;
@@ -2241,6 +2248,93 @@ pub(super) fn finish_execution(
         && !reported_root
     {
         failure(app.shared.clone(), root, human, error);
+    }
+}
+
+/// The worker skipped `root` because it is no longer queued. If the topic's
+/// reservation still waits on it with no running turn, release it and start
+/// whatever queued behind it; otherwise every later input waits forever.
+pub(super) fn release_unstarted(
+    app: &App,
+    key: SessionKey,
+    root: &str,
+    human: i64,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) {
+    let run = {
+        let mut runs = app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned");
+        if runs
+            .get(&key)
+            .is_some_and(|r| r.root == root && r.active.is_none())
+        {
+            runs.remove(&key)
+        } else {
+            None
+        }
+    };
+    let Some(run) = run else {
+        return;
+    };
+    tracing::warn!(
+        ?key,
+        "Released a topic reservation whose head was no longer queued"
+    );
+    for id in run.pending {
+        if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
+            && i.phase == P::Queued
+            && dispatch_allowed(&app.shared, &i).unwrap_or(false)
+        {
+            match reserve_run(&app.shared, &i) {
+                Some(Some(active)) => {
+                    let _ = steer(app.clone(), i, active);
+                }
+                Some(None) if queue_root(&app.shared, &i, sender).is_err() => {
+                    finished(&app.shared, key, &i.id, human);
+                    failure(app.shared.clone(), &i.id, human, "continuation unavailable");
+                }
+                Some(None) | None => {}
+            }
+        }
+    }
+}
+
+/// Watchdog: an original queued for more than two minutes in an idle topic is
+/// stalled. Drop any reservation that waits on a non-queued head or on no turn,
+/// then dispatch the oldest original again. Logs an error so it is never silent.
+pub(super) async fn recover_stalled_queue(app: &App) {
+    let Ok(stalled) = app.shared.store.interaction_stalled_queued(120) else {
+        return;
+    };
+    for (id, human) in stalled {
+        let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human) else {
+            continue;
+        };
+        tracing::error!(instruction = %id, ?i.target, "Queued original stalled in an idle topic; dispatching it again");
+        {
+            let mut runs = app
+                .shared
+                .routing_runs
+                .lock()
+                .expect("routing mutex poisoned");
+            // A reservation headed by this same input is a legitimate wait
+            // (for example worker capacity); leave it. One headed by another
+            // input with no running turn is the stale case.
+            match runs.get(&i.target) {
+                Some(r) if r.root == id => continue,
+                Some(r) if r.active.is_none() => {
+                    runs.remove(&i.target);
+                }
+                Some(_) => continue,
+                None => {}
+            }
+        }
+        if dispatch(app, &id, human).await.is_err() {
+            tracing::error!(instruction = %id, "Stalled original could not be dispatched");
+        }
     }
 }
 
