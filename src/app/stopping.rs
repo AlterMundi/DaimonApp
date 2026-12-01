@@ -108,6 +108,31 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
     }
+    if let Some(selected) = args.strip_prefix("topics console-output ") {
+        use base64::Engine as _;
+        let fields: Vec<&str> = selected.split_whitespace().collect();
+        let [chat, thread, source, text] = fields.as_slice() else {
+            bail!("Expected topics console-output CHAT THREAD SOURCE BASE64_TEXT");
+        };
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(source).is_ok(),
+            "Console output source must be a UUID"
+        );
+        let text = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(text)?)?;
+        anyhow::ensure!(
+            !text.trim().is_empty() && text.chars().count() <= 4000,
+            "Console output must be 1-4000 characters"
+        );
+        let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        let queued = app
+            .shared
+            .store
+            .topic_console_output(key, human, source, &text)?;
+        if queued {
+            super::topic_publications::wake(app.shared.clone(), key);
+        }
+        return Ok(serde_json::json!({"queued": queued}));
+    }
     if args == "topics publications" {
         return app.shared.store.topic_publication_inventory(human);
     }

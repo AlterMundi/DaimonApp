@@ -1038,6 +1038,34 @@ impl Store {
         Ok(conn.query_row("SELECT s.creator_user_id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND u.allowed=1",params![key.chat_id,key.thread_id],|r|r.get(0)).optional()?)
     }
 
+    /// Publish output a persistent Claude console produced outside any Gateway
+    /// turn (a finished background agent, a goal iteration) in its topic.
+    /// Anchored to the topic's latest projected turn; `source` dedups retries.
+    pub fn topic_console_output(
+        &self,
+        key: crate::models::SessionKey,
+        human: i64,
+        source: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let local: Option<i64> = conn
+            .query_row(
+                "SELECT p.local_turn FROM topic_projection_turns p JOIN turns t ON t.id=p.local_turn
+                 JOIN sessions s ON s.id=t.session_id
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3
+                 ORDER BY p.local_turn DESC LIMIT 1",
+                params![key.chat_id, key.thread_id, human],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(local) = local else {
+            return Ok(false);
+        };
+        enqueue_on(&conn, local, "notice", &format!("console:{source}"), text)?;
+        Ok(true)
+    }
+
     pub fn topic_publication_notice(&self, local: i64, text: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         enqueue_on(&conn, local, "notice", &format!("collector:{local}"), text)
