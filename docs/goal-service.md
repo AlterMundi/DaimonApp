@@ -516,4 +516,10 @@ retains the paused condition on the original's receipt and publishes the
 confirmation while the current response can still finish.
 
 An unconfirmed write remains retained without another submission.
-The active collector path is separate from any subsequent resume.
+
+On a routed topic, an explicit paired `/goal resume` uses the confirmed pause
+in the same native session, scope and conversation generation. Gateway keeps the
+original command and rechecks the pause receipt before exposing the retained
+condition to Claude. A later goal mutation, including one whose effect is
+uncertain, makes the earlier pause ineligible. This restores the condition by
+setting it again through Claude's native command. Claude owns the run's counters.

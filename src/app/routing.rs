@@ -631,7 +631,12 @@ pub(super) fn notice_goal_control_unavailable(
     notice_when(
         shared,
         input.origin.clone(),
-        "Claude Code cannot pause or resume a goal. The goal was not changed. Use /goal to check its status.".into(),
+        if crate::interaction::claude_goal_resume(&input.text) {
+            "Gateway could not verify a paused goal to resume in this Claude session. Use /goal to check its status.".into()
+        } else {
+            "This Claude session could not apply the goal control. Use /goal to check its status."
+                .into()
+        },
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,

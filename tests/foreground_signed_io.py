@@ -2068,6 +2068,35 @@ state_root={json.dumps(str(state_root))}
                         "SELECT status FROM input WHERE json_extract(frame,'$.type')='goal_clear'"
                     ).fetchall(), [("written",)])
 
+            resume_source = submit("/goal resume")
+            terminal = "The same goal condition was restored."
+            if telegram:
+                journey.wait(lambda: journey.has(terminal, 7))
+                self.assertEqual([payload["reply_parameters"]["message_id"]
+                                  for message, payload in journey.messages if message["text"] == terminal],
+                                 [resume_source])
+            else:
+                journey.wait(lambda: any(item.get("text") == terminal for item in browser.get(path)["items"]))
+                self.assertEqual(len(journey.telegram_methods), baseline)
+
+            self.assertEqual(journey.row(
+                """SELECT count(DISTINCT native_thread_id),count(*) FROM turns
+                   WHERE execution_harness='claude' AND status='completed'"""), [(1, 2)])
+            self.assertEqual(journey.row(
+                """SELECT json_extract(resumed.doc,'$.text'),resumed.phase,
+                          json_extract(resumed.doc,'$.claude_goal_resume.condition'),
+                          json_extract(resumed.doc,'$.claude_goal_resume.receipt')
+                   FROM interaction_instructions resumed WHERE json_extract(resumed.doc,'$.text')='/goal resume'"""),
+                [("/goal resume", "accepted", condition, native_receipt)])
+
+            submit("/goal resume")
+            journey.wait(lambda: journey.row(
+                """SELECT count(*) FROM interaction_instructions WHERE phase='retained_unsent'
+                   AND json_extract(doc,'$.text')='/goal resume'
+                   AND json_extract(doc,'$.goal_control_unavailable')=1""") == [(1,)])
+            self.assertEqual(journey.row(
+                "SELECT count(*) FROM interaction_results WHERE body=?", (terminal,)), [(1,)])
+
         def _live_correction(self, journey, root, *, telegram, real_console=None):
             from conversation_cold_entry_http_io import Browser
 
@@ -2235,7 +2264,10 @@ state_root={json.dumps(str(state_root))}
                         self.assertEqual((phase, status), ("retained_unsent", "failed"))
                         route = browser.status(original)["routing"]
                         self.assertEqual(route["phase"], "retained_unsent")
-                        self.assertIs(route["goal_control_unavailable"], True)
+                        self.assertEqual(journey.row(
+                            "SELECT json_extract(i.doc,'$.preparation_failure') "
+                            "FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id "
+                            "WHERE s.event_id=?", (original,)), [("topic_native_session_unavailable",)], control)
                     _, phase, status, answer = command_result("/goal")
                     self.assertEqual((phase, status), ("accepted", "completed"))
                     self.assertIn(condition, answer)
@@ -2273,8 +2305,11 @@ state_root={json.dumps(str(state_root))}
             self.assertEqual(provider.calls, calls)
 
         def _telegram_goal_controls(self, journey, provider):
-            notice = "Claude Code cannot pause or resume a goal."
-            for command in ("/goal pause", "/goal resume"):
+            notices = {
+                "/goal pause": "This Claude session could not apply the goal control.",
+                "/goal resume": "Gateway could not verify a paused goal to resume in this Claude session.",
+            }
+            for command, notice in notices.items():
                 message = journey.admit(command, topic=7)
                 journey.wait(lambda: any(
                     notice in response["text"]

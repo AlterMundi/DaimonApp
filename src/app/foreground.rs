@@ -2340,7 +2340,8 @@ pub(super) async fn recover_resident_turn(
                         let receipt = frame["nativeReceiptId"]
                             .as_str()
                             .context("Resident Claude goal receipt is missing its native ID")?;
-                        let condition = crate::interaction::claude_live_goal_condition(&input.text)
+                        let condition = input
+                            .active_claude_goal_condition()
                             .context("Resident Claude goal condition is missing")?;
                         let deliveries = store.settle_live_claude_goal_clear(
                             input,
@@ -2883,6 +2884,19 @@ pub(super) async fn run_routed_portable(
         {
             return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
         }
+        let goal_resume = if native_goal_command && crate::interaction::claude_goal_resume(&input.text) {
+            let selected = resume.first()
+                .map(|candidate| store.routed_claude_goal_resume(input, local, candidate))
+                .transpose()?.flatten();
+            let Some(selected) = selected else {
+                return Ok(json!({"phase":"not_submitted","reason":"claude_goal_control_unavailable"}));
+            };
+            resume.retain(|candidate| candidate.session_id == selected.native && candidate.scope == selected.scope);
+            Some(selected)
+        } else {
+            None
+        };
+        let goal_resume_command = goal_resume.as_ref().map(|selected| format!("/goal {}", selected.condition));
         let human_original = direct_original || conversation_goal;
         let hold_prompt = if human_authored && !native_goal_command {
             super::session_requests::hold_runtime_context(store,input.human_id,input.target)?
@@ -2987,7 +3001,9 @@ pub(super) async fn run_routed_portable(
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
-                    text: if session_goal {
+                    text: if let Some(command) = goal_resume_command.as_deref() {
+                        command
+                    } else if session_goal {
                         input.text.trim_end()
                     } else {
                         staged_packet.as_deref().unwrap_or(packet)
@@ -3047,6 +3063,7 @@ pub(super) async fn run_routed_portable(
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
                         handoff_acknowledgement,
+                        claude_goal_resume: goal_resume.as_ref(),
                         output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
                         model_activation,
@@ -3076,6 +3093,9 @@ pub(super) async fn run_routed_portable(
             }
             if session_changed {
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+            if result.as_ref().is_err_and(|error| error.is::<crate::store::ClaudeGoalResumeUnavailable>()) {
+                return Ok(json!({"phase":"not_submitted","reason":"claude_goal_control_unavailable"}));
             }
             if !exposed && !cancel.is_cancelled()
                 && (quote_unavailable || result.as_ref().is_err_and(|error| {

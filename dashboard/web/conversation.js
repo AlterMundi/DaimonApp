@@ -1011,7 +1011,7 @@ window.Conversation = (() => {
     }
     function routeText(route) {
       if(route.native_tool_declined)return `#${route.label}: ${nativeToolDeclinedText}`;
-      if(goalControlUnavailable(route))return `#${route.label}: Claude Code cannot pause or resume a goal. The goal was not changed. Use /goal to check its status.`;
+      if(goalControlUnavailable(route))return `#${route.label}: This Claude session could not apply the goal control. Use /goal to check its status.`;
       if(contextUnavailable(route))return `#${route.label}: Your message is saved. Claude Code could not recover the earlier context it needs.`;
       if(route.subscription_limit)return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");

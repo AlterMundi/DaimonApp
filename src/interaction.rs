@@ -901,6 +901,21 @@ impl ClaudeGoalClear {
     }
 }
 
+pub(crate) fn claude_goal_resume(text: &str) -> bool {
+    text.trim_end()
+        .strip_prefix("/goal ")
+        .is_some_and(|argument| argument.trim().eq_ignore_ascii_case("resume"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClaudeGoalResume {
+    pub pause: String,
+    pub receipt: String,
+    pub condition: String,
+    pub native: String,
+    pub scope: String,
+}
+
 pub(crate) fn claude_live_goal_condition(text: &str) -> Option<String> {
     if native_claude_goal_control(text) || ClaudeGoalClear::from_command(text).is_some() {
         return None;
@@ -1198,6 +1213,8 @@ pub struct Instruction {
     pub goal_control_unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claude_goal_control: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_goal_resume: Option<ClaudeGoalResume>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_tool_declined: bool,
     /// Captured for this dispatch attempt; async continuations must not adopt a
@@ -1218,6 +1235,15 @@ pub struct Instruction {
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
+}
+
+impl Instruction {
+    pub(crate) fn active_claude_goal_condition(&self) -> Option<String> {
+        self.claude_goal_resume
+            .as_ref()
+            .map(|resume| resume.condition.clone())
+            .or_else(|| claude_live_goal_condition(&self.text))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

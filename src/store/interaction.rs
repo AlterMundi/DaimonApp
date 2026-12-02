@@ -457,6 +457,7 @@ fn admit_selected_with_origin_on(
         context_unavailable: false,
         goal_control_unavailable: false,
         claude_goal_control: None,
+        claude_goal_resume: None,
         native_tool_declined: false,
         local_turn: None,
         native_thread: if route.is_none() { native } else { None },

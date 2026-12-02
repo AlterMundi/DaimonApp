@@ -31,6 +31,12 @@ assert decision["type"] == "submission_decision" and decision["committed"]
 assert decision["steering"] and decision["liveCorrectionReplies"]
 send("steer_ready")
 send("input_accepted", nativeSessionId=native)
+if "clear" in sys.argv[2:] and release.exists():
+    assert resume["sessionId"] == native
+    assert start["text"] == "/goal Finish the isolated fixture after a verified pause."
+    send("outcome", outcome={"phase": "completed", "sessionId": native,
+                             "text": "The same goal condition was restored."})
+    sys.exit(0)
 correction = receive()
 submitted = []
 if "clear" in sys.argv[2:]:

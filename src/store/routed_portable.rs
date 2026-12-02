@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     execution::Harness,
-    interaction::{Delivery, Instruction, SourceInput, TransportPhase as Phase},
+    interaction::{ClaudeGoalResume, Delivery, Instruction, SourceInput, TransportPhase as Phase},
 };
 use anyhow::bail;
 use serde_json::{Value, json};
@@ -39,6 +39,17 @@ impl std::fmt::Display for ClaudeContextUnavailable {
 }
 
 impl std::error::Error for ClaudeContextUnavailable {}
+
+#[derive(Debug)]
+pub(crate) struct ClaudeGoalResumeUnavailable;
+
+impl std::fmt::Display for ClaudeGoalResumeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The confirmed Claude pause no longer matches the selected session")
+    }
+}
+
+impl std::error::Error for ClaudeGoalResumeUnavailable {}
 
 pub(super) fn telegram_original_epoch(
     conn: &Connection,
@@ -1892,9 +1903,80 @@ impl Store {
     }
 }
 
+fn claude_goal_resume_on(
+    conn: &Connection,
+    input: &Instruction,
+    local: i64,
+    native: &str,
+    scope: &str,
+) -> Result<Option<ClaudeGoalResume>> {
+    let source = super::routing::source_on(conn, &input.id, input.human_id)?;
+    let Some(resume_order) = super::dialogue::original_order_on(conn, &source)? else {
+        return Ok(None);
+    };
+    let mut prior = conn.prepare(
+        "SELECT i.doc,s.doc,i.phase FROM turns current
+         JOIN turns p ON p.session_id=current.session_id
+            AND p.execution_generation=current.execution_generation
+            AND p.execution_harness='claude' AND p.native_thread_id=?2
+            AND p.execution_native_scope=?3 AND p.id<current.id AND p.id>?4
+         JOIN interaction_instructions i ON i.session_id=p.session_id
+            AND json_extract(i.doc,'$.local_turn')=p.id
+         JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?5
+         WHERE current.id=?1 AND i.phase IN ('accepted','steering','submitting','uncertain','cancelled')
+           AND substr(json_extract(i.doc,'$.text'),1,6)='/goal '
+         ORDER BY p.id DESC,i.sequence DESC",
+    )?;
+    let mut rows = prior.query(params![
+        local,
+        native,
+        scope,
+        super::claude_renewal_cutoff_on(conn, local)?,
+        input.human_id
+    ])?;
+    while let Some(row) = rows.next()? {
+        let previous: Instruction = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if previous.text.trim_end() == "/goal"
+            || !crate::interaction::native_claude_goal(&previous.text)
+        {
+            continue;
+        }
+        let retained = previous.claude_goal_control.as_ref();
+        let (Some(receipt), Some(condition)) = (
+            retained.and_then(|evidence| evidence["receipt"].as_str()),
+            retained.and_then(|evidence| evidence["condition"].as_str()),
+        ) else {
+            // A later goal mutation could already have changed native state.
+            return Ok(None);
+        };
+        let origin: SourceInput = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if row.get::<_, String>(2)? != "accepted"
+            || !retained.is_some_and(|evidence| evidence["state"] == "paused")
+            || previous.native_thread.as_deref() != Some(native)
+            || !super::dialogue::original_order_on(conn, &origin)?
+                .is_some_and(|pause_order| pause_order < resume_order)
+            || Uuid::parse_str(receipt).is_err()
+            || crate::interaction::claude_live_goal_condition(&format!("/goal {condition}"))
+                .as_deref()
+                != Some(condition)
+        {
+            return Ok(None);
+        }
+        return Ok(Some(ClaudeGoalResume {
+            pause: previous.id,
+            receipt: receipt.to_owned(),
+            condition: condition.to_owned(),
+            native: native.to_owned(),
+            scope: scope.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
 #[derive(Default)]
 pub(crate) struct RoutedStartupEvidence<'a> {
     pub handoff_acknowledgement: bool,
+    pub claude_goal_resume: Option<&'a ClaudeGoalResume>,
     pub history: Option<&'a Value>,
     pub model_activation: Option<(&'a super::model_activation::ModelLaunch, bool)>,
     pub interruption: Option<&'a Value>,
@@ -2148,6 +2230,22 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    pub(crate) fn routed_claude_goal_resume(
+        &self,
+        input: &Instruction,
+        local: i64,
+        continuation: &ClaudeContinuation,
+    ) -> Result<Option<ClaudeGoalResume>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        claude_goal_resume_on(
+            &conn,
+            input,
+            local,
+            &continuation.session_id,
+            &continuation.scope,
+        )
     }
 
     pub(crate) fn routed_claude_continuations(
@@ -2644,6 +2742,22 @@ impl Store {
         {
             return Ok(false);
         }
+        if let Some(resume) = evidence.claude_goal_resume
+            && (harness != Harness::Claude
+                || !paired_host_access
+                || !crate::interaction::claude_goal_resume(&current.text)
+                || claude_goal_resume_on(
+                    &tx,
+                    &current,
+                    local,
+                    native,
+                    scope.as_deref().unwrap_or_default(),
+                )?
+                .as_ref()
+                    != Some(resume))
+        {
+            return Err(ClaudeGoalResumeUnavailable.into());
+        }
         if matches!(
             harness,
             Harness::Antigravity | Harness::Qwen | Harness::MiniMax
@@ -2775,6 +2889,14 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+
+        if let Some(resume) = evidence.claude_goal_resume {
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.claude_goal_resume',json(?2))
+                 WHERE id=?1",
+                params![input.id, serde_json::to_string(resume)?],
+            )?;
+        }
 
         if harness == Harness::Muse {
             let command_id = prepared["native_command_id"]
@@ -3027,8 +3149,7 @@ impl Store {
                 && next.local_turn == Some(local)
                 && next.native_thread.as_deref() == Some(native)
                 && next.target_execution == active.target_execution
-                && crate::interaction::claude_live_goal_condition(&active.text).as_deref()
-                    == Some(condition)
+                && active.active_claude_goal_condition().as_deref() == Some(condition)
                 && paired_host_access_on(&tx, &next)?
                 && super::session_requests::author_on(&tx, &next.input_id)?.is_none()
                 && current_on(&tx, &active, &self.instance_id)?
