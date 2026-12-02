@@ -838,6 +838,14 @@ that a status command and a long goal share the same owned tmux server. The
 registered goal must match the native session and condition. Synthetic
 credentials are directed to a reserved, refused loopback socket.
 
+Use the same qualification with `--active-clear` to hold a synthetic
+provider response open on loopback and observe when the ordinary console
+applies `/goal clear`. Claude records a goal-status attachment with
+`sentinel=true`, `met=true` and the exact condition when it clears the goal.
+This local command receipt differs from a goal evaluated as fulfilled.
+The test also verifies that the held provider turn finishes on the same
+native session and that the goal is absent afterward.
+
 Use `python3 -B adapters/claude/console-native-resume-test.py CLAUDE_BINARY`
 to check accepted-but-unanswered input on the installed CLI. It confirms that
 resuming the native session keeps the input in history, makes no spontaneous

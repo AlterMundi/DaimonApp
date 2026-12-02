@@ -7,7 +7,9 @@ import socket
 import tempfile
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Thread
 
 spec = importlib.util.spec_from_file_location("console_worker", Path(__file__).with_name("console-worker.py"))
 worker = importlib.util.module_from_spec(spec)
@@ -21,6 +23,121 @@ def require_observation(check, failure, seconds=12):
             return
         time.sleep(.2)
     raise AssertionError(failure)
+
+
+def qualify_active_clear(binary):
+    received = Event()
+    release = Event()
+
+    class IsolatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if not self.path.startswith("/v1/messages") or not body.get("stream"):
+                self.send_error(404)
+                return
+            message = {
+                "id": "msg_isolated_goal", "type": "message", "role": "assistant",
+                "model": body["model"], "content": [], "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            }
+            events = [
+                ("message_start", {"message": message}),
+                ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "Fixture done."}}),
+                ("content_block_stop", {"index": 0}),
+                ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                   "usage": {"output_tokens": 4}}),
+                ("message_stop", {}),
+            ]
+            encoded = [f"event: {kind}\ndata: {json.dumps(dict(type=kind, **payload))}\n\n".encode()
+                       for kind, payload in events]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(sum(map(len, encoded))))
+            self.end_headers()
+            self.wfile.write(b"".join(encoded[:3]))
+            self.wfile.flush()
+            received.set()
+            if release.wait(20):
+                self.wfile.write(b"".join(encoded[3:]))
+
+    with tempfile.TemporaryDirectory(prefix="claude-console-active-goal-") as home, \
+            ThreadingHTTPServer(("127.0.0.1", 0), IsolatedProvider) as provider:
+        server = Thread(target=provider.serve_forever, daemon=True)
+        server.start()
+        root = Path(home)
+        worker.STATE_ROOT = root / "state"
+        (root / ".claude.json").write_text(json.dumps({
+            "hasCompletedOnboarding": True, "numStartups": 12,
+            "projects": {home: {"hasTrustDialogAccepted": True}},
+            "customApiKeyResponses": {"approved": ["fixture-key"]},
+        }))
+        native = str(uuid.uuid4())
+        console = worker.Console(f"fixture-active-{uuid.uuid4().hex[:12]}")
+        env = {
+            "HOME": home, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color",
+            "ANTHROPIC_API_KEY": "fixture-key",
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0",
+        }
+        try:
+            console.start([str(binary), "--permission-mode", "plan", "--session-id", native], home, env)
+            console.ready(timeout=12)
+            console.session_file().write_text(native)
+            pid = console.server_pid()
+            condition = "Keep going until the isolated test releases the provider"
+            console.command("/goal " + condition)
+            transcript = worker.cmw.workspace_transcript(str(root / ".claude"), home, native)
+            journal = worker.Journal(transcript)
+            require_observation(
+                lambda: any(worker.native_goal_set(row, native, condition) for row in journal.poll()),
+                "Claude did not set the selected goal",
+            )
+            if not received.wait(2):
+                console.paste("Begin the isolated fixture work now.")
+            assert received.wait(12), "Claude did not enter the held provider turn"
+            require_observation(console.working, "Claude did not display its held active turn")
+            assert "Goal cleared" not in console.screen()
+            prior = worker.Journal(transcript)
+            console.command("/goal clear")
+            require_observation(lambda: "Goal cleared" in console.screen(),
+                                "Claude did not confirm goal clear while its provider turn was held", seconds=7)
+            assert not release.is_set() and console.running_session() == native
+            def cleared():
+                for row in prior.poll():
+                    status = row.get("attachment") or {}
+                    if (row.get("sessionId") == native and not row.get("isSidechain")
+                            and row.get("type") == "attachment" and status.get("type") == "goal_status"
+                            and status.get("sentinel") is True and status.get("met") is True
+                            and status.get("condition") == condition and not status.get("failed")):
+                        return True
+                return False
+
+            require_observation(cleared, "The live clear lacks its exact native sentinel")
+            assert not release.is_set()
+            release.set()
+            require_observation(
+                lambda: any(row.get("type") == "assistant" and worker.text_of(row).strip() == "Fixture done."
+                            and (row.get("message") or {}).get("stop_reason") == "end_turn"
+                            for row in prior.poll()),
+                "The original provider turn did not record its exact final answer after clear",
+            )
+            require_observation(lambda: not console.working(), "Claude remained busy after the provider replied")
+            assert console.server_pid() == pid and console.running_session() == native
+            console.command("/goal")
+            require_observation(lambda: "No goal set" in console.screen(),
+                                "The paused condition unexpectedly stayed active")
+            print("PASS the ordinary console clears the goal while the original provider turn is still held")
+        finally:
+            release.set()
+            console.stop()
+            console.clear_stale_socket()
+            provider.shutdown()
+            server.join(timeout=3)
 
 
 def qualify(binary):
@@ -105,4 +222,6 @@ def qualify(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("claude", type=Path)
-    qualify(parser.parse_args().claude.resolve(strict=True))
+    parser.add_argument("--active-clear", action="store_true")
+    args = parser.parse_args()
+    (qualify_active_clear if args.active_clear else qualify)(args.claude.resolve(strict=True))
