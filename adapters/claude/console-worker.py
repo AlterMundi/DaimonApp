@@ -554,6 +554,61 @@ def idle_now(console):
     return not console.working()
 
 
+class GoalCorrectionReply:
+    """Follow a human correction until Claude acknowledges continuing its goal."""
+    def __init__(self):
+        self.correction = None
+        self.parents = set()
+        self.answer = None
+        self.feedback = None
+        self.continuation = None
+
+    def observe(self, row, native, condition, pending):
+        if row.get("sessionId") != native or row.get("isSidechain"):
+            return None
+        uuid = row.get("uuid")
+        if not cmw.canonical_uuid(uuid):
+            return None
+        prompt = prompt_of(row)
+        if prompt:
+            for packet, sid in pending.items():
+                if packet in prompt:
+                    self.correction = sid
+                    self.parents = {uuid}
+                    self.answer = self.feedback = self.continuation = None
+                    return None
+        parent = row.get("parentUuid")
+        if parent not in self.parents:
+            return None
+        if len(self.parents) >= 2048:
+            self.parents.clear()
+            return None
+        self.parents.add(uuid)
+        if row.get("type") == "assistant":
+            self.answer = self.feedback = self.continuation = None
+            if row.get("requestId") and (row.get("message") or {}).get("stop_reason") == "end_turn":
+                body = text_of(row).strip()
+                if body and len(body.encode()) <= 65536:
+                    self.answer = (uuid, body)
+        elif (self.answer and parent == self.answer[0] and row.get("type") == "user"
+              and row.get("isMeta") is True and text_of(row).startswith("Stop hook feedback")):
+            self.feedback = uuid
+        elif self.feedback and parent == self.feedback and row.get("type") == "attachment":
+            status = row.get("attachment") or {}
+            if (status.get("type") == "goal_status" and status.get("met") is False
+                    and not status.get("failed") and not status.get("sentinel")
+                    and status.get("condition") == condition):
+                self.continuation = uuid
+        elif (self.continuation and parent == self.continuation and row.get("type") == "system"
+              and row.get("subtype") == "stop_hook_summary" and row.get("preventedContinuation") is False):
+            sid = self.correction
+            reply, text = self.answer
+            self.parents.clear()
+            self.answer = self.feedback = self.continuation = None
+            return sid, reply, text
+        return None
+
+
 def correction_outcome(value, submitted, accepted):
     if value["phase"] == "interrupted" and set(submitted).difference(accepted):
         # The console cannot attest which queued pastes Escape discarded.
@@ -672,6 +727,8 @@ def full_reply(text, start):
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console):
     submitted_steers = []
     accepted_steers = set()
+    published_steers = set()
+    correction_reply = GoalCorrectionReply()
     answered_steers = []
     turn_rows = []
 
@@ -743,6 +800,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True} if steering_offered else {}),
+             **({"liveCorrectionReplies": True} if goal_condition and steering_offered else {}),
              **({"targetedInterrupt": True} if full_access else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
@@ -750,6 +808,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         outcome({"phase": "not_submitted", "reason": "gateway_submission_not_recorded"})
         return
     steering = steering_offered and decision.get("steering") is True
+    live_replies = bool(goal_condition and steering and decision.get("liveCorrectionReplies") is True)
     interruptible = decision.get("targetedInterrupt") is True
     progress = progress_offered and decision.get("progressStream") is True
     observe = decision.get("observeAcceptance") is True
@@ -770,9 +829,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
-    if goal_condition:
-        # The goal keeps this turn open; the forwarder posts its replies meanwhile.
-        (console.state / "turn-goal").write_text(start["inputId"])
+    goal_marker = console.state / "turn-goal"
+    if goal_condition and not live_replies:
+        # Older collectors use the console forwarder while a native goal is open.
+        goal_marker.write_text(start["inputId"])
+    else:
+        goal_marker.unlink(missing_ok=True)
     screen_before = console.screen()
     if command_turn:
         console.command(packet)
@@ -855,6 +917,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
                     final_answer_id = final_summary_id = transcript_finished_at = None
+                if live_replies:
+                    response = correction_reply.observe(row, native, goal_condition, pending_steers)
+                    if response:
+                        sid, reply, text = response
+                        if sid in accepted_steers and sid not in published_steers:
+                            cmw.send(coordinates, "steer_reply", id=sid, replyId=reply, text=text)
+                            published_steers.add(sid)
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
                     body = text_of(row).strip()
                     if body:
@@ -862,7 +931,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         answered_steers = []
                         if (row.get("requestId") and
                                 (row.get("message") or {}).get("stop_reason") == "end_turn"):
-                            answered_steers = [sid for sid in submitted_steers if sid in accepted_steers]
+                            answered_steers = [sid for sid in submitted_steers
+                                               if sid in accepted_steers and sid not in published_steers]
                         # Interim assistant text is not streamed as a draft: the final
                         # answer replaces it, so readers saw text vanish mid-read.
                     stop_seen_at = None
@@ -920,13 +990,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                       and not submitted_steers and idle_now(console))
             if (root_seen and last_text and (not goal_condition or goal_verified)
                     and (local_command_finished or settled_console_reply(
-                        transcript_finished_at, now, submitted_steers, answered_steers))):
+                        transcript_finished_at, now, submitted_steers, published_steers.union(answered_steers)))):
                 if interrupted:
                     return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
                 return outcome({"phase": "completed", "sessionId": native,
                                 "text": full_reply(last_text, start)})
             if (transcript_finished_at is not None and now - transcript_finished_at >= 15
-                    and not set(submitted_steers).issubset(answered_steers) and idle_now(console)):
+                    and not set(submitted_steers).issubset(published_steers.union(answered_steers)) and idle_now(console)):
                 return outcome({"phase": "uncertain", "sessionId": native,
                                 "reason": "console_correction_terminal_unconfirmed"})
             if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):

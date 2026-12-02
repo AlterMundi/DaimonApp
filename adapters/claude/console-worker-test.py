@@ -28,6 +28,43 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(unconfirmed["phase"], "uncertain")
         self.assertEqual(unconfirmed["steerSubmitted"], ["received", "queued"])
 
+    def test_live_goal_reply_follows_the_human_and_the_continuing_goal(self):
+        import uuid
+        native, correction, first, tool, answer, feedback, goal, stop = [
+            str(uuid.uuid4()) for _ in range(8)
+        ]
+        packet = f"[Gateway original {correction}]\nIs this still running?"
+        def frame(id, parent, kind, **values):
+            return dict(sessionId=native, uuid=id, parentUuid=parent, type=kind, **values)
+
+        rows = [
+            frame(first, None, "attachment", attachment={"type": "queued_command", "prompt": packet}),
+            frame(tool, first, "assistant", requestId="req_tool",
+                  message={"stop_reason": "tool_use", "content": []}),
+            frame(answer, tool, "assistant", requestId="req_answer",
+                  message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "Yes."}]}),
+            frame(feedback, answer, "user", isMeta=True, message={"content": "Stop hook feedback"}),
+            frame(goal, feedback, "attachment",
+                  attachment={"type": "goal_status", "met": False, "condition": "Keep working"}),
+            frame(stop, goal, "system", subtype="stop_hook_summary", preventedContinuation=False),
+        ]
+        for variant in ("valid", "wrong_session", "wrong_goal", "completed"):
+            tracked = worker.GoalCorrectionReply()
+            prefix = rows[:-2]
+            if variant == "wrong_session":
+                prefix = [dict(rows[0], sessionId=str(uuid.uuid4())), *rows[1:-2]]
+            for row in prefix:
+                self.assertIsNone(tracked.observe(row, native, "Keep working", {packet: correction}))
+            goal_row = rows[-2]
+            if variant != "valid":
+                goal_row = dict(goal_row, attachment=dict(goal_row["attachment"],
+                    condition="Other goal" if variant == "wrong_goal" else "Keep working",
+                    met=variant == "completed"))
+            self.assertIsNone(tracked.observe(goal_row, native, "Keep working", {packet: correction}))
+            result = tracked.observe(rows[-1], native, "Keep working", {packet: correction})
+            self.assertEqual(result, (correction, answer, "Yes.") if variant == "valid" else None)
+            self.assertIsNone(tracked.observe(rows[-1], native, "Keep working", {packet: correction}))
+
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"
         usage = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7,
