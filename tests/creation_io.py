@@ -295,7 +295,7 @@ def retired_before_send(binary):
     finally:j.close()
 
 
-def first_hop_creation(binary, *, unknown=False, withdrawn=False):
+def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False):
     from warm_controller_io import Warm
 
     class RelayCreation(Warm):
@@ -328,6 +328,21 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False):
         j.answer(7, 'Relayed the human request.')
         j.wait(lambda: j.row("""SELECT t.status FROM turns t JOIN sessions s ON s.id=t.session_id
                                  WHERE s.thread_id=7 ORDER BY t.id DESC LIMIT 1""") == [('completed',)])
+        if portable:
+            import sqlite3
+            # Reproduce the portable receipt emitted after an ordinary Claude
+            # submission: no Codex receipt or synthetic direct-parent row.
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                turn, = db.execute("SELECT turn_id FROM incoming_updates WHERE update_id=?", (original,)).fetchone()
+                db.execute("DELETE FROM interaction_direct_parents WHERE instruction=?", (parent["instruction"],))
+                db.execute("DELETE FROM native_input_receipts WHERE update_id=?", (original,))
+                db.execute("UPDATE incoming_updates SET status='handled',turn_id=NULL WHERE update_id=?", (original,))
+                db.execute("UPDATE turns SET execution_harness='claude' WHERE id=?", (turn,))
+                db.execute("""UPDATE interaction_instructions SET doc=json_set(doc,
+                    '$.target_execution.harness','claude','$.target_execution.body',json(?),
+                    '$.native_input_accepted',json('true')) WHERE id=?""",
+                    (json.dumps({"kind":"body","being_ref":"dm:being:v1:"+"A"*43,"embodiment_id":"embodiment:fixture"}), parent["instruction"]))
+            assert not j.row("SELECT 1 FROM native_input_receipts WHERE update_id=?", (original,))
         refs = {'input_ref': original}
         args = {**refs, 'name': 'Independent Work', 'reason': 'The original explicitly requests a separate topic.',
                 'context_selectors': []}
@@ -1431,6 +1446,7 @@ if __name__=='__main__':
     uncertain_topic(binary)
     retired_before_send(binary)
     first_hop_creation(binary)
+    first_hop_creation(binary, portable=True)
     first_hop_creation(binary, unknown=True)
     first_hop_creation(binary, withdrawn=True)
     for harness in ("antigravity", "claude", "qwen", "minimax"):

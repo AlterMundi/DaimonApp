@@ -1371,6 +1371,17 @@ fn owned_history_seed_on(
     include_only_claude: bool,
     search: Option<&str>,
 ) -> Result<Option<Value>> {
+    owned_history_in_scope_on(conn, local, None, body, include_only_claude, search)
+}
+
+fn owned_history_in_scope_on(
+    conn: &Connection,
+    local: i64,
+    selected: Option<(i64, i64)>,
+    body: &Value,
+    include_only_claude: bool,
+    search: Option<&str>,
+) -> Result<Option<Value>> {
     let references: std::collections::HashSet<_> = search
         .into_iter()
         .flat_map(numbered_history_references)
@@ -1385,22 +1396,29 @@ fn owned_history_seed_on(
         .flat_map(history_terms)
         .collect();
     let mut query = conn.prepare(
-        "WITH search_window AS (
-            SELECT p.id FROM turns current
+        "WITH anchor AS (
+            SELECT current.session_id,current.from_user_id,current.execution_generation,current.id AS before_turn
+              FROM turns current WHERE (?5 IS NULL) AND current.id=?1 AND current.status='running'
+            UNION ALL
+            SELECT s.id,s.creator_user_id,g.generation,NULL
+              FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
+              WHERE s.id=?5 AND s.creator_user_id=?6
+         ), search_window AS (
+            SELECT p.id FROM anchor current
             JOIN turns p ON p.session_id=current.session_id AND p.from_user_id=current.from_user_id
-            WHERE ?4 IS NOT NULL AND current.id=?1 AND p.id<current.id AND p.status='completed'
+            WHERE ?4 IS NOT NULL AND (current.before_turn IS NULL OR p.id<current.before_turn) AND p.status='completed'
               AND p.execution_generation=current.execution_generation
             ORDER BY p.id DESC LIMIT 192
          ), owned AS (
             SELECT p.id,p.session_id,p.from_user_id,p.native_thread_id,p.execution_harness,
                    owner.chat_id,owner.thread_id,p.prompt
-            FROM turns current
+            FROM anchor current
             JOIN conversation_entry_generations g ON g.session_id=current.session_id
             JOIN sessions owner ON owner.id=current.session_id AND owner.creator_user_id=current.from_user_id
             JOIN users human ON human.tg_user_id=owner.creator_user_id AND human.allowed=1
             JOIN turns p ON p.session_id=current.session_id AND p.from_user_id=current.from_user_id
-            WHERE current.id=?1 AND current.status='running' AND current.execution_generation=g.generation
-              AND p.id<current.id AND p.status='completed' AND p.execution_generation=g.generation
+            WHERE current.execution_generation=g.generation
+              AND (current.before_turn IS NULL OR p.id<current.before_turn) AND p.status='completed' AND p.execution_generation=g.generation
               AND (?4 IS NULL OR p.id IN (SELECT id FROM search_window))
               AND ((p.execution_harness='claude'
                     AND json_extract(p.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
@@ -1489,6 +1507,8 @@ fn owned_history_seed_on(
         body.to_string(),
         include_only_claude,
         search,
+        selected.map(|(topic, _)| topic),
+        selected.map(|(_, human)| human),
     ])?;
     let mut candidates = Vec::new();
     while let Some(row) = rows.next()? {
@@ -2356,6 +2376,7 @@ impl Store {
         human: i64,
         request: &crate::execution::ToolInvocation,
         search: &str,
+        target: Option<(SessionKey, &crate::interaction::MatrixDestination)>,
     ) -> Result<Value> {
         let search = search.trim();
         anyhow::ensure!(
@@ -2386,22 +2407,42 @@ impl Store {
             [request.local_turn],
             |r| r.get(0),
         )?;
-        let body = serde_json::from_str(&body)?;
-        let found = owned_history_seed_on(&conn, request.local_turn, &body, false, Some(search))?
-            .context("Owned history unavailable")?;
+        let body: Value = serde_json::from_str(&body)?;
+        let (scope, body) = if let Some((target, selected_body)) = target {
+            let crate::interaction::MatrixDestination::Body {
+                being_ref,
+                embodiment_id,
+            } = selected_body
+            else {
+                anyhow::bail!("Topic history requires a selected local body");
+            };
+            anyhow::ensure!(
+                target.chat_id == caller.chat_id
+                    && body.get("beingRef").and_then(Value::as_str) == Some(being_ref.as_str()),
+                "Topic history requires the same owned local being"
+            );
+            let id = super::execution::binding_on(&conn, target, human)?
+                .context("Selected topic is unavailable")?
+                .execution
+                .conversation_id;
+            (
+                Some((id, human)),
+                json!({"beingRef": being_ref, "embodimentId": embodiment_id}),
+            )
+        } else {
+            (None, body)
+        };
+        let read = |query| {
+            owned_history_in_scope_on(&conn, request.local_turn, scope, &body, false, Some(query))?
+                .context("Owned history unavailable")
+        };
+        let found = read(search)?;
         if found["exchanges"].as_array().is_some_and(Vec::is_empty)
             && let mut references = numbered_history_references(search)
             && let Some(reference) = references.next().filter(|value| *value != search)
             && references.all(|other| other.eq_ignore_ascii_case(reference))
         {
-            return owned_history_seed_on(
-                &conn,
-                request.local_turn,
-                &body,
-                false,
-                Some(reference),
-            )?
-            .context("Owned history unavailable");
+            return read(reference);
         }
         Ok(found)
     }
@@ -4743,6 +4784,39 @@ mod tests {
             assert_eq!(found["exchanges"].as_array().unwrap().len(), 1);
             assert_eq!(found["exchanges"][0]["turn"], prior);
             assert_eq!(found["exchanges"][0]["human"], "Review the layout.");
+            let cross_topic = owned_history_in_scope_on(
+                &conn,
+                0,
+                Some((session.id, 100)),
+                &body,
+                false,
+                Some("LAYOUT"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(cross_topic, found);
+            let other_owner = owned_history_in_scope_on(
+                &conn,
+                0,
+                Some((session.id, 101)),
+                &body,
+                false,
+                Some("LAYOUT"),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(other_owner["exchanges"].as_array().unwrap().is_empty());
+            let other_body = owned_history_in_scope_on(
+                &conn,
+                0,
+                Some((session.id, 100)),
+                &json!({"beingRef":"other","embodimentId":"claude"}),
+                false,
+                Some("LAYOUT"),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(other_body["exchanges"].as_array().unwrap().is_empty());
             let reordered =
                 owned_history_seed_on(&conn, researching, &body, false, Some("layout UPDATE"))
                     .unwrap()

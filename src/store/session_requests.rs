@@ -605,21 +605,26 @@ pub(super) fn relayed_telegram_original_on(
     };
     let mut stmt = conn.prepare(
         "SELECT r.id,p.id,i.id,x.channel
-         FROM interaction_direct_parents direct
-         JOIN interaction_instructions p ON p.id=direct.instruction
+         FROM interaction_instructions p
          JOIN interaction_sources x ON x.id=p.input_id
          JOIN interaction_session_requests r ON r.parent_instruction=p.id AND r.human_id=x.human_id
          JOIN interaction_instructions i ON i.id=r.target_instruction
          JOIN interaction_session_authors a ON a.input_id=i.input_id
          JOIN sessions e ON e.id=i.session_id
-         JOIN native_input_receipts n ON n.update_id=x.update_id
-           AND n.native_thread=json_extract(p.doc,'$.native_thread')
-           AND n.native_turn=json_extract(p.doc,'$.native_turn')
          WHERE x.update_id=?1 AND x.human_id=?2 AND x.channel LIKE 'telegram:%'
            AND x.origin_chat=?3 AND NOT (x.origin_chat=?5 AND x.origin_thread=?6)
            AND (?4 IS NULL OR x.origin_thread=?4)
            AND r.caller_chat=x.origin_chat AND r.caller_topic=x.origin_thread
            AND e.chat_id=?5 AND e.thread_id=?6 AND e.creator_user_id=?2
+           AND (
+             (EXISTS(SELECT 1 FROM interaction_direct_parents direct WHERE direct.instruction=p.id)
+               AND EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=x.update_id
+                   AND n.native_thread=json_extract(p.doc,'$.native_thread')
+                   AND n.native_turn=json_extract(p.doc,'$.native_turn')))
+             OR (json_extract(p.doc,'$.native_input_accepted')=1
+               AND json_extract(p.doc,'$.target_execution.harness') IN ('claude','antigravity','qwen','minimax','muse','goose')
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors actor WHERE actor.input_id=p.input_id))
+           )
            AND p.phase='accepted' AND i.phase='accepted' AND r.phase='requested'
            AND json_extract(a.doc,'$.kind')='session_request'
            AND json_extract(a.doc,'$.local_request')=r.id
@@ -667,19 +672,49 @@ pub(super) fn relayed_telegram_original_on(
     {
         return Ok(None);
     }
-    let (source, message) = super::dialogue::original_owned_on(
-        conn,
-        original.target,
-        human,
-        original
-            .native_thread
-            .as_deref()
-            .context("Relay original native binding missing")?,
-        reference,
-        channel,
-        false,
-    )?;
-    let message = message.context("Relay original is not a Telegram message")?;
+    let portable = original
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable());
+    let (source, message) = if portable {
+        let source = super::routing::source_on(conn, &original.id, human)?;
+        if source.update_id != Some(update)
+            || source.channel != *channel
+            || source.origin.chat_id != original.target.chat_id
+            || source.origin.thread_id != original.target.thread_id
+            || !paired_original_on(conn, &original, &source)?
+            || original.admission_epoch.as_deref()
+                != Some(super::stopping::admission_epoch_on(conn, original.target)?.as_str())
+        {
+            return Ok(None);
+        }
+        let (raw, group): (String, Option<String>) = conn.query_row(
+            "SELECT payload_json,media_group_id FROM incoming_updates WHERE update_id=?1",
+            [update],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let message = crate::telegram::Update::from_journal(&raw, group)?
+            .message
+            .context("Relay original is not a Telegram message")?;
+        (source, message)
+    } else {
+        let (source, message) = super::dialogue::original_owned_on(
+            conn,
+            original.target,
+            human,
+            original
+                .native_thread
+                .as_deref()
+                .context("Relay original native binding missing")?,
+            reference,
+            channel,
+            false,
+        )?;
+        (
+            source,
+            message.context("Relay original is not a Telegram message")?,
+        )
+    };
     if message
         .from
         .as_ref()

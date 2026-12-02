@@ -2797,3 +2797,13 @@ Source bodies, claims, delivery membership and original admissions remain
 immutable; reading or linking does not replay, publish, advance or retire work.
 
 The owner-local equivalent is `daimon-gateway --control CONFIG workflow result ID STEP REVISION OFFSET`; it uses the configured integrating entry and the same scoped reader, without a model lease or source mutation.
+
+
+### Reading a paired topic's history
+
+From a paired human's current Claude turn, call `topic_history` with a short
+`query` and, to inspect a different owned Claude topic, its exact `selector`
+such as `t123`. Omitting the selector searches the current topic. Gateway checks
+the target's ownership and currently selected local body and returns up to
+three attributed completed exchanges from its current conversation generation.
+The read never dispatches work or changes the selected conversation.
