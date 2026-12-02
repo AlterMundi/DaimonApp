@@ -23,6 +23,13 @@ host's established data filesystem. The output anchor is captured before native
 execution and checked again when copying, including after restart. Each new
 response freezes its bounded filename/metadata selection: files added later
 cannot be attributed to an earlier response, and changed files are refused.
+Gateway gives Claude work turns an explicit output directory in the current
+input. Claude topics using the same working directory get distinct
+`.telecodex/topic-turns/<session-id>/` namespaces. Earlier paths and
+directories found by scanning the workspace do not designate current output.
+The dedicated namespace prevents accidental cross-topic discovery by looking
+for the latest turn in a shared directory. It does not change host-user
+filesystem permissions.
 Unchanged already retained files keep their original attribution and are not
 published again with every goal continuation. At most ten
 top-level regular files are considered per execution, with configured byte limits.

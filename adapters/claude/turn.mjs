@@ -263,8 +263,12 @@ export async function runClaudeTurn({
     : acknowledgement ? 'Attributed request for acknowledgement:\n' + input.text : input.text;
   const quotaBoundaryContext = 'Gateway resume context. An earlier input ended at a quota boundary. It remains historical context. Follow the current input and do not repeat prior operations based solely on that earlier input.';
   const quotaInputContext = input.quotaBoundary && !input.nativeGoalCommand;
-  if (input.historySeed || input.interruption || input.projectCheckpoint || quotaInputContext) {
+  const outputContract = !acknowledgement && !input.nativeGoalCommand && profile.outputDirectory
+    ? `[Gateway output directory for this turn]\n${profile.outputDirectory}\nSave only final deliverable files here. This replaces any path from earlier turns. Never look for the latest output directory or use a path assigned to another topic.`
+    : undefined;
+  if (input.historySeed || input.interruption || input.projectCheckpoint || quotaInputContext || outputContract) {
     content = [
+      ...(outputContract ? [{ type: 'text', text: outputContract }] : []),
       ...(quotaInputContext ? [{ type: 'text', text: quotaBoundaryContext }] : []),
       ...(input.historySeed ? [
         { type: 'text', text: 'Gateway historical context (JSON):\n' + JSON.stringify(input.historySeed) },
@@ -423,8 +427,8 @@ export async function runClaudeTurn({
           : profile.bodyGuidance,
       ] : []),
       ...(profile.sessionInstructions ? [profile.sessionInstructions] : []),
-      ...(profile.outputDirectory ? [
-        `Save final deliverable files for this turn in ${profile.outputDirectory}. Save only final files there. Gateway captures the bytes separately for the paired human after successful completion. A text response is not a file delivery receipt.`,
+      ...(!profile.outputDirectory && !acknowledgement && !input.nativeGoalCommand ? [
+        'If Gateway assigns an output directory, use only the directory in the current input. Otherwise leave files in the project workspace. Never look up another turn’s output directory.',
       ] : []),
       ...(profile.controller ? [
         'A work topic can have earlier native sessions outside this context. When the paired human asks about earlier work and its answer is missing here, inspect Gateway controller capabilities and use topic_history when available before answering. Search for a short project name or a few distinctive words from the request. Use topic history for decisions in this conversation, and DMK for durable memory. An empty result from either source establishes only that this search found nothing. Historical evidence describes what was known at that turn. Verify newer state before presenting it as current.',

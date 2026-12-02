@@ -210,6 +210,43 @@ fn artifact_snapshot_retains_actual_bytes_with_partial_failure_and_no_path_autho
 
 #[cfg(unix)]
 #[test]
+fn claude_topics_with_the_same_workspace_have_distinct_output_namespaces() {
+    let (app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let mut defaults = sample_defaults();
+    defaults.cwd = root.path().to_path_buf();
+    let topic = |thread| {
+        app.shared
+            .store
+            .ensure_session(SessionKey::new(100, Some(thread)), 100, &defaults)
+            .unwrap()
+    };
+    let first = topic(7);
+    let second = topic(8);
+    let first_output = turns::prepare_topic_turn_workspace(&first, 5).unwrap();
+    let second_output = turns::prepare_topic_turn_workspace(&second, 6).unwrap();
+    assert_eq!(
+        first_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(first.id.to_string())
+    );
+    assert_eq!(
+        second_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(second.id.to_string())
+    );
+    let legacy = turns::prepare_turn_workspace(&first, 7).unwrap();
+    assert_eq!(
+        fs::read_dir(legacy.root.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert!(first_output.out_dir.is_dir() && second_output.out_dir.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
 fn artifact_snapshot_rejects_replaced_output_directory() {
     use serde_json::json;
     use std::os::unix::fs::symlink;

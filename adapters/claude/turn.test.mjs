@@ -259,6 +259,33 @@ test('portable pause and resume cannot replace a Claude goal condition', async (
   }
 });
 
+test('current artifact output stays visible beside the original when resuming Claude', async () => {
+  const outputDirectory = '/workspace/.telecodex/topic-turns/71/9005-current/out';
+  const fixture = options({});
+  const outcome = await runClaudeTurn(options({
+    input: { ...input, resume: true },
+    profile: { ...fixture.profile, outputDirectory },
+    beforeSubmit: () => true,
+    query: ({ prompt }) => ({
+      async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+      async mcpServerStatus() { return connected; },
+      async *[Symbol.asyncIterator]() {
+        for await (const request of prompt) {
+          assert.equal(request.uuid, input.id);
+          const [policy, original] = request.message.content;
+          assert.match(policy.text, /Never look for the latest output directory/);
+          assert.ok(policy.text.includes(outputDirectory));
+          assert.deepEqual(original, { type: 'text', text: input.text });
+        }
+        yield { type: 'result', subtype: 'success', is_error: false,
+          session_id: input.sessionId, result: 'Done.' };
+      },
+      close() {},
+    }),
+  }));
+  assert.equal(outcome.phase, 'completed');
+});
+
 test('fresh history quotes preserve the distinct current original at submission', async () => {
   const historySeed = { turn: 7, human: 'Review the layout.', assistant: 'I can update the layout next.' };
   const interruption = { turn: 8, human: 'Compare the two saved drafts.' };

@@ -740,7 +740,9 @@ async function main() {
       || (outputDirectory !== undefined && (!fullAccess || nativeGoalCommand
         || typeof workspace !== 'string' || typeof outputDirectory !== 'string'
         || outputDirectory.includes('\0') || Buffer.byteLength(outputDirectory) > 4096
-        || dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'turns')
+        || (dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'turns')
+          && (namedTopic === undefined
+            || dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'topic-turns', namedTopic)))
         || basename(outputDirectory) !== 'out'))
       || (historySeed !== undefined && (!fullAccess
         || (!exactQuote && !singleExchange && !multipleExchanges && !referencedExchanges

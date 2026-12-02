@@ -2626,11 +2626,19 @@ fn routed_artifact_job(
 ) -> Option<Value> {
     match super::artifact_outputs::job_at_completion(workspace) {
         Ok(Some(mut job)) => {
-            job["publish_files"] = json!(super::topic_publications::enabled(
-                &app.shared,
-                input.target,
-                input.human_id,
-            ));
+            // A new output directory does not grant an attributed turn the
+            // Telegram audience of a direct paired-human turn.
+            job["publish_files"] = json!(
+                app.shared
+                    .store
+                    .interaction_author(&input.id, input.human_id)
+                    .is_ok_and(|a| a.is_none())
+                    && super::topic_publications::enabled(
+                        &app.shared,
+                        input.target,
+                        input.human_id
+                    )
+            );
             Some(job)
         }
         Ok(None) => None,
@@ -2759,12 +2767,18 @@ pub(super) async fn run_routed_portable(
                 Some("session_request" | "session_result" | "quota_recovery" | "goal_continuation")
             )
         });
-    let output_workspace = (engine == ForegroundEngine::Claude
+    let claude_topic = (engine == ForegroundEngine::Claude
+        && config
+            .worker_command
+            .iter()
+            .any(|arg| arg == "--topic-models-v1"))
+    .then_some(session.id);
+    let output_workspace = (claude_topic.is_some()
         && routed_host_access
-        && human_authored
-        && !crate::interaction::native_claude_goal(&input.text)
-        && cfg.artifact_store.is_some())
-    .then(|| super::turns::prepare_turn_workspace(&session, local))
+        && paired_work
+        && !handoff_acknowledgement
+        && !crate::interaction::native_claude_goal(&input.text))
+    .then(|| super::turns::prepare_topic_turn_workspace(&session, local))
     .and_then(|result| match result {
         Ok(workspace) => Some(workspace),
         Err(error) => {
@@ -2772,15 +2786,18 @@ pub(super) async fn run_routed_portable(
             None
         }
     });
-    let output_anchor = output_workspace.as_ref().and_then(|workspace| {
-        match super::artifact_outputs::routed_output_anchor(workspace) {
-            Ok(anchor) => anchor,
-            Err(error) => {
-                tracing::warn!(%error, "Generated file workspace could not be retained");
-                None
-            }
-        }
-    });
+    let output_anchor = output_workspace
+        .as_ref()
+        .filter(|_| cfg.artifact_store.is_some())
+        .and_then(
+            |workspace| match super::artifact_outputs::routed_output_anchor(workspace) {
+                Ok(anchor) => anchor,
+                Err(error) => {
+                    tracing::warn!(%error, "Generated file workspace could not be retained");
+                    None
+                }
+            },
+        );
     let attributed_steer_root = supports_attributed_steering(engine, author.as_ref());
     let mut steering = (!handoff_acknowledgement
         && routed_host_access
@@ -3066,9 +3083,7 @@ pub(super) async fn run_routed_portable(
                     standing_identity: standing_identity.as_ref(),
                     // Every Claude turn names its topic, so a worker can keep one
                     // native session per topic (for example the persistent console).
-                    topic_id: (engine == ForegroundEngine::Claude
-                        && config.worker_command.iter().any(|arg| arg == "--topic-models-v1"))
-                        .then_some(session.id),
+                    topic_id: claude_topic,
                     selection: turn_selection.as_ref(),
                     workspace: ((engine == ForegroundEngine::Claude && routed_host_access)
                         || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
@@ -3218,7 +3233,7 @@ pub(super) async fn run_routed_portable(
                 .as_ref()
                 .and_then(|value| value["human_parent"]["channel"].as_str())
                 .is_some_and(|channel| channel.starts_with("telegram:"));
-        if outcome["phase"] == "completed" {
+        if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
             let publication = outcome["sessionId"]
                 .as_str()
                 .zip(outcome["text"].as_str())

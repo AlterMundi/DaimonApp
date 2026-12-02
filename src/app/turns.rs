@@ -2635,11 +2635,28 @@ pub(super) fn prepare_turn_workspace(
     session: &crate::models::SessionRecord,
     turn_id: i64,
 ) -> Result<TurnWorkspace> {
-    let root = session
+    create_turn_workspace(session.cwd.join(".telecodex/turns"), turn_id)
+}
+
+pub(super) fn prepare_topic_turn_workspace(
+    session: &crate::models::SessionRecord,
+    turn_id: i64,
+) -> Result<TurnWorkspace> {
+    let base = session
         .cwd
-        .join(".telecodex")
-        .join("turns")
-        .join(format!("{turn_id}-{}", Uuid::now_v7()));
+        .join(".telecodex/topic-turns")
+        .join(session.id.to_string());
+    fs::create_dir_all(&base)?;
+    anyhow::ensure!(
+        fs::symlink_metadata(&base)?.is_dir()
+            && fs::symlink_metadata(base.parent().context("Missing topic turn base")?)?.is_dir(),
+        "Topic turn directory cannot be an alias"
+    );
+    create_turn_workspace(base, turn_id)
+}
+
+fn create_turn_workspace(base: PathBuf, turn_id: i64) -> Result<TurnWorkspace> {
+    let root = base.join(format!("{turn_id}-{}", Uuid::now_v7()));
     let out_dir = root.join("out");
     fs::create_dir_all(&out_dir)?;
     let out_anchor = super::artifact_outputs::anchor(&out_dir)?;
