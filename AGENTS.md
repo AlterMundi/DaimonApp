@@ -6,6 +6,11 @@ rendering and receipts belong in TeleDaimon or its projection adapter. Qualify
 shared changes through the native Conversation entry and through Telegram when
 the Telegram presentation changes.
 
+When a change applies to Claude, qualify it in ordinary Claude and Code Mode
+where both can use it. Exercise the real entry point and record receipt and
+visible delivery per mode for conversation changes. State the scope of a
+mode-specific change and check its effect on shared behavior.
+
 Hosted Conversation surfaces reuse the canonical shell/composer and one original
 writer. Follow docs/conversation-surface.md: exact configured parent/frame/actor/
 binding/visit/channel, no private payload in postMessage, same ID allocated before
