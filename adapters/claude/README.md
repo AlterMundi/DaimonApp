@@ -825,3 +825,10 @@ The test creates a disposable console, starts from a stale socket, and checks
 that a status command and a long goal share the same owned tmux server. The
 registered goal must match the native session and condition. Synthetic
 credentials are directed to a reserved, refused loopback socket.
+
+Use `python3 -B adapters/claude/console-native-resume-test.py CLAUDE_BINARY`
+to check accepted-but-unanswered input on the installed CLI. It confirms that
+resuming the native session keeps the input in history, makes no spontaneous
+retry, and includes that history when the next fresh input starts. This is
+evidence about CLI behavior with a loopback provider. It does not settle a
+Gateway continuity fence or establish that earlier external effects completed.
