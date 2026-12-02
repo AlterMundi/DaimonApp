@@ -554,6 +554,13 @@ def idle_now(console):
     return not console.working()
 
 
+def goal_reply_body(text, correction):
+    marker = f"[Gateway reply {correction}]"
+    if not text.startswith(marker + "\n"):
+        return None
+    return text[len(marker):].strip() or None
+
+
 class GoalCorrectionReply:
     """Follow a human correction until Claude acknowledges continuing its goal."""
     def __init__(self):
@@ -598,8 +605,9 @@ class GoalCorrectionReply:
                     self.tool = (uuid, calls)
                     return None
             self.answer = self.feedback = self.continuation = self.tool = None
-            if request and reason in {"end_turn", "tool_use"} and body and len(body.encode()) <= 65536:
-                self.answer = (uuid, body, reason, request)
+            reply = goal_reply_body(body, self.correction)
+            if request and reason in {"end_turn", "tool_use"} and reply and len(reply.encode()) <= 65536:
+                self.answer = (uuid, reply, reason, request)
         elif self.tool and parent == self.tool[0] and row.get("type") == "user":
             results = (row.get("message") or {}).get("content", [])
             if isinstance(results, list) and any(
@@ -904,6 +912,14 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     if (cmw.canonical_uuid(sid) and sid not in submitted_steers
                             and isinstance(message.get("text"), str)):
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
+                        if live_replies:
+                            steer_packet += (
+                                "\n\n[Gateway delivery instructions]\n"
+                                "If you answer this human message while the goal continues, "
+                                "start the assistant reply with this exact line, then put the answer below it:\n"
+                                f"[Gateway reply {sid}]\n"
+                                "Use this marker only for the answer to this message, not for progress updates."
+                            )
                         pending_steers[steer_packet] = sid
                         # A failed paste may still have crossed the PTY boundary.
                         submitted_steers.append(sid)
@@ -956,6 +972,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
                     body = text_of(row).strip()
                     if body:
+                        if live_replies and body.startswith("[Gateway reply "):
+                            body = next((reply for sid in accepted_steers
+                                         if (reply := goal_reply_body(body, sid))), body)
                         last_text = body
                         answered_steers = []
                         if (row.get("requestId") and
