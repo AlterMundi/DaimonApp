@@ -8,6 +8,7 @@ import select
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import time
 from uuid import uuid4
 
@@ -111,6 +112,27 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_console_confirms_code_mode_only_when_selected(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        console = module.Console.__new__(module.Console)
+        dialog = "Code Mode (experimental)\n❯ No, start without it\n  Yes, turn on Code Mode\n"
+        with (
+            patch.object(console, "screen", return_value=dialog),
+            patch.object(console, "key") as key,
+        ):
+            with self.assertRaisesRegex(ValueError, "Unexpected Code Mode"):
+                console.ready()
+            key.assert_not_called()
+        with (
+            patch.object(console, "screen", side_effect=[dialog, "❯\nshift+tab"]),
+            patch.object(console, "key") as key,
+            patch.object(module.time, "sleep"),
+        ):
+            self.assertTrue(console.ready(code_mode=True))
+            self.assertEqual([call.args for call in key.call_args_list], [("Down",), ("Enter",)])
+
     def test_console_retained_terminal_matches_exact_original_and_stop_chain(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         console = importlib.util.module_from_spec(spec)

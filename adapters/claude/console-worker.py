@@ -175,15 +175,26 @@ class Console:
     def key(self, name):
         self.tmux("send-keys", "-t", "main", name)
 
-    def ready(self, timeout=60):
+    def ready(self, timeout=60, *, code_mode=False):
         """Clear first-run prompts and wait for the input prompt."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            visible = re.sub(r"\s+", "", self.screen())
+            screen = self.screen()
+            visible = re.sub(r"\s+", "", screen)
             if "CLAUDE_EXITED=" in visible:
                 (self.state / "last-screen.txt").write_text(self.screen())
                 raise ValueError("Console exited")
-            if "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
+            if ("Code Mode (experimental)" in screen and "Yes, turn on Code Mode" in screen
+                    and "No, start without it" in screen):
+                if not code_mode:
+                    raise ValueError("Unexpected Code Mode confirmation")
+                if re.search(r"^\s*❯\s*No, start without it\s*$", screen, re.M):
+                    self.key("Down")
+                    time.sleep(.3)
+                elif not re.search(r"^\s*❯\s*Yes, turn on Code Mode\s*$", screen, re.M):
+                    raise ValueError("Unrecognized Code Mode confirmation")
+                self.key("Enter")
+            elif "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
                 self.key("Down")
                 time.sleep(.3)
                 self.key("Enter")
@@ -191,7 +202,7 @@ class Console:
                 raise ValueError("Console login required")
             elif "Choosethetextstyle" in visible or "PressEntertocontinue" in visible:
                 self.key("Enter")
-            elif "❯" in self.screen() and ("shift+tab" in self.screen() or "for shortcuts" in self.screen()):
+            elif "❯" in screen and ("shift+tab" in screen or "for shortcuts" in screen):
                 return True
             time.sleep(.5)
         (self.state / "last-screen.txt").write_text(self.screen())
@@ -518,7 +529,7 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
         console.start(command, workspace, env)
         console.session_file().write_text(native)
         try:
-            console.ready()
+            console.ready(code_mode=profile.get("codeMode") is True)
         except ValueError as error:
             console.stop()
             outcome({"phase": "not_submitted", "reason": "console_" + re.sub(r"\W+", "_", str(error).lower())})

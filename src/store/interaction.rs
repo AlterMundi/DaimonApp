@@ -775,8 +775,7 @@ pub(super) fn recover_on(
                          JOIN interaction_instructions i ON i.session_id=t.session_id
                          WHERE t.id=?1 AND i.id=?2 AND i.phase='retained_unsent'
                            AND t.from_user_id=?3 AND t.status='failed' AND t.execution_harness='claude'
-                           AND t.native_thread_id IS NULL AND t.resident_attempt IS NULL
-                           AND json_extract(i.doc,'$.preparation_failure')='topic_native_session_unavailable')",
+                           AND t.native_thread_id IS NULL AND t.resident_attempt IS NULL)",
                         params![instruction.local_turn, id, human],
                         |row| row.get(0),
                     )?;
