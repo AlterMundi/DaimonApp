@@ -703,6 +703,14 @@ def native_goal_set(row, native, condition):
             and item.get("condition") == condition)
 
 
+def completed_goal_status(row, condition):
+    status = row.get("attachment") or {}
+    return (condition is not None and row.get("type") == "attachment"
+            and status.get("type") == "goal_status"
+            and status.get("met") is True and not status.get("sentinel")
+            and not status.get("failed") and status.get("condition") == condition)
+
+
 def settled_console_reply(terminal_at, now, submitted, answered):
     return (terminal_at is not None and now - terminal_at >= 3
             and set(submitted).issubset(answered))
@@ -872,6 +880,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     pending_steers = {}
     last_text = ""
     final_answer_id = None
+    final_goal_status_id = None
     final_summary_id = None
     transcript_finished_at = None
     stop_seen_at = None
@@ -936,7 +945,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         cmw.send(coordinates, "native_progress",
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
-                    final_answer_id = final_summary_id = transcript_finished_at = None
+                    final_answer_id = final_goal_status_id = final_summary_id = transcript_finished_at = None
                 if live_replies and goal_verified:
                     response = correction_reply.observe(row, native, goal_condition, pending_steers)
                     if response:
@@ -960,15 +969,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     message = row.get("message") or {}
                     if body and row.get("sessionId") == native and message.get("stop_reason") == "end_turn":
                         final_answer_id = row.get("uuid")
-                    final_summary_id = transcript_finished_at = None
-                if (final_answer_id and row.get("sessionId") == native
-                        and row.get("type") == "system" and not row.get("isSidechain")):
-                    if row.get("subtype") == "stop_hook_summary" and row.get("parentUuid") == final_answer_id:
-                        if row.get("preventedContinuation") is False:
+                    final_goal_status_id = final_summary_id = transcript_finished_at = None
+                if final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
+                    parent = row.get("parentUuid")
+                    if parent == final_answer_id and completed_goal_status(row, goal_condition):
+                        final_goal_status_id = row.get("uuid")
+                    elif row.get("type") == "system":
+                        if (row.get("subtype") == "stop_hook_summary" and parent
+                                and parent in {final_answer_id, final_goal_status_id}
+                                and row.get("preventedContinuation") is False):
                             final_summary_id = row.get("uuid")
-                    elif (final_summary_id and row.get("subtype") == "turn_duration"
-                          and row.get("parentUuid") == final_summary_id):
-                        transcript_finished_at = time.monotonic()
+                        elif (final_summary_id and row.get("subtype") == "turn_duration"
+                              and parent == final_summary_id):
+                            transcript_finished_at = time.monotonic()
                 if root_seen and command_turn:
                     raw_body = row.get("content", "") if row.get("type") == "system" else (prompt or "")
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)

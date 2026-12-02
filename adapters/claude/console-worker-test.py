@@ -90,6 +90,15 @@ class ConsoleTests(unittest.TestCase):
             expected = (correction, answer, "Yes.") if same_request and result_id == "continuation" and not failed else None
             self.assertEqual(value, expected)
 
+    def test_accepted_goal_end_can_link_the_answer_to_the_stop_summary(self):
+        status = {"type": "goal_status", "condition": "Finish the fixture", "met": True}
+        result = {"type": "attachment", "attachment": status}
+        self.assertTrue(worker.completed_goal_status(result, status["condition"]))
+        self.assertFalse(worker.completed_goal_status(result, "Different goal"))
+        for change in ({"met": False}, {"sentinel": True}, {"failed": True}):
+            self.assertFalse(worker.completed_goal_status(
+                dict(result, attachment=dict(status, **change)), status["condition"]))
+
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"
         usage = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7,
