@@ -178,7 +178,8 @@ operator.main()
             journey = CanonicalRouting(gateway) if mixed or inverse else Inputs(gateway)
             self.addCleanup(journey.close)
             live_correction = os.environ.get("FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION") == "1"
-            output_artifacts = os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS") == "1"
+            output_mode = os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS")
+            output_artifacts = output_mode in {"1", "text"}
             harness_switch = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_HARNESS_SWITCH") == "1"
             visible_handoff = os.environ.get("FOREGROUND_TEST_VISIBLE_HANDOFF") if telegram_topic else None
             if visible_handoff not in {"1", "entry", "steer"}:
@@ -223,7 +224,7 @@ operator.main()
                 journey.config.write_text(journey.config.read_text().replace(
                     "[interaction]\n",
                     "[interaction]\ntelegram_projection=true\ntelegram_entry_projection=true\n", 1))
-            if output_artifacts:
+            if output_mode == "1":
                 retained = journey.root / "retained"
                 retained.mkdir(mode=0o700)
                 journey.config.write_text(
@@ -638,7 +639,10 @@ state_root={json.dumps(str(state_root))}
                         self._live_correction(journey, root, telegram=False, real_console=real_console)
                         return
                     if output_artifacts and not telegram_topic:
-                        self._claude_output_artifacts(journey, provider, profile, telegram=False)
+                        if output_mode == "text":
+                            self._claude_full_text(journey, provider, profile, telegram=False)
+                        else:
+                            self._claude_output_artifacts(journey, provider, profile, telegram=False)
                         return
                     if harness_switch:
                         self._claude_harness_switch(journey, provider)
@@ -678,7 +682,10 @@ state_root={json.dumps(str(state_root))}
                             elif os.environ.get("FOREGROUND_TEST_CLAUDE_TELEGRAM_QUOTE") == "1":
                                 self._exact_claude_quote(journey, provider, profile)
                             elif output_artifacts:
-                                self._claude_output_artifacts(journey, provider, profile)
+                                if output_mode == "text":
+                                    self._claude_full_text(journey, provider, profile, telegram=True)
+                                else:
+                                    self._claude_output_artifacts(journey, provider, profile)
                             elif topic_voice:
                                 self._claude_topic_voice(journey, provider)
                             elif os.environ.get("FOREGROUND_TEST_TELEGRAM_FILES") == "1":
@@ -2742,6 +2749,47 @@ state_root={json.dumps(str(state_root))}
             self.assertEqual(json.loads(source)["transcription"]["audio_sha256"], digest)
             self.assertEqual(len(set(provider.exposures)), 3)
 
+        def _claude_full_text(self, journey, provider, profile, *, telegram):
+            from conversation_cold_entry_http_io import Browser
+
+            browser = Browser(journey, companion=True, companion_workspace=True)
+            self.addCleanup(browser.provider.close)
+            self.addCleanup(browser.client.close)
+            topic = next(row for row in browser.get("/api/interaction/sessions")["sessions"]
+                         if row["audio_key"] == "100:7")
+            path = f"/api/interaction/sessions/{topic['id']}"
+            provider.original = "Return the complete no-file qualification answer."
+            start, end = "Texto de prueba.", "Fin íntegro."
+            provider.long_output = start + "🧪ñ" * 12000 + end
+            provider.paired_human = telegram
+            provider.routed_paired_human = None if telegram else 100
+            provider.inverse_paired = not telegram
+            selected = json.loads(profile.read_text())
+            selected["hostTools"] = []
+            profile.write_text(json.dumps(selected))
+            provider.host_tools = []
+            telegram_calls = len(journey.telegram_methods)
+            if telegram:
+                with journey.lock:
+                    provider.human_original = str(journey.sequence + 1)
+                journey.admit(provider.original, topic=7)
+            else:
+                provider.human_original = str(uuid.uuid4())
+                browser.text(provider.original, reply=topic["destination"], original_id=provider.human_original)
+            journey.wait(lambda: provider.failure or any(
+                item.get("text") == provider.long_output for item in browser.get(path)["items"]
+            ), seconds=30)
+            self.assertIsNone(provider.failure)
+            if telegram:
+                journey.wait(lambda: journey.has(end, 7), seconds=10)
+                chunks = [message["text"] for message, _ in journey.messages
+                          if message.get("message_thread_id") == 7 and
+                          (start in message["text"] or "🧪" in message["text"] or end in message["text"])]
+                self.assertEqual("".join(chunks), provider.long_output)
+            else:
+                self.assertEqual(len(journey.telegram_methods), telegram_calls)
+            self.assertEqual(journey.row("SELECT COUNT(*) FROM interaction_artifacts"), [(0,)])
+
         def _claude_output_artifacts(self, journey, provider, profile, *, telegram=True):
             from email import policy
             from email.parser import BytesParser
@@ -3931,7 +3979,7 @@ if __name__ == "__main__":
     mixed = direct and os.environ.get("FOREGROUND_TEST_MIXED_HARNESSES") == "1"
     telegram_topic = engine == "claude" and os.environ.get("FOREGROUND_TEST_TELEGRAM_TOPIC") == "1"
     inverse = (telegram_topic or os.environ.get("FOREGROUND_TEST_INVERSE_HARNESSES") == "1"
-               or os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS") == "1")
+               or os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS") in {"1", "text"})
     signed_interrupt = os.environ.get("FOREGROUND_TEST_SIGNED_INTERRUPT")
     if signed_interrupt not in {"1", "before", "crash", "return-crash"}:
         signed_interrupt = None

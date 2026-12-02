@@ -1340,6 +1340,48 @@ impl WorkerSteering<'_> {
     }
 }
 
+fn retain_complete_claude_reply(engine: ForegroundEngine, outcome: &mut Value) {
+    // The legacy reply is valid on its own and remains useful to older receivers.
+    // The bounded extension is only meaningful on authenticated Claude completion.
+    let Some(object) = outcome.as_object_mut() else {
+        return;
+    };
+    let complete = object.remove("completeText");
+    if engine == ForegroundEngine::Claude
+        && object.get("phase").and_then(Value::as_str) == Some("completed")
+        && let Some(Value::String(text)) = complete
+        && text.len() <= 256 * 1024
+        && !text.trim().is_empty()
+        && object
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|preview| text.len() > preview.len())
+    {
+        object.insert("text".into(), Value::String(text));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn claude_completed_reply_prefers_the_bounded_complete_text() {
+    let full = "🧪ñ".repeat(12000);
+    let old = json!({"phase": "completed", "text": "Partial answer."});
+    let mut outcome = old.clone();
+    outcome["completeText"] = json!(full);
+    retain_complete_claude_reply(ForegroundEngine::Claude, &mut outcome);
+    assert_eq!(outcome, json!({"phase": "completed", "text": full}));
+
+    let mut oversized = old.clone();
+    oversized["completeText"] = json!("x".repeat(256 * 1024 + 1));
+    retain_complete_claude_reply(ForegroundEngine::Claude, &mut oversized);
+    assert_eq!(oversized, old);
+
+    let mut unrelated = old.clone();
+    unrelated["completeText"] = json!(full);
+    retain_complete_claude_reply(ForegroundEngine::Qwen, &mut unrelated);
+    assert_eq!(unrelated, old);
+}
+
 #[cfg(unix)]
 fn submitted_worker_outcome_matches(
     engine: ForegroundEngine,
@@ -2308,6 +2350,9 @@ pub(super) async fn recover_resident_turn(
     } else {
         None
     };
+    if human_authored {
+        retain_complete_claude_reply(engine, &mut outcome);
+    }
     let deliveries = store.finish_routed_portable(
         input,
         local,
@@ -2947,6 +2992,9 @@ pub(super) async fn run_routed_portable(
         }
     }
     log_topic_continuation_failure(local, engine, &outcome);
+    if human_authored {
+        retain_complete_claude_reply(engine, &mut outcome);
+    }
     let deliveries = store.finish_routed_portable(
         input,
         local,
