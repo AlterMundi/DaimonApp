@@ -2717,12 +2717,13 @@ pub(super) async fn run_routed_portable(
         return Ok(());
     };
     let human_authored = author.is_none();
-    let direct_original =
-        human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input);
-    let transcribed_original = store
-        .interaction_source(&input.id, input.human_id)?
-        .transcription
-        .is_some();
+    let original_source = store.interaction_source(&input.id, input.human_id)?;
+    let forwarded = store.routed_telegram_forward(&original_source)?.is_some();
+    let direct_original = human_authored
+        && !forwarded
+        && input.origin.message_id.is_some()
+        && !super::routing::relayed(input);
+    let transcribed_original = original_source.transcription.is_some();
     let quota_profile = (engine == ForegroundEngine::Claude
         && direct_original
         && cfg
@@ -2751,7 +2752,7 @@ pub(super) async fn run_routed_portable(
     // Retain the controller catalog on a canonical result so its receiving
     // turn can resume the requesting session. The journal checks each action
     // against its current input, and a result cannot authorize new work.
-    let paired_work = human_authored
+    let paired_work = (human_authored && !forwarded)
         || author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
@@ -2841,6 +2842,7 @@ pub(super) async fn run_routed_portable(
         let owned_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && human_authored
+            && !forwarded
             && !transcribed_original
             && request.attachments.is_empty()
             && crate::interaction::native_claude_goal(&input.text);

@@ -573,9 +573,10 @@ selected native session through the existing turn journal. A condition uses
 Claude's native goal loop and `/goal clear` clears that session's goal.
 Gateway recognizes Claude's clear aliases without regard to letter case, so
 they can still address the selected writer after a previous uncertain result.
-The adapter refuses `/goal pause` and `/goal resume` in any letter case,
-since Claude Code would treat these as new conditions.
-Forwarded messages and session-authored context cannot invoke native commands.
+The Gateway handles paired `/goal pause` and `/goal resume` through its
+[Claude goal control path](goal-service.md#live-claude-console-control).
+A forwarded payload carries no authority for native commands. Only a paired
+direct input or the scoped goal operation can select a native goal command.
 The worker first checks that its selected SDK session advertises the command.
 Gateway does not publish a Codex goal snapshot or apply an old Codex intent for a topic
 currently assigned to Claude. The shared goal controller still needs a
@@ -890,11 +891,13 @@ selector overrides inherited reply focus.
 For an existing work topic, set `harness = "claude"` on its target and enable
 the configured direct Claude worker. The topic keeps its logical session and
 retained Codex history. New messages use Claude's native session and the
-topic's saved session instructions. Both TeleDaimon and Gateway must carry the authored-text observation
-from the Bot API poll. Only direct text from the configured paired human
-starts a portable turn through that topic. Forwarded text and attachments stay
-in the ingress journal without opening a model turn. An older adapter cannot
-assert authored text. Use `/interaction retry <instruction>` as the paired
+topic's saved session instructions. TeleDaimon supplies the direct-author
+and forwarding observations from the Bot API poll. In an owned portable topic,
+a manual forward from the paired human retains the exact text or caption and
+the original sender metadata. Gateway submits those as quoted context.
+Supported files use that connector's existing attachment limits. A forward
+cannot authorize a native command, a controller operation or routing into a
+different topic. Older adapters cannot supply discarded provenance. Use `/interaction retry <instruction>` as the paired
 human to recover an exact known-unsent instruction. The general Codex
 `/retry <turn>` does not replay portable work. Existing Stop controls and
 `/interrupt` remain scoped to their selected operations.

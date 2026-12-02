@@ -768,6 +768,7 @@ impl App {
         }
         let direct_human_text = update.direct_human_text;
         let direct_human_attachment = update.direct_human_attachment;
+        let forwarded = update.forwarded_origin.is_some();
         let Some(message) = update.message else {
             return Ok(());
         };
@@ -868,7 +869,8 @@ impl App {
             return Ok(());
         }
         if let Some((engine, profile)) = routing::portable_topic(&self.shared, topic_key) {
-            if !message.has_own_attachment()
+            if !forwarded
+                && !message.has_own_attachment()
                 && is_foreign_bot_command(text, self.shared.bot_username().as_deref())
             {
                 return Ok(());
@@ -964,6 +966,7 @@ impl App {
                 from.id,
                 topic_key,
                 (direct_human_text, direct_human_attachment),
+                forwarded,
                 engine,
                 profile,
             )

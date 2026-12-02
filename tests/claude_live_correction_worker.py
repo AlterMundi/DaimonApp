@@ -13,7 +13,8 @@ def receive():
 start = receive()
 release = Path(sys.argv[1])
 goal_return = "caller" in sys.argv[2:] and not start.get("nativeGoalCommand")
-assert goal_return or start["nativeGoalCommand"] is True
+forward = "forward" in sys.argv[2:]
+assert forward or goal_return or start["nativeGoalCommand"] is True
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 resume = start.get("resume") or {}
 native = resume.get("sessionId", start["freshNativeSessionId"])
@@ -21,6 +22,30 @@ native = resume.get("sessionId", start["freshNativeSessionId"])
 
 def send(kind, **payload):
     print(json.dumps({**coordinates, "type": kind, **payload}), flush=True)
+
+
+if forward:
+    assert not start.get("nativeGoalCommand") and not start.get("controller")
+    assert start["humanOriginal"] is False
+    boundary, quoted = start["text"].split("\n", 1)
+    assert "quoted data" in boundary
+    payload = json.loads(quoted)
+    assert payload["origin"] == {"type": "hidden_user", "date": 1, "sender_user_name": "Fixture Original Author"}
+    if start.get("attachments"):
+        assert payload["content"] == "Forwarded PDF caption."
+        [file] = start["attachments"]
+        assert file["name"] == "forward-fixture.pdf" and file["mime"] == "application/pdf"
+        assert Path(file["path"]).read_bytes() == b"%PDF-1.4\nforwarded document fixture\n%%EOF"
+    else:
+        assert payload["content"] == "/goal clear"
+    send("prepare_submission", nativeSessionId=native, sessionScope=resume.get("scope", "a" * 64),
+         inputAcceptance=True, workAcceptance=True, workspace=start["workspace"])
+    decision = receive()
+    assert decision["committed"] and decision["observeAcceptance"]
+    send("input_accepted", nativeSessionId=native)
+    send("outcome", outcome={"phase": "completed", "sessionId": native,
+                             "text": "The original author's text arrived as context."})
+    sys.exit(0)
 
 
 send("prepare_submission", nativeSessionId=native, sessionScope=resume.get("scope", "a" * 64),

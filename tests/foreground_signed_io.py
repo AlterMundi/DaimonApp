@@ -179,6 +179,7 @@ operator.main()
             self.addCleanup(journey.close)
             console_test = os.environ.get("FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION")
             live_correction = console_test in {"1", "clear"}
+            test_forward = telegram_topic and os.environ.get("FOREGROUND_TEST_TELEGRAM_FORWARD") == "1"
             output_mode = os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS")
             output_artifacts = output_mode in {"1", "text"}
             harness_switch = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_HARNESS_SWITCH") == "1"
@@ -592,6 +593,9 @@ timeout_seconds=5
                         command.append("restart")
                     if console_test == "clear" and os.environ.get("FOREGROUND_TEST_CLAUDE_CLEAR_CALLER") == "1":
                         command.append("caller")
+                if test_forward:
+                    command = [sys.executable, "-B", str(Path(__file__).with_name(
+                        "claude_live_correction_worker.py")), str(root / "unused-release"), "forward"]
                 if signed_interrupt == "before":
                     command = ["/bin/sh", "-c", 'sleep 60; exec "$@"', "--", *command]
                 journey.config.write_text(journey.config.read_text() + f"""
@@ -684,6 +688,8 @@ state_root={json.dumps(str(state_root))}
                                     self._live_goal_pause(journey, root, telegram=True)
                                 else:
                                     self._live_correction(journey, root, telegram=True, real_console=real_console)
+                            elif test_forward:
+                                self._telegram_forwarded_context(journey)
                             elif resident_telegram:
                                 self._telegram_resident_draft(journey, provider, adapter)
                             elif visible_handoff:
@@ -2339,6 +2345,43 @@ state_root={json.dumps(str(state_root))}
                              [(0,)])
             self.assertEqual(provider.calls, calls)
 
+        def _telegram_forwarded_context(self, journey):
+            update = journey.admit("/goal clear", topic=7, message_fields={
+                "forward_origin": {"type": "hidden_user", "date": 1,
+                                   "sender_user_name": "Fixture Original Author"},
+                "reply_to_message": {"message_id": 999, "sticker": {
+                    "file_id": "topic-header", "file_unique_id": "header",
+                    "type": "regular", "width": 1, "height": 1, "is_animated": False,
+                    "is_video": False,
+                }},
+            })
+            answer = "The original author's text arrived as context."
+            journey.wait(lambda: journey.has(answer, 7))
+            self.assertEqual(journey.row(
+                """SELECT i.phase,json_extract(i.doc,'$.native_input_accepted'),
+                          json_extract(u.payload_json,'$.direct_human_text'),
+                          json_extract(u.forwarded_origin_json,'$.sender_user_name'),
+                          json_extract(i.doc,'$.text')
+                   FROM incoming_updates u JOIN interaction_sources s ON s.update_id=u.update_id
+                   JOIN interaction_instructions i ON i.input_id=s.id WHERE u.update_id=?""",
+                (update,)), [("accepted", 1, None, "Fixture Original Author", "/goal clear")])
+            file = b"%PDF-1.4\nforwarded document fixture\n%%EOF"
+            journey.media_files = {"forward-fixture.pdf": file}
+            document = journey.admit(topic=7, message_fields={
+                "forward_origin": {"type": "hidden_user", "date": 1,
+                                   "sender_user_name": "Fixture Original Author"},
+                "caption": "Forwarded PDF caption.",
+                "document": {"file_id": "forward-fixture.pdf", "file_name": "forward-fixture.pdf",
+                             "mime_type": "application/pdf", "file_size": len(file)},
+            })
+            journey.wait(lambda: len([1 for message, _ in journey.messages if message["text"] == answer]) == 2)
+            self.assertEqual([payload["reply_parameters"]["message_id"]
+                              for message, payload in journey.messages if message["text"] == answer],
+                             [update, document])
+            self.assertEqual(journey.row(
+                """SELECT count(*),count(DISTINCT native_thread_id) FROM turns
+                   WHERE execution_harness='claude' AND status='completed'"""), [(2, 1)])
+
         def _telegram_goal_controls(self, journey, provider):
             notices = {
                 "/goal pause": "This Claude session could not apply the goal control.",
@@ -3046,6 +3089,7 @@ state_root={json.dumps(str(state_root))}
             photo = {"photo": [{"file_id": "fixture-image.png", "width": 1, "height": 1}]}
             forwarded = journey.admit(topic=7, message_fields={
                 **photo, "forward_origin": {"type": "hidden_user", "date": 1740000000, "sender_user_name": "Fixture"},
+                "is_automatic_forward": True,
             })
             journey.wait(lambda: journey.has("Forwarded messages aren't supported here.", 7))
             self.assertEqual(journey.row("SELECT count(*) FROM interaction_sources WHERE event_id=?",

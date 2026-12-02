@@ -56,7 +56,7 @@ pub(super) fn telegram_original_epoch(
     source: &SourceInput,
     target: SessionKey,
 ) -> Result<Option<String>> {
-    telegram_original_epoch_on(conn, source, target, None)
+    telegram_original_epoch_on(conn, source, target, None, true)
 }
 
 pub(super) fn telegram_original_epoch_for_parent(
@@ -73,7 +73,7 @@ pub(super) fn telegram_original_epoch_for_parent(
     } else {
         None
     };
-    telegram_original_epoch_on(conn, source, parent.target, accepted_parent)
+    telegram_original_epoch_on(conn, source, parent.target, accepted_parent, false)
 }
 
 const MAX_TELEGRAM_ALBUM_MEMBERS: usize = crate::files::MAX_TELEGRAM_ALBUM_FILES;
@@ -716,11 +716,32 @@ fn telegram_album_matches_on(
     Ok(album_text(captions.iter().map(String::as_str)) == source.text)
 }
 
+fn telegram_forward_on(conn: &Connection, source: &SourceInput) -> Result<Option<Value>> {
+    let Some(update) = source
+        .update_id
+        .filter(|_| source.channel.starts_with("telegram:"))
+    else {
+        return Ok(None);
+    };
+    let retained: Option<String> = conn
+        .query_row(
+            "SELECT forwarded_origin_json FROM incoming_updates
+         WHERE update_id=?1 AND forwarded_origin_json IS NOT NULL",
+            [update],
+            |row| row.get(0),
+        )
+        .optional()?;
+    retained
+        .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .transpose()
+}
+
 fn telegram_original_epoch_on(
     conn: &Connection,
     source: &SourceInput,
     target: SessionKey,
     accepted_parent: Option<(i64, &str, &str)>,
+    allow_forwarded: bool,
 ) -> Result<Option<String>> {
     let Some(update) = source.update_id else {
         return Ok(None);
@@ -750,6 +771,9 @@ fn telegram_original_epoch_on(
         return Ok(None);
     };
     let original = crate::telegram::Update::from_journal(&raw, group)?;
+    let forwarded = allow_forwarded
+        && source.origin.thread_id == target.thread_id
+        && telegram_forward_on(conn, source)?.is_some();
     let matching_voice = if let Some(proof) = &source.transcription {
         source.origin.thread_id == target.thread_id
             && source.telegram_files.is_empty()
@@ -782,11 +806,11 @@ fn telegram_original_epoch_on(
                 && if source.transcription.is_some() {
                     matching_voice
                 } else if source.telegram_files.is_empty() {
-                    original.direct_human_text
-                        && message.text.as_deref() == Some(source.text.as_str())
-                        && message.is_text_only()
+                    message.text.as_deref() == Some(source.text.as_str())
+                        && ((forwarded && !message.has_own_attachment())
+                            || (original.direct_human_text && message.is_text_only()))
                 } else {
-                    original.direct_human_attachment
+                    (original.direct_human_attachment || forwarded)
                         && source.origin.thread_id == target.thread_id
                         && message.has_own_attachment()
                 }
@@ -2951,6 +2975,10 @@ impl Store {
             params![path, now_string(), key.chat_id, key.thread_id, human],
         )? == 1, "Selected topic workspace owner changed");
         Ok(())
+    }
+
+    pub(crate) fn routed_telegram_forward(&self, source: &SourceInput) -> Result<Option<Value>> {
+        telegram_forward_on(&self.conn.lock().expect("store mutex poisoned"), source)
     }
 
     pub(crate) fn routed_live_claude_goal_request(&self, input: &Instruction) -> Result<bool> {
