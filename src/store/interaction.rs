@@ -1397,6 +1397,153 @@ impl Store {
         Ok(changed)
     }
 
+    pub(crate) fn recover_legacy_forward(
+        &self,
+        human: i64,
+        key: SessionKey,
+        update_id: i64,
+        message_id: i64,
+        expected_native: Uuid,
+        worker: &crate::interaction::MatrixDestination,
+    ) -> Result<(crate::interaction::Instruction, bool)> {
+        use crate::interaction::{ForegroundEngine, RequestRelation, ReturnRoute, SourceInput};
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (raw, bot, previous): (String, i64, Option<String>) = tx.query_row(
+            "SELECT i.payload_json,json_extract(b.value,'$.id'),i.legacy_forward_context_json
+             FROM incoming_updates i JOIN bot_state b ON b.key='telegram_identity'
+             WHERE i.update_id=?1 AND i.status='handled' AND i.turn_id IS NULL
+                AND i.topic_creation_id IS NULL AND i.forwarded_origin_json IS NULL
+                AND i.media_group_id IS NULL
+                AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=i.update_id)",
+            [update_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.context("No exact unsubmitted legacy Telegram update")?;
+        let retained = crate::telegram::Update::from_journal(&raw, None)?;
+        let message = retained
+            .message
+            .filter(|message| {
+                message.chat.id == key.chat_id
+                    && message.message_thread_id == Some(key.thread_id)
+                    && message.message_id == message_id
+                    && !message.has_own_attachment()
+                    && message
+                        .from
+                        .as_ref()
+                        .is_some_and(|author| author.id == human && !author.is_bot)
+            })
+            .context("Retained Telegram message does not match the owner and topic")?;
+        let text = message
+            .text
+            .filter(|text| !text.trim().is_empty() && text.len() <= 12 * 1024)
+            .context("Legacy recovery needs complete retained text")?;
+        anyhow::ensure!(
+            retained.update_id == update_id
+                && !retained.direct_human_text
+                && !retained.direct_human_attachment
+                && retained.forwarded_origin.is_none(),
+            "The input was not a legacy context-only message"
+        );
+        let native = expected_native.to_string();
+        let source_channel = format!("telegram:{bot}");
+        if previous.is_some() {
+            let id: String = tx
+                .query_row(
+                    "SELECT i.id FROM interaction_instructions i
+                 JOIN interaction_sources x ON x.id=i.input_id
+                 JOIN sessions s ON s.id=i.session_id
+                 WHERE x.channel=?1 AND x.update_id=?2 AND x.human_id=?3
+                   AND s.chat_id=?4 AND s.thread_id=?5
+                   AND json_extract(i.doc,'$.recovered_claude_session')=?6",
+                    params![
+                        source_channel,
+                        update_id,
+                        human,
+                        key.chat_id,
+                        key.thread_id,
+                        native
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("Legacy recovery already selected a different binding")?;
+            let retained =
+                instruction_on(&tx, &id, human)?.context("Recovery receipt unavailable")?;
+            return Ok((retained, false));
+        }
+        let session: i64 = tx.query_row(
+            "SELECT s.id FROM sessions s JOIN users u ON u.allowed=1 AND u.tg_user_id=s.creator_user_id
+             JOIN conversation_entry_generations g ON g.session_id=s.id
+             JOIN turns t ON t.id=(SELECT max(p.id) FROM turns p
+                WHERE p.session_id=s.id AND p.execution_generation=g.generation
+                  AND p.execution_harness='claude' AND p.native_thread_id IS NOT NULL)
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+               AND t.native_thread_id=?4 AND t.status='completed'
+               AND t.id>coalesce((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
+                     WHERE r.session_id=s.id AND r.generation=g.generation),0)
+               AND EXISTS(SELECT 1 FROM interaction_instructions accepted
+                   WHERE accepted.session_id=s.id AND accepted.phase='accepted'
+                     AND json_extract(accepted.doc,'$.local_turn')=t.id
+                     AND json_extract(accepted.doc,'$.native_input_accepted')=1)
+               AND NOT EXISTS(SELECT 1 FROM interaction_sources WHERE update_id=?5)",
+            params![key.chat_id,key.thread_id,human,native,update_id],
+            |row| row.get(0),
+        ).optional()?.context("The topic's latest confirmed Claude binding changed or this update was already admitted")?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, key)? && !super::maintenance_writer_held_on(&tx, key)?,
+            "The topic writer is held"
+        );
+        let origin = serde_json::json!({
+            "type":"legacy_recovered",
+            "author":"unverified",
+            "message_id":message_id,
+            "meaning":"Earlier text selected for context from the original ingress journal."
+        });
+        tx.execute(
+            "UPDATE incoming_updates SET legacy_forward_context_json=?2 WHERE update_id=?1",
+            params![update_id, origin.to_string()],
+        )?;
+        let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+            channel: source_channel,
+            event_id: update_id.to_string(),
+            update_id: Some(update_id),
+            human_id: human,
+            target_sessions: vec![session],
+            origin: ReturnRoute {
+                chat_id: key.chat_id,
+                thread_id: key.thread_id,
+                message_id: Some(message_id),
+            },
+            text,
+        };
+        let (mut instruction, fresh) = admit_selected_on(
+            &tx,
+            &source,
+            key,
+            RequestRelation::New,
+            &self.instance_id,
+            None,
+            Some((ForegroundEngine::Claude, worker, false)),
+        )?;
+        anyhow::ensure!(
+            fresh
+                && instruction.admission_epoch.as_deref()
+                    == Some(super::stopping::admission_epoch_on(&tx, key)?.as_str()),
+            "Legacy context no longer belongs to the current admission epoch"
+        );
+        instruction.recovered_claude_session = Some(native);
+        tx.execute(
+            "UPDATE interaction_instructions SET doc=?2 WHERE id=?1",
+            params![instruction.id, serde_json::to_string(&instruction)?],
+        )?;
+        tx.commit()?;
+        Ok((instruction, true))
+    }
+
     pub fn interaction_recover_telegram_owner(&self, id: &str, human: i64) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;

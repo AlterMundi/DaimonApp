@@ -25,6 +25,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input retry-human ")
         || args.starts_with("input handoff-recover ")
         || args.starts_with("input recover-retained-telegram ")
+        || args.starts_with("input recover-legacy-forward ")
         || args.starts_with("input recover-claude-console ")
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
@@ -239,6 +240,42 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("requests ") {
         return conversation_requests::command(app, human, selected).await;
+    }
+    if let Some(raw) = args.strip_prefix("input recover-legacy-forward ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Recovery {
+            chat_id: i64,
+            thread_id: i64,
+            message_id: i64,
+            update_id: i64,
+            native_session: Uuid,
+        }
+        let selected: Recovery = serde_json::from_str(raw)?;
+        let key = SessionKey::new(selected.chat_id, Some(selected.thread_id));
+        let (_, worker) = routing::portable_topic(&app.shared, key)
+            .filter(|(engine, _)| *engine == crate::interaction::ForegroundEngine::Claude)
+            .context("Selected topic has no current Claude route")?;
+        let (instruction, fresh) = app.shared.store.recover_legacy_forward(
+            human,
+            key,
+            selected.update_id,
+            selected.message_id,
+            selected.native_session,
+            &worker.transport.source,
+        )?;
+        if fresh {
+            routing::dispatch(app, &instruction.id, human).await?;
+        }
+        let current = app
+            .shared
+            .store
+            .interaction_instruction(&instruction.id, human)?
+            .context("Recovery receipt unavailable")?;
+        return Ok(
+            json!({"instruction":current.id,"admitted":fresh,"phase":current.phase,
+            "native_session":current.native_thread,"local_turn":current.local_turn}),
+        );
     }
     if let Some(selected) = args.strip_prefix("input recover-retained-telegram ") {
         let id = Uuid::parse_str(selected)?.to_string();

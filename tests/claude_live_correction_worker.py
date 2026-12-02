@@ -30,13 +30,19 @@ if forward:
     boundary, quoted = start["text"].split("\n", 1)
     assert "quoted data" in boundary
     payload = json.loads(quoted)
-    assert payload["origin"] == {"type": "hidden_user", "date": 1, "sender_user_name": "Fixture Original Author"}
+    origin = payload["origin"]
+    if origin["type"] == "legacy_recovered":
+        assert origin["author"] == "unverified"
+        assert payload["content"] == "Earlier retained forward."
+        assert resume["sessionId"] == native
+    else:
+        assert origin == {"type": "hidden_user", "date": 1, "sender_user_name": "Fixture Original Author"}
     if start.get("attachments"):
         assert payload["content"] == "Forwarded PDF caption."
         [file] = start["attachments"]
         assert file["name"] == "forward-fixture.pdf" and file["mime"] == "application/pdf"
         assert Path(file["path"]).read_bytes() == b"%PDF-1.4\nforwarded document fixture\n%%EOF"
-    else:
+    elif origin["type"] != "legacy_recovered":
         assert payload["content"] == "/goal clear"
     send("prepare_submission", nativeSessionId=native, sessionScope=resume.get("scope", "a" * 64),
          inputAcceptance=True, workAcceptance=True, workspace=start["workspace"])

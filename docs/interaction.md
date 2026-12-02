@@ -902,6 +902,14 @@ human to recover an exact known-unsent instruction. The general Codex
 `/retry <turn>` does not replay portable work. Existing Stop controls and
 `/interrupt` remain scoped to their selected operations.
 
+For a specific legacy text forward that the old adapter journaled without
+admitting, the paired owner can select `input recover-legacy-forward JSON`
+on the local owner socket. Supply `chat_id`, `thread_id`, `message_id`,
+`update_id` and the expected Claude `native_session`. Gateway requires the
+exact same topic and latest confirmed session, and refuses evidence of a
+prior dispatch. The native packet labels authorship unverified. A repeated
+selection returns the existing instruction without resending it.
+
 ## Durable request state
 
 `interaction_sources` retains immutable source identity, original text, selected

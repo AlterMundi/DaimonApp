@@ -725,8 +725,8 @@ fn telegram_forward_on(conn: &Connection, source: &SourceInput) -> Result<Option
     };
     let retained: Option<String> = conn
         .query_row(
-            "SELECT forwarded_origin_json FROM incoming_updates
-         WHERE update_id=?1 AND forwarded_origin_json IS NOT NULL",
+            "SELECT coalesce(forwarded_origin_json,legacy_forward_context_json) FROM incoming_updates
+         WHERE update_id=?1 AND (forwarded_origin_json IS NOT NULL OR legacy_forward_context_json IS NOT NULL)",
             [update],
             |row| row.get(0),
         )

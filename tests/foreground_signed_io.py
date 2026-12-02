@@ -2382,6 +2382,43 @@ state_root={json.dumps(str(state_root))}
                 """SELECT count(*),count(DISTINCT native_thread_id) FROM turns
                    WHERE execution_harness='claude' AND status='completed'"""), [(2, 1)])
 
+            legacy = journey.admit("Earlier retained forward.", topic=7, message_fields={"forward_date": 1})
+            journey.wait(lambda: journey.row("SELECT status FROM incoming_updates WHERE update_id=?",
+                                             (legacy,)) == [("handled",)])
+            [(original,)] = journey.row("SELECT payload_json FROM incoming_updates WHERE update_id=?", (legacy,))
+            [(native,)] = journey.row(
+                "SELECT DISTINCT native_thread_id FROM turns WHERE execution_harness='claude'")
+            args = dict(chat_id=100, thread_id=7, message_id=legacy, update_id=legacy, native_session=native)
+
+            def recover(selection):
+                return subprocess.run(
+                    [journey.binary, "--control", str(journey.config), "input", "recover-legacy-forward",
+                     json.dumps(selection)], capture_output=True, text=True, timeout=15,
+                )
+
+            wrong = recover(dict(args, native_session=str(uuid.uuid4())))
+            self.assertNotEqual(wrong.returncode, 0)
+            returned = recover(args)
+            self.assertEqual(returned.returncode, 0, returned.stderr)
+            receipt = json.loads(returned.stdout)["result"]
+            self.assertTrue(receipt["admitted"])
+            journey.wait(lambda: journey.row(
+                """SELECT i.phase,json_extract(i.doc,'$.native_input_accepted'),
+                          json_extract(i.doc,'$.native_thread')
+                   FROM interaction_instructions i WHERE i.id=?""",
+                (receipt["instruction"],)) == [("accepted", 1, native)])
+            replay = recover(args)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            replayed = json.loads(replay.stdout)["result"]
+            self.assertFalse(replayed["admitted"])
+            self.assertEqual(replayed["instruction"], receipt["instruction"])
+            journey.wait(lambda: len([1 for message, _ in journey.messages if message["text"] == answer]) == 3)
+            self.assertEqual(journey.row(
+                """SELECT payload_json,json_extract(legacy_forward_context_json,'$.author')
+                   FROM incoming_updates WHERE update_id=?""", (legacy,)), [(original, "unverified")])
+            self.assertEqual(journey.row(
+                "SELECT count(*) FROM interaction_sources WHERE update_id=?", (legacy,)), [(1,)])
+
         def _telegram_goal_controls(self, journey, provider):
             notices = {
                 "/goal pause": "This Claude session could not apply the goal control.",

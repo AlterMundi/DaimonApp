@@ -2121,6 +2121,12 @@ impl Store {
         add_column_if_missing(
             &conn,
             "incoming_updates",
+            "legacy_forward_context_json",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "incoming_updates",
             "topic_creation_control",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
