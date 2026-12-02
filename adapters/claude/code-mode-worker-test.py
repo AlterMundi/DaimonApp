@@ -110,6 +110,66 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_console_finishes_from_native_transcript_without_stop_event(self):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state = Path(sys.argv[2])
+native = sys.argv[3]
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+
+def paste(packet):
+    root, answer, summary = [str(uuid4()) for _ in range(3)]
+    rows = [
+        dict(type="user", uuid=root, message={"content": packet}),
+        dict(type="assistant", uuid=answer, parentUuid=root,
+             message={"content": "Native answer", "stop_reason": "end_turn"}),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
+             preventedContinuation=False),
+        dict(type="system", subtype="turn_duration", parentUuid=summary),
+    ]
+    transcript.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+
+console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
+                console, False, None)
+"""
+        with TemporaryDirectory(prefix="claude-console-terminal-") as root:
+            native = str(uuid4())
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            child = subprocess.Popen(
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    self.assertEqual(read(child)["type"], "prepare_submission")
+                    send(child, dict(**coords, type="submission_decision", committed=True,
+                                     observeAcceptance=True))
+                    self.assertEqual(read(child)["type"], "input_accepted")
+                    result = read(child)["outcome"]
+                    self.assertEqual(result, dict(phase="completed", sessionId=native,
+                                                  text="Native answer"))
+                    self.assertEqual(child.wait(timeout=4), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
     def test_acknowledgement_requires_exact_permission_and_work_resumes(self):
         with TemporaryDirectory(prefix="code-mode-handoff-fixture-") as root:
             base = Path(root)

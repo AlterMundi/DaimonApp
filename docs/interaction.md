@@ -104,6 +104,13 @@ An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.
 
+Use this path for Claude console collector fixes and other adapter-only
+changes. Check the serving Gateway PID and the old worker's pinned package
+across selection, then verify a new worker resolves to the selected package.
+A selector change leaves existing attempts on their original workers. Recover
+an already accepted attempt through its retained receipt and native session.
+Reserve Gateway binary replacement for changes to the Gateway itself.
+
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
 `rollout status UUID` reports how many routed portable turns still lack their

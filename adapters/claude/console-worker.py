@@ -517,6 +517,9 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     accepted_steers = set()
     pending_steers = {}
     last_text = ""
+    final_answer_id = None
+    final_summary_id = None
+    transcript_finished_at = None
     stop_seen_at = None
     interrupted = False
     interrupted_at = 0.0
@@ -562,6 +565,7 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                         cmw.send(coordinates, "native_progress",
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
+                    final_answer_id = final_summary_id = transcript_finished_at = None
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
                     body = text_of(row).strip()
                     if body:
@@ -570,6 +574,19 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                             cmw.send(coordinates, "native_progress",
                                      progress={"kind": "draft", "text": body[:512]})
                     stop_seen_at = None
+                    final_answer_id = None
+                    message = row.get("message") or {}
+                    if body and row.get("sessionId") == native and message.get("stop_reason") == "end_turn":
+                        final_answer_id = row.get("uuid")
+                    final_summary_id = transcript_finished_at = None
+                if (final_answer_id and row.get("sessionId") == native
+                        and row.get("type") == "system" and not row.get("isSidechain")):
+                    if row.get("subtype") == "stop_hook_summary" and row.get("parentUuid") == final_answer_id:
+                        if row.get("preventedContinuation") is False:
+                            final_summary_id = row.get("uuid")
+                    elif (final_summary_id and row.get("subtype") == "turn_duration"
+                          and row.get("parentUuid") == final_summary_id):
+                        transcript_finished_at = time.monotonic()
                 if root_seen and command_turn:
                     raw_body = row.get("content", "") if row.get("type") == "system" else (prompt or "")
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
@@ -592,11 +609,13 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                     stop_seen_at = time.monotonic()
                 elif event.get("hook_event_name") == "UserPromptSubmit" and root_seen:
                     stop_seen_at = None
-            # Turn end comes from the Stop hook and a quiet transcript, not the
-            # screen: side panels can keep a busy marker visible.
-            idle = stop_seen_at is not None or (command_turn and not console.working())
-            if root_seen and (stop_seen_at or command_turn) and idle:
-                settle = (time.monotonic() - stop_seen_at) if stop_seen_at else 3
+            # A native terminal chain can arrive after the separate Stop hook
+            # notification was consumed or missed. Side panels are not a reliable
+            # completion signal for a normal prompt.
+            finished_at = stop_seen_at or transcript_finished_at
+            idle = finished_at is not None or (command_turn and not console.working())
+            if root_seen and idle:
+                settle = (time.monotonic() - finished_at) if finished_at else 3
                 if settle >= 3 and last_text:
                     if interrupted:
                         return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
