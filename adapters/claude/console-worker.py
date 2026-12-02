@@ -556,6 +556,9 @@ def main(path):
     env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
                                         config if "configurationDirectory" in profile else None),
                HOME=profile["home"])
+    # The owner's tools (language servers, CLIs) live in the owner's bin
+    # directories; the console reaches them like an interactive login would.
+    env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     start = cmw.frame(10)
     if not all(cmw.canonical_uuid(start.get(k)) for k in ("inputId", "sessionId", "freshNativeSessionId")):
         raise ValueError("Missing exact Gateway coordinates")
