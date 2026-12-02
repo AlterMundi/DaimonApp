@@ -29,6 +29,55 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(unconfirmed["phase"], "uncertain")
         self.assertEqual(unconfirmed["steerSubmitted"], ["received", "queued"])
 
+    def test_native_quota_is_terminal_evidence_not_an_assistant_answer(self):
+        native, original, attempt = [str(uuid.uuid4()) for _ in range(3)]
+        coord = dict(schema=worker.SCHEMA, inputId=original, sessionId=attempt)
+        prompt = dict(sessionId=native, type="user", message={"content": ""})
+        notice = "You've hit your 5-hour limit · resets 8:40pm (UTC)"
+        cutoff = dict(sessionId=native, type="assistant", error="rate_limit", isSidechain=False,
+                      timestamp="2026-12-02T20:33:46.024Z",
+                      message={"model": "<synthetic>", "stop_reason": "stop_sequence",
+                               "content": [{"type": "text", "text": notice}]})
+        self.assertIsNone(worker.subscription_limit(dict(cutoff, error=None), native))
+        self.assertIsNone(worker.subscription_limit(dict(cutoff, isSidechain=True), native))
+        self.assertIsNone(worker.subscription_limit(cutoff, attempt))
+        decisions = [dict(coord, type="submission_decision", committed=True, observeAcceptance=True)]
+        clock = iter(range(100))
+        frames = []
+        with tempfile.TemporaryDirectory() as directory:
+            console = Mock(state=Path(directory))
+            console.running_session.return_value = native
+            console.owned_server.return_value = True
+            console.screen.return_value = ""
+            console.paste.side_effect = lambda packet: prompt["message"].update(content=packet)
+            transcript = worker.cmw.workspace_transcript(directory, directory, native)
+            transcript.parent.mkdir(parents=True)
+            transcript.touch()
+            journal = Mock(offset=0, rows=[])
+            batches = iter([[prompt, cutoff]])
+            journal.poll.side_effect = lambda: next(batches, [])
+            start = dict(coord, text="Say hello", humanOriginal=True, freshNativeSessionId=native,
+                         workspace=directory, resume={"sessionId": native, "scope": "a" * 64})
+            with (
+                patch.object(worker, "Journal", return_value=journal),
+                patch.object(worker, "events_since", return_value=([], 0)),
+                patch.object(worker.cmw, "account_verified", return_value=True),
+                patch.object(worker.cmw, "send"),
+                patch.object(worker.cmw, "frame", side_effect=lambda _: decisions.pop(0)),
+                patch.object(worker.select, "select", return_value=([], [], [])),
+                patch.object(worker.time, "monotonic", side_effect=lambda: next(clock)),
+                patch.object(worker, "ensure_forwarder"),
+                patch.object(worker, "idle_now", return_value=True),
+            ):
+                worker.run_turn({"workspace": directory}, "a" * 64, directory, {}, start,
+                                coord, frames.append, console)
+        self.assertEqual(frames, [{
+            "phase": "subscription_limited", "sessionId": native,
+            "limit": {"window": "five_hour", "resets_at": 1796244000},
+            "workObserved": False, "terminalObserved": True,
+            "quotaResumeBound": True, "steerSubmitted": [],
+        }])
+
     def test_live_goal_reply_follows_the_human_and_the_continuing_goal(self):
         import uuid
         native, correction, first, tool, answer, feedback, goal, stop = [

@@ -8,6 +8,7 @@ its input into the console, follows the native transcript for acceptance,
 progress and the final answer, and reports the usual worker outcome.
 """
 import fcntl
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
@@ -37,7 +38,38 @@ COMPLETE_TEXT_LIMIT = 256 * 1024
 REPLY_FIELDS_LIMIT = 480 * 1024
 FULL_REPLY_NAME = "respuesta-completa.md"
 TERMINAL_DIALOG_TOOLS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode")
-USAGE_PHASES = ("completed", "interrupted", "uncertain")
+USAGE_PHASES = ("completed", "interrupted", "uncertain", "subscription_limited")
+QUOTA_NOTICE = re.compile(r"You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)")
+
+
+def subscription_limit(row, native):
+    """Accept provider metadata from the selected transcript, never prompt text."""
+    if (row.get("sessionId") != native or row.get("type") != "assistant"
+            or row.get("isSidechain") or row.get("error") != "rate_limit"):
+        return None
+    message = row.get("message") or {}
+    if message.get("model") != "<synthetic>":
+        return {}
+    matched = QUOTA_NOTICE.fullmatch(text_of(row).strip())
+    if matched is None:
+        return {}
+    period, hour, minute, meridiem = matched.groups()
+    limit = {"window": "five_hour" if period == "5-hour" else "seven_day"}
+    try:
+        observed = datetime.fromisoformat(row.get("timestamp", ""))
+        if observed.utcoffset() is None:
+            return limit
+        observed = observed.astimezone(timezone.utc)
+        reset = observed.replace(hour=int(hour) % 12 + (12 if meridiem == "pm" else 0),
+                                 minute=int(minute or 0), second=0, microsecond=0)
+        if reset <= observed:
+            if period == "weekly":
+                return limit
+            reset += timedelta(days=1)
+        limit["resets_at"] = int(reset.timestamp())
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return limit
 USAGE_FIELDS = (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
                 ("cacheReadInputTokens", "cache_read_input_tokens"),
                 ("cacheCreationInputTokens", "cache_creation_input_tokens"))
@@ -943,6 +975,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     final_prompt_snapshot_id = None
     final_summary_id = None
     transcript_finished_at = None
+    throttled = None
+    work_observed = False
     stop_seen_at = None
     interrupted = False
     interrupted_at = 0.0
@@ -1042,7 +1076,14 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             cmw.send(coordinates, "steer_reply", id=sid, replyId=reply, text=text)
                             published_steers.add(sid)
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
+                    limit = subscription_limit(row, native)
+                    if limit is not None:
+                        throttled = (limit, time.monotonic())
+                        continue
                     body = text_of(row).strip()
+                    if row.get("sessionId") == native and not row.get("error"):
+                        throttled = None
+                        work_observed |= bool(row.get("requestId"))
                     if body:
                         if live_replies and body.startswith("[Gateway reply "):
                             body = next((reply for sid in accepted_steers
@@ -1117,6 +1158,14 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             # Stop hook events are asynchronous and may belong to the previous
             # physical reply. Only its linked transcript terminal can close work.
             now = time.monotonic()
+            if throttled is not None and not interrupted:
+                limit, seen_at = throttled
+                if now - seen_at >= 2 and idle_now(console):
+                    return outcome({"phase": "subscription_limited", "sessionId": native,
+                                    "limit": limit, "workObserved": work_observed,
+                                    "terminalObserved": True,
+                                    "quotaResumeBound": transcript.is_file(),
+                                    "steerSubmitted": submitted_steers})
             if submitted_control is not None and now >= submitted_control[1]:
                 cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
                          phase="uncertain")
