@@ -3190,6 +3190,66 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_interrupted_claude_console(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        native: &str,
+        accepted: &[Uuid],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !accepted.is_empty()
+                && !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            "Topic is held or has no accepted corrections"
+        );
+        for id in accepted {
+            let correction =
+                super::interaction::instruction_on(&tx, &id.to_string(), input.human_id)?
+                    .context("Missing retained correction")?;
+            anyhow::ensure!(
+                correction.id != input.id
+                    && correction.phase == Phase::Accepted
+                    && correction.target_session == input.target_session
+                    && correction.local_turn == Some(local)
+                    && correction.native_thread.as_deref() == Some(native),
+                "An accepted correction changed"
+            );
+        }
+        let audit = json!({"attempt":attempt,"acceptedCorrections":accepted,"reply":"unconfirmed"});
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i SET phase='cancelled',
+                doc=json_set(doc,'$.phase','cancelled','$.native_interrupt_confirmed',json('true'),
+                             '$.console_interrupt_reconciliation',json(?7))
+             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND json_extract(doc,'$.native_input_accepted')=1
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                       AND t.resident_attempt=?5 AND t.execution_harness='claude'
+                       AND t.status='failed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![input.id, input.target_session, local, native, attempt.to_string(),
+                self.instance_id, audit.to_string()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Interrupted console attempt or selected topic changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_unanswered_console_correction(
         &self,
         correction: &Instruction,

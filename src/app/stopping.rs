@@ -27,6 +27,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input recover-retained-telegram ")
         || args.starts_with("input recover-claude-console ")
         || args.starts_with("input reconcile-claude-console ")
+        || args.starts_with("input reconcile-claude-console-interrupt ")
         || args.starts_with("input recover-claude-console-correction ")
         || args.starts_with("input recover-unreleased-claude-console ")
         || args.starts_with("input topic-projects ")
@@ -283,6 +284,18 @@ pub(super) async fn command(
             human,
             &id,
             "--console-unanswered-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console-interrupt ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-interrupt-receipt",
         )
         .await;
     }

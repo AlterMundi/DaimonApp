@@ -181,59 +181,7 @@ pub(super) fn verify_unanswered_console_correction(
     correction: &str,
     native: &str,
 ) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags};
-    let directory = config.state_root.join(attempt.simple().to_string());
-    ensure!(
-        directory.join("released").is_file(),
-        "Console worker has not been released"
-    );
-    let db = Connection::open_with_flags(
-        directory.join("journal.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    let exited: bool = db.query_row(
-        "SELECT count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(exited, "Console worker did not exit cleanly");
-    let mut input =
-        db.prepare("SELECT CAST(frame AS BLOB),status FROM input ORDER BY seq LIMIT 129")?;
-    let mut written = Vec::new();
-    for row in input.query_map([], |r| {
-        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
-    })? {
-        let (bytes, state) = row?;
-        ensure!(
-            state == "written" && bytes.len() <= BROKER_FRAME_BYTES as usize,
-            "Unconfirmed console input write"
-        );
-        written.push(serde_json::from_slice::<Value>(&bytes)?);
-    }
-    let mut output = db.prepare("SELECT CAST(frame AS BLOB) FROM output ORDER BY seq LIMIT 129")?;
-    let mut observed = Vec::new();
-    for row in output.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        let bytes = row?;
-        ensure!(
-            bytes.len() <= BROKER_FRAME_BYTES as usize,
-            "Oversized console receipt"
-        );
-        observed.push(serde_json::from_slice::<Value>(&bytes)?);
-    }
-    let attempt = attempt.to_string();
-    ensure!(
-        written.len() < 129
-            && observed.len() < 129
-            && written.len() >= 3
-            && !observed.is_empty()
-            && written
-                .iter()
-                .chain(&observed)
-                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
-                    && frame["inputId"] == root
-                    && frame["sessionId"] == attempt),
-        "Console attempt coordinates changed"
-    );
+    let (written, observed) = retired_console_frames(config, attempt, root)?;
     ensure!(
         written[0]["type"] == "start"
             && written[1]["type"] == "submission_decision"
@@ -287,6 +235,151 @@ pub(super) fn verify_unanswered_console_correction(
         "Console journal does not isolate one last accepted, unanswered correction"
     );
     Ok(())
+}
+
+fn retired_console_frames(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    use rusqlite::{Connection, OpenFlags};
+    let directory = config.state_root.join(attempt.simple().to_string());
+    ensure!(
+        directory.join("released").is_file(),
+        "Console worker has not been released"
+    );
+    let db = Connection::open_with_flags(
+        directory.join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let exited: bool = db.query_row(
+        "SELECT count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(exited, "Console worker did not exit cleanly");
+    let mut input =
+        db.prepare("SELECT CAST(frame AS BLOB),status FROM input ORDER BY seq LIMIT 129")?;
+    let mut written = Vec::new();
+    for row in input.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (bytes, state) = row?;
+        ensure!(
+            state == "written" && bytes.len() <= BROKER_FRAME_BYTES as usize,
+            "Unconfirmed console input write"
+        );
+        written.push(serde_json::from_slice::<Value>(&bytes)?);
+    }
+    let mut output = db.prepare("SELECT CAST(frame AS BLOB) FROM output ORDER BY seq LIMIT 129")?;
+    let mut observed = Vec::new();
+    for row in output.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        let bytes = row?;
+        ensure!(
+            bytes.len() <= BROKER_FRAME_BYTES as usize,
+            "Oversized console receipt"
+        );
+        observed.push(serde_json::from_slice::<Value>(&bytes)?);
+    }
+    let attempt = attempt.to_string();
+    ensure!(
+        written.len() < 129
+            && observed.len() < 129
+            && written.len() >= 3
+            && !observed.is_empty()
+            && written
+                .iter()
+                .chain(&observed)
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == root
+                    && frame["sessionId"] == attempt),
+        "Console attempt coordinates changed"
+    );
+    Ok((written, observed))
+}
+
+/// The older console adapter reported an uncertain reply even when it
+/// had observed an interrupt and every submitted correction was accepted.
+pub(super) fn verify_interrupted_console(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+) -> Result<Vec<uuid::Uuid>> {
+    let (input, output) = retired_console_frames(config, attempt, root)?;
+    interrupted_console_steers(&input, &output, native)
+}
+
+fn interrupted_console_steers(
+    input: &[Value],
+    output: &[Value],
+    native: &str,
+) -> Result<Vec<uuid::Uuid>> {
+    let terminal = output.last().context("No terminal collector outcome")?;
+    ensure!(
+        input.len() >= 4
+            && input[0]["type"] == "start"
+            && input[1]["type"] == "submission_decision"
+            && input[1]["committed"] == true
+            && input[1]["targetedInterrupt"] == true
+            && input[1]["steering"] == true
+            && input
+                .last()
+                .is_some_and(|frame| frame["type"] == "interrupt")
+            && output[0]["type"] == "prepare_submission"
+            && output[0]["nativeSessionId"] == native
+            && output
+                .iter()
+                .filter(|frame| frame["type"] == "input_accepted")
+                .map(|frame| &frame["nativeSessionId"])
+                .eq([&json!(native)])
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["phase"] == "uncertain"
+            && terminal["outcome"]["reason"] == "console_interrupted_with_corrections",
+        "No confirmed interruption for this console session"
+    );
+    let mut submitted = Vec::new();
+    for frame in &input[2..input.len() - 1] {
+        match frame["type"].as_str() {
+            Some("controller_reply") => {}
+            Some("steer") => submitted.push(frame["id"].as_str().context("Missing correction ID")?),
+            _ => anyhow::bail!("Unexpected input during console interruption"),
+        }
+    }
+    let mut accepted = Vec::new();
+    for frame in &output[1..output.len() - 1] {
+        match frame["type"].as_str() {
+            Some(
+                "input_accepted" | "steer_ready" | "controller_call" | "session_usage" | "activity"
+                | "progress" | "checkpoint",
+            ) => {}
+            Some("steer_accepted") => {
+                for id in frame["ids"]
+                    .as_array()
+                    .context("Invalid correction receipt")?
+                {
+                    accepted.push(id.as_str().context("Missing correction receipt ID")?);
+                }
+            }
+            _ => anyhow::bail!("Unexpected output during console interruption"),
+        }
+    }
+    ensure!(
+        !submitted.is_empty()
+            && accepted == submitted
+            && terminal["outcome"]["steerSubmitted"] == json!(submitted),
+        "Console did not confirm all corrections before interruption"
+    );
+    let unique: std::collections::HashSet<_> = submitted.iter().collect();
+    ensure!(
+        unique.len() == submitted.len(),
+        "Duplicate correction receipts"
+    );
+    submitted
+        .into_iter()
+        .map(|id| Ok(uuid::Uuid::parse_str(id)?))
+        .collect()
 }
 
 type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
@@ -793,6 +886,36 @@ fn collect(
 #[cfg(test)]
 mod unreleased_console_tests {
     use super::*;
+
+    #[test]
+    fn interruption_recovery_requires_the_same_session_and_every_correction() -> Result<()> {
+        let correction = uuid::Uuid::new_v4();
+        let native = "pinned-session";
+        let mut input = vec![
+            json!({"type":"start"}),
+            json!({"type":"submission_decision","committed":true,"steering":true,"targetedInterrupt":true}),
+            json!({"type":"steer","id":correction}),
+            json!({"type":"interrupt"}),
+        ];
+        let mut output = vec![
+            json!({"type":"prepare_submission","nativeSessionId":native}),
+            json!({"type":"input_accepted","nativeSessionId":native}),
+            json!({"type":"steer_accepted","ids":[correction]}),
+            json!({"type":"outcome","outcome":{"phase":"uncertain","sessionId":native,
+                "reason":"console_interrupted_with_corrections","steerSubmitted":[correction]}}),
+        ];
+        assert_eq!(
+            interrupted_console_steers(&input, &output, native)?,
+            vec![correction]
+        );
+        assert!(interrupted_console_steers(&input, &output, "other").is_err());
+        let accepted = output.remove(2);
+        assert!(interrupted_console_steers(&input, &output, native).is_err());
+        output.insert(2, accepted);
+        input.pop();
+        assert!(interrupted_console_steers(&input, &output, native).is_err());
+        Ok(())
+    }
 
     #[test]
     fn recovery_requires_terminal_without_any_decision_frame() -> Result<()> {

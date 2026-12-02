@@ -813,7 +813,13 @@ pub(super) fn recover_on(
                                   AND value=json_quote(p.resident_attempt)))
                                AND t.from_user_id=?2 AND t.execution_harness='claude'
                                AND t.execution_generation=g.generation
-                               AND t.status='completed' AND t.native_thread_id IS NOT NULL
+                               AND t.native_thread_id IS NOT NULL
+                               AND (t.status='completed' OR (t.status='failed' AND EXISTS(
+                                 SELECT 1 FROM interaction_instructions root
+                                 WHERE root.session_id=t.session_id AND root.phase='cancelled'
+                                 AND json_extract(root.doc,'$.local_turn')=t.id
+                                 AND json_extract(root.doc,'$.native_thread')=t.native_thread_id
+                                 AND json_extract(root.doc,'$.native_interrupt_confirmed')=1)))
                                AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
                                  WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
                                AND EXISTS(SELECT 1 FROM interaction_instructions i
