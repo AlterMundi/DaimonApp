@@ -328,6 +328,11 @@ or corrections for that turn. The worker requires Gateway's confirmation
 of that boundary before submission. The ordinary work turn restores the
 configured tools and resumes the exact native session.
 
+When selecting a Qwen adapter package, use the worker entry with
+`--check-profile PROFILE` as the launcher preflight. It checks the private
+state and selected provider settings, guidance, executable, and signed
+body without starting an ACP worker or sending a model request.
+
 The Qwen and MiniMax topic workers negotiate targeted interruption with
 Gateway. The interrupt applies to the already selected native ACP session.
 Gateway records cancellation only after that prompt returns `cancelled`.

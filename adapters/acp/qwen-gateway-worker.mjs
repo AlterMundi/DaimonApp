@@ -1,4 +1,5 @@
-import { lstat, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -34,7 +35,7 @@ async function requireCleanProviderSettings(cwd, home) {
   }));
 }
 
-async function run(path) {
+async function ownerProfile(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
   if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'model', 'providerKeyFile',
     'bodyGuidanceFile', 'matrixStatusCommand'])
@@ -50,15 +51,23 @@ async function run(path) {
   if (!state.isDirectory() || state.uid !== process.getuid() || (state.mode & 0o077)) {
     throw new Error('Private Qwen state directory required');
   }
+  return profile;
+}
 
+async function prepareProfile(profile, signal) {
+  await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
+  if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
+  const document = await readBodyGuidance(profile.bodyGuidanceFile);
+  await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
+  const credential = (await privateBytes(profile.providerKeyFile, 4096)).toString('utf8').trim();
+  if (!/^[!-~]+$/.test(credential)) throw new Error('Invalid Qwen subscription credential');
+  return { document, credential };
+}
+
+async function run(profile) {
   await runBoundedWorker(SCHEMA, profile, 'interaction_controller (matrix MCP Server)', async (input, native) => {
     const { signal } = native;
-    await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
-    if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
-    const document = await readBodyGuidance(profile.bodyGuidanceFile);
-    await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
-    const credential = (await privateBytes(profile.providerKeyFile, 4096)).toString('utf8').trim();
-    if (!/^[!-~]+$/.test(credential)) throw new Error('Invalid Qwen subscription credential');
+    const { document, credential } = await prepareProfile(profile, signal);
     const env = {
       HOME: profile.stateRoot,
       XDG_CONFIG_HOME: join(profile.stateRoot, 'config'),
@@ -85,9 +94,17 @@ async function run(path) {
 }
 
 try {
-  const [flag, profile, ...extra] = process.argv.slice(2);
-  if (flag !== '--profile' || !profile || extra.length) throw new Error('Qwen owner profile required');
-  await run(profile);
+  const [flag, path, ...extra] = process.argv.slice(2);
+  if (!['--profile', '--check-profile'].includes(flag) || !path || extra.length) {
+    throw new Error('Qwen owner profile required');
+  }
+  const profile = await ownerProfile(path);
+  if (flag === '--check-profile') {
+    await access(profile.binary, constants.X_OK);
+    await prepareProfile(profile, AbortSignal.timeout(8000));
+  } else {
+    await run(profile);
+  }
 } catch {
   process.exitCode = 1;
 }

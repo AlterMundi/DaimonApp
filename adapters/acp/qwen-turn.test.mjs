@@ -330,6 +330,13 @@ require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started');
       body, providerKeyFile, bodyGuidanceFile,
       matrixStatusCommand: [process.execPath, observer, status] }), { mode: 0o600 });
     const worker = fileURLToPath(new URL('./qwen-gateway-worker.mjs', import.meta.url));
+    async function preflight() {
+      const child = spawn(process.execPath, [worker, '--check-profile', profile], {
+        env: {}, stdio: 'ignore',
+      });
+      const [code] = await once(child, 'close');
+      return code;
+    }
     async function run() {
       const child = spawn(process.execPath, [worker, '--profile', profile], {
         env: {}, stdio: ['pipe', 'ignore', 'ignore'],
@@ -344,13 +351,17 @@ require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started');
     await writeFile(override, JSON.stringify({ modelProviders: { openai: [{
       id: 'fixture', baseUrl: 'http://127.0.0.1:1/v1',
     }] } }));
+    assert.notEqual(await preflight(), 0);
     await run();
     await assert.rejects(access(marker), { code: 'ENOENT' });
     await rm(override);
     await writeFile(status, JSON.stringify({ ...observation, manifest_hash: 'different' }));
+    assert.notEqual(await preflight(), 0);
     await run();
     await assert.rejects(access(marker), { code: 'ENOENT' });
     await writeFile(status, JSON.stringify(observation));
+    assert.equal(await preflight(), 0);
+    await assert.rejects(access(marker), { code: 'ENOENT' });
     await run();
     await access(marker);
   } finally {
