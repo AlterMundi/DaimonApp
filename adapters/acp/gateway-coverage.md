@@ -78,8 +78,10 @@ Observations recorded on 2026-11-29.
 Qwen 0.28.7 has also passed a separate handoff acknowledgement fixture with a
 loopback provider. The provider saw only read tools, a requested read returned
 the real fixture contents, an injected write call created no file, and ordinary
-work resumed the same native session with its normal tool catalog. Production
-handoff selection and live receiving remain open. [Handoff acknowledgement](https://github.com/AlterMundi/DaimonApp/pull/1252)
+work resumed the same native session with its normal tool catalog. Ítaca
+selected the updated Qwen adapter after verifying its receiving profile
+without inference. The serving Gateway does not yet select acknowledgement
+for any topic. Live receiving remains open. [Handoff acknowledgement](https://github.com/AlterMundi/DaimonApp/pull/1252)
 
 MiniMax 0.8.0's ACP Plan mode still presents write, shell, and other
 effectful tools to the model. Its native tool-disable switch allows ordinary
