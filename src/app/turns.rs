@@ -134,6 +134,9 @@ pub(super) async fn process_turn(
             .await;
         }
     }
+    if acknowledged_codex_work {
+        queued.request.prompt = super::handoff_acknowledgement::work_prompt(&queued.request.prompt);
+    }
     anyhow::ensure!(!profiled, "This topic uses its retained routed worker");
     if shared
         .store

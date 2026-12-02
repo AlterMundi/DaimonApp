@@ -782,40 +782,11 @@ keeps its effect after the return. These controls do not change the account or
 request a new native session. Existing profile selections are not migrated.
 
 
-### Read-only handoff acknowledgement
+### Handoff acknowledgement
 
-The SDK worker accepts an attributed start with `handoffAcknowledgement: true`.
-It advertises the restriction in preparation and requires the same marker in
-the Gateway's committed decision. The turn uses the selected native session
-with the read-only built-in tools, no MCP catalog, plugins, hook execution or
-steering. It refuses to replace a selected resume when its scope is unavailable.
-The one-turn Code Mode adapter uses a bounded Claude CLI invocation with
-Read, Glob and Grep for the acknowledgement. It resumes the same transcript,
-checks the result's native ID, and leaves the work to the regular Code Mode
-terminal launcher. The persistent-console worker can use this constrained CLI
-when its topic has no resident native writer. It verifies the exact
-transcript, takes the topic writer lock and checks both the service and tmux
-before submitting. The child retains that lock while it runs. After the
-acknowledgement, the ordinary console launcher resumes the same transcript.
-An open console, an unresolved active-turn marker or an unknown console
-state prevents this route from starting. The worker leaves the resident
-process and the saved original alone.
-The journal may retain the acknowledgement itself as normal session history.
-A completed acknowledgement returns its visible text and a structured
-`handoffAcknowledgement.question`: null means the worker raised no prerequisite,
-and a non-empty string is a question that must be answered first. Invalid or
-missing structured output does not authorize the original work.
-
-A paired text reply in the receiving topic can settle the exact question using
-DaimonApp's Reply control or Telegram's reply to the delivered message. Gateway
-records the reply's original with the question before admitting work and supplies
-the clarification under its separate human attribution in the next native turn.
-`tests/handoff_acknowledgement_io.py` covers both surfaces with a simulated
-worker, including a Gateway restart while DaimonApp awaits the reply.
-The installed-CLI tests in `turn.test.mjs` use a loopback provider and check
-the advertised read-only catalog, a successful file read, a rejected shell
-call and subsequent access to the same native history with ordinary tools.
-The Code Mode pipe fixture additionally checks the exact Gateway permit and
-the resume into the Code Mode terminal launcher. Run the installed-CLI tests
-with the selected `CLAUDE_TEST_SDK_PATH`, `CLAUDE_TEST_BINARY` and
-`CLAUDE_TEST_CLI_VERSION` before enabling the flow on an owner profile.
+Selected topics use the ordinary worker protocol for the acknowledgement and
+work. A Code Mode topic uses its selected interactive console for both turns.
+Gateway supplies the acknowledgement prompt, publishes its final text, then
+admits the work once with the same native session and scope. A question in the
+acknowledgement does not hold work for human input. See the
+[Gateway interaction contract](../../docs/interaction.md).

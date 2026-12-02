@@ -1787,35 +1787,26 @@ signals into the same receipts and enforces its own packet limits. An adapter
 without early incorporation evidence can publish after a canonical result
 settles if it supports selected reports. The current portable adapter
 qualification for selected reports is Claude.
-For the Codex acknowledgement receiver, run
-`python3 -B tests/native_handoff_permissions_io.py CODEX_BINARY` with the
-selected App Server binary. The isolated provider verifies that
-`turn/startBoundedIfIdle` advertises only the selected read tool, rejects a
-shell call and refuses to start again while the exact turn is active. The
-next ordinary turn resumes the same history and restores the configured tools.
-This fixture covers the native tool boundary. Run it with
-`--trusted-stop-hook` to exercise `hostRestrictions.suppressHooks` on a
-receiver that implements it. It checks that trusted Stop and legacy
-notification commands run in ordinary turns and stay inactive during the
-bounded turn. An older receiver rejects the restriction before submission.
-For an owner-selected Codex topic in `handoff_acknowledgement_topics`, Gateway
-runs the acknowledgement through the bounded App Server operation with hooks
-disabled. Its only controller operation reads a small UTF-8 file relative to
-the selected workspace, with no symlink traversal. Gateway waits for the exact
-native terminal receipt and the required publication before releasing work.
-A positive work pin checks the same native session and topic generation before
-submission. A receiver that refuses the bounds, or a turn whose result is
-uncertain, cannot release the original. The Gateway journey in
-`tests/handoff_acknowledgement_io.py` exercises the callback, publication,
-restart and clarification on the Conversation and Telegram entry paths
-with simulated native peers.
-Use `python3 -B tests/gateway_native_handoff_io.py GATEWAY_BINARY CODEX_BINARY`
-to run the full Conversation journey against the selected real App Server
-with a local provider. It verifies the published message in both topics,
-the bounded tool calls and ordinary permissions after the original resumes.
-The default test uses the ordinary workspace-write profile. Also run with
-`--sandbox danger-full-access` when qualifying an unrestricted owner profile.
+For topics selected in `handoff_acknowledgement_topics`, Gateway starts with
+an ordinary turn in the receiving native session. The prompt asks for a brief
+understanding of the handoff and intended approach, with any material concerns.
+It asks the model to read context as needed and leave changes for the work
+turn. The harness uses the topic's ordinary permissions. Gateway publishes the
+final acknowledgement as an ordinary message in the receiving topic and also
+in the caller's topic when the handoff selected visible reporting.
 
+After publication, Gateway automatically admits the original once in the same
+native session. Questions in the text do not require human confirmation. The
+work prompt asks the session to investigate, use existing authorized
+coordination channels when needed, and advance independent parts. If an
+essential prerequisite is still missing, the worker reports the specific
+impediment. The work pin verifies the exact native session and topic
+generation. An unconfirmed acknowledgement does not release the original.
+
+`tests/handoff_acknowledgement_io.py` exercises both surfaces with simulated
+native peers. Run `python3 -B tests/gateway_native_handoff_io.py GATEWAY_BINARY
+CODEX_BINARY` for the native App Server journey with a loopback provider and
+Telegram disabled. Use `--sandbox danger-full-access` for that owner policy.
 
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted

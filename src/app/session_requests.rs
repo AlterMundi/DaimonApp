@@ -377,7 +377,7 @@ pub(super) fn tool_call(
                         && !cfg.supports_handoff_acknowledgement(targets[0])
                     {
                         return Ok(json!({"kind":"handoff_acknowledgement_unavailable","admitted":false,
-                            "detail":"This topic requires a read-only acknowledgement before work. Its current connector cannot do that yet."}));
+                            "detail":"The selected topic connector cannot run an acknowledgement for a routed handoff."}));
                     }
                     if args.report_to_topic == Some(true)
                         && !cfg.supports_visible_handoff(targets[0])

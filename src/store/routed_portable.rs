@@ -2629,6 +2629,17 @@ impl Store {
         if changed != 1 {
             return Ok(false);
         }
+        if let Some((expected, charge)) = evidence.model_activation
+            && !super::model_activation::reserve_on(
+                &tx,
+                current.target_session,
+                local,
+                expected,
+                charge,
+            )?
+        {
+            return Ok(false);
+        }
         if evidence.handoff_acknowledgement {
             if !super::session_requests::acknowledgements::submit_on(
                 &tx,
@@ -2662,17 +2673,7 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
-        if let Some((expected, charge)) = evidence.model_activation
-            && !super::model_activation::reserve_on(
-                &tx,
-                current.target_session,
-                local,
-                expected,
-                charge,
-            )?
-        {
-            return Ok(false);
-        }
+
         if harness == Harness::Muse {
             let command_id = prepared["native_command_id"]
                 .as_str()
@@ -2937,11 +2938,14 @@ impl Store {
                 &self.instance_id,
                 native,
                 message,
-                outcome["handoffAcknowledgement"]["question"].as_str(),
+                None,
             )?
         } else {
             false
         };
+        if outcome["phase"] == "not_submitted" {
+            super::model_activation::refund_on(&tx, local)?;
+        }
         if !answered {
             anyhow::ensure!(
                 acknowledgements::finish_attempt_on(&tx, &input.id, local, &self.instance_id)?,
