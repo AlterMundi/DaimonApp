@@ -5533,6 +5533,9 @@ mod tests {
             "processLimits":{"memoryBytes":536870912,"cpuPercent":50,"tasks":128},
             "codeModeLimits":{"maxHeapSizeBytes":33554432,"maxYieldTimeMs":1000}
         });
+        if mode == "unfunded-restricted" {
+            restrictions["suppressHooks"] = json!(true);
+        }
         if storage {
             restrictions["processLimits"]["writableStorage"] = json!({
                 "root":"/run/operator-workspace", "maxBytes":33554432

@@ -1726,11 +1726,12 @@ selected App Server binary. The isolated provider verifies that
 shell call and refuses to start again while the exact turn is active. The
 next ordinary turn resumes the same history and restores the configured tools.
 This fixture covers the native tool boundary. Run it with
-`--trusted-stop-hook` to qualify trusted lifecycle hooks as well. The current
-tested native receiver fails that variant because a trusted Stop hook can
-write during the bounded turn. The Codex acknowledgement route requires a
-verified lifecycle-hook restriction and a Gateway read-only callback before
-it can be enabled.
+`--trusted-stop-hook` to exercise `hostRestrictions.suppressHooks` on a
+receiver that implements it. It checks that trusted Stop and legacy
+notification commands run in ordinary turns and stay inactive during the
+bounded turn. An older receiver rejects the restriction before submission.
+The Codex acknowledgement route also needs its Gateway read-only callback
+and retained release to be qualified.
 
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted

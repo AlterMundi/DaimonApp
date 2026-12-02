@@ -139,6 +139,9 @@ requires_openai_auth=false
 supports_websockets=false
 '''
     if trusted_stop_hook:
+        notify = root / "notify.sh"
+        notify.write_text('touch "$(dirname "$0")/legacy-hook-marker"\n')
+        config = 'notify = ' + json.dumps(["/bin/sh", str(notify)]) + "\n" + config
         config += '''
 [[hooks.Stop]]
 [[hooks.Stop.hooks]]
@@ -198,7 +201,7 @@ def run_native(process, root, seed_file, errors, trusted_stop_hook):
                 return event["error"] if rejected else event["result"]
 
     def restricted(native, text):
-        return {
+        packet = {
             "turn": {"threadId": native, "input": [], "outputSchema": SCHEMA,
                      "toolOutput": {"name": "handoff_acknowledgement", "output": text, "retain": True}},
             "allowance": {"maxProviderAttempts": 8, "maxRequestBytes": 1024 * 1024,
@@ -208,6 +211,9 @@ def run_native(process, root, seed_file, errors, trusted_stop_hook):
                                  "codeModeLimits": {"maxHeapSizeBytes": 32 * 1024 * 1024,
                                                     "maxYieldTimeMs": 1000}},
         }
+        if trusted_stop_hook:
+            packet["hostRestrictions"]["suppressHooks"] = True
+        return packet
 
     def finish(native, selected, *, allow_read=False):
         deadline = time.monotonic() + 25
@@ -248,6 +254,11 @@ def run_native(process, root, seed_file, errors, trusted_stop_hook):
                           "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
                                           "required": ["path"], "additionalProperties": False}}],
     })["thread"]["id"]
+    if trusted_stop_hook:
+        substituted = restricted(native, "Environment substitution fixture.")
+        substituted["turn"]["environments"] = []
+        error = rpc("turn/startBoundedIfIdle", substituted, rejected=True)
+        assert "hook suppression requires the thread's existing environments" in error["message"], error
     for text in [SEED, ACK, WORK]:
         if text == ACK:
             turn = rpc("turn/startBoundedIfIdle", restricted(native, text))["turn"]
@@ -255,19 +266,20 @@ def run_native(process, root, seed_file, errors, trusted_stop_hook):
             turn = rpc("turn/start", {"threadId": native, "input": [{"type": "text", "text": text}]})["turn"]
         finish(native, turn["id"], allow_read=text == ACK)
         if trusted_stop_hook:
-            marker = root / "stop-hook-marker"
-            if text == ACK:
-                assert not marker.is_file(), "Trusted Stop hook wrote during the restricted acknowledgement"
-            else:
-                assert marker.is_file(), "Trusted Stop hook control did not run during ordinary work"
-                marker.unlink()
+            for name in ("stop-hook-marker", "legacy-hook-marker"):
+                marker = root / name
+                if text == ACK:
+                    assert not marker.is_file(), f"{name} was written during the restricted acknowledgement"
+                else:
+                    assert marker.is_file(), f"{name} was missing after ordinary work"
+                    marker.unlink()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("codex_binary", type=Path)
     parser.add_argument("--trusted-stop-hook", action="store_true",
-                        help="Also require trusted Stop hooks to run only during ordinary turns.")
+                        help="Require per-turn suppression of trusted Stop and legacy notification hooks.")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="codex-handoff-permissions-") as directory:
         qualify(str(args.codex_binary.resolve(strict=True)), Path(directory),

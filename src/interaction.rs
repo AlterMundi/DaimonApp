@@ -300,6 +300,8 @@ pub struct NativeHostRestrictions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_limits: Option<NativeProcessLimits>,
     pub permissions: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_hooks: bool,
     pub tools: Vec<NativeHostTool>,
     pub environment: std::collections::HashMap<String, String>,
     pub code_mode_limits: NativeCodeModeLimits,
