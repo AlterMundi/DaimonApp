@@ -792,8 +792,14 @@ steering. It refuses to replace a selected resume when its scope is unavailable.
 The one-turn Code Mode adapter uses a bounded Claude CLI invocation with
 Read, Glob and Grep for the acknowledgement. It resumes the same transcript,
 checks the result's native ID, and leaves the work to the regular Code Mode
-terminal launcher. The persistent console currently refuses this mode before
-any input is pasted.
+terminal launcher. The persistent-console worker can use this constrained CLI
+when its topic has no resident native writer. It verifies the exact
+transcript, takes the topic writer lock and checks both the service and tmux
+before submitting. The child retains that lock while it runs. After the
+acknowledgement, the ordinary console launcher resumes the same transcript.
+An open console, an unresolved active-turn marker or an unknown console
+state prevents this route from starting. The worker leaves the resident
+process and the saved original alone.
 The journal may retain the acknowledgement itself as normal session history.
 A completed acknowledgement returns its visible text and a structured
 `handoffAcknowledgement.question`: null means the worker raised no prerequisite,

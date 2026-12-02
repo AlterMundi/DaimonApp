@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Correlate an isolated PTY fixture with the Gateway worker wire protocol."""
+import fcntl
 import json
 from pathlib import Path
 import select
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 
 WORKER = Path(__file__).with_name("code-mode-worker.py")
+CONSOLE = Path(__file__).with_name("console-worker.py")
 SCHEMA = "daimon-gateway.claude-turn/v2"
 FIXTURE = r'''
 import json, os, re, subprocess, sys, tty
@@ -154,6 +156,92 @@ class Worker(unittest.TestCase):
             _, finished = invoke(resume={"sessionId": native, "scope": prepared["sessionScope"]})
             self.assertEqual(finished["sessionId"], native)
             self.assertEqual(finished["text"], "Receipt verified")
+
+    def test_console_acknowledges_only_without_a_resident_writer(self):
+        with TemporaryDirectory(prefix="claude-console-handoff-") as root:
+            base = Path(root)
+            shim = base / "fake-claude"
+            shim.write_text("#!/usr/bin/python3\n" + FIXTURE)
+            shim.chmod(0o700)
+            body = {"beingRef": "fixture", "embodimentId": "fixture-body",
+                    "incarnationId": "fixture-incarnation", "manifestHash": "0" * 64}
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({"binary": str(shim), "home": root, "workspace": root,
+                "topicId": "17", "model": "fixture", "subscriptionEmail": "fixture@example.invalid", "body": body}))
+            profile.chmod(0o600)
+            harness = r"""import importlib.util, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+worker.STATE_ROOT = Path(sys.argv[2])
+status = sys.argv[4]
+worker.Console.unit_status = lambda self: SimpleNamespace(
+    stdout=status + "\n", returncode={"inactive": 4, "active": 0, "unknown": 1}[status])
+worker.Console.server_alive = lambda self: status == "active"
+worker.main(sys.argv[3])
+"""
+            native = str(uuid4())
+            state = base / "17"
+            state.mkdir()
+            project = str(base).replace("/", "-")
+            transcript = base / ".claude" / "projects" / project / (native + ".jsonl")
+
+            def invoke(status, resume=None, permit=True):
+                with subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE),
+                                       root, str(profile), status], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, bufsize=0) as child:
+                    coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                    packet = dict(**coordinates, type="start", freshNativeSessionId=native,
+                                  text="Fixture only", humanOriginal=False, routedHuman=True,
+                                  routedHostAccess=True, body=body, workspace=root, topicId="17",
+                                  resume=resume, handoffAcknowledgement=True)
+                    send(child, packet)
+                    result = read(child)
+                    if result["type"] == "prepare_submission":
+                        selected = result
+                        self.assertIs(selected["handoffAcknowledgement"], True)
+                        self.assertEqual(selected["nativeSessionId"], native)
+                        send(child, dict(**coordinates, type="submission_decision", committed=True,
+                                         handoffAcknowledgement=permit))
+                        result = read(child)
+                    else:
+                        selected = None
+                    self.assertEqual(child.wait(timeout=4), 0)
+                    return selected, result["outcome"]
+
+            for status in ("active", "unknown"):
+                selected, refused = invoke(status)
+                self.assertIsNone(selected)
+                self.assertEqual(refused["phase"], "not_submitted")
+            with (state / "writer.lock").open("a") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                selected, refused = invoke("inactive")
+                self.assertIsNone(selected)
+                self.assertEqual(refused["reason"], "console_writer_busy")
+            (state / "turn-active").write_text("unresolved prior writer")
+            selected, refused = invoke("inactive")
+            self.assertIsNone(selected)
+            self.assertEqual(refused["reason"], "console_acknowledgement_resident_writer_present")
+            (state / "turn-active").unlink()
+            _, refused = invoke("inactive", permit=False)
+            self.assertEqual(refused["phase"], "not_submitted")
+            self.assertFalse(transcript.is_file())
+
+            prepared, outcome = invoke("inactive")
+            self.assertEqual(outcome["sessionId"], native)
+            self.assertEqual(outcome["handoffAcknowledgement"], {"question": None})
+            self.assertTrue(transcript.is_file())
+            before = transcript.read_bytes()
+            pin = {"sessionId": native, "scope": prepared["sessionScope"]}
+            _, refused = invoke("active", resume=pin)
+            self.assertEqual(refused["phase"], "not_submitted")
+            self.assertEqual(transcript.read_bytes(), before)
+            continued, outcome = invoke("inactive", resume=pin)
+            self.assertEqual(continued["sessionScope"], pin["scope"])
+            self.assertEqual(outcome["sessionId"], native)
+            self.assertEqual(len(transcript.read_bytes().splitlines()), 2)
 
     def test_exact_fresh_resume_and_refusal(self):
         with TemporaryDirectory(prefix="code-mode-pty-fixture-") as root:

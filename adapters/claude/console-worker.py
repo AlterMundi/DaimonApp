@@ -7,6 +7,7 @@ goals and queued corrections keep running natively. Each Gateway turn pastes
 its input into the console, follows the native transcript for acceptance,
 progress and the final answer, and reports the usual worker outcome.
 """
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -128,6 +129,15 @@ class Console:
             return self.session_file().read_text().strip() if self.server_alive() else None
         except FileNotFoundError:
             return None
+
+    def unit_status(self):
+        return subprocess.run(["systemctl", "--user", "is-active", self.name],
+                              env=systemd_env(), capture_output=True, text=True, timeout=10)
+
+    def has_no_resident_writer(self):
+        unit = self.unit_status()
+        return (unit.returncode in (3, 4) and unit.stdout.strip() == "inactive"
+                and not self.server_alive() and not (self.state / "turn-active").exists())
 
     def stop(self):
         subprocess.run(["systemctl", "--user", "stop", self.name], env=systemd_env(),
@@ -383,8 +393,15 @@ def main(path):
     def outcome(value):
         cmw.send(coordinates, "outcome", outcome=value)
 
-    if "handoffAcknowledgement" in start:
-        outcome({"phase": "not_submitted", "reason": "console_acknowledgement_read_only_unavailable"})
+    acknowledgement = start.get("handoffAcknowledgement") is True
+    if "handoffAcknowledgement" in start and (
+        not acknowledgement or start.get("humanOriginal") is not False
+        or start.get("routedHuman") is not True or start.get("routedHostAccess") is not True
+        or "controller" in start or "nativeGoalCommand" in start or start.get("attachments")
+        or start.get("resumeAlternates") and not start.get("resume")
+        or start.get("workspace") != profile["workspace"]
+    ):
+        outcome({"phase": "not_submitted", "reason": "console_acknowledgement_input_not_supported"})
         return
 
     text = start.get("text")
@@ -397,11 +414,24 @@ def main(path):
             or (not text.strip() and not start.get("attachments")) or len(text.encode()) > 16 * 1024):
         outcome({"phase": "not_submitted", "reason": "console_input_not_supported"})
         return
+    console = Console(profile["topicId"])
+    fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
+            return
+        run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, lease.fileno())
+
+
+def run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, writer_fd):
+    text = start["text"]
     workspace = profile["workspace"]
     selected = [start.get("resume"), *start.get("resumeAlternates", [])]
     prior = next((item for item in selected if item and cmw.canonical_uuid(item.get("sessionId"))
                   and cmw.workspace_transcript(config, workspace, item["sessionId"]).exists()), None)
-    if selected[0] and not prior:
+    if selected[0] and (not prior or (acknowledgement and selected[0] is not prior)):
         outcome({"phase": "not_submitted", "reason": "claude_resume_session_missing",
                  "resumeUnavailable": {key: selected[0][key] for key in ("sessionId", "scope")}})
         return
@@ -412,14 +442,25 @@ def main(path):
     if not cmw.account_verified(profile, env):
         outcome({"phase": "not_submitted", "reason": "console_subscription_unverified"})
         return
-    console = Console(profile["topicId"])
+    if acknowledgement:
+        if text.lstrip().startswith("/") or any(ord(char) < 32 and char not in "\n\t" for char in text):
+            outcome({"phase": "not_submitted", "reason": "console_acknowledgement_input_not_supported"})
+        elif transcript.exists() != bool(prior):
+            outcome({"phase": "not_submitted", "reason": "console_transcript_selection_changed"})
+        elif not console.has_no_resident_writer():
+            outcome({"phase": "not_submitted", "reason": "console_acknowledgement_resident_writer_present"})
+        else:
+            packet = cmw.contextual_packet(start, text)
+            # The child keeps the same lease if this collector exits first.
+            outcome(cmw.acknowledge(profile, env, native, prior, scope, start, coordinates, packet,
+                                    writer_fd=writer_fd))
+        return
     controller = start.get("controller") is True
     command_turn = text.lstrip().startswith("/") and "\n" not in text.strip()
     packet = text.strip() if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
-    unit_active = subprocess.run(["systemctl", "--user", "is-active", console.name], env=systemd_env(),
-                                 capture_output=True, text=True, timeout=10).stdout.strip() == "active"
+    unit_active = console.unit_status().stdout.strip() == "active"
     if console.running_session() != native or not unit_active:
         trust_workspace(config, workspace)
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)

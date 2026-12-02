@@ -317,7 +317,7 @@ def mcp_options(profile, directory, controller):
     return ["--mcp-config", str(config)], [f"mcp__{name}__*" for name in servers]
 
 
-def run_acknowledgement(profile, env, native, resume, packet, options):
+def run_acknowledgement(profile, env, native, resume, packet, options, *, writer_fd=None):
     """Use the same CLI transcript with a separate, read-only tool catalogue."""
     response_schema = {
         "type": "object", "additionalProperties": False,
@@ -340,10 +340,17 @@ def run_acknowledgement(profile, env, native, resume, packet, options):
     ]
     uncertain = {"phase": "uncertain", "sessionId": native, "reason": "code_mode_acknowledgement_unqualified"}
     try:
-        child = subprocess.run(command, input=packet, cwd=profile["workspace"],
+        prompt = (
+            "Gateway is asking for a read-only acknowledgement of the attributed handoff below. "
+            "State what you understood and how you would proceed. Do not perform the work. "
+            "Set question only when you need an answer before work can start; otherwise use null.\n\n"
+            + packet
+        )
+        child = subprocess.run(command, input=prompt, cwd=profile["workspace"],
                                env={**env, "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"},
                                text=True, encoding="utf-8", stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=60, check=True)
+                               stderr=subprocess.DEVNULL, timeout=60, check=True,
+                               pass_fds=() if writer_fd is None else (writer_fd,))
         if len(child.stdout.encode()) > LIMIT:
             return uncertain
         result = json.loads(child.stdout)
@@ -370,6 +377,23 @@ def run_acknowledgement(profile, env, native, resume, packet, options):
         if tokens:
             outcome["tokens"] = tokens
     return outcome
+
+
+def acknowledge(profile, env, native, prior, scope, start, coordinates, packet, *, writer_fd=None):
+    """Release the already-selected native transcript only on an exact permit."""
+    options = system_options(start)
+    if profile.get("effort"):
+        options.extend(("--effort", profile["effort"]))
+    send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
+         workspace=profile["workspace"], handoffAcknowledgement=True)
+    response = frame(12)
+    allowed = (all(response.get(key) == val for key, val in coordinates.items())
+               and response.get("type") == "submission_decision"
+               and response.get("committed") is True
+               and response.get("handoffAcknowledgement") is True)
+    if not allowed:
+        return {"phase": "not_submitted", "reason": "gateway_submission_not_recorded"}
+    return run_acknowledgement(profile, env, native, bool(prior), packet, options, writer_fd=writer_fd)
 
 
 def main(path, check_only=False):
@@ -426,18 +450,8 @@ def main(path, check_only=False):
         return
     packet = contextual_packet(start, text)
     if acknowledgement:
-        options = system_options(start)
-        if effort:
-            options.extend(("--effort", effort))
-        send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
-             workspace=workspace, handoffAcknowledgement=True)
-        response = frame(12)
-        allowed = (all(response.get(key) == val for key, val in coordinates.items())
-                   and response.get("type") == "submission_decision"
-                   and response.get("committed") is True
-                   and response.get("handoffAcknowledgement") is True)
-        outcome = (run_acknowledgement(profile, env, native, bool(prior), packet, options)
-                   if allowed else {"phase": "not_submitted", "reason": "gateway_submission_not_recorded"})
+        profile["effort"] = effort
+        outcome = acknowledge(profile, env, native, prior, scope, start, coordinates, packet)
         send(coordinates, "outcome", outcome=outcome)
         return
     journal = Transcript(transcript, native, workspace, packet)
