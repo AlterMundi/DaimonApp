@@ -1154,7 +1154,9 @@ impl Store {
             .query_row(
                 "SELECT p.local_turn FROM topic_projection_turns p JOIN turns t ON t.id=p.local_turn
                  JOIN sessions s ON s.id=t.session_id
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
                  WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3
+                  AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
                  ORDER BY p.local_turn DESC LIMIT 1",
                 params![key.chat_id, key.thread_id, human],
                 |r| r.get(0),
@@ -1170,7 +1172,11 @@ impl Store {
             "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
              SELECT t.id,t.session_id,?3,'notice',?4,?5,'ready',''
              FROM turns t JOIN sessions s ON s.id=t.session_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 ORDER BY t.id DESC LIMIT 1",
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND t.from_user_id=?3
+                AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+             ORDER BY t.id DESC LIMIT 1",
             params![key.chat_id, key.thread_id, human, format!("console:{source}"), text],
         )?;
         Ok(inserted > 0)
