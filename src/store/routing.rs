@@ -541,6 +541,7 @@ impl Store {
     pub(super) fn init_routing(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch("CREATE TABLE IF NOT EXISTS interaction_results(id TEXT PRIMARY KEY,local_turn INTEGER NOT NULL,native_thread TEXT NOT NULL,native_turn TEXT NOT NULL,item_id TEXT NOT NULL,body TEXT NOT NULL,claim TEXT,UNIQUE(native_thread,native_turn,item_id));
+             CREATE INDEX IF NOT EXISTS interaction_results_by_local_history ON interaction_results(local_turn,native_thread);
           CREATE TABLE IF NOT EXISTS interaction_deliveries(id TEXT PRIMARY KEY,result_id TEXT NOT NULL REFERENCES interaction_results(id),request_id TEXT NOT NULL REFERENCES interaction_requests(id),human_id INTEGER NOT NULL,phase TEXT NOT NULL,doc TEXT NOT NULL,message_id INTEGER,instance_id TEXT NOT NULL,UNIQUE(result_id,request_id));
           CREATE TABLE IF NOT EXISTS interaction_delivery_parts(delivery_id TEXT NOT NULL REFERENCES interaction_deliveries(id),part INTEGER NOT NULL,text TEXT NOT NULL,message_id INTEGER,PRIMARY KEY(delivery_id,part));
           CREATE TABLE IF NOT EXISTS interaction_message_bindings(chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,message_id INTEGER NOT NULL,human_id INTEGER NOT NULL,session_id INTEGER NOT NULL,requests TEXT NOT NULL,PRIMARY KEY(chat_id,thread_id,message_id));

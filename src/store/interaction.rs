@@ -927,6 +927,8 @@ impl Store {
                 phase TEXT NOT NULL,doc TEXT NOT NULL,instance_id TEXT NOT NULL,
                 UNIQUE(input_id,session_id),UNIQUE(session_id,sequence)
              );
+             CREATE INDEX IF NOT EXISTS interaction_instructions_by_local_turn
+                ON interaction_instructions(session_id,json_extract(doc,'$.local_turn')) WHERE phase='accepted';
              CREATE TABLE IF NOT EXISTS interaction_requests(
                 id TEXT PRIMARY KEY,input_id TEXT NOT NULL REFERENCES interaction_sources(id),
                 session_id INTEGER NOT NULL,human_id INTEGER NOT NULL

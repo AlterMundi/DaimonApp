@@ -1417,7 +1417,7 @@ fn owned_history_in_scope_on(
             WHERE ?4 IS NOT NULL AND (current.before_turn IS NULL OR p.id<current.before_turn) AND p.status='completed'
               AND p.execution_generation=current.execution_generation
             ORDER BY p.id DESC LIMIT 192
-         ), owned AS (
+         ), owned AS MATERIALIZED (
             SELECT p.id,p.session_id,p.from_user_id,p.native_thread_id,p.execution_harness,
                    owner.chat_id,owner.thread_id,p.prompt
             FROM anchor current

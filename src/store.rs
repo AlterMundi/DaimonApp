@@ -2051,6 +2051,8 @@ impl Store {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS incoming_updates_by_turn ON incoming_updates(turn_id);
+
             CREATE TABLE IF NOT EXISTS question_answers(
                 update_id INTEGER PRIMARY KEY,
                 turn_id INTEGER NOT NULL,
@@ -2086,7 +2088,8 @@ impl Store {
         add_column_if_missing(&conn, "turns", "native_model", "TEXT")?;
         add_column_if_missing(&conn, "turns", "model_activation", "TEXT")?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS claude_model_activations(
+            "CREATE INDEX IF NOT EXISTS turns_by_owned_history ON turns(session_id,execution_generation,status,id);
+            CREATE TABLE IF NOT EXISTS claude_model_activations(
             session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
             generation TEXT NOT NULL,id TEXT NOT NULL UNIQUE,model TEXT NOT NULL,
             remaining INTEGER NOT NULL CHECK(remaining>=0))",
