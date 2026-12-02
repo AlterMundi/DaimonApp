@@ -127,7 +127,9 @@ class Worker(unittest.TestCase):
                 console.ready()
             key.assert_not_called()
         with (
-            patch.object(console, "screen", side_effect=[dialog, "❯\nshift+tab"]),
+            patch.object(console, "screen", side_effect=[
+                dialog.replace("❯", ""), dialog, dialog.replace("❯", ""), "❯\nshift+tab",
+            ]),
             patch.object(console, "key") as key,
             patch.object(module.time, "sleep"),
         ):

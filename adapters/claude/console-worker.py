@@ -178,6 +178,7 @@ class Console:
     def ready(self, timeout=60, *, code_mode=False):
         """Clear first-run prompts and wait for the input prompt."""
         deadline = time.monotonic() + timeout
+        code_mode_confirmed = False
         while time.monotonic() < deadline:
             screen = self.screen()
             visible = re.sub(r"\s+", "", screen)
@@ -188,12 +189,14 @@ class Console:
                     and "No, start without it" in screen):
                 if not code_mode:
                     raise ValueError("Unexpected Code Mode confirmation")
-                if re.search(r"^\s*❯\s*No, start without it\s*$", screen, re.M):
+                selected_no = re.search(r"^\s*❯\s*No, start without it\s*$", screen, re.M)
+                selected_yes = re.search(r"^\s*❯\s*Yes, turn on Code Mode\s*$", screen, re.M)
+                if not code_mode_confirmed and selected_no:
                     self.key("Down")
                     time.sleep(.3)
-                elif not re.search(r"^\s*❯\s*Yes, turn on Code Mode\s*$", screen, re.M):
-                    raise ValueError("Unrecognized Code Mode confirmation")
-                self.key("Enter")
+                if not code_mode_confirmed and (selected_no or selected_yes):
+                    self.key("Enter")
+                    code_mode_confirmed = True
             elif "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
                 self.key("Down")
                 time.sleep(.3)
