@@ -583,7 +583,7 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
-  if (['--console-terminal-receipt', '--console-unanswered-receipt'].includes(flag) && extra.length === 0) {
+  if (['--console-terminal-receipt', '--console-unanswered-receipt', '--console-correction-receipt'].includes(flag) && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
     if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
         || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
@@ -595,7 +595,7 @@ async function main() {
     const { topicId, ...coordinates } = request;
     const child = spawn('/usr/bin/python3', ['-B',
       join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'),
-      flag === '--console-terminal-receipt' ? '--terminal-receipt' : '--unanswered-receipt', profile],
+      flag.replace('--console-', '--'), profile],
       { stdio: ['pipe', 'inherit', 'inherit'] });
     const finished = once(child, 'exit');
     child.stdin.end(JSON.stringify(coordinates) + '\n');

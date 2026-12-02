@@ -369,18 +369,23 @@ def retained_transcript_rows(path, native):
             yield row
 
 
-def retained_terminal_receipt(path, native, input_id):
+def retained_terminal_receipt(path, native, input_id, *, correction=False):
     """Read a finished original from the pinned console's native transcript."""
     marker = f"[Gateway original {input_id}]"
     root = answer = summary = terminal = None
+    parents = {}
     for row in retained_transcript_rows(path, native):
+        if row.get("uuid") and row.get("parentUuid"):
+            parents[row["uuid"]] = row["parentUuid"]
         prompt = prompt_of(row)
         if prompt is not None and marker in prompt:
+            if correction and row.get("type") == "attachment":
+                continue  # The separate user row proves native incorporation.
             if root is not None or row.get("type") != "user":
                 raise ValueError("Ambiguous original in native transcript")
             root = row
         elif root is not None and terminal is None:
-            if prompt is not None and row.get("type") == "user":
+            if prompt and prompt.strip() and row.get("type") == "user":
                 raise ValueError("A different prompt precedes the terminal receipt")
             if row.get("type") == "assistant":
                 message = row.get("message") or {}
@@ -395,6 +400,16 @@ def retained_terminal_receipt(path, native, input_id):
                     terminal = row
     if not all(row and cmw.canonical_uuid(row.get("uuid")) for row in (root, answer, summary, terminal)):
         raise ValueError("No exact terminal receipt for the original")
+    if correction:
+        predecessor = answer["uuid"]
+        for _ in range(len(parents)):
+            predecessor = parents.get(predecessor)
+            if predecessor == root["uuid"]:
+                break
+            if predecessor is None:
+                raise ValueError("Native answer is not descended from this correction")
+        else:
+            raise ValueError("Native answer is not descended from this correction")
     text = text_of(answer).strip()
     if len(text.encode()) > 65000:
         raise ValueError("Native answer exceeds the retained result bound")
@@ -940,9 +955,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--console-status", "--unanswered-receipt"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt"}:
             raise ValueError("Select an owner console profile")
-        if sys.argv[1] == "--terminal-receipt":
+        if sys.argv[1] in {"--terminal-receipt", "--correction-receipt"}:
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)
             known = {"inputId", "sessionId", "workspace"}
@@ -951,7 +966,8 @@ if __name__ == "__main__":
                 raise ValueError("Terminal receipt does not match the selected console")
             cfg = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
             path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
-            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"])))
+            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
+                                                       correction=sys.argv[1] == "--correction-receipt")))
         elif sys.argv[1] == "--unanswered-receipt":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)
