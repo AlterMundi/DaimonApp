@@ -577,7 +577,16 @@ command={json.dumps([*sender,"--we-origin",body])}
 source={{kind="body",being_ref="{being}",embodiment_id="{sender_source["embodiment_id"]}"}}
 timeout_seconds=5
 """
-                if live_correction:
+                real_console = os.environ.get("CLAUDE_TEST_LIVE_CONSOLE_WORKER") if live_correction else None
+                if real_console:
+                    fixture = str(Path(__file__).with_name("claude_live_native_worker.py"))
+                    marker = str(root / "live-correction-console")
+                    command = [sys.executable, "-B", fixture, real_console,
+                               os.environ["CLAUDE_TEST_LIVE_CONSOLE_PROFILE"], marker]
+                    self.addCleanup(subprocess.run,
+                        [sys.executable, "-B", fixture, "--cleanup", real_console, marker],
+                        check=True, timeout=12)
+                elif live_correction:
                     command = [sys.executable, "-B", str(Path(__file__).with_name(
                         "claude_live_correction_worker.py")), str(root / "live-correction-release")]
                 if signed_interrupt == "before":
@@ -629,7 +638,7 @@ state_root={json.dumps(str(state_root))}
                     journey.start()
                     journey.wait_control_socket(journey.socket)
                     if live_correction and not telegram_topic:
-                        self._live_correction(journey, root, telegram=False)
+                        self._live_correction(journey, root, telegram=False, real_console=real_console)
                         return
                     if harness_switch:
                         self._claude_harness_switch(journey, provider)
@@ -658,7 +667,7 @@ state_root={json.dumps(str(state_root))}
                         )
                         try:
                             if live_correction:
-                                self._live_correction(journey, root, telegram=True)
+                                self._live_correction(journey, root, telegram=True, real_console=real_console)
                             elif resident_telegram:
                                 self._telegram_resident_draft(journey, provider, adapter)
                             elif visible_handoff:
@@ -1962,7 +1971,7 @@ state_root={json.dumps(str(state_root))}
             finally:
                 stop_adapter(adapter)
 
-        def _live_correction(self, journey, root, *, telegram):
+        def _live_correction(self, journey, root, *, telegram, real_console=None):
             from conversation_cold_entry_http_io import Browser
 
             browser = Browser(journey, companion=True, companion_workspace=True)
@@ -1972,7 +1981,7 @@ state_root={json.dumps(str(state_root))}
                          if row["audio_key"] == "100:7")
             path = f"/api/interaction/sessions/{alpha['id']}"
             body = "The synthetic goal is still running."
-            release = root / "live-correction-release"
+            release = (journey.root if real_console else root) / "live-correction-release"
 
             def submit(text):
                 if telegram:
@@ -1983,19 +1992,31 @@ state_root={json.dumps(str(state_root))}
                 return journey.row("SELECT status FROM turns WHERE execution_harness='claude'")
 
             count_telegram_calls = len(journey.telegram_methods)
-            submit("/goal This isolated fixture continues after answering.")
+            goal = ("This isolated fixture continues after answering."
+                    if not real_console else
+                    "In this disposable qualification only, wait for a file named live-correction-release in "
+                    "this directory. Never create it. In each assistant turn, check for it once; if absent, "
+                    "use at most one four-second wait and then stop the assistant turn so the goal can continue. "
+                    "Never use loops, polling jobs or background tasks in tools. If the human asks a check-in, "
+                    "answer it in normal assistant text before continuing. Stay inside this directory.")
+            submit("/goal " + goal)
             try:
                 journey.wait(lambda: journey.row(
                     """SELECT json_extract(i.doc,'$.native_input_accepted')
                        FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
                        WHERE t.execution_harness='claude'"""
-                ) == [(1,)], seconds=10)
-                submit("Please answer this synthetic correction before finishing.")
+                ) == [(1,)], seconds=65 if real_console else 10)
+                submit("Check-in: is the synthetic correction fixture still waiting? Answer with the exact "
+                       f"sentence {body} Then let the existing goal continue.")
+                if real_console:
+                    limit = 75
+                else:
+                    limit = 12
                 if telegram:
-                    journey.wait(lambda: journey.has(body, 7), seconds=12)
+                    journey.wait(lambda: journey.has(body, 7), seconds=limit)
                 else:
                     journey.wait(lambda: any(row.get("text") == body for row in
-                        browser.get(path)["items"]), seconds=12)
+                        browser.get(path)["items"]), seconds=limit)
                     self.assertEqual(len(journey.telegram_methods), count_telegram_calls)
                 self.assertEqual(worker_turn(), [("running",)])
                 self.assertEqual(journey.row(
@@ -2003,7 +2024,7 @@ state_root={json.dumps(str(state_root))}
                 ), [(1,)])
             finally:
                 release.touch()
-            journey.wait(lambda: worker_turn() == [("completed",)], seconds=10)
+            journey.wait(lambda: worker_turn() == [("completed",)], seconds=45 if real_console else 10)
             self.assertEqual(journey.row(
                 "SELECT count(*) FROM interaction_results WHERE item_id LIKE 'claude-correction:%'"
             ), [(1,)])

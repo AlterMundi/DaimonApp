@@ -1072,8 +1072,10 @@ message may use the pinned session after reconciliation.
 
 During a native Claude Code Mode goal, a correction can receive its own
 reply before the goal finishes. Gateway accepts the reply only for the exact
-incorporated human original. The console requires a linked native answer and
-Claude's receipt that the same goal continued. Gateway retains that answer and
+incorporated human original. The console requires a native answer explicitly
+marked as a reply to that correction, plus either Claude's receipt that the same
+goal continued or a successfully run follow-up tool from the same native
+response. The transport marker is removed from the reply. Gateway retains it and
 reserves it once through the usual Conversation and Telegram delivery paths.
 A progress preview does not establish a reply, and acknowledging the response
 does not complete the goal or any earlier attributed work.
