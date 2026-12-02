@@ -3244,6 +3244,89 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_late_claude_correction(
+        &self,
+        input: &Instruction,
+        root: &str,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleTerminalReceipt,
+    ) -> Result<Vec<Delivery>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Retained correction missing")?;
+        let native = receipt.session_id.to_string();
+        let source = super::routing::source_on(&tx, &current.id, current.human_id)?;
+        anyhow::ensure!(
+            current.id == receipt.input_id.to_string()
+                && current.id != root
+                && current.local_turn == Some(local)
+                && current.native_thread.as_deref() == Some(native.as_str())
+                && current.phase == Phase::Uncertain
+                && current.native_turn.is_none()
+                && source.update_id.is_some()
+                && source.channel.starts_with("telegram:")
+                && source.origin.chat_id == current.target.chat_id
+                && source.origin.thread_id == current.target.thread_id
+                && !receipt.text.trim().is_empty()
+                && receipt.text.len() <= 65000
+                && receipt.root_id != receipt.answer_id
+                && receipt.answer_id != receipt.terminal_id
+                && !super::stopping::fenced_on(&tx, current.target)?
+                && !super::maintenance_writer_held_on(&tx, current.target)?,
+            "Retained correction or selected topic changed"
+        );
+        let audit = json!({"correction":current.id,"nativeSession":native,"attempt":attempt,
+            "nativeUserMessage":receipt.root_id,"nativeAnswer":receipt.answer_id,"terminal":receipt.terminal_id});
+        let changed = tx.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(json_remove(doc,'$.native_claude_resume_fenced'),
+                 '$.native_claude_resume_reconciliation',json(?8))
+             WHERE id=?1 AND phase='accepted' AND session_id=?2
+                 AND json_extract(doc,'$.native_claude_resume_fenced')=1
+                 AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+                 AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+                 AND EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+                    JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                    JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                    WHERE t.id=?3 AND s.id=?2 AND s.creator_user_id=?7 AND s.busy=0
+                        AND t.native_thread_id=?4 AND t.resident_attempt=?5 AND t.status='completed'
+                        AND t.execution_harness='claude')
+                 AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.session_id=?2 AND newer.id>?3
+                    AND (newer.status='running' OR (newer.native_thread_id IS NOT NULL
+                        AND newer.native_thread_id<>?4)))",
+            params![root,current.target_session,local,native,attempt.to_string(),self.instance_id,current.human_id,audit.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "Retired command fence changed");
+        // Keep the command's original reply. Only the late correction owns this final.
+        let anchor = format!("gateway:claude:{}", current.id);
+        super::interaction::transport_on(
+            &tx,
+            &current.id,
+            current.human_id,
+            local,
+            Phase::Accepted,
+            Some(&anchor),
+        )?;
+        let deliveries = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &current.id,
+            current.human_id,
+            local,
+            &native,
+            &anchor,
+            &receipt.answer_id.to_string(),
+            &receipt.text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(deliveries)
+    }
+
     fn finish_routed_portable_inner(
         &self,
         input: &Instruction,
@@ -4664,6 +4747,59 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             assert_eq!(fence, (None, "unconfirmed".into(), 1));
+            drop(conn);
+            let late = admit(48)?;
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='uncertain',
+                   doc=json_set(doc,'$.phase','uncertain','$.local_turn',?2,'$.native_thread',?3)
+                 WHERE id=?1",
+                params![late.id, local, native],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,
+                   '$.native_claude_resume_fenced',json('true')) WHERE id=?1",
+                [&first.id],
+            )?;
+            drop(conn);
+            let late_reply = ConsoleTerminalReceipt {
+                input_id: Uuid::parse_str(&late.id)?,
+                session_id: Uuid::parse_str(native)?,
+                root_id: Uuid::new_v4(),
+                answer_id: Uuid::new_v4(),
+                terminal_id: Uuid::new_v4(),
+                text: "Late correction answer".into(),
+            };
+            assert!(
+                store
+                    .recover_late_claude_correction(
+                        &late,
+                        &first.id,
+                        local,
+                        Uuid::new_v4(),
+                        &late_reply
+                    )
+                    .is_err()
+            );
+            let recovered = store.recover_late_claude_correction(
+                &late,
+                &first.id,
+                local,
+                attempt,
+                &late_reply,
+            )?;
+            assert_eq!(recovered.len(), 1);
+            assert!(
+                store
+                    .recover_late_claude_correction(&late, &first.id, local, attempt, &late_reply)
+                    .is_err()
+            );
+            let retained = store.interaction_instruction(&late.id, 100)?.unwrap();
+            assert_eq!(retained.phase, Phase::Accepted);
+            assert_eq!(
+                retained.native_turn.as_deref(),
+                Some(format!("gateway:claude:{}", late.id).as_str())
+            );
         }
         #[cfg(not(target_os = "linux"))]
         store.finish_routed_portable(

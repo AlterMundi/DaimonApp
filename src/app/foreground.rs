@@ -1676,7 +1676,7 @@ pub(super) async fn recover_claude_console(
     app: &super::App,
     human: i64,
     id: &str,
-    unanswered: bool,
+    receipt_flag: &str,
 ) -> Result<Value> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     use std::process::Stdio;
@@ -1729,12 +1729,18 @@ pub(super) async fn recover_claude_console(
         .resident_worker
         .as_ref()
         .context("Resident console is unavailable")?;
-    let root = if unanswered {
+    let correction = receipt_flag == "--console-correction-receipt";
+    let unanswered = receipt_flag == "--console-unanswered-receipt";
+    let root = if unanswered || correction {
         let root = store
             .bot_state_value(&format!("execution_root:{local}"))?
             .context("Retained native root missing")?;
         let root: String = serde_json::from_str(&root)?;
-        resident::verify_unanswered_console_correction(resident, attempt, &root, id, native)?;
+        if correction {
+            resident::verify_late_command_correction(resident, attempt, &root, id, native)?;
+        } else {
+            resident::verify_unanswered_console_correction(resident, attempt, &root, id, native)?;
+        }
         Some(root)
     } else {
         resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
@@ -1753,14 +1759,7 @@ pub(super) async fn recover_claude_console(
         .context("Claude worker profile missing")?;
     let mut child = tokio::process::Command::new(&worker.worker_command[0])
         .args(&worker.worker_command[1..position])
-        .args([
-            if unanswered {
-                "--console-unanswered-receipt"
-            } else {
-                "--console-terminal-receipt"
-            },
-            profile,
-        ])
+        .args([receipt_flag, profile])
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1779,18 +1778,21 @@ pub(super) async fn recover_claude_console(
         output.status.success(),
         "No matching native receipt from this console"
     );
-    if let Some(root) = root {
+    if unanswered && let Some(root) = root.as_ref() {
         let receipt: crate::store::ConsoleUnansweredReceipt =
             serde_json::from_slice(&output.stdout)?;
-        store.reconcile_unanswered_console_correction(&input, &root, local, attempt, &receipt)?;
+        store.reconcile_unanswered_console_correction(&input, root, local, attempt, &receipt)?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"accepted",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
         );
     }
     let receipt: crate::store::ConsoleTerminalReceipt = serde_json::from_slice(&output.stdout)?;
-    let deliveries =
-        store.recover_claude_console_terminal(&input, local, attempt, &receipt, cfg.entry())?;
+    let deliveries = if let Some(root) = root {
+        store.recover_late_claude_correction(&input, &root, local, attempt, &receipt)?
+    } else {
+        store.recover_claude_console_terminal(&input, local, attempt, &receipt, cfg.entry())?
+    };
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, human, deliveries);
     Ok(json!({"instruction":id,"local_turn":local,"phase":"accepted","native_session":native}))

@@ -145,6 +145,14 @@ Telegram original. Gateway requires a terminal, matching broker journal with
 no second input and no native acceptance receipt. It keeps that failed attempt
 and uses the ordinary same-session recovery writer to submit the original once.
 
+When a retired Claude console command closed while its only correction was
+still being incorporated, the local owner can use
+`input recover-claude-console-correction INSTRUCTION`. The broker must
+identify the exact correction and the native transcript must link its user
+record to the final answer and Stop receipt. The original command reply
+remains retained. Gateway settles and publishes the correction's actual
+answer through its ordinary result writer and clears the matching fence.
+
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
 `rollout status UUID` reports how many routed portable turns still lack their

@@ -65,6 +65,69 @@ pub(super) fn verify_console_receipt_boundary(
     Ok(())
 }
 
+/// Recover a single correction absorbed by a console command after its collector closed.
+pub(super) fn verify_late_command_correction(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    correction: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let frames = |sql: &str| -> Result<Vec<Value>> {
+        let mut query = db.prepare(sql)?;
+        let rows = query.query_map([BROKER_FRAME_BYTES], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(serde_json::from_slice(&row?)?)).collect()
+    };
+    let input = frames(
+        "SELECT CAST(frame AS BLOB) FROM input WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 4",
+    )?;
+    let output = frames(
+        "SELECT CAST(frame AS BLOB) FROM output WHERE length(frame)<=?1 ORDER BY seq LIMIT 4",
+    )?;
+    let terminal: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM input)=3 AND (SELECT count(*) FROM output)=3
+            AND count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
+        [],
+        |row| row.get(0),
+    )?;
+    let attempt = attempt.to_string();
+    ensure!(
+        terminal
+            && input.len() == 3
+            && output.len() == 3
+            && input
+                .iter()
+                .chain(&output)
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == root
+                    && frame["sessionId"] == attempt)
+            && input[0]["type"] == "start"
+            && input[0]["nativeGoalCommand"] == true
+            && input[1]["type"] == "submission_decision"
+            && input[1]["committed"] == true
+            && input[1]["steering"] == true
+            && input[2]["type"] == "steer"
+            && input[2]["id"] == correction
+            && output[0]["type"] == "prepare_submission"
+            && output[0]["nativeSessionId"] == native
+            && output[1]["type"] == "steer_ready"
+            && output[2]["type"] == "outcome"
+            && output[2]["outcome"]["phase"] == "completed"
+            && output[2]["outcome"]["sessionId"] == native
+            && output[2]["outcome"]["steerSubmitted"] == json!([correction]),
+        "Broker does not prove the exact retired command and its only correction"
+    );
+    Ok(())
+}
+
 /// The resident console never writes an original before a committed decision.
 pub(super) fn verify_unreleased_console_original(
     config: &ResidentWorkerConfig,
