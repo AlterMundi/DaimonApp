@@ -264,7 +264,7 @@ pub(super) async fn command(
             .codex
             .workflow_return_history(&native, &physical)
             .await?;
-        let inserted = app.shared.store.retain_completed_codex_final(
+        let (inserted, settled) = app.shared.store.retain_completed_codex_final(
             human,
             selected.local_turn,
             &native,
@@ -273,7 +273,7 @@ pub(super) async fn command(
         )?;
         return Ok(
             json!({"local_turn":selected.local_turn,"native_turn":physical,
-            "new_canonical_finals":inserted,"telegram_publication":false}),
+            "new_canonical_finals":inserted,"settled_inputs":settled,"telegram_publication":false}),
         );
     }
     if let Some(raw) = args.strip_prefix("input recover-legacy-forward ") {

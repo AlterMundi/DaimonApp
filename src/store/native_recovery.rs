@@ -29,7 +29,11 @@ fn completed_boundary_selected_on(
            JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
            JOIN conversation_entry_generations g ON g.session_id=s.id
          WHERE n.local_turn=?1 AND t.from_user_id=?2 AND s.creator_user_id=?2
-           AND n.first_turn=?4 AND n.phase='boundary' AND t.status='failed'
+           AND t.status='failed'
+           AND ((n.first_turn=?4 AND n.phase='boundary')
+             OR (n.phase IN ('boundary','transferred','complete') AND EXISTS (
+               SELECT 1 FROM incoming_updates i JOIN native_input_receipts r USING(update_id)
+               WHERE i.turn_id=t.id AND r.native_thread=?3 AND r.native_turn=?4)))
            AND t.execution_harness='codex' AND t.native_thread_id=?3
            AND s.codex_thread_id=?3 AND s.force_fresh_thread=0
            AND t.execution_generation=g.generation)",
@@ -63,7 +67,7 @@ impl Store {
         native: &str,
         physical: &str,
         observation: &Value,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         anyhow::ensure!(
             observation["id"] == physical && observation["status"] == "completed",
             "The selected native turn has no confirmed completion"
@@ -94,6 +98,21 @@ impl Store {
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
                 .context("Native final item text missing")?;
+            let retained: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT phase,text FROM interaction_native_messages
+                 WHERE native_thread=?1 AND native_turn=?2 AND item_id=?3",
+                    params![native, physical, item],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((phase, retained)) = retained {
+                anyhow::ensure!(
+                    phase.as_deref() == Some("final_answer") && retained == text,
+                    "Completed native item identity was reused with different content"
+                );
+                continue;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO native_recovery_baseline(native_thread,native_turn,item_id)
                  VALUES(?1,?2,?3)",
@@ -109,8 +128,9 @@ impl Store {
                 text,
             )?);
         }
+        let settled = settle_completed_inputs_on(&tx, local, native, physical, &now_string())?;
         tx.commit()?;
-        Ok(inserted)
+        Ok((inserted, settled))
     }
 
     pub(super) fn init_native_recovery(&self) -> Result<()> {
@@ -390,6 +410,15 @@ impl Store {
                     }
                 }
             }
+            if turn["status"] == "completed" {
+                settle_completed_inputs_on(
+                    &tx,
+                    selected.local,
+                    &selected.native,
+                    id,
+                    &now_string(),
+                )?;
+            }
         }
         let last = turns.last().context("Empty native recovery snapshot")?;
         let terminal = last["status"]
@@ -466,13 +495,7 @@ pub(super) fn settle_attached_original_on(
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (local, native, physical) in older {
-        conn.execute(
-            "UPDATE incoming_updates SET status='settled',updated_at=?4
-             WHERE turn_id=?1 AND status='undetermined' AND EXISTS(
-                 SELECT 1 FROM native_input_receipts r WHERE r.update_id=incoming_updates.update_id
-                     AND r.native_thread=?2 AND r.native_turn=?3)",
-            params![local, native, physical, now],
-        )?;
+        settle_completed_inputs_on(conn, local, &native, &physical, now)?;
         conn.execute(
             "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1 AND status='failed'",
             params![local, now],
@@ -484,6 +507,22 @@ pub(super) fn settle_attached_original_on(
         )?;
     }
     Ok(())
+}
+
+fn settle_completed_inputs_on(
+    conn: &Connection,
+    local: i64,
+    native: &str,
+    physical: &str,
+    now: &str,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE incoming_updates SET status='settled',updated_at=?4
+         WHERE turn_id=?1 AND status='undetermined' AND EXISTS(
+             SELECT 1 FROM native_input_receipts r WHERE r.update_id=incoming_updates.update_id
+                 AND r.native_thread=?2 AND r.native_turn=?3)",
+        params![local, native, physical, now],
+    )?)
 }
 
 pub(super) fn input_receipt_on(
@@ -592,12 +631,12 @@ mod tests {
         assert_eq!(
             s.retain_completed_codex_final(100, local, "native", "first", &final_turn)
                 .unwrap(),
-            1
+            (1, 0)
         );
         assert_eq!(
             s.retain_completed_codex_final(100, local, "native", "first", &final_turn)
                 .unwrap(),
-            0
+            (0, 0)
         );
         let conn = s.conn.lock().unwrap();
         let (native_count, publication_count, status): (i64, i64, String) = conn
@@ -614,6 +653,77 @@ mod tests {
             (native_count, publication_count, status),
             (1, 0, "failed".into())
         );
+    }
+
+    #[test]
+    fn exact_completed_continuation_settles_only_its_accepted_corrections() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, _) = start(&s);
+        for id in 40..=42 {
+            let update = serde_json::from_value(json!({"update_id":id,"message":{
+                "message_id":id,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Synthetic"},
+                "chat":{"id":100,"type":"private"},"text":"Correction"
+            }}))
+            .unwrap();
+            s.admit_update(&update).unwrap();
+            s.begin_update(id).unwrap();
+            s.begin_update_steer(id, local).unwrap();
+            s.mark_update_steer_undetermined(id).unwrap();
+        }
+        s.native_input_receipt(local, Some("telegram:100:100:40"), "continuation")
+            .unwrap();
+        s.native_input_receipt(local, Some("telegram:100:100:41"), "other")
+            .unwrap();
+        s.record_turn_finished(local, "failed", None).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE native_collections SET phase='transferred' WHERE local_turn=?1",
+                [local],
+            )
+            .unwrap();
+        assert!(
+            s.check_completed_codex_boundary(100, local, "native", "unobserved")
+                .is_err()
+        );
+        let final_turn = snapshot("continuation", "completed", "Exact final");
+        // This final already went through the ordinary publication path.
+        s.record_native_message(
+            local,
+            "native",
+            "continuation",
+            "continuation-answer",
+            Some("final_answer"),
+            "Exact final",
+        )
+        .unwrap();
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "continuation", &final_turn)
+                .unwrap(),
+            (0, 1)
+        );
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "continuation", &final_turn)
+                .unwrap(),
+            (0, 0)
+        );
+        let conn = s.conn.lock().unwrap();
+        let statuses = conn
+            .prepare("SELECT status FROM incoming_updates ORDER BY update_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(statuses, ["settled", "undetermined", "undetermined"]);
+        let suppressed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_recovery_baseline WHERE native_turn='continuation')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!suppressed);
     }
 
     #[test]

@@ -914,8 +914,11 @@ For a failed local Codex collection boundary whose exact native turn completed,
 the local owner socket accepts `input retain-codex-final JSON` with
 `local_turn`, `native_thread` and `native_turn`. Gateway reads the final from
 Codex and retains it in canonical history under the existing owner and
-generation. Duplicate observations reuse the same item. This operation
-preserves the local collection outcome and reserves no Telegram delivery.
+generation. A later physical turn of the same local collection requires an
+exact stored native input receipt. Any inputs with that exact receipt are
+marked settled after Codex confirms completion. Duplicate observations reuse
+the same item. This operation preserves the local collection outcome and
+reserves no Telegram delivery.
 
 ## Durable request state
 
