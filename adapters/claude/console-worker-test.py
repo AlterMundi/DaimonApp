@@ -5,6 +5,7 @@ import json
 import socket
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -109,6 +110,90 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(worker.goal_reply_body(
             '[Gateway reply correction]\nHello\n<daimon-result>{"requests":[]}</daimon-result>\nProgress',
             "correction"), "Hello")
+
+    def test_console_goal_emits_the_live_reply_and_one_terminal_outcome(self):
+        native, original, attempt, correction = [str(uuid.uuid4()) for _ in range(4)]
+        coord = dict(schema=worker.SCHEMA, inputId=original, sessionId=attempt)
+        goal = "Finish the isolated fixture"
+
+        def row(kind, parent=None, **fields):
+            return dict(sessionId=native, uuid=str(uuid.uuid4()), parentUuid=parent,
+                        type=kind, **fields)
+
+        def assistant(parent, text):
+            return row("assistant", parent, requestId=str(uuid.uuid4()),
+                       message={"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]})
+
+        def goal_status(parent, met, **fields):
+            return row("attachment", parent, attachment=dict(
+                type="goal_status", condition=goal, met=met, **fields))
+
+        def summary(parent):
+            return row("system", parent, subtype="stop_hook_summary", preventedContinuation=False)
+
+        opened = goal_status(None, False, sentinel=True)
+        ingested = row("attachment", opened["uuid"], attachment={"type": "queued_command"})
+        answer = assistant(ingested["uuid"], f"[Gateway reply {correction}]\nStill working."
+                                           f"\n[Gateway end reply {correction}]")
+        feedback = row("user", answer["uuid"], isMeta=True, message={"content": "Stop hook feedback"})
+        continued = goal_status(feedback["uuid"], False)
+        checkpoint = summary(continued["uuid"])
+        final = assistant(checkpoint["uuid"], "Goal complete.")
+        completed = goal_status(final["uuid"], True)
+        stop = summary(completed["uuid"])
+        duration = row("system", stop["uuid"], subtype="turn_duration")
+        batches = [[opened], [ingested, answer, feedback, continued, checkpoint],
+                   [final, completed, stop, duration]]
+        decisions = [dict(coord, type="submission_decision", committed=True, steering=True,
+                          liveCorrectionReplies=True, observeAcceptance=True)]
+        frames = []
+
+        def emitted(_coord, kind, **payload):
+            frames.append((kind, payload))
+            if kind == "input_accepted":
+                decisions.append(dict(coord, type="steer", id=correction, text="How is it going?"))
+
+        def poll():
+            return batches.pop(0) if batches else []
+
+        with tempfile.TemporaryDirectory() as directory:
+            console = Mock(state=Path(directory))
+            console.running_session.return_value = native
+            console.owned_server.return_value = True
+            console.screen.return_value = ""
+            console.paste.side_effect = lambda packet: ingested["attachment"].update(prompt=packet)
+            journal = Mock(offset=0, rows=[])
+            journal.poll.side_effect = poll
+            start = dict(coord, text="/goal " + goal, nativeGoalCommand=True,
+                         humanOriginal=True, freshNativeSessionId=native)
+            profile = {"workspace": directory}
+            start["workspace"] = directory
+            clock = iter(range(100))
+            with (
+                patch.object(worker, "Journal", return_value=journal),
+                patch.object(worker, "events_since", return_value=([], 0)),
+                patch.object(worker.cmw, "account_verified", return_value=True),
+                patch.object(worker.cmw, "send", side_effect=emitted),
+                patch.object(worker.cmw, "frame", side_effect=lambda _: decisions.pop(0)),
+                patch.object(worker.select, "select",
+                             side_effect=lambda *_: ([worker.sys.stdin] if decisions else [], [], [])),
+                patch.object(worker.time, "monotonic", side_effect=lambda: next(clock)),
+                patch.object(worker, "ensure_forwarder"),
+            ):
+                worker.run_turn(profile, "a" * 64, directory, {}, start, coord,
+                                lambda value: frames.append(("outcome", value)), console)
+
+        self.assertEqual([kind for kind, _ in frames], [
+            "prepare_submission", "steer_ready", "input_accepted", "steer_accepted",
+            "steer_reply", "outcome",
+        ])
+        self.assertEqual(frames[-2][1], {
+            "id": correction, "replyId": answer["uuid"], "text": "Still working.",
+        })
+        self.assertEqual(frames[-1][1], {
+            "phase": "completed", "sessionId": native, "text": "Goal complete.",
+            "steerSubmitted": [correction],
+        })
 
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"
