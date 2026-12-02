@@ -178,6 +178,7 @@ operator.main()
             journey = CanonicalRouting(gateway) if mixed or inverse else Inputs(gateway)
             self.addCleanup(journey.close)
             live_correction = os.environ.get("FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION") == "1"
+            output_artifacts = os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS") == "1"
             harness_switch = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_HARNESS_SWITCH") == "1"
             visible_handoff = os.environ.get("FOREGROUND_TEST_VISIBLE_HANDOFF") if telegram_topic else None
             if visible_handoff not in {"1", "entry", "steer"}:
@@ -188,7 +189,7 @@ operator.main()
                 # The seeded topics represent an existing embedded Telegram
                 # install. Only that predecessor runs in the legacy role.
                 selected_binary = journey.binary
-                if Path(selected_binary).name == "daimon-gateway" and (telegram_topic or live_correction):
+                if Path(selected_binary).name == "daimon-gateway" and (telegram_topic or live_correction or output_artifacts):
                     predecessor = journey.root / "telecodex"
                     predecessor.symlink_to(Path(selected_binary).resolve())
                     journey.binary = str(predecessor)
@@ -218,8 +219,7 @@ operator.main()
                     "[interaction]\ntopic_workspace_root=" + json.dumps(str(folder_root)) + "\n", 1))
             adapter_recovery = telegram_topic and os.environ.get(
                 "FOREGROUND_TEST_CLAUDE_ADAPTER_RECOVERY") == "1"
-            output_artifacts = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS") == "1"
-            if adapter_recovery or visible_handoff or output_artifacts:
+            if adapter_recovery or visible_handoff or (output_artifacts and telegram_topic):
                 journey.config.write_text(journey.config.read_text().replace(
                     "[interaction]\n",
                     "[interaction]\ntelegram_projection=true\ntelegram_entry_projection=true\n", 1))
@@ -252,7 +252,7 @@ operator.main()
                     '[telegram]\nexternal_polling=true\nexternal_bot_id=123\n'
                     'api_base="http://127.0.0.1:1"\n',
                 )
-                if live_correction and not telegram_topic:
+                if (live_correction or output_artifacts) and not telegram_topic:
                     gateway_config = gateway_config.replace(
                         '[telegram]\nexternal_polling=true\nexternal_bot_id=123\n',
                         '[telegram]\nenabled=false\n', 1,
@@ -636,6 +636,9 @@ state_root={json.dumps(str(state_root))}
                     journey.wait_control_socket(journey.socket)
                     if live_correction and not telegram_topic:
                         self._live_correction(journey, root, telegram=False, real_console=real_console)
+                        return
+                    if output_artifacts and not telegram_topic:
+                        self._claude_output_artifacts(journey, provider, profile, telegram=False)
                         return
                     if harness_switch:
                         self._claude_harness_switch(journey, provider)
@@ -2739,7 +2742,7 @@ state_root={json.dumps(str(state_root))}
             self.assertEqual(json.loads(source)["transcription"]["audio_sha256"], digest)
             self.assertEqual(len(set(provider.exposures)), 3)
 
-        def _claude_output_artifacts(self, journey, provider, profile):
+        def _claude_output_artifacts(self, journey, provider, profile, *, telegram=True):
             from email import policy
             from email.parser import BytesParser
             from conversation_cold_entry_http_io import Browser
@@ -2748,6 +2751,8 @@ state_root={json.dumps(str(state_root))}
             selected["hostTools"] = ["Write"]
             profile.write_text(json.dumps(selected))
             provider.host_tools = ["Write"]
+            if not telegram:
+                provider.inverse_paired = True
             uploads = []
 
             def upload(method, headers, raw):
@@ -2773,10 +2778,13 @@ state_root={json.dumps(str(state_root))}
                                for row in browser.get("/api/interaction/sessions")["sessions"]
                                if row["audio_key"] == "100:7")
             expected = []
-            for surface in ("Telegram", "Conversation"):
+            telegram_calls = len(journey.telegram_methods)
+            for surface in (("Telegram", "Conversation") if telegram else ("Conversation",)):
                 provider.original = f"Create the {surface} fixture deliverable."
                 name, content = f"{surface}.txt", f"Exact {surface} file bytes.\n"
                 provider.output_artifact = {"name": name, "text": content}
+                if surface == "Conversation":
+                    provider.long_output = "Texto de prueba. " + "🧪ñ" * 12000 + "Fin íntegro."
                 provider.calls.clear()
                 provider.paired_human = surface == "Telegram"
                 provider.routed_paired_human = None if surface == "Telegram" else 100
@@ -2788,23 +2796,32 @@ state_root={json.dumps(str(state_root))}
                     provider.human_original = str(uuid.uuid4())
                     browser.text(provider.original, reply=destination, original_id=provider.human_original)
                 expected.append((name, content.encode()))
-                journey.wait(lambda: provider.failure or len(uploads) == len(expected), seconds=25)
+                if surface == "Conversation":
+                    expected.append(("respuesta-completa.md", provider.long_output.encode()))
+                journey.wait(lambda: provider.failure or journey.row(
+                    "SELECT COUNT(*) FROM interaction_artifacts"
+                ) == [(len(expected),)], seconds=25)
+                if telegram:
+                    journey.wait(lambda: provider.failure or len(uploads) == len(expected), seconds=25)
+                    self.assertCountEqual(uploads, expected)
                 self.assertIsNone(provider.failure, surface)
-                self.assertEqual(uploads, expected)
                 journey.idle()
             rows = journey.row(
                 "SELECT a.name,a.native_thread,a.native_turn,r.id FROM interaction_artifacts a "
                 "JOIN interaction_results r ON r.local_turn=a.source_local AND r.native_thread=a.native_thread "
                 "AND r.native_turn=a.native_turn AND r.item_id=a.native_item ORDER BY a.rowid"
             )
-            self.assertEqual([row[0] for row in rows], [name for name, _ in expected])
+            self.assertCountEqual([row[0] for row in rows], [name for name, _ in expected])
             self.assertEqual({row[1] for row in rows}, {provider.artifact_native_session})
-            self.assertEqual(len({row[2] for row in rows}), 2)
+            self.assertEqual(len({row[2] for row in rows}), 2 if telegram else 1)
             entries = browser.get("/api/interaction/artifacts")["items"]
-            selected = next(entry for entry in entries if entry["name"] == "Conversation.txt")
-            response = browser.client.get("/api/interaction/artifacts/" + selected["id"],
-                                          headers=browser.headers)
-            self.assertEqual((response.status_code, response.content), (200, expected[-1][1]))
+            for name, content in expected[1:] if telegram else expected:
+                selected = next(entry for entry in entries if entry["name"] == name)
+                response = browser.client.get("/api/interaction/artifacts/" + selected["id"],
+                                              headers=browser.headers)
+                self.assertEqual((response.status_code, response.content), (200, content))
+            if not telegram:
+                self.assertEqual(len(journey.telegram_methods), telegram_calls)
 
         def _telegram_attachments(self, journey, provider):
             import base64
@@ -3913,7 +3930,8 @@ if __name__ == "__main__":
     direct = engine == "claude" and os.environ.get("FOREGROUND_TEST_INTERACTION_DIRECT") == "1"
     mixed = direct and os.environ.get("FOREGROUND_TEST_MIXED_HARNESSES") == "1"
     telegram_topic = engine == "claude" and os.environ.get("FOREGROUND_TEST_TELEGRAM_TOPIC") == "1"
-    inverse = telegram_topic or os.environ.get("FOREGROUND_TEST_INVERSE_HARNESSES") == "1"
+    inverse = (telegram_topic or os.environ.get("FOREGROUND_TEST_INVERSE_HARNESSES") == "1"
+               or os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS") == "1")
     signed_interrupt = os.environ.get("FOREGROUND_TEST_SIGNED_INTERRUPT")
     if signed_interrupt not in {"1", "before", "crash", "return-crash"}:
         signed_interrupt = None
