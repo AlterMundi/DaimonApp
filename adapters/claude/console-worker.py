@@ -817,6 +817,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         return
     command_turn = command is not None
     argument = command.removeprefix("/goal").strip() if authorized_goal else ""
+    if argument.lower() in {"pause", "resume"}:
+        # These are Gateway controls. Sending them literally would replace
+        # the real condition with the word "pause" or "resume" in Claude.
+        outcome({"phase": "not_submitted", "reason": "claude_goal_control_unavailable"})
+        return
     goal_condition = argument if argument and argument.lower() not in GOAL_CLEAR else None
     packet = command if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)

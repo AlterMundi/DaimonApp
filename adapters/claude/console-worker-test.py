@@ -279,6 +279,23 @@ class ConsoleTests(unittest.TestCase):
         receipt["attachment"]["sentinel"] = False
         self.assertFalse(worker.native_goal_set(receipt, "same", condition))
 
+    def test_gateway_pause_and_resume_never_reach_the_native_console_as_conditions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = {"workspace": directory}
+            start = {"nativeGoalCommand": True, "freshNativeSessionId": str(uuid.uuid4())}
+            with patch.object(worker.cmw, "account_verified", return_value=True):
+                for action in ("pause", "RESUME", "  pause  "):
+                    with self.subTest(action=action):
+                        outcome, console = Mock(), Mock()
+                        worker.run_turn(
+                            profile, "scope", Path(directory), {},
+                            dict(start, text=f"/goal {action}"), {}, outcome, console,
+                        )
+                        outcome.assert_called_once_with({
+                            "phase": "not_submitted", "reason": "claude_goal_control_unavailable",
+                        })
+                        self.assertEqual(console.mock_calls, [])
+
     def test_previous_terminal_cannot_finish_a_later_correction(self):
         self.assertFalse(worker.settled_console_reply(10, 14, ["first", "late"], ["first"]))
         self.assertFalse(worker.settled_console_reply(None, 24, ["first", "late"], ["first", "late"]))

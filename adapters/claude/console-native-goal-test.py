@@ -77,7 +77,26 @@ def qualify(binary):
                 "The long command did not produce an exact native goal receipt",
             )
             assert console.owned_server() and console.server_pid() == pid
-            print("PASS stale socket recovery, unchanged console across native commands, and exact 2479-character goal receipt")
+
+            # Claude's literal "pause" would set a new goal. Gateway needs
+            # a confirmed clear followed by a restore of the original condition.
+            subsequent.command("/goal clear")
+            require_observation(lambda: "Goal cleared" in subsequent.screen(),
+                                "Native clear did not acknowledge the selected goal")
+            subsequent.command("/goal")
+            require_observation(lambda: "No goal set" in subsequent.screen(),
+                                "Goal status still shows an active condition after clear")
+            subsequent.key("Escape")
+            require_observation(lambda: "Esc to close" not in subsequent.screen() and "❯" in subsequent.screen(),
+                                "Native input did not reopen for goal restore")
+            journal.offset = transcript.stat().st_size
+            subsequent.command("/goal " + condition)
+            require_observation(
+                lambda: any(worker.native_goal_set(row, native, condition) for row in journal.poll()),
+                "Goal restore did not produce a fresh receipt for the original condition",
+            )
+            assert subsequent.running_session() == native and subsequent.server_pid() == pid
+            print("PASS native clear and exact goal restore in the same console and session")
         finally:
             console.stop()
             console.clear_stale_socket()
