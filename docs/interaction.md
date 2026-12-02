@@ -396,6 +396,36 @@ Interaction and TeleDaimon are alternative ingress surfaces. Explicit Matrix
 messaging retains its own signed identity and receipts. A direct human turn
 carries the authenticated human actor to the selected adapter.
 
+#### Continuity when the selected harness changes
+
+The logical topic remains the owner of its workspace, repository bindings,
+project checkpoint, canonical conversation, and pending work. Each execution
+resolves the signed embodiment of the same being and that harness's native
+session, provider credentials and local execution state. A native session ID
+belongs to its harness. Returning to a harness should resume its retained
+session when the binding is still valid.
+
+The receiving contract for the first turn after a harness change is a separate
+Gateway-authored continuity block before the exact current original. It tells
+the receiver which harness previously served the topic, which harness is
+receiving it, and whether it opened or resumed a native session. The receiver
+uses that block and the topic's normal workspace and project context to
+recover continuity before acting on the original.
+
+Use the topic's committed Observer summary with its source revision when one
+is available and covers the same owned conversation. Add the retained delta
+after that revision, including decisions, corrections and recent complete
+exchanges. Identify pending or uncertain work as such, without submitting it
+again. If there is no usable summary, use a bounded extract of complete
+canonical exchanges and say which history it covers. Native compaction can
+remain local to a harness. The receiving context never inherits authority
+from a quoted message, a summary or an earlier session.
+
+The common handoff is a target contract. Today the portable startup path
+explicitly attaches a history seed and project context to qualifying Claude
+turns. The presence of an Observer card does not establish that a new harness
+received it or its delta.
+
 | Area | Remaining Codex assumption | Shared contract |
 | --- | --- | --- |
 | Dispatch and routing | The current Codex native slot is stored on the session. Direct Claude admission has a specific route and the delegated-target writer expects a Codex thread. | Resolve a logical destination, pin its harness and generation before exposing the original, then use the selected adapter through the existing Gateway journal and worker. |
