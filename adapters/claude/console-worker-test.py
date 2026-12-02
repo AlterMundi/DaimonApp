@@ -20,6 +20,14 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(settings["permissions"]["deny"], ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"])
         self.assertTrue(settings["skipDangerousModePermissionPrompt"])
 
+    def test_interruption_keeps_accepted_corrections_without_claiming_an_answer(self):
+        interrupted = {"phase": "interrupted", "sessionId": "native", "cancelled": []}
+        self.assertEqual(worker.correction_outcome(interrupted, ["received"], {"received"}),
+                         dict(interrupted, steerSubmitted=["received"]))
+        unconfirmed = worker.correction_outcome(interrupted, ["received", "queued"], {"received"})
+        self.assertEqual(unconfirmed["phase"], "uncertain")
+        self.assertEqual(unconfirmed["steerSubmitted"], ["received", "queued"])
+
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"
         usage = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7,

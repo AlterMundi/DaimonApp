@@ -554,8 +554,8 @@ def idle_now(console):
     return not console.working()
 
 
-def correction_outcome(value, submitted):
-    if value["phase"] == "interrupted" and submitted:
+def correction_outcome(value, submitted, accepted):
+    if value["phase"] == "interrupted" and set(submitted).difference(accepted):
         # The console cannot attest which queued pastes Escape discarded.
         return {"phase": "uncertain", "sessionId": value["sessionId"],
                 "reason": "console_interrupted_with_corrections",
@@ -671,6 +671,7 @@ def full_reply(text, start):
 
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console):
     submitted_steers = []
+    accepted_steers = set()
     answered_steers = []
     turn_rows = []
 
@@ -681,7 +682,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             usage = turn_usage(turn_rows, native)
             if usage:
                 value = dict(value, sessionUsage=usage)
-        send_outcome(correction_outcome(value, submitted_steers))
+        send_outcome(correction_outcome(value, submitted_steers, accepted_steers))
 
     text = start["text"]
     workspace = profile["workspace"]
@@ -786,7 +787,6 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     checkpoint_at = time.monotonic()
     checkpoint_text = ""
     checkpoints = 0
-    accepted_steers = set()
     pending_steers = {}
     last_text = ""
     final_answer_id = None
