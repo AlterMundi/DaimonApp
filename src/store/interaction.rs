@@ -811,6 +811,8 @@ pub(super) fn recover_on(
                                AND t.from_user_id=?2 AND t.execution_harness='claude'
                                AND t.execution_generation=g.generation
                                AND t.status='completed' AND t.native_thread_id IS NOT NULL
+                               AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
+                                 WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
                                AND EXISTS(SELECT 1 FROM interaction_instructions i
                                  WHERE i.session_id=t.session_id AND i.phase='accepted'
                                  AND json_extract(i.doc,'$.local_turn')=t.id

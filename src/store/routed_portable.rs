@@ -2109,6 +2109,40 @@ impl Store {
         ).optional()?)
     }
 
+    /// Move only the selected Claude execution to a fresh native session.
+    /// The logical generation and its pending requests remain owned by this topic.
+    pub(crate) fn renew_claude_native(
+        &self,
+        key: SessionKey,
+        human: i64,
+        predecessor: Uuid,
+        original: Uuid,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, key)? && !super::maintenance_writer_held_on(&tx, key)?,
+            "Topic is held"
+        );
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO claude_native_renewals(session_id,generation,predecessor_turn,original)
+             SELECT s.id,g.generation,t.id,?5 FROM sessions s
+             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+             JOIN conversation_entry_generations g ON g.session_id=s.id
+             JOIN turns t ON t.id=(SELECT max(p.id) FROM turns p WHERE p.session_id=s.id
+               AND p.execution_generation=g.generation AND p.execution_harness='claude'
+               AND p.native_thread_id IS NOT NULL)
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
+               AND t.native_thread_id=?4 AND t.status='completed'
+               AND NOT EXISTS(SELECT 1 FROM turns running WHERE running.session_id=s.id AND running.status='running')
+               AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
+                 AND i.phase IN ('queued','submitting','steering'))",
+            params![key.chat_id,key.thread_id,human,predecessor.to_string(),original.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub(crate) fn routed_claude_continuations(
         &self,
         local: i64,
@@ -2123,7 +2157,7 @@ impl Store {
             "WITH prior AS (
                 SELECT p.id,p.status,p.native_thread_id,p.execution_native_scope AS scope
                 FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
-                WHERE p.id<t.id AND p.execution_harness='claude'
+                WHERE p.id<t.id AND p.id>?4 AND p.execution_harness='claude'
                   AND p.execution_generation=t.execution_generation
                   AND (p.execution_native_scope='resume_unavailable'
                        OR (p.native_thread_id IS NOT NULL
@@ -2193,7 +2227,12 @@ impl Store {
              ORDER BY id DESC LIMIT 8",
         )?;
         let rows = entries.query_map(
-            params![local, serde_json::to_string(body)?, goal_control],
+            params![
+                local,
+                serde_json::to_string(body)?,
+                goal_control,
+                super::claude_renewal_cutoff_on(&conn, local)?
+            ],
             |row| {
                 Ok(ClaudeContinuation {
                     session_id: row.get(0)?,
@@ -4301,6 +4340,68 @@ mod tests {
                 .validate_portable_activity(key, 100, "agy-native", true)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn claude_native_renewal_preserves_pending_handoffs_and_selects_only_the_successor()
+    -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let prior = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let original = Uuid::new_v4();
+        let insert = |native: Option<Uuid>| -> Result<i64> {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,
+                    execution_generation,execution_harness,native_thread_id)
+                 SELECT ?1,100,'fixture','completed',?2,generation,'claude',?3
+                 FROM conversation_entry_generations WHERE session_id=?1",
+                params![session.id, now_string(), native.map(|id| id.to_string())],
+            )?;
+            Ok(conn.last_insert_rowid())
+        };
+        let old = insert(Some(prior))?;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("INSERT INTO interaction_session_requests
+                          (id,human_id,caller_chat,caller_topic,parent_instruction,target_instruction,phase,doc)
+                          VALUES('pending',100,100,7,'parent','target','requested','{}')", [])?;
+        }
+        let first = insert(None)?;
+        assert_eq!(
+            store.topic_native_predecessor(first)?.as_deref(),
+            Some(prior.to_string().as_str())
+        );
+        assert!(!store.renew_claude_native(key, 101, prior, original)?);
+        assert!(!store.renew_claude_native(key, 100, next, original)?);
+        assert!(store.renew_claude_native(key, 100, prior, original)?);
+        assert!(!store.renew_claude_native(key, 100, prior, original)?);
+        assert!(store.topic_native_predecessor(first)?.is_none());
+        let bound = insert(Some(next))?;
+        assert!(store.topic_native_predecessor(bound)?.is_none());
+        let second = insert(None)?;
+        assert!(!store.renew_claude_native(key, 100, next, original)?);
+        assert_eq!(
+            store.topic_native_predecessor(second)?.as_deref(),
+            Some(next.to_string().as_str())
+        );
+        let conn = store.conn.lock().unwrap();
+        let (same_generation, cut, pending): (bool, i64, String) = conn.query_row(
+            "SELECT (SELECT count(DISTINCT execution_generation)=1 FROM turns WHERE session_id=?1),
+                (SELECT predecessor_turn FROM claude_native_renewals WHERE session_id=?1),
+                (SELECT phase FROM interaction_session_requests WHERE id='pending')",
+            [session.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(
+            (same_generation, cut, pending),
+            (true, old, "requested".into())
+        );
+        Ok(())
     }
 
     #[test]

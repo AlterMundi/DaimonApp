@@ -115,7 +115,19 @@ fn record_turn_started_on(
     Ok(id)
 }
 
-// A portable topic may have one native session per harness and generation.
+fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT max(r.predecessor_turn) FROM turns t JOIN claude_native_renewals r
+         ON r.session_id=t.session_id AND r.generation=t.execution_generation
+         WHERE t.id=?1 AND t.execution_harness='claude'",
+            [local],
+            |row| row.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0))
+}
+
+// A portable topic keeps the latest native session after its explicit renewal.
 fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<String>> {
     Ok(conn
         .query_row(
@@ -123,9 +135,9 @@ fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<S
            ON prior.session_id=active.session_id
           AND prior.execution_generation=active.execution_generation
           AND prior.execution_harness=active.execution_harness
-         WHERE active.id=?1 AND prior.id<active.id AND prior.native_thread_id IS NOT NULL
+         WHERE active.id=?1 AND prior.id<active.id AND prior.id>?2 AND prior.native_thread_id IS NOT NULL
          ORDER BY prior.id DESC LIMIT 1",
-            [local],
+            params![local, claude_renewal_cutoff_on(conn, local)?],
             |row| row.get(0),
         )
         .optional()?)

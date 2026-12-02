@@ -41,7 +41,7 @@ pub(super) async fn telegram_command(
     if args.starts_with("creation empty ") {
         bail!("Empty topic controls require the local owner socket");
     }
-    if args.starts_with("topics workspace ") {
+    if args.starts_with("topics workspace ") || args.starts_with("topics renew-claude ") {
         bail!("Topic workspace controls require the local owner socket");
     }
     if let Some(selected) = args.strip_prefix("matrix ")
@@ -109,6 +109,59 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
+    }
+    if let Some(raw) = args.strip_prefix("topics renew-claude ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Renewal {
+            topic: i64,
+            predecessor: Uuid,
+            original: Uuid,
+            handoff: Uuid,
+        }
+        let request: Renewal = serde_json::from_str(raw)?;
+        let cfg = routing::profile(&app.shared)?;
+        let key = crate::models::SessionKey::new(cfg.chat_id, Some(request.topic));
+        anyhow::ensure!(
+            cfg.human_id == human
+                && key != cfg.entry()
+                && routing::portable_topic(&app.shared, key).is_some_and(
+                    |(engine, _)| engine == crate::interaction::ForegroundEngine::Claude
+                ),
+            "Expected an owned Claude work topic"
+        );
+        let store = &app.shared.store;
+        let id = request.original.to_string();
+        let original = store
+            .interaction_instruction(&id, human)?
+            .context("Human original missing")?;
+        anyhow::ensure!(
+            original.phase == crate::interaction::TransportPhase::Accepted
+                && store.interaction_author(&id, human)?.is_none()
+                && store.interaction_session_parent_eligible(&id, human)?,
+            "Expected an accepted human authorization"
+        );
+        let handoff = store.session_hold(human, &request.handoff.to_string())?;
+        let target = store
+            .interaction_instruction(&handoff.target_instruction, human)?
+            .context("Held handoff input missing")?;
+        anyhow::ensure!(
+            handoff.phase == "requested"
+                && handoff.hold.is_some_and(|hold| hold.phase
+                    == crate::interaction::session_hold::HoldPhase::Held
+                    && hold.spec.expires_at > chrono::Utc::now())
+                && handoff.parent_instruction == id
+                && target.target == key
+                && target.phase == crate::interaction::TransportPhase::RetainedUnsent
+                && target.local_turn.is_none()
+                && !target.native_input_accepted,
+            "Expected the exact held handoff to the selected topic"
+        );
+        let renewed =
+            store.renew_claude_native(key, human, request.predecessor, request.original)?;
+        return Ok(
+            json!({"topic":request.topic,"predecessor":request.predecessor,"renewed":renewed}),
+        );
     }
     if let Some(selected) = args.strip_prefix("topics console-output ") {
         use base64::Engine as _;
