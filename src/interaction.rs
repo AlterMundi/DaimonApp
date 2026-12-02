@@ -56,7 +56,7 @@ pub struct InteractionConfig {
     /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
     #[serde(default)]
     pub claude_quota_resume_topics: Vec<i64>,
-    /// Explicit disposable qualification scopes for read-only handoff turns.
+    /// Owned topics that require a read-only acknowledgement before handoff work.
     #[serde(default)]
     pub handoff_acknowledgement_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
@@ -794,6 +794,24 @@ impl InteractionConfig {
             .foreground(engine)
             .filter(|config| config.interaction_direct)?;
         Some((engine, config))
+    }
+
+    pub(crate) fn requires_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        key.chat_id == self.chat_id && self.handoff_acknowledgement_topics.contains(&key.thread_id)
+    }
+
+    pub(crate) fn supports_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        if key.chat_id != self.chat_id {
+            return false;
+        }
+        self.portable_route(key).map_or_else(
+            || cfg!(unix) && self.codex_visible_handoff(key),
+            |(engine, worker)| match engine {
+                ForegroundEngine::Claude => true,
+                ForegroundEngine::Goose => worker.supports_attributed_handoffs(engine),
+                _ => false,
+            },
+        )
     }
 
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {

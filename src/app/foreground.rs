@@ -2161,7 +2161,7 @@ pub(super) async fn run_routed_portable(
     let acknowledgement_work_pin =
         store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
     let handoff_acknowledgement = acknowledgement_work_pin.is_none()
-        && super::routing::handoff_acknowledgement_configured(&cfg, input)
+        && cfg.requires_handoff_acknowledgement(input.target)
         && author
             .as_ref()
             .is_some_and(super::routing::handoff_acknowledgement_author);

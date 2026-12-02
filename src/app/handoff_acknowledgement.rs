@@ -13,9 +13,11 @@ pub(super) fn codex_selected(shared: &AppShared, input: &Instruction) -> Result<
         .target_execution
         .as_ref()
         .is_some_and(|binding| binding.harness == crate::execution::Harness::Codex)
-        && shared.config.interaction.as_ref().is_some_and(|config| {
-            super::routing::handoff_acknowledgement_configured(config, input)
-        })
+        && shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|config| config.requires_handoff_acknowledgement(input.target))
         && shared
             .store
             .interaction_author(&input.id, input.human_id)?

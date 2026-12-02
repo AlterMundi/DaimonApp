@@ -1587,38 +1587,13 @@ pub(super) fn suspend_resident_recovery(shared: &AppShared, key: SessionKey, roo
     }
 }
 
-pub(super) fn handoff_acknowledgement_configured(
-    config: &crate::interaction::InteractionConfig,
-    input: &Instruction,
-) -> bool {
-    input.target.chat_id == config.chat_id
-        && config
-            .handoff_acknowledgement_topics
-            .contains(&input.target.thread_id)
-        && input
-            .target_execution
-            .as_ref()
-            .is_some_and(|binding| match binding.harness {
-                crate::execution::Harness::Claude => true,
-                crate::execution::Harness::Codex => cfg!(unix),
-                crate::execution::Harness::Goose => {
-                    cfg!(target_os = "linux")
-                        && config
-                            .goose_foreground
-                            .as_ref()
-                            .is_some_and(|worker| worker.goose_topic_store_id.is_some())
-                }
-                _ => false,
-            })
-}
-
 pub(super) fn handoff_acknowledgement_author(author: &serde_json::Value) -> bool {
     author["kind"] == "session_request" && author["claude_goal"] != true
 }
 
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
     let needs_acknowledgement = shared.config.interaction.as_ref().is_some_and(|config| {
-        handoff_acknowledgement_configured(config, i)
+        config.requires_handoff_acknowledgement(i.target)
             && match shared.store.interaction_author(&i.id, i.human_id) {
                 Ok(author) => author.as_ref().is_some_and(handoff_acknowledgement_author),
                 Err(_) => true,
@@ -1683,6 +1658,18 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
+    if cfg.requires_handoff_acknowledgement(i.target)
+        && !cfg.supports_handoff_acknowledgement(i.target)
+        && shared
+            .store
+            .interaction_author(&i.id, i.human_id)?
+            .as_ref()
+            .is_some_and(handoff_acknowledgement_author)
+    {
+        tracing::warn!(instruction = %i.id, "Read-only acknowledgement unavailable; handoff remains retained");
+        finished(shared, i.target, &i.id, i.human_id);
+        return Ok(false);
+    }
     let configured = cfg
         .portable_route(i.target)
         .map(|(engine, route)| (engine.harness(), &route.transport.source));

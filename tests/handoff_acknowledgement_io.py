@@ -118,8 +118,8 @@ class CodexAcknowledgementJourney(CanonicalRouting):
         }})
 
 
-def run(binary, *, telegram, codex=False, goose=False):
-    journey = CodexAcknowledgementJourney(binary) if codex else CanonicalRouting(binary)
+def run(binary, *, telegram, harness="claude"):
+    journey = CodexAcknowledgementJourney(binary) if harness == "codex" else CanonicalRouting(binary)
     try:
         journey.start()
         for topic in (1, 7, 8):
@@ -141,14 +141,13 @@ def run(binary, *, telegram, codex=False, goose=False):
             "telegram_projection=true\ntelegram_entry_projection=true\n", 1)
         if not telegram:
             config = config.replace("[telegram]\n", "[telegram]\nenabled=false\n", 1)
-        if codex:
+        if harness == "codex":
             journey.exposures = log
             cwd, = journey.row("SELECT cwd FROM sessions WHERE thread_id=7")[0]
             (Path(cwd) / "acknowledgement.txt").write_text("Checkout fixture.")
             config += journey.target_config
         else:
-            harness = "goose" if goose else "claude"
-            store = f'goose_topic_store_id="{uuid.uuid4()}"\n' if goose else ""
+            store = f'goose_topic_store_id="{uuid.uuid4()}"\n' if harness == "goose" else ""
             config += journey.target_config.replace('name="Alpha"', f'name="Alpha"\nharness="{harness}"')
             config += f"""
 [interaction.{harness}_foreground]
@@ -194,6 +193,13 @@ timeout_seconds=5
             "parent_instruction": parent["instruction"], "request_id": "clarification-fixture",
             "selector": "Alpha", "text": "Review the fixture project.", "report_to_topic": True,
         })
+        if harness == "muse":
+            assert admission["kind"] == "handoff_acknowledgement_unavailable", admission
+            assert admission["admitted"] is False
+            assert not journey.instructions(7)
+            assert not log.exists()
+            print("PASS a topic requiring acknowledgement cannot fall back to unrestricted Muse work.")
+            return
         assert admission.get("new_admission"), admission
         instruction = admission["instruction"]["id"]
         journey.wait(lambda: journey.row("SELECT phase FROM interaction_handoff_acknowledgements "
@@ -236,8 +242,7 @@ timeout_seconds=5
         assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
                            (instruction,)) == [(1,)]
         assert len(log.read_text().splitlines()) == 2
-        harness = "Codex" if codex else "Goose" if goose else "Claude"
-        print(f"PASS {harness} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
+        print(f"PASS {harness.capitalize()} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
               "paired reply settled the exact question, original ran once on the same native session.")
     finally:
         journey.close()
@@ -248,4 +253,5 @@ if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     for harness in ("claude", "codex", "goose"):
         for telegram in (False, True):
-            run(binary, telegram=telegram, codex=harness == "codex", goose=harness == "goose")
+            run(binary, telegram=telegram, harness=harness)
+    run(binary, telegram=False, harness="muse")
