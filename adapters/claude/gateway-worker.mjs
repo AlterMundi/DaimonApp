@@ -603,6 +603,24 @@ async function main() {
     process.exitCode = code ?? 1;
     return;
   }
+  if (flag === '--sdk-topic-receipt' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
+        || !/^[1-9][0-9]{0,18}$/.test(request.topicId) || !UUID.test(request.inputId)
+        || !UUID.test(request.sessionId) || typeof request.workspace !== 'string'
+        || !isAbsolute(request.workspace)) {
+      throw new Error('Invalid SDK topic receipt coordinates');
+    }
+    const consoleTopics = JSON.parse(await privateBytes(CONSOLE_TOPICS, 16 * 1024));
+    if (Object.hasOwn(consoleTopics, request.topicId)) {
+      throw new Error('This topic is selected for an interactive console');
+    }
+    const profile = await ownerProfile(path);
+    if (!(await stat(request.workspace)).isDirectory()) throw new Error("Invalid SDK topic workspace");
+    await providerEnvironment(profile, AbortSignal.timeout(5000));
+    process.stdout.write(JSON.stringify({...request, mode: 'sdk'}) + '\n');
+    return;
+  }
   if (flag === '--check-profile' && extra.length === 0) {
     const profile = await ownerProfile(path);
     await access(profile.binary, constants.X_OK);
