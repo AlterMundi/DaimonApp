@@ -19,6 +19,7 @@ pub(crate) enum Recovery {
     NativeOutput,
     CanonicalAttention,
     KnownUnsentReturns,
+    HandoffReady,
     Artifacts,
 }
 
@@ -63,18 +64,21 @@ pub(crate) async fn run(
     owner: &impl Maintenance,
     shutdown: &CancellationToken,
     interval: Duration,
+    handoff_ready: &tokio::sync::Notify,
 ) {
     assert!(
         !interval.is_zero(),
         "Backend heartbeat requires a nonzero interval"
     );
+    let mut scheduled = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    scheduled.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(interval) => {}
+            _ = scheduled.tick() => tick(owner, shutdown).await,
+            _ = handoff_ready.notified() => owner.recover(Recovery::HandoffReady).await,
         }
-        tick(owner, shutdown).await;
     }
 }
 
@@ -150,7 +154,8 @@ mod tests {
     async fn idle_wait_is_cancellable_without_starting_a_tick() {
         let owner = owner(Ownership::Held);
         let stop = CancellationToken::new();
-        let task = run(&owner, &stop, Duration::from_secs(30));
+        let handoff_ready = tokio::sync::Notify::new();
+        let task = run(&owner, &stop, Duration::from_secs(30), &handoff_ready);
         tokio::pin!(task);
         tokio::select! {
             biased;

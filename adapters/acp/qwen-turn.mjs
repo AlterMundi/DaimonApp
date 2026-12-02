@@ -6,13 +6,36 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { nativeCorrections } from './native-corrections.mjs';
 import { loadAcpSession, runAcpTurn, validateSessionId } from './turn.mjs';
 
+// Built-in catalog of the pinned Qwen 0.28.7 ACP worker. Bare mode
+// suppresses discovery but ignores the CLI core-tools allowlist.
+const ACKNOWLEDGEMENT_EXCLUSIONS = [
+  'advisor', 'agent', 'artifact', 'ask_user_question', 'autofix_pr', 'create_sub_session',
+  'cron_create', 'cron_delete', 'cron_list', 'display_image', 'edit', 'enter_plan_mode',
+  'enter_worktree', 'exec', 'exit_plan_mode', 'exit_worktree', 'get_goal', 'image_gen',
+  'list_agents', 'loop_wakeup', 'lsp', 'manage_memory', 'monitor', 'notebook_edit',
+  'omni_caption_audio', 'omni_caption_image', 'omni_clip_audio', 'omni_clip_image',
+  'omni_clip_video', 'omni_convert_image', 'omni_downsample_audio', 'omni_downsample_image',
+  'omni_downscale_video', 'omni_extract_audio', 'omni_extract_keyframes', 'omni_ocr_image',
+  'omni_recall_media_memory', 'omni_transcribe_audio', 'omni_understand_video_segments',
+  'propose_goal', 'read_mcp_resource', 'record_artifact', 'record_source', 'report_findings',
+  'request_shutdown', 'run_shell_command', 'save_memory', 'search_memory', 'send_message',
+  'skill', 'structured_output', 'task_create', 'task_list', 'task_stop', 'task_update',
+  'team_create', 'team_delete', 'team_plan_approval', 'todo_write', 'tool_call',
+  'tool_search', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'write_file',
+  'zoom_image',
+];
+
 /** Run a turn using an owner-selected Qwen profile and an exact topic binding. */
 export async function runQwenTurn({
   binary, cwd, env, mcpServers, nativeSessionId, freshSessionId, model, text, instructions,
-  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections, unrestricted = false,
+  beforeSubmit, signal, interruptSignal, onInputAccepted, onToolUpdate, allowLongTurn, takeCorrections, unrestricted = false, acknowledgement = false,
 }) {
   const args = ['--acp', '--no-telemetry'];
-  if (unrestricted) args.push('--approval-mode', 'yolo');
+  if (acknowledgement) args.push('--approval-mode', 'plan', '--exclude-tools', ...ACKNOWLEDGEMENT_EXCLUSIONS);
+  else if (unrestricted) args.push('--approval-mode', 'yolo');
+  if (acknowledgement && (!model || mcpServers.length || takeCorrections || unrestricted)) {
+    throw new TypeError('Qwen acknowledgement requires the pinned model and read-only tool path');
+  }
   if (model) args.push('--bare', '--auth-type', 'openai', '--model', model);
   function verifyModel(selection) {
     if (!model) return;

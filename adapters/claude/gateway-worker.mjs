@@ -583,6 +583,25 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
+  if (flag === '--console-terminal-receipt' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
+        || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
+        || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)) {
+      throw new Error('Invalid console receipt coordinates');
+    }
+    const profile = await consoleSelection(request.topicId);
+    if (!profile) throw new Error('No owner-selected console for this receipt');
+    const { topicId, ...coordinates } = request;
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'),
+      '--terminal-receipt', profile], { stdio: ['pipe', 'inherit', 'inherit'] });
+    const finished = once(child, 'exit');
+    child.stdin.end(JSON.stringify(coordinates) + '\n');
+    const [code] = await finished;
+    process.exitCode = code ?? 1;
+    return;
+  }
   if (flag === '--check-profile' && extra.length === 0) {
     const profile = await ownerProfile(path);
     await access(profile.binary, constants.X_OK);
@@ -679,6 +698,7 @@ async function main() {
     const routedHuman = first?.routedHuman === true;
     const routedHostAccess = first?.routedHostAccess === true;
     const fullAccess = first?.humanOriginal === true || routedHostAccess;
+    const handoffAcknowledgement = first?.handoffAcknowledgement === true;
     const progressOffered = fullAccess && first?.progressStream === true;
     const alternates = Object.hasOwn(first ?? {}, 'resumeAlternates') ? first.resumeAlternates : [];
     const validResume = prior => closed(prior, ['sessionId', 'scope',
@@ -691,6 +711,7 @@ async function main() {
       ...(subscriptionRequired ? ['subscriptionRequired'] : []),
       ...(controllerSelected ? ['controller'] : []), ...(routedHuman ? ['routedHuman'] : []), ...(routedHostAccess ? ['routedHostAccess'] : []),
       ...(nativeGoalCommand ? ['nativeGoalCommand'] : []),
+      ...(handoffAcknowledgement ? ['handoffAcknowledgement'] : []),
       ...(progressOffered ? ['progressStream'] : []),
       ...(attachments === undefined ? [] : ['attachments']),
       ...(sessionInstructions === undefined ? [] : ['sessionInstructions']),
@@ -703,6 +724,9 @@ async function main() {
       ...(historySeed === undefined ? [] : ['historySeed']),
       ...(interruption === undefined ? [] : ['interruption']),
       ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
+      || (handoffAcknowledgement && (!routedHostAccess
+        || nativeGoalCommand || progressOffered || attachments !== undefined
+        || outputDirectory !== undefined))
       || (subscriptionRequired && !profile.subscriptionEmail)
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
@@ -812,14 +836,23 @@ async function main() {
       const executable = await access(command, constants.X_OK).then(() => true, () => false);
       if (executable) sharedDmkWriter = command;
     }
+    // The acknowledgement presents no controller to the SDK. Use the
+    // ordinary routed worker's scope so the two turns share native history.
+    const scopeController = controllerSelected || handoffAcknowledgement;
     const scopeInputs = [profile, binding ?? '', skillScopeRevision(profile, skills), foundation,
-      hostTools, fullAccess, controllerSelected, sessionInstructions];
+      hostTools, fullAccess, scopeController, sessionInstructions];
     const continuityScope = turnScope(...scopeInputs);
     const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
     const previous = [first.resume, ...alternates].find(prior =>
       prior?.scope === continuityScope || prior?.scope === activeScope);
+    if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
+        phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
+      } }, stop.signal);
+      return;
+    }
     const scope = previous?.scope ?? continuityScope;
     const resume = previous !== undefined;
     const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
@@ -840,7 +873,7 @@ async function main() {
       return current.bodyGuidanceFile === profile.bodyGuidanceFile && currentGuidance === guidance
         && inventory.revision === skills.revision
         && currentMessaging?.objectToolSchemas === messaging?.objectToolSchemas
-        && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, controllerSelected, sessionInstructions, currentMessaging) === activeScope
+        && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, scopeController, sessionInstructions, currentMessaging) === activeScope
         && (!currentFoundation || await probeFoundation(currentFoundation.server, expectedBody, current.cwd, stop.signal));
     }
     const broker = createMatrixStatusBroker({
@@ -861,7 +894,7 @@ async function main() {
     let wakeSteering;
     const steers = [];
     const seenSteers = new Set();
-    const steering = fullAccess ? {
+    const steering = fullAccess && !handoffAcknowledgement ? {
       async *messages() {
         while (!steerClosed) {
           if (steers.length) yield steers.shift();
@@ -934,7 +967,7 @@ async function main() {
       }
     }
     let controller;
-    if (controllerSelected) {
+    if (controllerSelected && !handoffAcknowledgement) {
       const { z } = createRequire(profile.sdk)('zod');
       const controllerTool = tool('interaction_controller',
         'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
@@ -983,6 +1016,7 @@ async function main() {
         }
       },
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
+        handoffAcknowledgement,
         historySeed: recoveredHistory,
         interruption: resume ? undefined : interruption,
         quotaBoundary: previous?.quotaBoundary === true,
@@ -1007,16 +1041,19 @@ async function main() {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
           inputAcceptance: true, workAcceptance: true,
+          ...(handoffAcknowledgement ? { handoffAcknowledgement: true } : {}),
           ...(progressOffered ? { progressStream: true } : {}),
           ...(workspace === undefined ? {} : { workspace }),
-          ...(steering ? { steering: true, targetedInterrupt: true } : {}) }, stop.signal);
+          ...(steering && !handoffAcknowledgement ? { steering: true, targetedInterrupt: true } : {}) }, stop.signal);
         const decision = (await input.next()).value;
+        if (handoffAcknowledgement && decision?.handoffAcknowledgement !== true) return false;
         steeringSelected = !!steering && decision?.steering === true;
         progressSelected = progressOffered && decision?.progressStream === true;
         interruptSelected = !!steering && decision?.targetedInterrupt === true;
         observeAcceptance = decision?.observeAcceptance === true;
         requireWork = observeAcceptance && decision.requireWork === true;
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed',
+          ...(handoffAcknowledgement ? ['handoffAcknowledgement'] : []),
           ...(steeringSelected ? ['steering'] : []), ...(progressSelected ? ['progressStream'] : []), ...(observeAcceptance ? ['observeAcceptance'] : []),
           ...(requireWork ? ['requireWork'] : []), ...(interruptSelected ? ['targetedInterrupt'] : [])])
           || decision.schema !== VERSION || decision.type !== 'submission_decision'
@@ -1024,7 +1061,7 @@ async function main() {
           || decision.committed !== true) return false;
         void receiveGatewayInput().catch(() => stop.abort());
         committed = await scopeStillActive();
-        if (committed && fullAccess && profile.maxBudgetUsd === undefined) clearTimeout(timeout);
+        if (committed && fullAccess && !handoffAcknowledgement && profile.maxBudgetUsd === undefined) clearTimeout(timeout);
         return committed;
       },
     });

@@ -25,7 +25,11 @@ pub(super) fn enabled(shared: &AppShared, key: SessionKey, human: i64) -> bool {
 pub(super) fn handoff_notice(kind: &str) -> bool {
     matches!(
         kind,
-        "handoff_request" | "handoff_running" | "handoff_result" | "handoff_outcome"
+        "handoff_request"
+            | "handoff_running"
+            | "handoff_result"
+            | "handoff_outcome"
+            | "handoff_acknowledgement"
     )
 }
 
@@ -169,6 +173,9 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
             }
         }
         shared.store.topic_publication_finish(publication.id)?;
+        if publication.kind == "handoff_acknowledgement" {
+            shared.handoff_ready.notify_one();
+        }
     }
     Ok(())
 }

@@ -56,6 +56,9 @@ pub struct InteractionConfig {
     /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
     #[serde(default)]
     pub claude_quota_resume_topics: Vec<i64>,
+    /// Owned topics that require a read-only acknowledgement before handoff work.
+    #[serde(default)]
+    pub handoff_acknowledgement_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -220,6 +223,14 @@ pub struct ForegroundConfig {
     pub interaction_origin: Option<MatrixTransportConfig>,
 }
 
+impl ForegroundConfig {
+    pub(crate) fn supports_attributed_handoffs(&self, engine: ForegroundEngine) -> bool {
+        engine.attributed_handoff_text_limit(self.agy_cli).is_some()
+            && (engine != ForegroundEngine::Goose
+                || (cfg!(target_os = "linux") && self.goose_topic_store_id.is_some()))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidentWorkerConfig {
@@ -276,8 +287,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Muse | Self::Qwen | Self::MiniMax => Some(8192),
-            Self::Goose | Self::Antigravity => None,
+            Self::Muse | Self::Goose | Self::Qwen | Self::MiniMax => Some(8192),
+            Self::Antigravity => None,
         }
     }
 }
@@ -297,6 +308,8 @@ pub struct NativeHostRestrictions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_limits: Option<NativeProcessLimits>,
     pub permissions: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_hooks: bool,
     pub tools: Vec<NativeHostTool>,
     pub environment: std::collections::HashMap<String, String>,
     pub code_mode_limits: NativeCodeModeLimits,
@@ -783,13 +796,30 @@ impl InteractionConfig {
         Some((engine, config))
     }
 
+    pub(crate) fn requires_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        key.chat_id == self.chat_id && self.handoff_acknowledgement_topics.contains(&key.thread_id)
+    }
+
+    pub(crate) fn supports_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        if key.chat_id != self.chat_id {
+            return false;
+        }
+        self.portable_route(key).map_or_else(
+            || cfg!(unix) && self.codex_visible_handoff(key),
+            |(engine, worker)| match engine {
+                ForegroundEngine::Claude => true,
+                ForegroundEngine::Goose | ForegroundEngine::Qwen => {
+                    worker.supports_attributed_handoffs(engine)
+                }
+                _ => false,
+            },
+        )
+    }
+
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.codex_visible_handoff(key)
             || self.portable_route(key).is_some_and(|(engine, config)| {
-                engine != ForegroundEngine::Muse
-                    && engine
-                        .attributed_handoff_text_limit(config.agy_cli)
-                        .is_some()
+                engine != ForegroundEngine::Muse && config.supports_attributed_handoffs(engine)
             })
     }
 
@@ -1352,6 +1382,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,

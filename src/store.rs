@@ -83,6 +83,7 @@ pub(crate) use routed_portable::{
 pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
+pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
 mod workflows;
 pub(crate) use workflows::{

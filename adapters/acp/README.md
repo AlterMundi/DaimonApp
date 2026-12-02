@@ -43,7 +43,8 @@ with all extensions disabled. Its ACP catalog omits that native operation.
 Use the [pinned native skills patch](goose-v1.60.2-native-skills.patch) on
 [Goose v1.60.2](https://github.com/aaif-goose/goose/tree/v1.60.2)
 (commit `fb55b5a6d7f5b5df96c8f817f1cde6a81880d9f1`, [Apache-2.0](https://github.com/aaif-goose/goose/blob/v1.60.2/LICENSE)) and build
-`cargo build --locked -p goose --bin goose-acp --no-default-features`.
+`cargo build --locked -p goose --bin goose-acp --no-default-features --features rustls-tls`.
+Use the TLS-enabled build for external HTTPS providers such as DeepSeek.
 The worker disables the native skills operation and slash commands in that
 process. It requires the running ACP connection to report skills disabled
 before creating a native session or authorizing provider exposure. Stock
@@ -55,7 +56,7 @@ The private `interaction.goose_foreground` configuration uses the same
 Select a Goose Matrix body, its authorized `/we` transport and the absolute
 Node command invoking `adapters/acp/gateway-worker.mjs --profile PROFILE`.
 The owner-private profile selects `binary`, `cwd`, `stateRoot`, `provider`
-(`openai` or `anthropic`), `model`, `providerKeyFile`,
+(`deepseek`, `openai` or `anthropic`), `model`, `providerKeyFile`,
 `matrixStatusCommand` and the exact signed `body`. The worker uses at most
 two Goose turns for the read and reply. Select an owner-only state directory
 and a workspace suitable for the approved provider. The configured status command must
@@ -127,6 +128,32 @@ The fixture checks the exact provider-facing tool list, a read through the
 real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
+
+The Goose owner profile defaults to DeepSeek when it omits `provider`.
+With that provider, omitting `model` selects `deepseek-flash`. Point
+`providerKeyFile` to the existing private DeepSeek credential. The worker
+uses the pinned client's OpenAI-compatible transport at the fixed
+`https://api.deepseek.com` endpoint. The credential is loaded only into
+that native process. Explicit alternative provider selections still apply.
+A TLS-enabled worker completed an isolated turn with the official DeepSeek
+endpoint and the selected model. The signed production topic is qualified
+separately from provider connectivity.
+
+## Read-only handoff acknowledgements on Goose
+
+For a Linux Goose topic with a pinned native store, Gateway can opt the topic
+into `handoff_acknowledgement_topics`. The receiving worker disables native
+skills and requires an exact catalog containing only the scoped workspace
+reader before it permits the acknowledgement. The reader rejects symlinks,
+path traversal and files above 16 KiB. The original requires the qualified
+acknowledgement, any needed reply, and the same native session, workspace
+and store. The ordinary turn loads its usual catalog.
+
+The real-binary case in `gateway-worker.test.mjs` verifies that the single
+workspace reader reaches the loopback provider, that the reader returns the
+exact file bytes, and that the ordinary turn resumes with its normal
+catalog. The Gateway fixture in `tests/handoff_acknowledgement_io.py`
+qualifies publication and single release across both conversation surfaces.
 
 ## Confirmed topic inputs across surfaces
 
@@ -293,6 +320,18 @@ correction with no matching history receipt stays uncertain and is not
 submitted again automatically. The pinned real CLI test exercises the
 tool boundary with a loopback provider and checks the readback without
 additional inference. Attachments and native goals remain separate.
+
+On topics that require handoff acknowledgement, the pinned Qwen worker opens
+the same native session in bare plan mode. It excludes every built-in tool
+outside the read-only file catalog and registers no MCP servers, controller
+or corrections for that turn. The worker requires Gateway's confirmation
+of that boundary before submission. The ordinary work turn restores the
+configured tools and resumes the exact native session.
+
+When selecting a Qwen adapter package, use the worker entry with
+`--check-profile PROFILE` as the launcher preflight. It checks the private
+state and selected provider settings, guidance, executable, and signed
+body without starting an ACP worker or sending a model request.
 
 The Qwen and MiniMax topic workers negotiate targeted interruption with
 Gateway. The interrupt applies to the already selected native ACP session.

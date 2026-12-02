@@ -71,9 +71,24 @@ Observations recorded on 2026-11-29.
 | Claude Code | Agent SDK route. Char Design switched to Opus 5.5 medium on the same native session. A direct Telegram `/goal` activated the native goal on that session. The Gateway empty-topic route now also supports a paired subscription worker. The disposable creation fixture covers zero-work creation and later Claude dispatch. Rollout and first live creation are separate. | Conditional goal controls by the session itself, paused-state and quota recovery, and interactive Code Mode. |
 | Antigravity | The designated topic uses native Antigravity through ACP. Live Telegram turns and an attributed delegation return used the same native session. A retained Conversation original and two Telegram originals each match an exact user step in that native session. Their Gateway outcomes remain unconfirmed. | Verify a fresh Conversation answer and its Telegram projection. The retained native user steps establish input receipt only. |
 | Muse Code | The signed body and native MSP topic completed direct turns. Gateway admitted its first live attributed request, which did not reach a native turn. The selected CLI subsequently reported `server_sent_no_usage` on the old preflight while the selected MSP process reported `accountLogin`. | Retry the exact retained request after the receiving fix and verify native admission and return. Visible reports, outbound coordination and steering remain separate capabilities. |
-| Goose | The native ACP worker passed local-provider resume, interruption and catalog fixtures. | Observe a signed production topic from both clients, then delegated work and its return. |
+| Goose | The native ACP worker passed local-provider resume, interruption and read-only acknowledgement fixtures. The TLS-enabled worker also completed an isolated turn through the official DeepSeek endpoint using `deepseek-flash`. | Observe a signed production topic from both clients, then delegated work and its return. |
 | Qwen Code | The signed body is active. The Gateway Qwen worker and read-only catalog are deployed. The real Qwen CLI with a loopback provider passed exact native resume and tool inventory checks. The designated topic was created and verified in Telegram and Conversation before its first native turn. The selected Singapore Token Plan credential returned the configured model in its catalog and completed native model requests. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) · [Catalog](https://github.com/AlterMundi/DaimonApp/pull/1167) | Verify Gateway's final turn receipt and the same history across both surfaces. A native model response followed by an unapproved local file read can terminate the tool batch before a final answer. |
 | MiniMax Code | The signed body and Gateway worker are available. A standalone Global Token Plan run completed. The designated topic was created and verified in Telegram and Conversation before its first native turn. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) | Verify the live OAuth route and the same history across both surfaces. The [native steer probe](README.md#minimax-code) qualifies admission and model uptake in isolation. Gateway steering and lost-ack recovery remain open. The [native goal probe](README.md#minimax-code) verifies controls, accounting fields and paused-state persistence without model calls. |
+
+Qwen 0.28.7 has also passed a separate handoff acknowledgement fixture with a
+loopback provider. The provider saw only read tools, a requested read returned
+the real fixture contents, an injected write call created no file, and ordinary
+work resumed the same native session with its normal tool catalog. Ítaca
+selected the updated Qwen adapter after verifying its receiving profile
+without inference. The serving Gateway does not yet select acknowledgement
+for any topic. Live receiving remains open. [Handoff acknowledgement](https://github.com/AlterMundi/DaimonApp/pull/1252)
+
+MiniMax 0.8.0's ACP Plan mode still presents write, shell, and other
+effectful tools to the model. Its native tool-disable switch allows ordinary
+work to resume the same session, but also suppresses discovery and invocation
+of a workspace reader explicitly registered for that turn. These findings
+came from the real CLI with a loopback provider. Neither mode qualifies the
+required read-only workspace acknowledgement.
 
 The [empty-topic creation change](https://github.com/AlterMundi/DaimonApp/pull/1169)
 qualifies Qwen and MiniMax through the owning Gateway path with an isolated

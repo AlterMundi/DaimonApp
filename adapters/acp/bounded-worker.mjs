@@ -7,6 +7,8 @@ import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.
 import { validSharedMemory } from './shared-memory.mjs';
 import { controllerBridge, controllerCallKey } from './controller-bridge.mjs';
 
+import { handoffOutcome } from './handoff-acknowledgement.mjs';
+
 export const BODY = ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'];
 
 export function validBoundedProfileTools(profile, requiredFields) {
@@ -36,7 +38,7 @@ export async function readBodyGuidance(path) {
   return guidance;
 }
 
-export async function runBoundedWorker(schema, profile, controllerTitle, runTurn, { nativeSteering = false } = {}) {
+export async function runBoundedWorker(schema, profile, controllerTitle, runTurn, { nativeSteering = false, handoffAcknowledgements = false } = {}) {
   const pipe = frames(process.stdin);
   const stop = new AbortController();
   const interrupt = new AbortController();
@@ -44,7 +46,9 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
   try {
     const input = (await pipe.next()).value;
     const fields = ['schema', 'type', 'inputId', 'sessionId', 'text', 'body', 'workspace', 'resume'];
-    if (input?.controller === true) fields.push('controller');
+    const acknowledgement = handoffAcknowledgements && input?.handoffAcknowledgement === true;
+    if (acknowledgement) fields.push('handoffAcknowledgement');
+    else if (input?.controller === true) fields.push('controller');
     if (!closed(input, fields)
         || input.schema !== schema || input.type !== 'start'
         || !UUID.test(input.inputId) || !UUID.test(input.sessionId)
@@ -96,12 +100,20 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     async function beforeSubmit(nativeSessionId) {
       await writeFrame(process.stdout, {
         ...correlation, type: 'prepare_submission', nativeSessionId, workspace: input.workspace,
-        targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
-        ...(nativeSteering ? { steering: true } : {}),
+        ...(acknowledgement ? { handoffAcknowledgement: true } : {
+          targetedInterrupt: true, inputAcceptance: true, workAcceptance: true, longTurn: true,
+          ...(nativeSteering ? { steering: true } : {}),
+        }),
       }, stop.signal);
       const decision = (await pipe.next()).value;
       const targeted = decision?.targetedInterrupt === true;
       const fields = ['schema', 'type', 'inputId', 'sessionId', 'committed'];
+      if (acknowledgement && decision?.handoffAcknowledgement !== true) return false;
+      if (acknowledgement) {
+        if (!closed(decision, [...fields, 'handoffAcknowledgement'])) return false;
+        return Object.entries(correlation).every(([name, value]) => decision[name] === value)
+          && decision.type === 'submission_decision' && decision.committed === true;
+      }
       if (targeted) fields.push('targetedInterrupt');
       longTurn = decision?.longTurn === true;
       if (longTurn) fields.push('longTurn');
@@ -148,7 +160,9 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
       if (steering) await writeFrame(process.stdout, { ...correlation, type: 'steer_ready' }, stop.signal);
       return true;
     }
-    const outcome = await runTurn(input, {
+    let outcome = await runTurn(input, acknowledgement ? {
+      signal: stop.signal, beforeSubmit, mcpServers: [],
+    } : {
       signal: stop.signal, beforeSubmit, interruptSignal: interrupt.signal,
       allowLongTurn: () => longTurn,
       mcpServers: boundedMcpServers(profile, bridge?.access), onInputAccepted, onToolUpdate,
@@ -161,6 +175,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
         },
       } : {}),
     });
+    if (acknowledgement) outcome = handoffOutcome(outcome, 'qwen_acknowledgement_unqualified');
     if (nativeSteering) {
       const { steerIncorporated } = outcome;
       delete outcome.steerIncorporated;
