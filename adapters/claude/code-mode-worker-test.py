@@ -4,6 +4,7 @@ import fcntl
 import importlib.util
 import json
 from pathlib import Path
+import re
 import select
 import subprocess
 from tempfile import TemporaryDirectory
@@ -303,7 +304,7 @@ worker.main(sys.argv[3])
             native = str(uuid4())
             state = base / "17"
             state.mkdir()
-            project = str(base).replace("/", "-")
+            project = re.sub(r"[^A-Za-z0-9-]", "-", str(base))
             transcript = base / ".claude" / "projects" / project / (native + ".jsonl")
 
             def invoke(status, resume=None, permit=True):
