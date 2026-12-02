@@ -96,8 +96,10 @@ test('a long Unicode result remains a successful turn and is captured in full', 
     if (outputDirectory) {
       assert.match(outcome.text, /respuesta-completa\.md/);
       assert.equal(await readFile(join(directory, 'respuesta-completa.md'), 'utf8'), result);
+      assert.equal(outcome.completeText, undefined);
     } else {
       assert.match(outcome.text, /Respuesta parcial/);
+      assert.equal(outcome.completeText, result);
     }
   }
 });

@@ -822,10 +822,14 @@ For a running native goal, this also requires the selected condition's linked
 `goal_status` with `met=true`. A single iteration's stop summary and duration
 can arrive while the goal is still running.
 
-Ordinary Claude and the console both bound final text by the Gateway's UTF-8
-byte limit. When Gateway supplies the turn's output directory, the complete
-answer is retained there as a deliverable and the visible excerpt refers to
-it. When file output is unavailable, the excerpt is marked partial.
+Ordinary Claude and the console both bound final text in UTF-8 bytes. When
+Gateway supplies the turn's output directory, the complete answer is retained
+there as a deliverable and the visible excerpt refers to it. Without file
+output, the terminal outcome can include the whole reply as `completeText`
+within the 256 KiB text and encoded frame limits. The paired human's topic
+retains it as the canonical answer and Telegram projects it in ordered
+parts. The legacy `text` field still carries a usable partial answer for old
+receivers or when the complete answer exceeds the transport limit.
 
 On a Linux host with tmux and a user systemd manager, qualify the actual Claude
 binary with `python3 -B adapters/claude/console-native-goal-test.py CLAUDE_BINARY`.

@@ -223,17 +223,20 @@ class ConsoleTests(unittest.TestCase):
 
     def test_long_reply_is_kept_whole_in_the_turn_output_directory(self):
         short = "ok"
-        self.assertEqual(worker.full_reply(short, {}), short)
+        self.assertEqual(worker.full_reply(short, {}), {"text": short})
         text = "🧪ñ" * 12000
         self.assertLess(len(text), worker.REPLY_LIMIT)
         self.assertGreater(len(text.encode()), worker.REPLY_LIMIT)
         preview = worker.full_reply(text, {})
-        self.assertLessEqual(len(preview.encode()), worker.REPLY_LIMIT)
-        self.assertIn("Respuesta parcial", preview)
+        self.assertLessEqual(len(preview["text"].encode()), worker.REPLY_LIMIT)
+        self.assertIn("Respuesta parcial", preview["text"])
+        self.assertEqual(preview["completeText"], text)
+        self.assertNotIn("completeText", worker.full_reply("\x01" * 90000, {}))
         with tempfile.TemporaryDirectory() as directory:
             reply = worker.full_reply(text, {"outputDirectory": directory})
-            self.assertLessEqual(len(reply.encode()), worker.REPLY_LIMIT)
-            self.assertIn(worker.FULL_REPLY_NAME, reply)
+            self.assertLessEqual(len(reply["text"].encode()), worker.REPLY_LIMIT)
+            self.assertIn(worker.FULL_REPLY_NAME, reply["text"])
+            self.assertNotIn("completeText", reply)
             self.assertEqual((Path(directory) / worker.FULL_REPLY_NAME).read_text(), text)
 
     def test_stale_socket_is_removed_but_a_live_socket_is_preserved(self):

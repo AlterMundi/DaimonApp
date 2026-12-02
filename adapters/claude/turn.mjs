@@ -13,23 +13,33 @@ export const SKILL_NAMESPACE = 'compaii-shared';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
+const MAX_COMPLETE_TEXT_BYTES = 256 * 1024;
+const MAX_REPLY_FIELDS_BYTES = 480 * 1024;
 const FULL_REPLY_NAME = 'respuesta-completa.md';
 
 async function boundedRootReply(text, outputDirectory) {
   const bytes = Buffer.from(text);
-  if (bytes.length <= MAX_RESULT_BYTES) return text;
+  if (bytes.length <= MAX_RESULT_BYTES) return { text };
   let suffix = '\n\n(Respuesta parcial. Se alcanzó el límite de entrega.)';
+  let attached = false;
   if (outputDirectory) {
     try {
       await writeFile(join(outputDirectory, FULL_REPLY_NAME), bytes, { flag: 'wx', mode: 0o600 });
       suffix = `\n\n(Respuesta completa en ${FULL_REPLY_NAME}.)`;
+      attached = true;
     } catch {
       // The native result remains successful even if file delivery is unavailable.
     }
   }
   const preview = bytes.subarray(0, MAX_RESULT_BYTES - Buffer.byteLength(suffix));
   // Streaming mode leaves an incomplete trailing code point undecoded.
-  return new TextDecoder().decode(preview, { stream: true }).trimEnd() + suffix;
+  const reply = { text: new TextDecoder().decode(preview, { stream: true }).trimEnd() + suffix };
+  if (!attached && bytes.length <= MAX_COMPLETE_TEXT_BYTES) {
+    const complete = { ...reply, completeText: text };
+    // Leave room for native usage/correlation fields in the worker frame.
+    if (Buffer.byteLength(JSON.stringify(complete)) <= MAX_REPLY_FIELDS_BYTES) return complete;
+  }
+  return reply;
 }
 
 const MAX_ACKNOWLEDGEMENT_BYTES = 4000;
@@ -683,7 +693,7 @@ export async function runClaudeTurn({
             && receipt.cancelled.every(id => submitted.has(id))) {
           if (successful) {
             return withTurnEvidence({ phase: 'completed', sessionId: input.sessionId,
-              text: await boundedRootReply(event.result, profile.outputDirectory), cancelled: receipt.cancelled });
+              ...await boundedRootReply(event.result, profile.outputDirectory), cancelled: receipt.cancelled });
           }
           if (emptySuccess || (event.is_error === true && event.subtype === 'error_during_execution')) {
             return withTurnEvidence({ phase: 'interrupted', sessionId: input.sessionId, cancelled: receipt.cancelled });
@@ -704,7 +714,7 @@ export async function runClaudeTurn({
           return withTurnEvidence({ phase: 'uncertain', reason, sessionId: input.sessionId });
         }
         rootOutcome = { phase: 'completed', sessionId: input.sessionId,
-          text: await boundedRootReply(event.result, profile.outputDirectory) };
+          ...await boundedRootReply(event.result, profile.outputDirectory) };
         steering?.close();
         if (consumed.length) await steering.result(consumed, null);
         if (interruptSignal?.aborted) return withTurnEvidence(rootOutcome);

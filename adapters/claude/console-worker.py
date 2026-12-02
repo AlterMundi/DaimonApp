@@ -33,6 +33,8 @@ STEER_LIMIT = 8
 # A long turn (a native goal keeps one open) shows its latest progress this often.
 PROGRESS_INTERVAL_SECONDS = 600
 REPLY_LIMIT = 65000
+COMPLETE_TEXT_LIMIT = 256 * 1024
+REPLY_FIELDS_LIMIT = 480 * 1024
 FULL_REPLY_NAME = "respuesta-completa.md"
 TERMINAL_DIALOG_TOOLS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode")
 USAGE_PHASES = ("completed", "interrupted", "uncertain")
@@ -766,18 +768,25 @@ def full_reply(text, start):
     """Keep a reply longer than one Gateway message whole in the turn's files."""
     encoded = text.encode("utf-8")
     if len(encoded) <= REPLY_LIMIT:
-        return text
+        return {"text": text}
     directory = start.get("outputDirectory")
     suffix = "\n\n(Respuesta parcial. Se alcanzó el límite de entrega.)"
+    attached = False
     if isinstance(directory, str) and Path(directory).is_dir():
         try:
             with (Path(directory) / FULL_REPLY_NAME).open("xb") as attachment:
                 attachment.write(encoded)
             suffix = f"\n\n(Respuesta completa en {FULL_REPLY_NAME}.)"
+            attached = True
         except OSError:
             pass
     preview = encoded[:REPLY_LIMIT - len(suffix.encode("utf-8"))]
-    return preview.decode("utf-8", errors="ignore").rstrip() + suffix
+    reply = {"text": preview.decode("utf-8", errors="ignore").rstrip() + suffix}
+    if not attached and len(encoded) <= COMPLETE_TEXT_LIMIT:
+        complete = dict(reply, completeText=text)
+        if len(json.dumps(complete, ensure_ascii=False).encode("utf-8")) <= REPLY_FIELDS_LIMIT:
+            return complete
+    return reply
 
 
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console):
@@ -1050,7 +1059,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 body = "\n".join(panel[-40:])
                 console.key("Escape")
                 return outcome({"phase": "completed", "sessionId": native,
-                                "text": full_reply(body or "(no output)", start)})
+                                **full_reply(body or "(no output)", start)})
             due = time.monotonic() - checkpoint_at >= PROGRESS_INTERVAL_SECONDS
             if progress and root_seen and due and last_text and last_text != checkpoint_text:
                 checkpoints += 1
@@ -1078,7 +1087,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 if interrupted:
                     return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
                 return outcome({"phase": "completed", "sessionId": native,
-                                "text": full_reply(last_text, start)})
+                                **full_reply(last_text, start)})
             if (transcript_finished_at is not None and now - transcript_finished_at >= 15
                     and not set(submitted_steers).issubset(published_steers.union(answered_steers)) and idle_now(console)):
                 return outcome({"phase": "uncertain", "sessionId": native,
