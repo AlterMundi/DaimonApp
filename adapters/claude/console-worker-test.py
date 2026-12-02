@@ -42,7 +42,7 @@ class ConsoleTests(unittest.TestCase):
             frame(tool, first, "assistant", requestId="req_tool",
                   message={"stop_reason": "tool_use", "content": []}),
             frame(answer, tool, "assistant", requestId="req_answer",
-                  message={"stop_reason": "end_turn", "content": [{"type": "text", "text": f"[Gateway reply {correction}]\nYes."}]}),
+                  message={"stop_reason": "end_turn", "content": [{"type": "text", "text": f"[Gateway reply {correction}]\nYes.\n[Gateway end reply {correction}]"}]}),
             frame(feedback, answer, "user", isMeta=True, message={"content": "Stop hook feedback"}),
             frame(goal, feedback, "attachment",
                   attachment={"type": "goal_status", "met": False, "condition": "Keep working"}),
@@ -74,7 +74,7 @@ class ConsoleTests(unittest.TestCase):
 
         original = frame(first, None, "attachment", attachment={"type": "queued_command", "prompt": packet})
         answer_row = frame(answer, first, "assistant", requestId="req",
-            message={"stop_reason": "tool_use", "content": [{"type": "text", "text": f"[Gateway reply {correction}]\nYes."}]})
+            message={"stop_reason": "tool_use", "content": [{"type": "text", "text": f"[Gateway reply {correction}]\nYes.\n[Gateway end reply {correction}]"}]})
         tool = frame(call, answer, "assistant", requestId="req", message={
             "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "continuation"}]})
         for same_request, result_id, failed in [(True, "continuation", False),
@@ -102,7 +102,13 @@ class ConsoleTests(unittest.TestCase):
     def test_goal_reply_marker_does_not_treat_progress_as_an_answer(self):
         self.assertIsNone(worker.goal_reply_body("Still checking.", "correction"))
         self.assertIsNone(worker.goal_reply_body("[Gateway reply other]\nHello", "correction"))
-        self.assertEqual(worker.goal_reply_body("[Gateway reply correction]\nHello", "correction"), "Hello")
+        self.assertIsNone(worker.goal_reply_body("[Gateway reply correction]\nHello", "correction"))
+        self.assertEqual(worker.goal_reply_body(
+            "[Gateway reply correction]\nHello\n[Gateway end reply correction]\nSeparate progress",
+            "correction"), "Hello")
+        self.assertEqual(worker.goal_reply_body(
+            '[Gateway reply correction]\nHello\n<daimon-result>{"requests":[]}</daimon-result>\nProgress',
+            "correction"), "Hello")
 
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"

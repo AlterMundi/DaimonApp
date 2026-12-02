@@ -558,7 +558,23 @@ def goal_reply_body(text, correction):
     marker = f"[Gateway reply {correction}]"
     if not text.startswith(marker + "\n"):
         return None
-    return text[len(marker):].strip() or None
+    answer = text[len(marker) + 1:]
+    closing = f"[Gateway end reply {correction}]"
+    lines = answer.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.strip() == closing:
+            return "".join(lines[:index]).strip() or None
+    # The native result footer also ends the answer. Strip only a complete,
+    # valid coverage object; later goal progress has its own audience.
+    body, opening, tail = answer.partition("<daimon-result>")
+    if opening:
+        claim, closing_tag, _ = tail.partition("</daimon-result>")
+        try:
+            if closing_tag and isinstance(json.loads(claim), dict):
+                return body.strip() or None
+        except ValueError:
+            pass
+    return None
 
 
 class GoalCorrectionReply:
@@ -918,7 +934,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                 "If you answer this human message while the goal continues, "
                                 "start the assistant reply with this exact line, then put the answer below it:\n"
                                 f"[Gateway reply {sid}]\n"
-                                "Use this marker only for the answer to this message, not for progress updates."
+                                "After the answer, place this exact line before any progress or coverage report:\n"
+                                f"[Gateway end reply {sid}]\n"
+                                "Use these markers only for the answer to this message."
                             )
                         pending_steers[steer_packet] = sid
                         # A failed paste may still have crossed the PTY boundary.
