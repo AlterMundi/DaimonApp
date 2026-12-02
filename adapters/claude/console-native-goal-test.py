@@ -85,7 +85,10 @@ def qualify_active_clear(binary):
             "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0",
         }
         try:
-            console.start([str(binary), "--permission-mode", "plan", "--session-id", native], home, env)
+            settings = console.state / "settings.json"
+            settings.write_text(json.dumps(worker.hooks_settings(console.state)))
+            console.start([str(binary), "--permission-mode", "plan", "--session-id", native,
+                           "--settings", str(settings)], home, env)
             console.ready(timeout=12)
             console.session_file().write_text(native)
             pid = console.server_pid()
@@ -107,17 +110,10 @@ def qualify_active_clear(binary):
             require_observation(lambda: "Goal cleared" in console.screen(),
                                 "Claude did not confirm goal clear while its provider turn was held", seconds=7)
             assert not release.is_set() and console.running_session() == native
-            def cleared():
-                for row in prior.poll():
-                    status = row.get("attachment") or {}
-                    if (row.get("sessionId") == native and not row.get("isSidechain")
-                            and row.get("type") == "attachment" and status.get("type") == "goal_status"
-                            and status.get("sentinel") is True and status.get("met") is True
-                            and status.get("condition") == condition and not status.get("failed")):
-                        return True
-                return False
-
-            require_observation(cleared, "The live clear lacks its exact native sentinel")
+            require_observation(
+                lambda: any(worker.native_goal_cleared(row, native, condition) for row in prior.poll()),
+                "The live clear lacks its exact native sentinel",
+            )
             assert not release.is_set()
             release.set()
             require_observation(
@@ -127,6 +123,23 @@ def qualify_active_clear(binary):
                 "The original provider turn did not record its exact final answer after clear",
             )
             require_observation(lambda: not console.working(), "Claude remained busy after the provider replied")
+            answer = next(row for row in prior.rows
+                          if row.get("type") == "assistant" and worker.text_of(row).strip() == "Fixture done."
+                          and (row.get("message") or {}).get("stop_reason") == "end_turn")
+
+            def settled_reply():
+                prior.poll()
+                snapshots = {row.get("uuid") for row in prior.rows
+                             if row.get("type") == "attachment" and row.get("parentUuid") == answer["uuid"]
+                             and (row.get("attachment") or {}).get("type") == "prompt_snapshot"}
+                summaries = {row.get("uuid") for row in prior.rows
+                             if row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
+                             and row.get("parentUuid") in {answer["uuid"], *snapshots}
+                             and row.get("preventedContinuation") is False}
+                return any(row.get("type") == "system" and row.get("subtype") == "turn_duration"
+                           and row.get("parentUuid") in summaries for row in prior.rows)
+
+            require_observation(settled_reply, "The cleared goal's final reply lacks the worker's terminal chain")
             assert console.server_pid() == pid and console.running_session() == native
             console.command("/goal")
             require_observation(lambda: "No goal set" in console.screen(),

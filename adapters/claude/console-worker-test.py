@@ -199,6 +199,74 @@ class ConsoleTests(unittest.TestCase):
             "steerSubmitted": [correction],
         })
 
+    def test_live_goal_clear_uses_the_owning_writer_and_exact_native_receipt(self):
+        native, original, attempt, wrong_operation, operation = [str(uuid.uuid4()) for _ in range(5)]
+        coord = dict(schema=worker.SCHEMA, inputId=original, sessionId=attempt)
+        condition = "Finish the selected work"
+
+        def row(kind, parent=None, **fields):
+            return dict(type=kind, uuid=str(uuid.uuid4()), parentUuid=parent, sessionId=native, **fields)
+
+        opened = row("attachment", attachment=dict(type="goal_status", condition=condition,
+                                                    sentinel=True, met=False))
+        cleared = row("attachment", attachment=dict(type="goal_status", condition=condition,
+                                                     sentinel=True, met=True))
+        answer = row("assistant", cleared["uuid"], message=dict(stop_reason="end_turn",
+                                                               content="The current reply finished."))
+        snapshot = row("attachment", answer["uuid"], attachment=dict(type="prompt_snapshot"))
+        summary = row("system", snapshot["uuid"], subtype="stop_hook_summary", preventedContinuation=False)
+        finished = row("system", summary["uuid"], subtype="turn_duration")
+        decisions = [dict(coord, type="submission_decision", committed=True, steering=True,
+                          liveGoalClear=True, observeAcceptance=True)]
+        frames = []
+        batches = [[opened]]
+        request = dict(coord, type="goal_clear", operationId=operation,
+                       condition=condition, nativeSessionId=native)
+
+        def emitted(_coord, kind, **payload):
+            frames.append((kind, payload))
+            if kind == "input_accepted":
+                decisions.extend([dict(request, operationId=wrong_operation, nativeSessionId=attempt), request])
+
+        def command(text):
+            if text == "/goal clear":
+                decisions.append(request)
+                batches.append([dict(cleared, sessionId=attempt), cleared, answer, snapshot, summary, finished])
+
+        with tempfile.TemporaryDirectory() as directory:
+            console = Mock(state=Path(directory))
+            console.running_session.return_value = native
+            console.owned_server.return_value = True
+            console.screen.return_value = ""
+            console.command.side_effect = command
+            journal = Mock(offset=0, rows=[])
+            journal.poll.side_effect = lambda: batches.pop(0) if batches else []
+            clock = iter(range(100))
+            with (
+                patch.object(worker, "Journal", return_value=journal),
+                patch.object(worker, "events_since", return_value=([], 0)),
+                patch.object(worker.cmw, "account_verified", return_value=True),
+                patch.object(worker.cmw, "send", side_effect=emitted),
+                patch.object(worker.cmw, "frame", side_effect=lambda _: decisions.pop(0)),
+                patch.object(worker.select, "select",
+                             side_effect=lambda *_: ([worker.sys.stdin] if decisions else [], [], [])),
+                patch.object(worker.time, "monotonic", side_effect=lambda: next(clock)),
+                patch.object(worker, "ensure_forwarder"),
+            ):
+                start = dict(coord, text="/goal " + condition, nativeGoalCommand=True,
+                             humanOriginal=True, freshNativeSessionId=native)
+                worker.run_turn({"workspace": directory}, "a" * 64, directory, {}, start, coord,
+                                lambda value: frames.append(("outcome", value)), console)
+
+        self.assertEqual([call.args[0] for call in console.command.call_args_list],
+                         ["/goal " + condition, "/goal clear"])
+        self.assertEqual([payload for kind, payload in frames if kind == "goal_control_result"], [
+            {"operationId": wrong_operation, "phase": "known_unsent"},
+            {"operationId": operation, "phase": "applied", "nativeReceiptId": cleared["uuid"]},
+        ])
+        self.assertEqual(frames[-1][1]["text"], "The current reply finished.")
+        self.assertEqual(frames[-1][1]["phase"], "completed")
+
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"
         usage = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7,

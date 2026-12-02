@@ -737,6 +737,15 @@ def completed_goal_status(row, condition):
             and not status.get("failed") and status.get("condition") == condition)
 
 
+def native_goal_cleared(row, native, condition):
+    status = row.get("attachment") or {}
+    return (row.get("sessionId") == native and not row.get("isSidechain")
+            and row.get("type") == "attachment" and status.get("type") == "goal_status"
+            and status.get("sentinel") is True and status.get("met") is True
+            and not status.get("failed") and status.get("condition") == condition
+            and cmw.canonical_uuid(row.get("uuid")))
+
+
 def settled_console_reply(terminal_at, now, submitted, answered):
     return (terminal_at is not None and now - terminal_at >= 3
             and set(submitted).issubset(answered))
@@ -798,6 +807,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     turn_rows = []
 
     def outcome(value):
+        if submitted_control is not None:
+            cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
+                     phase="uncertain")
         if value["phase"] == "completed" and answered_steers:
             cmw.send(coordinates, "steer_result", ids=answered_steers, text=None)
         if value["phase"] in USAGE_PHASES and value.get("sessionId") == native:
@@ -806,6 +818,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 value = dict(value, sessionUsage=usage)
         send_outcome(correction_outcome(value, submitted_steers, accepted_steers))
 
+    submitted_control = None
     text = start["text"]
     workspace = profile["workspace"]
     selected = [start.get("resume"), *start.get("resumeAlternates", [])]
@@ -871,6 +884,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True} if steering_offered else {}),
              **({"liveCorrectionReplies": True} if goal_condition and steering_offered else {}),
+             **({"liveGoalClear": True} if goal_condition and steering_offered else {}),
              **({"targetedInterrupt": True} if full_access else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
@@ -879,6 +893,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         return
     steering = steering_offered and decision.get("steering") is True
     live_replies = bool(goal_condition and steering and decision.get("liveCorrectionReplies") is True)
+    live_goal_clear = bool(goal_condition and steering and decision.get("liveGoalClear") is True)
     interruptible = decision.get("targetedInterrupt") is True
     progress = progress_offered and decision.get("progressStream") is True
     observe = decision.get("observeAcceptance") is True
@@ -916,6 +931,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
     root_seen = False
     goal_verified = False
+    goal_cleared = False
+    clear_attempt = None
     checkpoint_at = time.monotonic()
     checkpoint_text = ""
     checkpoints = 0
@@ -923,6 +940,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     last_text = ""
     final_answer_id = None
     final_goal_status_id = None
+    final_prompt_snapshot_id = None
     final_summary_id = None
     transcript_finished_at = None
     stop_seen_at = None
@@ -931,6 +949,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     deadline = time.monotonic() + 6 * 3600
     try:
         while time.monotonic() < deadline:
+            clear = None
             # Gateway frames: interrupt, steer, controller replies (via bridge).
             ready = [] if inbox else select.select([sys.stdin] + ([listener] if listener else []), [], [], .5)[0]
             if inbox or sys.stdin in ready:
@@ -941,6 +960,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     console.key("Escape")
                     interrupted = True
                     interrupted_at = time.monotonic()
+                elif message.get("type") == "goal_clear" and live_goal_clear:
+                    operation = message.get("operationId")
+                    if (cmw.canonical_uuid(operation) and operation != clear_attempt
+                            and set(message) == {*coordinates, "type", "operationId",
+                                                  "nativeSessionId", "condition"}):
+                        clear = message
                 elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
                     sid = message.get("id")
                     if (cmw.canonical_uuid(sid) and sid not in submitted_steers
@@ -970,8 +995,15 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             if listener is not None and listener in ready:
                 bridge.serve()
             for row in journal.poll():
+                if goal_verified and native_goal_cleared(row, native, goal_condition):
+                    goal_cleared = True
+                    if submitted_control is not None:
+                        cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
+                                 phase="applied", nativeReceiptId=row["uuid"])
+                        submitted_control = None
                 if goal_condition and native_goal_set(row, native, goal_condition):
                     goal_verified = True
+                    goal_cleared = False
                     if not root_seen and observe:
                         cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                     root_seen = True
@@ -1000,7 +1032,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         cmw.send(coordinates, "native_progress",
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
-                    final_answer_id = final_goal_status_id = final_summary_id = transcript_finished_at = None
+                    final_answer_id = final_goal_status_id = final_prompt_snapshot_id = None
+                    final_summary_id = transcript_finished_at = None
                 if live_replies and goal_verified:
                     response = correction_reply.observe(row, native, goal_condition, pending_steers)
                     if response:
@@ -1027,15 +1060,20 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     message = row.get("message") or {}
                     if body and row.get("sessionId") == native and message.get("stop_reason") == "end_turn":
                         final_answer_id = row.get("uuid")
-                    final_goal_status_id = final_summary_id = transcript_finished_at = None
+                    final_goal_status_id = final_prompt_snapshot_id = None
+                    final_summary_id = transcript_finished_at = None
                 if final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
                     parent = row.get("parentUuid")
                     if parent == final_answer_id and completed_goal_status(row, goal_condition):
                         final_goal_status_id = row.get("uuid")
+                    elif (goal_cleared and parent == final_answer_id and row.get("type") == "attachment"
+                          and (row.get("attachment") or {}).get("type") == "prompt_snapshot"
+                          and cmw.canonical_uuid(row.get("uuid"))):
+                        final_prompt_snapshot_id = row["uuid"]
                     elif row.get("type") == "system":
                         if (row.get("subtype") == "stop_hook_summary" and parent
-                                and parent in {final_answer_id, final_goal_status_id}
-                                and (not goal_condition or final_goal_status_id)
+                                and parent in {final_answer_id, final_goal_status_id, final_prompt_snapshot_id}
+                                and (not goal_condition or final_goal_status_id or goal_cleared)
                                 and row.get("preventedContinuation") is False):
                             final_summary_id = row.get("uuid")
                         elif (final_summary_id and row.get("subtype") == "turn_duration"
@@ -1079,6 +1117,24 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             # Stop hook events are asynchronous and may belong to the previous
             # physical reply. Only its linked transcript terminal can close work.
             now = time.monotonic()
+            if submitted_control is not None and now >= submitted_control[1]:
+                cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
+                         phase="uncertain")
+                submitted_control = None
+            if clear is not None:
+                operation = clear["operationId"]
+                if (clear_attempt is not None or not goal_verified or goal_cleared or final_goal_status_id
+                        or clear["nativeSessionId"] != native or clear["condition"] != goal_condition
+                        or interrupted or console.running_session() != native or not console.owned_server()):
+                    cmw.send(coordinates, "goal_control_result", operationId=operation, phase="known_unsent")
+                else:
+                    clear_attempt = operation
+                    submitted_control = (operation, now + 8)
+                    try:
+                        console.command("/goal clear")
+                    except (OSError, subprocess.SubprocessError):
+                        cmw.send(coordinates, "goal_control_result", operationId=operation, phase="uncertain")
+                        submitted_control = None
             local_command_finished = (command_turn and not goal_condition
                                       and not submitted_steers and idle_now(console))
             if (root_seen and last_text and (not goal_condition or goal_verified)

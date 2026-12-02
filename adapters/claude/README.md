@@ -846,6 +846,14 @@ This local command receipt differs from a goal evaluated as fulfilled.
 The test also verifies that the held provider turn finishes on the same
 native session and that the goal is absent afterward.
 
+The console advertises `liveGoalClear` on an active native goal turn with
+steering. A Gateway that explicitly selects this capability can send
+`goal_clear` with the operation ID, native session ID and expected condition.
+The console issues one literal clear on its own writer. It returns
+`goal_control_result` with the exact transcript receipt when applied. A
+refusal before writing is `known_unsent`; a write without a matching receipt
+is `uncertain`. The active provider reply can then finish in the same turn.
+
 Use `python3 -B adapters/claude/console-native-resume-test.py CLAUDE_BINARY`
 to check accepted-but-unanswered input on the installed CLI. It confirms that
 resuming the native session keeps the input in history, makes no spontaneous
