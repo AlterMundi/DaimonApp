@@ -565,6 +565,11 @@ def native_goal_set(row, native, condition):
             and item.get("condition") == condition)
 
 
+def settled_console_reply(terminal_at, now, submitted, answered):
+    return (terminal_at is not None and now - terminal_at >= 3
+            and set(submitted).issubset(answered))
+
+
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console):
     submitted_steers = []
     answered_steers = []
@@ -727,6 +732,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             and steer_id not in accepted_steers:
                         sid = steer_id
                         accepted_steers.add(sid)
+                        last_text = ""
+                        answered_steers = []
                         cmw.send(coordinates, "steer_accepted", ids=[sid])
                     elif root_seen and prompt.startswith("Stop hook feedback") and last_text and progress:
                         cmw.send(coordinates, "native_progress",
@@ -784,18 +791,22 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     stop_seen_at = time.monotonic()
                 elif event.get("hook_event_name") == "UserPromptSubmit" and root_seen:
                     stop_seen_at = None
-            # A native terminal chain can arrive after the separate Stop hook
-            # notification was consumed or missed. Side panels are not a reliable
-            # completion signal for a normal prompt.
-            finished_at = stop_seen_at or transcript_finished_at
-            idle = finished_at is not None or (command_turn and not console.working())
-            if root_seen and idle:
-                settle = (time.monotonic() - finished_at) if finished_at else 3
-                if settle >= 3 and last_text and (not goal_condition or goal_verified):
-                    if interrupted:
-                        return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
-                    return outcome({"phase": "completed", "sessionId": native,
-                                    "text": last_text[:65000]})
+            # Stop hook events are asynchronous and may belong to the previous
+            # physical reply. Only its linked transcript terminal can close work.
+            now = time.monotonic()
+            local_command_finished = (command_turn and not goal_condition
+                                      and not submitted_steers and idle_now(console))
+            if (root_seen and last_text and (not goal_condition or goal_verified)
+                    and (local_command_finished or settled_console_reply(
+                        transcript_finished_at, now, submitted_steers, answered_steers))):
+                if interrupted:
+                    return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
+                return outcome({"phase": "completed", "sessionId": native,
+                                "text": last_text[:65000]})
+            if (transcript_finished_at is not None and now - transcript_finished_at >= 15
+                    and not set(submitted_steers).issubset(answered_steers) and idle_now(console)):
+                return outcome({"phase": "uncertain", "sessionId": native,
+                                "reason": "console_correction_terminal_unconfirmed"})
             if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
                 return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
             if not console.server_alive():

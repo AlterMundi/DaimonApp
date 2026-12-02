@@ -811,3 +811,9 @@ resident console and Claude's observed REPL mode separately from the requested
 profile mode. A native session using ordinary tools needs an explicitly
 selected successor to begin in Code Mode. Preserve its history and use the
 project handoff for the successor.
+
+For work turns, a Stop hook notification alone never settles the reply. The
+collector waits for the selected transcript's final answer, linked Stop hook
+summary and duration, and for a reply covering each submitted correction. A
+correction queued around the preceding answer keeps the console open; an
+unconfirmed result is retained without another submission.

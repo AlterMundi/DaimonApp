@@ -62,6 +62,12 @@ class ConsoleTests(unittest.TestCase):
         receipt["attachment"]["sentinel"] = False
         self.assertFalse(worker.native_goal_set(receipt, "same", condition))
 
+    def test_previous_terminal_cannot_finish_a_later_correction(self):
+        self.assertFalse(worker.settled_console_reply(10, 14, ["first", "late"], ["first"]))
+        self.assertFalse(worker.settled_console_reply(None, 24, ["first", "late"], ["first", "late"]))
+        self.assertFalse(worker.settled_console_reply(24, 26, ["first", "late"], ["first", "late"]))
+        self.assertTrue(worker.settled_console_reply(24, 27, ["first", "late"], ["first", "late"]))
+
     def test_mode_requires_the_selected_transcript_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
