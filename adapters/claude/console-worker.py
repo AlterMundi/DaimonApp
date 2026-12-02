@@ -30,6 +30,8 @@ SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
 STEER_LIMIT = 8
+# A long turn (a native goal keeps one open) shows its latest progress this often.
+PROGRESS_INTERVAL_SECONDS = 600
 REPLY_LIMIT = 65000
 FULL_REPLY_NAME = "respuesta-completa.md"
 TERMINAL_DIALOG_TOOLS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode")
@@ -756,6 +758,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
     root_seen = False
     goal_verified = False
+    checkpoint_at = time.monotonic()
+    checkpoint_text = ""
+    checkpoints = 0
     accepted_steers = set()
     pending_steers = {}
     last_text = ""
@@ -867,6 +872,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 body = "\n".join(panel[-40:])
                 console.key("Escape")
                 return outcome({"phase": "completed", "sessionId": native, "text": body[:65000] or "(no output)"})
+            due = time.monotonic() - checkpoint_at >= PROGRESS_INTERVAL_SECONDS
+            if progress and root_seen and due and last_text and last_text != checkpoint_text:
+                checkpoints += 1
+                cmw.send(coordinates, "native_progress",
+                         progress={"kind": "checkpoint", "iteration": checkpoints,
+                                   "text": last_text[:3000]})
+                checkpoint_at, checkpoint_text = time.monotonic(), last_text
             events, event_offset = events_since(console.state, event_offset)
             if os.environ.get("CONSOLE_DEBUG"):
                 print(json.dumps({"root": root_seen, "stop": stop_seen_at, "text": bool(last_text),
