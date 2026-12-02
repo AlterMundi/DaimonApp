@@ -240,7 +240,7 @@ timeout_seconds=5
                                  "text": CLARIFICATION, "reply": prompt["reply"]})
             journey.read("input", "submit-human", answer)
             journey.read("input", "submit-human", answer)
-        journey.wait(lambda: len(log.read_text().splitlines()) == 2)
+        journey.wait(lambda: log.is_file() and len(log.read_text().splitlines()) == 2)
         prepare, work = map(json.loads, log.read_text().splitlines())
         assert prepare["ack"] and not work["ack"] and prepare["native"] == work["native"]
         assert prepare["input"] != work["input"] == instruction

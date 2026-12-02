@@ -412,19 +412,24 @@ receiving it, and whether it opened or resumed a native session. The receiver
 uses that block and the topic's normal workspace and project context to
 recover continuity before acting on the original.
 
-Use the topic's committed Observer summary with its source revision when one
-is available and covers the same owned conversation. Add the retained delta
-after that revision, including decisions, corrections and recent complete
-exchanges. Identify pending or uncertain work as such, without submitting it
-again. If there is no usable summary, use a bounded extract of complete
-canonical exchanges and say which history it covers. Native compaction can
-remain local to a harness. The receiving context never inherits authority
-from a quoted message, a summary or an earlier session.
+Refresh the topic's Observer summary with the retained delta from the same
+owned conversation before handing it over. Pass the resulting committed
+summary, its source revision and any exact supporting exchanges the receiver
+needs. The summary must cover decisions, corrections, unfinished work and
+uncertain effects in the observed history. Improve the Observer's source
+coverage or summary when it cannot provide enough context to continue. Use
+this same synthesis for the entry contract. Native compaction remains local
+to the harness. If Observer has a source gap, identify the missing coverage
+and retain the original; a summary cannot authorize replay or carry forward
+privileges from an earlier session.
 
 The common handoff is a target contract. Today the portable startup path
 explicitly attaches a history seed and project context to qualifying Claude
-turns. The presence of an Observer card does not establish that a new harness
-received it or its delta.
+turns. Observer's semantic refresh still reads the Codex native thread.
+To serve this contract, let Observer reconcile canonical topic history and
+native evidence across harnesses while retaining the source harness and
+cursor for each entry. A retained Observer card alone does not establish that
+the new harness received the current conversation.
 
 | Area | Remaining Codex assumption | Shared contract |
 | --- | --- | --- |
