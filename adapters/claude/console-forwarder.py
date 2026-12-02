@@ -5,6 +5,10 @@ Runs beside the console (same systemd unit). While a Gateway turn is active
 (`turn-active` exists) the worker owns delivery; otherwise each finished
 assistant reply (end_turn, main thread) is posted to the topic through
 Gateway's owner control, with the message uuid as dedup source.
+
+A native goal keeps its Gateway turn open until the goal ends (`turn-goal`
+marks it). Its finished replies, including answers to the human's corrections,
+are posted as they happen instead of waiting for the goal to end.
 """
 import base64
 import json
@@ -59,7 +63,7 @@ def main():
         end = raw.rfind(b"\n") + 1
         if not end:
             continue
-        active = (state / "turn-active").exists()
+        active = (state / "turn-active").exists() and not (state / "turn-goal").exists()
         for line in raw[:end].splitlines():
             try:
                 row = json.loads(line)

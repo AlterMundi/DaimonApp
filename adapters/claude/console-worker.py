@@ -747,6 +747,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
+    if goal_condition:
+        # The goal keeps this turn open; the forwarder posts its replies meanwhile.
+        (console.state / "turn-goal").write_text(start["inputId"])
     screen_before = console.screen()
     if command_turn:
         console.command(packet)
@@ -914,6 +917,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             size = transcript.stat().st_size if transcript.exists() else 0
             (console.state / "forward-from").write_text(str(size))
             (console.state / "turn-active").unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            (console.state / "turn-goal").unlink()
         except FileNotFoundError:
             pass
         if listener:
