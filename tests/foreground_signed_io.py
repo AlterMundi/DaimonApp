@@ -2028,7 +2028,9 @@ state_root={json.dumps(str(state_root))}
                 ), [(1,)])
             finally:
                 release.touch()
-            journey.wait(lambda: worker_turn() == [("completed",)], seconds=45 if real_console else 10)
+            journey.wait(lambda: worker_turn() in ([("completed",)], [("failed",)]),
+                         seconds=45 if real_console else 10)
+            self.assertEqual(worker_turn(), [("completed",)])
             self.assertEqual(journey.row(
                 "SELECT count(*) FROM interaction_results WHERE item_id LIKE 'claude-correction:%'"
             ), [(1,)])

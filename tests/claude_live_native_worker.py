@@ -1,6 +1,7 @@
 """Run the real Code Mode worker for a disposable live-correction qualification."""
 import importlib.util
 import json
+import os
 import re
 import shutil
 import signal
@@ -70,9 +71,11 @@ def main():
 
             def relay():
                 try:
-                    for line in sys.stdin.buffer:
-                        child.stdin.write(line)
-                        child.stdin.flush()
+                    while data := os.read(sys.stdin.fileno(), 65536):
+                        remaining = memoryview(data)
+                        while remaining:
+                            written = os.write(child.stdin.fileno(), remaining)
+                            remaining = remaining[written:]
                     child.stdin.close()
                 except (OSError, ValueError):
                     pass
