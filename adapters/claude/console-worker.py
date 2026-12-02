@@ -1026,6 +1026,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     elif row.get("type") == "system":
                         if (row.get("subtype") == "stop_hook_summary" and parent
                                 and parent in {final_answer_id, final_goal_status_id}
+                                and (not goal_condition or final_goal_status_id)
                                 and row.get("preventedContinuation") is False):
                             final_summary_id = row.get("uuid")
                         elif (final_summary_id and row.get("subtype") == "turn_duration"

@@ -818,6 +818,9 @@ collector waits for the selected transcript's final answer, linked Stop hook
 summary and duration, and for a reply covering each submitted correction. A
 correction queued around the preceding answer keeps the console open; an
 unconfirmed result is retained without another submission.
+For a running native goal, this also requires the selected condition's linked
+`goal_status` with `met=true`. A single iteration's stop summary and duration
+can arrive while the goal is still running.
 
 Ordinary Claude and the console both bound final text by the Gateway's UTF-8
 byte limit. When Gateway supplies the turn's output directory, the complete

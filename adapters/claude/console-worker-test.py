@@ -138,11 +138,15 @@ class ConsoleTests(unittest.TestCase):
         feedback = row("user", answer["uuid"], isMeta=True, message={"content": "Stop hook feedback"})
         continued = goal_status(feedback["uuid"], False)
         checkpoint = summary(continued["uuid"])
-        final = assistant(checkpoint["uuid"], "Goal complete.")
+        intermediate = assistant(checkpoint["uuid"], "This iteration is done. The goal remains open.")
+        intermediate_stop = summary(intermediate["uuid"])
+        intermediate_duration = row("system", intermediate_stop["uuid"], subtype="turn_duration")
+        final = assistant(intermediate_duration["uuid"], "Goal complete.")
         completed = goal_status(final["uuid"], True)
         stop = summary(completed["uuid"])
         duration = row("system", stop["uuid"], subtype="turn_duration")
         batches = [[opened], [ingested, answer, feedback, continued, checkpoint],
+                   [intermediate, intermediate_stop, intermediate_duration], [], [], [], [],
                    [final, completed, stop, duration]]
         decisions = [dict(coord, type="submission_decision", committed=True, steering=True,
                           liveCorrectionReplies=True, observeAcceptance=True)]
