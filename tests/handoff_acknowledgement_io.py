@@ -19,10 +19,17 @@ import sys
 packet = json.loads(sys.stdin.readline())
 ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
 ack = packet.get("handoffAcknowledgement") is True
-previous = packet.get("resume")
-native = previous["sessionId"] if previous else packet["freshNativeSessionId"]
-prepared = dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
-                workspace=packet["workspace"])
+goose = packet["schema"].startswith("daimon-gateway.goose")
+if goose:
+    previous = packet["resumeNativeSessionId"]
+    native = previous or "goose-native-handoff-fixture"
+    native_fields = {"storeId": packet["storeId"]}
+else:
+    previous = packet.get("resume")
+    native = previous["sessionId"] if previous else packet["freshNativeSessionId"]
+    native_fields = {"sessionScope": "a"*64}
+prepared = dict(ids, type="prepare_submission", nativeSessionId=native,
+                workspace=packet["workspace"], **native_fields)
 if ack:
     assert previous is None and "controller" not in packet
     prepared["handoffAcknowledgement"] = True
@@ -111,7 +118,7 @@ class CodexAcknowledgementJourney(CanonicalRouting):
         }})
 
 
-def run(binary, *, telegram, codex=False):
+def run(binary, *, telegram, codex=False, goose=False):
     journey = CodexAcknowledgementJourney(binary) if codex else CanonicalRouting(binary)
     try:
         journey.start()
@@ -140,12 +147,14 @@ def run(binary, *, telegram, codex=False):
             (Path(cwd) / "acknowledgement.txt").write_text("Checkout fixture.")
             config += journey.target_config
         else:
-            config += journey.target_config.replace('name="Alpha"', 'name="Alpha"\nharness="claude"')
+            harness = "goose" if goose else "claude"
+            store = f'goose_topic_store_id="{uuid.uuid4()}"\n' if goose else ""
+            config += journey.target_config.replace('name="Alpha"', f'name="Alpha"\nharness="{harness}"')
             config += f"""
-[interaction.claude_foreground]
-worker_command={json.dumps([sys.executable, str(worker), str(log)])}
+[interaction.{harness}_foreground]
+{store}worker_command={json.dumps([sys.executable, str(worker), str(log)])}
 interaction_direct=true
-[interaction.claude_foreground.transport]
+[interaction.{harness}_foreground.transport]
 command={json.dumps([sys.executable, str(host)])}
 source={{kind="body",being_ref="{BEING}",embodiment_id="{BODY}"}}
 timeout_seconds=5
@@ -185,6 +194,7 @@ timeout_seconds=5
             "parent_instruction": parent["instruction"], "request_id": "clarification-fixture",
             "selector": "Alpha", "text": "Review the fixture project.", "report_to_topic": True,
         })
+        assert admission.get("new_admission"), admission
         instruction = admission["instruction"]["id"]
         journey.wait(lambda: journey.row("SELECT phase FROM interaction_handoff_acknowledgements "
                                         "WHERE instruction=?", (instruction,)) == [("answered",)])
@@ -226,7 +236,8 @@ timeout_seconds=5
         assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
                            (instruction,)) == [(1,)]
         assert len(log.read_text().splitlines()) == 2
-        print(f"PASS {'Codex' if codex else 'Claude'} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
+        harness = "Codex" if codex else "Goose" if goose else "Claude"
+        print(f"PASS {harness} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
               "paired reply settled the exact question, original ran once on the same native session.")
     finally:
         journey.close()
@@ -235,6 +246,6 @@ timeout_seconds=5
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     binary = str(Path(sys.argv[1]).resolve())
-    for codex in (False, True):
-        run(binary, telegram=False, codex=codex)
-        run(binary, telegram=True, codex=codex)
+    for harness in ("claude", "codex", "goose"):
+        for telegram in (False, True):
+            run(binary, telegram=telegram, codex=harness == "codex", goose=harness == "goose")

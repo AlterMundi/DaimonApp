@@ -48,7 +48,7 @@ async function isolatedGooseProfile(root) {
   return key;
 }
 
-async function runWorker(t, profile, text, beforeDecision, agy, controller) {
+async function runWorker(t, profile, text, beforeDecision, agy, controller, goose) {
   const child = spawn(process.execPath, [worker, '--profile', profile], {
     env: {}, stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -57,7 +57,7 @@ async function runWorker(t, profile, text, beforeDecision, agy, controller) {
   const messages = frames(child.stdout);
   const same = { schema: agy ? 'daimon-gateway.antigravity-turn/v2' : 'daimon-gateway.goose-turn/v1',
     inputId, sessionId: '00000000-0000-4000-8000-000000000002' };
-  await writeFrame(child.stdin, { ...same, type: 'start', text, body, ...agy, ...(controller ? { controller: true } : {}) });
+  await writeFrame(child.stdin, { ...same, type: 'start', text, body, ...agy, ...goose, ...(controller ? { controller: true } : {}) });
   const first = (await messages.next()).value;
   if (beforeDecision === null) {
     assert.deepEqual(first, { ...same, type: 'outcome', outcome: first.outcome });
@@ -70,11 +70,15 @@ async function runWorker(t, profile, text, beforeDecision, agy, controller) {
   const { nativeSessionId, ...correlation } = first;
   assert.ok(nativeSessionId);
   assert.deepEqual(correlation, { ...same, type: 'prepare_submission',
-    ...(agy ? { workspace: agy.workspace, inputAcceptance: true, workAcceptance: true, longTurn: true } : {}) });
+    ...(agy ? { workspace: agy.workspace, inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
+    ...(goose ? { workspace: goose.workspace, storeId: goose.storeId,
+      ...(goose.handoffAcknowledgement ? { handoffAcknowledgement: true } : { targetedInterrupt: true }),
+    } : {}) });
   const committed = beforeDecision(nativeSessionId);
   await writeFrame(child.stdin, {
     ...same, type: 'submission_decision', committed,
     ...(agy && committed ? { observeAcceptance: true, requireWork: true } : {}),
+    ...(goose?.handoffAcknowledgement && committed ? { handoffAcknowledgement: true } : {}),
   });
   if (agy && committed) {
     assert.deepEqual((await messages.next()).value, { ...same, type: 'input_accepted', nativeSessionId });
@@ -92,6 +96,116 @@ async function runWorker(t, profile, text, beforeDecision, agy, controller) {
   assert.deepEqual(await finished, [0, null]);
   return { nativeSessionId, outcome: settled.outcome };
 }
+
+test('the acknowledgement file reader keeps the exact workspace boundary', {
+  skip: process.platform !== 'linux',
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'goose-ack-reader-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, 'workspace');
+  await mkdir(workspace);
+  await writeFile(join(root, 'outside.txt'), 'outside');
+  await writeFile(join(workspace, 'inside.txt'), 'Approved checkout content');
+  await symlink(join(root, 'outside.txt'), join(workspace, 'alias.txt'));
+  const binding = { body, matrixStatusCommand: await fixtureObservation(root),
+    acknowledgementWorkspace: workspace };
+  const requests = [
+    { method: 'tools/list' },
+    ...['inside.txt', '../outside.txt', 'alias.txt'].map(path => ({
+      method: 'tools/call', params: { name: 'read_workspace_file', arguments: { path } },
+    })),
+    { method: 'tools/call', params: { name: 'interaction_controller', arguments: {} } },
+  ];
+  const child = spawn(process.execPath, [worker, '--matrix-mcp'], {
+    env: { DAIMON_OBSERVATION: JSON.stringify(binding) }, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const done = once(child, 'close');
+  t.after(() => { child.kill('SIGKILL'); });
+  const replies = frames(child.stdout);
+  for (const [id, request] of requests.entries()) {
+    await writeFrame(child.stdin, { jsonrpc: '2.0', id, ...request });
+  }
+  const results = [];
+  for (const _ of requests) results.push((await replies.next()).value.result);
+  child.stdin.end();
+  assert.deepEqual(await done, [0, null]);
+  assert.deepEqual(results[0].tools.map(tool => tool.name), ['read_workspace_file']);
+  assert.equal(results[1].content[0].text, 'Approved checkout content');
+  assert.ok(results.slice(2).every(result => result.isError && !result.content[0].text.includes('outside')));
+});
+
+test('real Goose acknowledges with one workspace reader and restores the ordinary catalog',
+  { skip: !binary || process.platform !== 'linux', timeout: 35_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'goose-handoff-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const providerKeyFile = await isolatedGooseProfile(root);
+  const storeId = '00000000-0000-4000-8000-000000000010';
+  await writeFile(join(root, 'goose-topic-store-id'), storeId, { mode: 0o600 });
+  const matrixStatusCommand = await fixtureObservation(root);
+  const profile = join(root, 'profile.json');
+  const marker = 'Exact Goose checkout fixture.';
+  await writeFile(join(root, 'checkout.txt'), marker);
+  const stages = [];
+  let failure;
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(404).end(); return; }
+    try {
+      let raw = '';
+      for await (const part of request) raw += part;
+      const packet = JSON.parse(raw);
+      const names = packet.tools.map(value => value.function.name);
+      const content = JSON.stringify(packet.messages);
+      const completion = { message: 'I can inspect that checkout.', question: 'Which checkout?' };
+      let delta, end;
+      if (content.includes('Continue the original Goose work.')) {
+        assert.ok(content.includes(completion.message));
+        assert.deepEqual(names, ['matrix__daimon_status']);
+        stages.push('work');
+        delta = { content: 'Ordinary work continued.' };
+      } else {
+        assert.ok(content.includes('Read-only acknowledgement requested by Gateway'));
+        assert.deepEqual(names, ['matrix__read_workspace_file']);
+        if (!content.includes(marker)) {
+          stages.push('read');
+          delta = { tool_calls: [{ index: 0, id: 'ack-file', type: 'function',
+            function: { name: names[0], arguments: '{"path":"checkout.txt"}' } }] };
+          end = 'tool_calls';
+        } else {
+          stages.push('acknowledgement');
+          delta = { content: JSON.stringify(completion) };
+        }
+      }
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      for (const [part, finish] of [[{ role: 'assistant', ...delta }, null], [{}, end ?? 'stop']]) {
+        const event = { id: 'fixture', model: 'gpt-4o-mini', created: 1766229303,
+          object: 'chat.completion.chunk', choices: [{ index: 0, delta: part, finish_reason: finish }] };
+        response.write('data: ' + JSON.stringify(event) + '\n\n');
+      }
+      response.end('data: [DONE]\n\n');
+    } catch (error) {
+      failure = error;
+      response.writeHead(400).end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await writeFile(profile, JSON.stringify({
+    binary, cwd: root, stateRoot: root, model: 'gpt-4o-mini', provider: 'openai', providerKeyFile,
+    providerPort: server.address().port, matrixStatusCommand, body,
+  }), { mode: 0o600 });
+  const ack = await runWorker(t, profile, 'Review the Goose fixture.', () => true, undefined, undefined,
+    { workspace: root, storeId, resumeNativeSessionId: null, handoffAcknowledgement: true });
+  if (failure) throw failure;
+  assert.equal(ack.outcome.phase, 'completed', JSON.stringify(ack.outcome));
+  assert.deepEqual(ack.outcome.handoffAcknowledgement, { question: 'Which checkout?' });
+  const work = await runWorker(t, profile, 'Continue the original Goose work.',
+    native => native === ack.nativeSessionId, undefined, undefined,
+    { workspace: root, storeId, resumeNativeSessionId: ack.nativeSessionId });
+  if (failure) throw failure;
+  assert.equal(work.outcome.sessionId, ack.nativeSessionId);
+  assert.equal(work.outcome.text, 'Ordinary work continued.');
+  assert.deepEqual(stages, ['read', 'acknowledgement', 'work']);
+});
 
 test('agy unrestricted profiles expose owner-installed development tools', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agy-development-path-'));

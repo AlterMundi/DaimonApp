@@ -1,5 +1,6 @@
 import { once } from 'node:events';
-import { lstat, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +18,7 @@ import { recallProperties, sharedMemory, validSharedMemory } from './shared-memo
 const GOOSE_SCHEMA = 'daimon-gateway.goose-turn/v1';
 const AGY_SCHEMA = 'daimon-gateway.antigravity-turn/v2';
 const STATUS = 'daimon_status';
+const READ_WORKSPACE = 'read_workspace_file';
 const MEMORY = 'dmk_read_selected';
 const SKILL = 'shared_skill';
 const RECALL = 'dmk_recall';
@@ -75,8 +77,61 @@ function toolDefinition(name, description, properties = {}) {
   };
 }
 
+async function readWorkspace(workspace, path) {
+  if (typeof path !== 'string' || !path || Buffer.byteLength(path) > 1024 || path.includes('\0')) {
+    throw new Error('Invalid workspace path');
+  }
+  const parts = workspace.split('/').slice(1).concat(path.split('/'));
+  if (parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid workspace path');
+  const directoryFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY;
+  const handles = [await open('/', directoryFlags)];
+  try {
+    for (let index = 0; index < parts.length; index++) {
+      const parent = handles.at(-1);
+      const flags = index === parts.length - 1
+        ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK : directoryFlags;
+      handles.push(await open(`/proc/self/fd/${parent.fd}/${parts[index]}`, flags));
+    }
+    const file = handles.at(-1);
+    const info = await file.stat();
+    const limit = 16 * 1024;
+    if (!info.isFile() || info.size > limit) throw new Error('Expected a small regular file');
+    const contents = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size <= limit) {
+      const { bytesRead } = await file.read(contents, size, contents.length - size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > limit) throw new Error('File exceeds bound');
+    return new TextDecoder('utf-8', { fatal: true }).decode(contents.subarray(0, size));
+  } finally {
+    await Promise.all(handles.map(handle => handle.close()));
+  }
+}
+
+function handoffOutcome(outcome) {
+  if (outcome.phase !== 'completed') return outcome;
+  let value;
+  try { value = JSON.parse(outcome.text); } catch { /* The original stays held. */ }
+  const message = value?.message;
+  const question = value?.question;
+  const validText = (text, limit) => typeof text === 'string' && text.trim()
+    && Buffer.byteLength(text.trim()) <= limit;
+  if (!closed(value, ['message', 'question']) || !validText(message, 4000)
+      || (question !== null && !validText(question, 1000))) {
+    return { phase: 'uncertain', sessionId: outcome.sessionId, reason: 'goose_acknowledgement_unqualified' };
+  }
+  return { ...outcome, text: message.trim(),
+    handoffAcknowledgement: { question: question === null ? null : question.trim() } };
+}
+
 async function serveMcp(binding) {
   if (!validBinding(binding)) throw new Error('Invalid MCP binding');
+  const workspace = binding.acknowledgementWorkspace;
+  if (workspace !== undefined && (process.platform !== 'linux' || !isAbsolute(workspace))) {
+    throw new Error('Invalid acknowledgement workspace');
+  }
   for await (const request of frames(process.stdin)) {
     if (!Object.hasOwn(request, 'id')) continue;
     const response = { jsonrpc: '2.0', id: request.id };
@@ -89,6 +144,11 @@ async function serveMcp(binding) {
         };
         break;
       case 'tools/list':
+        if (workspace !== undefined) {
+          response.result = { tools: [toolDefinition(READ_WORKSPACE, 'Read a small UTF-8 file in this workspace.',
+            { path: { type: 'string', description: 'Path relative to the workspace.', maxLength: 1024 } })] };
+          break;
+        }
         response.result = { tools: [
           ...(binding.controller ? [{
             name: CONTROLLER,
@@ -109,6 +169,19 @@ async function serveMcp(binding) {
         ] };
         break;
       case 'tools/call':
+        if (workspace !== undefined) {
+          try {
+            if (params?.name !== READ_WORKSPACE || !closed(params.arguments, ['path'])) {
+              throw new Error('Unselected tool');
+            }
+            await observe(binding, AbortSignal.timeout(8000));
+            const text = await readWorkspace(workspace, params.arguments.path);
+            response.result = { content: [{ type: 'text', text }] };
+          } catch {
+            response.result = { isError: true, content: [{ type: 'text', text: 'Workspace file unavailable.' }] };
+          }
+          break;
+        }
         if (params?.name === CONTROLLER && binding.controller) {
           try {
             const args = { ...params.arguments };
@@ -227,8 +300,10 @@ async function main(path) {
     }
     const first = (await pipe.next()).value;
     const topic = agy || Object.hasOwn(first ?? {}, 'workspace');
+    const acknowledgement = !agy && topic && first?.handoffAcknowledgement === true;
     if (!closed(first, ['schema', 'type', 'inputId', 'sessionId', 'text', 'body',
       ...(topic ? ['workspace', 'resumeNativeSessionId', ...(!agy ? ['storeId'] : [])] : []),
+      ...(acknowledgement ? ['handoffAcknowledgement'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'attachments') ? ['attachments'] : []),
       ...(agy && first?.controller === true ? ['controller'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'selectedProfile') ? ['selectedProfile'] : [])])
@@ -274,12 +349,18 @@ async function main(path) {
     const selectedMemory = profile.selectedMemory?.inputId === first.inputId ? profile.selectedMemory : undefined;
     const { sharedSkillsDirectory } = profile;
     const binding = { body: profile.body, matrixStatusCommand: profile.matrixStatusCommand,
-      selectedMemory, sharedSkillsDirectory, sharedMemory: profile.sharedMemory };
+      selectedMemory, sharedSkillsDirectory, sharedMemory: profile.sharedMemory,
+      ...(acknowledgement ? { acknowledgementWorkspace: profile.cwd } : {}) };
     if (first.controller === true) {
       bridge = await controllerBridge(correlation, process.stdout, stop);
       binding.controller = bridge.access;
     }
     let instructions;
+    if (acknowledgement) {
+      instructions = '[Read-only acknowledgement requested by Gateway]\n'
+        + 'State what you understood and how you would approach the attributed handoff. Do not perform the work. '
+        + 'Return only a JSON object with message and question. Set question to null unless an answer is required before starting.';
+    }
     if (agy && profile.bodyGuidanceFile) {
       const document = new TextDecoder('utf-8', { fatal: true })
         .decode(await privateBytes(profile.bodyGuidanceFile, 6 * 1024)).trim();
@@ -313,10 +394,10 @@ async function main(path) {
       return receipt;
     }
     const run = agy ? runAntigravityTurn : runGooseTurn;
-    const outcome = await run({
+    let outcome = await run({
       binary: profile.binary, cwd: profile.cwd, env, signal: stop.signal,
       nativeSessionId: first.resumeNativeSessionId ?? undefined,
-      interruptSignal: topic ? interrupt.signal : undefined,
+      interruptSignal: topic && !acknowledgement ? interrupt.signal : undefined,
       ...(agy ? { model: profile.model, effort: profile.effort,
         instructions, images, nativeTools: profile.nativeTools, allowLongTurn: () => longTurn,
         onInputAccepted: accept,
@@ -336,7 +417,10 @@ async function main(path) {
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],
         env: [{ name: 'DAIMON_OBSERVATION', value: JSON.stringify(binding) }],
       }],
-      toolNames: ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])], text: first.text,
+      toolNames: acknowledgement ? ['matrix__' + READ_WORKSPACE]
+        : ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])],
+      text: first.text,
+      ...(!agy ? { instructions } : {}),
       async beforeSubmit(nativeSessionId) {
         if ((agy && !UUID.test(nativeSessionId))
             || (first.resumeNativeSessionId && first.resumeNativeSessionId !== nativeSessionId)) return false;
@@ -358,16 +442,19 @@ async function main(path) {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission', nativeSessionId,
           ...(topic ? { workspace: profile.cwd, ...(!agy ? { storeId: first.storeId } : {}) } : {}),
           ...(agy ? { inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
-          ...(topic ? { targetedInterrupt: true } : {}) }, stop.signal);
+          ...(topic && !acknowledgement ? { targetedInterrupt: true } : {}),
+          ...(acknowledgement ? { handoffAcknowledgement: true } : {}) }, stop.signal);
         const decision = (await pipe.next()).value;
         const extensions = ['observeAcceptance', 'requireWork'].filter(field => agy && decision?.[field] === true);
         if (topic && decision?.targetedInterrupt === true) extensions.push('targetedInterrupt');
         if (agy && decision?.longTurn === true) extensions.push('longTurn');
+        if (acknowledgement && decision?.handoffAcknowledgement === true) extensions.push('handoffAcknowledgement');
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed', ...extensions])
             || (decision.requireWork === true && decision.observeAcceptance !== true)
             || decision.schema !== schema || decision.type !== 'submission_decision'
             || decision.inputId !== first.inputId || decision.sessionId !== first.sessionId
-            || decision.committed !== true) return false;
+            || decision.committed !== true
+            || (acknowledgement && decision.handoffAcknowledgement !== true)) return false;
         reportAcceptance = decision.observeAcceptance === true;
         longTurn = decision.longTurn === true;
         if (longTurn) clearTimeout(deadline);
@@ -399,6 +486,7 @@ async function main(path) {
         return true;
       },
     });
+    if (acknowledgement) outcome = handoffOutcome(outcome);
     if (providerUnavailable && outcome.phase === 'not_submitted') {
       outcome.reason = 'goose_provider_unavailable';
     }

@@ -128,6 +128,22 @@ real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
 
+## Read-only handoff acknowledgements on Goose
+
+For a Linux Goose topic with a pinned native store, Gateway can opt the topic
+into `handoff_acknowledgement_topics`. The receiving worker disables native
+skills and requires an exact catalog containing only the scoped workspace
+reader before it permits the acknowledgement. The reader rejects symlinks,
+path traversal and files above 16 KiB. The original requires the qualified
+acknowledgement, any needed reply, and the same native session, workspace
+and store. The ordinary turn loads its usual catalog.
+
+The real-binary case in `gateway-worker.test.mjs` verifies that the single
+workspace reader reaches the loopback provider, that the reader returns the
+exact file bytes, and that the ordinary turn resumes with its normal
+catalog. The Gateway fixture in `tests/handoff_acknowledgement_io.py`
+qualifies publication and single release across both conversation surfaces.
+
 ## Confirmed topic inputs across surfaces
 
 The integrating Conversation also lists originals sent directly by the

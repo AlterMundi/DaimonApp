@@ -239,9 +239,7 @@ fn local_portable_route(
 ) -> Result<Option<crate::interaction::ForegroundAdmission<'_>>> {
     let route = config.and_then(|cfg| cfg.portable_route(target));
     anyhow::ensure!(
-        route.is_none_or(|(engine, worker)| engine
-            .attributed_handoff_text_limit(worker.agy_cli)
-            .is_some()),
+        route.is_none_or(|(engine, worker)| worker.supports_attributed_handoffs(engine)),
         "This portable harness does not support attributed session dependencies"
     );
     Ok(route.map(|(engine, worker)| (engine, &worker.transport.source, worker.agy_cli)))
@@ -1285,6 +1283,7 @@ impl Store {
                 || matches!(
                     engine,
                     crate::interaction::ForegroundEngine::Muse
+                        | crate::interaction::ForegroundEngine::Goose
                         | crate::interaction::ForegroundEngine::Qwen
                         | crate::interaction::ForegroundEngine::MiniMax
                 )

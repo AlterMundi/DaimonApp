@@ -1601,6 +1601,13 @@ pub(super) fn handoff_acknowledgement_configured(
             .is_some_and(|binding| match binding.harness {
                 crate::execution::Harness::Claude => true,
                 crate::execution::Harness::Codex => cfg!(unix),
+                crate::execution::Harness::Goose => {
+                    cfg!(target_os = "linux")
+                        && config
+                            .goose_foreground
+                            .as_ref()
+                            .is_some_and(|worker| worker.goose_topic_store_id.is_some())
+                }
                 _ => false,
             })
 }

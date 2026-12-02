@@ -223,6 +223,14 @@ pub struct ForegroundConfig {
     pub interaction_origin: Option<MatrixTransportConfig>,
 }
 
+impl ForegroundConfig {
+    pub(crate) fn supports_attributed_handoffs(&self, engine: ForegroundEngine) -> bool {
+        engine.attributed_handoff_text_limit(self.agy_cli).is_some()
+            && (engine != ForegroundEngine::Goose
+                || (cfg!(target_os = "linux") && self.goose_topic_store_id.is_some()))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidentWorkerConfig {
@@ -279,8 +287,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Muse | Self::Qwen | Self::MiniMax => Some(8192),
-            Self::Goose | Self::Antigravity => None,
+            Self::Muse | Self::Goose | Self::Qwen | Self::MiniMax => Some(8192),
+            Self::Antigravity => None,
         }
     }
 }
@@ -791,10 +799,7 @@ impl InteractionConfig {
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.codex_visible_handoff(key)
             || self.portable_route(key).is_some_and(|(engine, config)| {
-                engine != ForegroundEngine::Muse
-                    && engine
-                        .attributed_handoff_text_limit(config.agy_cli)
-                        .is_some()
+                engine != ForegroundEngine::Muse && config.supports_attributed_handoffs(engine)
             })
     }
 

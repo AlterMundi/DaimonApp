@@ -511,7 +511,8 @@ pub(in crate::app) async fn execute_worker(
     );
     anyhow::ensure!(
         !handoff_acknowledgement
-            || (engine == ForegroundEngine::Claude
+            || ((engine == ForegroundEngine::Claude
+                || (engine == ForegroundEngine::Goose && acp_topic.is_some()))
                 && routed_human
                 && routed_host_access
                 && !human_original
@@ -627,9 +628,6 @@ pub(in crate::app) async fn execute_worker(
                 start["resumeAlternates"] = json!(&resume[1..]);
             }
             start["humanOriginal"] = json!(human_original);
-            if handoff_acknowledgement {
-                start["handoffAcknowledgement"] = json!(true);
-            }
             if native_goal_command {
                 start["nativeGoalCommand"] = json!(true);
             }
@@ -652,6 +650,9 @@ pub(in crate::app) async fn execute_worker(
             if let Some(interruption) = interruption {
                 attach_claude_context(&mut start, "interruption", interruption.clone())?;
             }
+        }
+        if handoff_acknowledgement {
+            start["handoffAcknowledgement"] = json!(true);
         }
         if let Some(topic) = &acp_topic {
             start["workspace"] = json!(topic.workspace);
@@ -2347,7 +2348,9 @@ pub(super) async fn run_routed_portable(
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
             }
         }
-        if let Some((pinned, scope)) = &acknowledgement_work_pin {
+        if engine == ForegroundEngine::Claude
+            && let Some((pinned, scope)) = &acknowledgement_work_pin
+        {
             resume.retain(|prior| &prior.session_id == pinned && &prior.scope == scope);
             if resume.is_empty() {
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
@@ -2383,6 +2386,12 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
+        if engine == ForegroundEngine::Goose
+            && let Some((pinned, _)) = &acknowledgement_work_pin
+            && acp_resume.as_deref() != Some(pinned)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
         if config.agy_cli
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
