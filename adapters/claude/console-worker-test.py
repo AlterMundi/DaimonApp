@@ -14,6 +14,44 @@ spec.loader.exec_module(worker)
 
 
 class ConsoleTests(unittest.TestCase):
+
+    def test_console_settings_deny_terminal_dialog_tools(self):
+        settings = worker.hooks_settings(Path("/state"))
+        self.assertEqual(settings["permissions"]["deny"], ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"])
+        self.assertTrue(settings["skipDangerousModePermissionPrompt"])
+
+    def test_turn_usage_counts_each_native_request_once(self):
+        native = "11111111-1111-4111-8111-111111111111"
+        usage = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7,
+                 "cache_creation_input_tokens": 11}
+        rows = [
+            {"type": "assistant", "sessionId": native, "requestId": "req_a",
+             "uuid": "22222222-2222-4222-8222-222222222222", "message": {"usage": dict(usage, output_tokens=1)}},
+            {"type": "assistant", "sessionId": native, "requestId": "req_a",
+             "uuid": "33333333-3333-4333-8333-333333333333", "message": {"usage": usage}},
+            {"type": "assistant", "sessionId": native, "requestId": "req_b",
+             "uuid": "44444444-4444-4444-8444-444444444444", "message": {"usage": usage}},
+            {"type": "assistant", "sessionId": "other", "requestId": "req_c",
+             "uuid": "55555555-5555-4555-8555-555555555555", "message": {"usage": usage}},
+            {"type": "user", "sessionId": native, "message": {"content": "hi"}},
+        ]
+        self.assertEqual(worker.turn_usage(rows, native), {
+            "resultId": "44444444-4444-4444-8444-444444444444",
+            "inputTokens": 6, "outputTokens": 10, "cacheReadInputTokens": 14, "cacheCreationInputTokens": 22})
+        self.assertIsNone(worker.turn_usage(rows[3:], native))
+        bad = [dict(rows[2], message={"usage": dict(usage, input_tokens=-1)})]
+        self.assertIsNone(worker.turn_usage(bad, native))
+
+    def test_long_reply_is_kept_whole_in_the_turn_output_directory(self):
+        short = "ok"
+        self.assertEqual(worker.full_reply(short, {}), short)
+        text = "x" * (worker.REPLY_LIMIT + 10)
+        self.assertEqual(worker.full_reply(text, {}), text[:worker.REPLY_LIMIT])
+        with tempfile.TemporaryDirectory() as directory:
+            reply = worker.full_reply(text, {"outputDirectory": directory})
+            self.assertLessEqual(len(reply), worker.REPLY_LIMIT)
+            self.assertIn(worker.FULL_REPLY_NAME, reply)
+            self.assertEqual((Path(directory) / worker.FULL_REPLY_NAME).read_text(), text)
     def test_stale_socket_is_removed_but_a_live_socket_is_preserved(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(worker, "STATE_ROOT", Path(directory)):
             console = worker.Console("fixture")

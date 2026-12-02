@@ -30,6 +30,13 @@ SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
 STEER_LIMIT = 8
+REPLY_LIMIT = 65000
+FULL_REPLY_NAME = "respuesta-completa.md"
+TERMINAL_DIALOG_TOOLS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode")
+USAGE_PHASES = ("completed", "interrupted", "uncertain")
+USAGE_FIELDS = (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
+                ("cacheReadInputTokens", "cache_read_input_tokens"),
+                ("cacheCreationInputTokens", "cache_creation_input_tokens"))
 
 
 def load_profile(path):
@@ -414,7 +421,10 @@ def hooks_settings(state):
     hook = [sys.executable, "-B", str(Path(__file__).with_name("console-hook.py")), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
+    # Dialog tools wait for an answer at the terminal, which nobody watches;
+    # without them Claude asks in its reply and the turn can settle.
     return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
+            "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             "skipDangerousModePermissionPrompt": True}
 
 
@@ -603,13 +613,54 @@ def settled_console_reply(terminal_at, now, submitted, answered):
             and set(submitted).issubset(answered))
 
 
+def turn_usage(rows, native):
+    """Provider usage of this turn's native requests, as Gateway records it."""
+    requests, last = {}, None
+    for row in rows:
+        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+        usage = message.get("usage")
+        if (row.get("type") == "assistant" and row.get("sessionId") == native
+                and isinstance(row.get("requestId"), str) and isinstance(usage, dict)):
+            requests[row["requestId"]] = usage
+            if cmw.canonical_uuid(row.get("uuid")):
+                last = row["uuid"]
+    if not requests or not last:
+        return None
+    totals = {"resultId": last}
+    for field, key in USAGE_FIELDS:
+        counts = [usage.get(key, 0) for usage in requests.values()]
+        if not all(type(count) is int and count >= 0 for count in counts):
+            return None
+        totals[field] = sum(counts)
+    return totals
+
+
+def full_reply(text, start):
+    """Keep a reply longer than one Gateway message whole in the turn's files."""
+    if len(text) <= REPLY_LIMIT:
+        return text
+    directory = start.get("outputDirectory")
+    if isinstance(directory, str) and Path(directory).is_dir():
+        try:
+            (Path(directory) / FULL_REPLY_NAME).write_text(text)
+            return text[:REPLY_LIMIT - 200].rstrip() + f"\n\n(Respuesta completa en {FULL_REPLY_NAME}.)"
+        except OSError:
+            pass
+    return text[:REPLY_LIMIT]
+
+
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console):
     submitted_steers = []
     answered_steers = []
+    turn_rows = []
 
     def outcome(value):
         if value["phase"] == "completed" and answered_steers:
             cmw.send(coordinates, "steer_result", ids=answered_steers, text=None)
+        if value["phase"] in USAGE_PHASES and value.get("sessionId") == native:
+            usage = turn_usage(turn_rows, native)
+            if usage:
+                value = dict(value, sessionUsage=usage)
         send_outcome(correction_outcome(value, submitted_steers))
 
     text = start["text"]
@@ -690,6 +741,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     bridge = Bridge(listener, coordinates, native, inbox) if listener else None
 
     journal = Journal(transcript)
+    turn_rows = journal.rows
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
@@ -835,7 +887,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 if interrupted:
                     return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
                 return outcome({"phase": "completed", "sessionId": native,
-                                "text": last_text[:65000]})
+                                "text": full_reply(last_text, start)})
             if (transcript_finished_at is not None and now - transcript_finished_at >= 15
                     and not set(submitted_steers).issubset(answered_steers) and idle_now(console)):
                 return outcome({"phase": "uncertain", "sessionId": native,
