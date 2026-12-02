@@ -931,12 +931,15 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         if live_replies:
                             steer_packet += (
                                 "\n\n[Gateway delivery instructions]\n"
-                                "If you answer this human message while the goal continues, "
-                                "start the assistant reply with this exact line, then put the answer below it:\n"
+                                "Before doing more goal work, address this human message in assistant text "
+                                "unless the human requests silence or deferred reporting. Start the reply "
+                                "with this exact line, then put the answer below it:\n"
                                 f"[Gateway reply {sid}]\n"
                                 "After the answer, place this exact line before any progress or coverage report:\n"
                                 f"[Gateway end reply {sid}]\n"
-                                "Use these markers only for the answer to this message."
+                                "Use these markers only for the answer to this message. A check-in needs "
+                                "an answer in assistant text rather than in a tool call or private reasoning. "
+                                "After the reply, let the native goal continue."
                             )
                         pending_steers[steer_packet] = sid
                         # A failed paste may still have crossed the PTY boundary.
