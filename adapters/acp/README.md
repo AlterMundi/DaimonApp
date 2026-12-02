@@ -128,6 +128,12 @@ real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
 
+The Goose owner profile defaults to DeepSeek when it omits `provider`.
+With that provider, omitting `model` selects `deepseek-flash`. Point
+`providerKeyFile` to the existing private DeepSeek credential. The worker
+places it only in the selected native process's `DEEPSEEK_API_KEY`; a
+profile that explicitly selects a different provider keeps its selection.
+
 ## Read-only handoff acknowledgements on Goose
 
 For a Linux Goose topic with a pinned native store, Gateway can opt the topic

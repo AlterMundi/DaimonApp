@@ -97,6 +97,27 @@ async function runWorker(t, profile, text, beforeDecision, agy, controller, goos
   return { nativeSessionId, outcome: settled.outcome };
 }
 
+test('an unselected Goose provider uses the existing DeepSeek credential binding', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'goose-default-provider-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const providerKeyFile = await isolatedGooseProfile(root);
+  const matrixStatusCommand = await fixtureObservation(root);
+  const binary = join(root, 'provider-fixture.sh');
+  const observed = join(root, 'selection');
+  await writeFile(binary, `#!/bin/sh
+test "$DEEPSEEK_API_KEY" = fixture-only || exit 1
+test -z "$OPENAI_API_KEY$ANTHROPIC_API_KEY" || exit 1
+printf '%s %s' "$GOOSE_PROVIDER" "$GOOSE_MODEL" > "${observed}"
+`, { mode: 0o700 });
+  const profile = join(root, 'profile.json');
+  await writeFile(profile, JSON.stringify({
+    binary, cwd: root, stateRoot: root, providerKeyFile, matrixStatusCommand, body,
+  }), { mode: 0o600 });
+  const { outcome } = await runWorker(t, profile, 'Selected fixture only.', null);
+  assert.equal(outcome.phase, 'not_submitted');
+  assert.equal(await readFile(observed, 'utf8'), 'deepseek deepseek-flash');
+});
+
 test('the acknowledgement file reader keeps the exact workspace boundary', {
   skip: process.platform !== 'linux',
 }, async t => {

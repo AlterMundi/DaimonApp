@@ -242,6 +242,12 @@ async function serveMcp(binding) {
   }
 }
 
+const GOOSE_PROVIDER_KEYS = {
+  anthropic: 'ANTHROPIC_API_KEY',
+  deepseek: 'DEEPSEEK_API_KEY',
+  openai: 'OPENAI_API_KEY',
+};
+
 async function gooseEnvironment(profile) {
   const state = await lstat(profile.stateRoot);
   if (!state.isDirectory() || state.uid !== process.getuid() || (state.mode & 0o077)) {
@@ -254,7 +260,7 @@ async function gooseEnvironment(profile) {
     XDG_CONFIG_HOME: join(profile.stateRoot, 'config'), XDG_DATA_HOME: join(profile.stateRoot, 'data'),
     XDG_STATE_HOME: join(profile.stateRoot, 'state'), XDG_CACHE_HOME: join(profile.stateRoot, 'cache'),
     GOOSE_PROVIDER: profile.provider, GOOSE_MODEL: profile.model, GOOSE_MAX_TURNS: '2',
-    [profile.provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY']: key,
+    [GOOSE_PROVIDER_KEYS[profile.provider]]: key,
     ...(profile.providerPort ? { OPENAI_HOST: `http://127.0.0.1:${profile.providerPort}` } : {}),
   };
 }
@@ -271,6 +277,10 @@ async function main(path) {
     const schema = agy ? AGY_SCHEMA : GOOSE_SCHEMA;
     const fields = ['binary', 'cwd', 'model', 'matrixStatusCommand', 'body',
       ...(agy ? ['adapter', 'home', 'effort'] : ['stateRoot', 'provider', 'providerKeyFile'])];
+    if (!agy && profile && !Object.hasOwn(profile, 'provider')) profile.provider = 'deepseek';
+    if (!agy && profile?.provider === 'deepseek' && !Object.hasOwn(profile, 'model')) {
+      profile.model = 'deepseek-flash';
+    }
     const absolute = value => typeof value === 'string' && isAbsolute(value);
     if (agy && (!absolute(profile.home) || profile.home.includes(delimiter) || typeof profile.effort !== 'string' || !profile.effort)) {
       throw new Error('Invalid Antigravity owner profile');
@@ -292,7 +302,7 @@ async function main(path) {
     if (!closed(profile, fields) || !validBinding(profile)
         || ![profile.binary, profile.cwd].every(absolute)
         || (!agy && (![profile.stateRoot, profile.providerKeyFile].every(absolute)
-          || !['openai', 'anthropic'].includes(profile.provider)))
+          || !Object.hasOwn(GOOSE_PROVIDER_KEYS, profile.provider)))
         || (fields.includes('providerPort') && (profile.provider !== 'openai'
           || !Number.isInteger(profile.providerPort) || profile.providerPort < 1 || profile.providerPort > 65535))
         || typeof profile.model !== 'string' || !profile.model || profile.model.length > 128) {
