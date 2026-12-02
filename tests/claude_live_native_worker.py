@@ -83,7 +83,9 @@ def main():
             def collect():
                 for line in child.stdout:
                     frame = json.loads(line)
-                    if frame["type"] == "steer_reply":
+                    if frame["type"] == "steer_reply" or (
+                        frame["type"] == "goal_control_result" and frame["phase"] == "applied"
+                    ):
                         native = start["freshNativeSessionId"]
                         transcript = package.cmw.workspace_transcript(
                             profile["configurationDirectory"], profile["workspace"], native,

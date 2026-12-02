@@ -521,6 +521,15 @@ Admission returns immediately. The writer publishes the verified control
 receipt as an attributed result for the requesting session, with the
 request's original visibility.
 
+The signed foreground qualification can exercise this path against an
+actual disposable Code Mode console. Select
+`FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION=clear` with the existing
+`CLAUDE_TEST_LIVE_CONSOLE_WORKER` and `CLAUDE_TEST_LIVE_CONSOLE_PROFILE`
+bindings. Run once with `FOREGROUND_TEST_TELEGRAM_TOPIC=1` and once with
+Telegram disabled. The fixture requires the selected session's native mode,
+one visible pause receipt while Claude is still working, and eventual
+settlement of that same turn.
+
 A reattached collector reads the resident worker's recorded negotiation and
 written controls before admitting another one. An unconfirmed write remains
 retained without another submission.
