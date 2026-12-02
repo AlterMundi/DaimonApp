@@ -54,7 +54,8 @@ with pathlib.Path(sys.argv[1]).open("a") as output:
     output.write(json.dumps({"ack":ack,"input":packet["inputId"],"native":native,
                              "text":packet["text"]}) + "\n")
 if ack:
-    outcome = dict(phase="completed", sessionId=native, text="I can review the project. Which checkout is current?")
+    outcome = dict(phase="completed", sessionId=native, text="I can review the project. Which checkout is current?\n"
+                        '<daimon-result>{"requests":[],"covered":[]}</daimon-result>')
 else:
     if decision.get("observeAcceptance"):
         print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
@@ -198,9 +199,11 @@ timeout_seconds=5
         assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
                            (instruction,)) == [(0,)]
         assert len(log.read_text().splitlines()) == 2
-        assert journey.row("SELECT count(*) FROM topic_publications WHERE kind='handoff_acknowledgement' "
-                           "AND source=(SELECT id FROM interaction_session_requests WHERE target_instruction=?)",
-                           (instruction,)) == [(2,)]
+        publications = journey.row("SELECT body FROM topic_publications WHERE kind='handoff_acknowledgement' "
+                                  "AND source=(SELECT id FROM interaction_session_requests WHERE target_instruction=?)",
+                                  (instruction,))
+        assert len(publications) == 2
+        assert all(MESSAGE in body and "<daimon-result>" not in body for body, in publications)
         journey.stop()
         journey.start()
         journey.wait_control_socket(journey.socket)
