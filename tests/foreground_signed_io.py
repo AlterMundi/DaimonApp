@@ -2763,7 +2763,7 @@ state_root={json.dumps(str(state_root))}
             provider.long_output = start + "🧪ñ" * 12000 + end
             provider.paired_human = telegram
             provider.routed_paired_human = None if telegram else 100
-            provider.inverse_paired = not telegram
+            provider.inverse_paired = True
             selected = json.loads(profile.read_text())
             selected["hostTools"] = []
             profile.write_text(json.dumps(selected))
@@ -2776,10 +2776,22 @@ state_root={json.dumps(str(state_root))}
             else:
                 provider.human_original = str(uuid.uuid4())
                 browser.text(provider.original, reply=topic["destination"], original_id=provider.human_original)
-            journey.wait(lambda: provider.failure or any(
-                item.get("text") == provider.long_output for item in browser.get(path)["items"]
-            ), seconds=30)
+            def first_part():
+                page = browser.get(path)
+                return next(((page["revision"], item) for item in page["items"]
+                             if item.get("role") == "assistant" and item.get("text", "").startswith(start)), None)
+
+            journey.wait(lambda: provider.failure or first_part(), seconds=30)
             self.assertIsNone(provider.failure)
+            revision, item = first_part()
+            self.assertEqual(item["characters"], len(provider.long_output))
+            parts = [item["text"]]
+            while item["more"]:
+                item, = browser.get(
+                    f"{path}?revision={revision}&event={item['position']}&text_offset={item['next']}"
+                )["items"]
+                parts.append(item["text"])
+            self.assertEqual("".join(parts), provider.long_output)
             if telegram:
                 journey.wait(lambda: journey.has(end, 7), seconds=10)
                 chunks = [message["text"] for message, _ in journey.messages
