@@ -583,9 +583,6 @@ timeout_seconds=5
                     marker = str(root / "live-correction-console")
                     command = [sys.executable, "-B", fixture, real_console,
                                os.environ["CLAUDE_TEST_LIVE_CONSOLE_PROFILE"], marker]
-                    self.addCleanup(subprocess.run,
-                        [sys.executable, "-B", fixture, "--cleanup", real_console, marker],
-                        check=True, timeout=12)
                 elif live_correction:
                     command = [sys.executable, "-B", str(Path(__file__).with_name(
                         "claude_live_correction_worker.py")), str(root / "live-correction-release")]
@@ -775,9 +772,16 @@ state_root={json.dumps(str(state_root))}
                         self.assertEqual(journey.telegram_methods, [])
                         self.assertEqual(journey.rpc, [])
                 finally:
-                    journey.stop()
-                    provider.shutdown()
-                    server.join()
+                    try:
+                        journey.stop()
+                        if real_console:
+                            subprocess.run(
+                                [sys.executable, "-B", fixture, "--cleanup", real_console, marker],
+                                check=True, timeout=12,
+                            )
+                    finally:
+                        provider.shutdown()
+                        server.join()
 
         def _start_sender(self, root, fixture, receiver, capabilities, body):
             from daimon_matrix.daemon import serve_connection
