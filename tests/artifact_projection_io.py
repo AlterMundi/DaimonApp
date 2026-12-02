@@ -72,8 +72,11 @@ def qualify(binary, *, external=False):
         assert not any('Direct response independent' in item['preview'] for item in j.read('presentation','list','0','0')['result']['items'])
         j.submit(binding,'#Alpha Continue while the earlier upload is held.')
         j.wait(lambda:len(j.instructions(7))==2 and j.instructions(7)[-1][1]=='accepted')
-        j.answer_worker(7,'Second response before source upload finishes.');j.idle()
-        j.wait(lambda:j.has('Second response before source upload finishes.',7),seconds=5)
+        end = 'End of the complete second response.'
+        second = 'Second response before source upload finishes.\n' + ('Long reply line.\n' * 300) + end
+        j.answer_worker(7,second);j.idle()
+        j.wait(lambda:j.has(end,7),seconds=5)
+        assert sum(end in message['text'] for message, _ in j.messages) == 1
         j.release_upload.set()
         j.wait(lambda:len(j.uploads)==6)
         j.wait(lambda:j.row("SELECT COUNT(*) FROM topic_publications WHERE kind='artifact' AND phase IN ('sent','uncertain')")==[(6,)])
