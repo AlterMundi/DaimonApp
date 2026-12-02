@@ -252,6 +252,58 @@ pub(super) fn portable_topic(
     profile.portable_route(key)
 }
 
+pub(super) fn handle_telegram_handoff_reply(
+    app: &App,
+    message: &Message,
+    human: i64,
+    key: SessionKey,
+    update: i64,
+    text: &str,
+) -> Result<bool> {
+    if message.reply_to_message.is_none()
+        || text.is_empty()
+        || text.starts_with('/')
+        || text.len() > 16 * 1024
+        || app
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .map(|profile| profile.human_id)
+            != Some(human)
+    {
+        return Ok(false);
+    }
+    let source = SourceInput {
+        channel: format!("telegram:{}", app.shared.bot_id),
+        event_id: update.to_string(),
+        update_id: Some(update),
+        human_id: human,
+        origin: route(message),
+        text: text.to_owned(),
+        target_sessions: Vec::new(),
+        telegram_files: Vec::new(),
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription: None,
+    };
+    match app
+        .shared
+        .store
+        .telegram_handoff_clarification(&source, key)?
+    {
+        crate::store::ClarificationReceipt::Saved => app.shared.handoff_ready.notify_one(),
+        crate::store::ClarificationReceipt::Closed => notice(
+            app.shared.clone(),
+            source.origin,
+            "That question is no longer awaiting a reply. Send a new message to continue here."
+                .into(),
+        ),
+        crate::store::ClarificationReceipt::Unrelated => return Ok(false),
+    }
+    Ok(true)
+}
+
 pub(super) async fn handle_portable_topic(
     app: &App,
     message: &Message,
@@ -426,24 +478,6 @@ pub(super) async fn handle_portable_topic(
         origin,
         text: text.to_owned(),
     };
-    if !with_files {
-        match app
-            .shared
-            .store
-            .telegram_handoff_clarification(&source, key)?
-        {
-            crate::store::ClarificationReceipt::Saved => {
-                app.shared.handoff_ready.notify_one();
-                return Ok(());
-            }
-            crate::store::ClarificationReceipt::Closed => {
-                notice(app.shared.clone(), source.origin,
-                    "That question is no longer awaiting a reply. Send a new message to continue here.".into());
-                return Ok(());
-            }
-            crate::store::ClarificationReceipt::Unrelated => {}
-        }
-    }
     let (instruction, fresh) = app.shared.store.interaction_admit_portable_topic(
         &source,
         key,
@@ -1370,7 +1404,14 @@ async fn admit_message(
 
 fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> Result<String> {
     let source = shared.store.interaction_source(&i.id, i.human_id)?;
-    let author = shared.store.interaction_author(&i.id, i.human_id)?;
+    let mut author = shared.store.interaction_author(&i.id, i.human_id)?;
+    if let Some(author) = author
+        .as_mut()
+        .filter(|a| handoff_acknowledgement_author(a))
+        && let Some(answer) = shared.store.handoff_clarification(&i.id, i.human_id)?
+    {
+        author["paired_human_clarification"] = answer;
+    }
     if matches!(
         source.channel.as_str(),
         "local-session"
@@ -1382,10 +1423,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
         .as_ref()
         .is_some_and(|binding| binding.harness.is_portable())
     {
-        let mut author = author.context("Attributed portable handoff has no author")?;
-        if let Some(answer) = shared.store.handoff_clarification(&i.id, i.human_id)? {
-            author["paired_human_clarification"] = answer;
-        }
+        let author = author.context("Attributed portable handoff has no author")?;
         return crate::interaction::portable_handoff_packet(i, &author);
     }
     let original = shared
@@ -1560,7 +1598,11 @@ pub(super) fn handoff_acknowledgement_configured(
         && input
             .target_execution
             .as_ref()
-            .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+            .is_some_and(|binding| match binding.harness {
+                crate::execution::Harness::Claude => true,
+                crate::execution::Harness::Codex => cfg!(unix),
+                _ => false,
+            })
 }
 
 pub(super) fn handoff_acknowledgement_author(author: &serde_json::Value) -> bool {

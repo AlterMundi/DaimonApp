@@ -83,6 +83,7 @@ pub struct CodexRunner {
     tool_output: Option<NativeToolOutput>,
     historical_context: Option<String>,
     idle_only: bool,
+    output_schema: Option<Value>,
     rollout_reads: Arc<tokio::sync::Semaphore>,
     dynamic_tools: Vec<Value>,
     session_profiles: Vec<SessionModelProfile>,
@@ -1088,6 +1089,7 @@ impl CodexRunner {
             tool_output: None,
             historical_context: None,
             idle_only: false,
+            output_schema: None,
             rollout_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             dynamic_tools: vec![],
             session_profiles: vec![],
@@ -1654,6 +1656,10 @@ impl CodexRunner {
         runner.tool_output = Some(output);
         runner
     }
+    pub(crate) fn with_output_schema(mut self, schema: Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
     pub(crate) fn with_historical_context(mut self, context: String) -> Self {
         self.historical_context = Some(context);
         self
@@ -1716,6 +1722,7 @@ impl CodexRunner {
             self.tool_output.as_ref(),
             self.historical_context.as_deref(),
             self.idle_only,
+            self.output_schema.as_ref(),
             &self.dynamic_tools,
             profile.as_ref(),
             session,
@@ -1827,6 +1834,7 @@ async fn run_app_server_turn<F, Fut>(
     tool_output: Option<&NativeToolOutput>,
     historical_context: Option<&str>,
     idle_only: bool,
+    output_schema: Option<&Value>,
     dynamic_tools: &[Value],
     profile: Option<&NativeModelProfile>,
     session: &SessionRecord,
@@ -2082,6 +2090,9 @@ where
         // or unresponsive goal APIs leave ordinary conversations usable.
     }
     let mut params = build_turn_start_params(&thread_id, &effective_session, request);
+    if let Some(schema) = output_schema {
+        params["outputSchema"] = schema.clone();
+    }
     if let Some(history) = historical_context {
         let chunks = context_fragments(history);
         for (index, part) in chunks.iter().enumerate() {
@@ -6347,6 +6358,7 @@ model = "ignored-tui-field"
             None,
             None,
             false,
+            None,
             &[],
             Some(&profile),
             &session,

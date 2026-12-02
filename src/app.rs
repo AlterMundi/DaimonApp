@@ -35,6 +35,8 @@ mod forum;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
+#[cfg(unix)]
+mod handoff_acknowledgement;
 mod heartbeat;
 mod icons;
 mod interactions;
@@ -849,6 +851,19 @@ impl App {
             return Ok(());
         }
         if voice::handle(self, &message, from.id, direct_human_attachment).await? {
+            return Ok(());
+        }
+        if direct_human_text
+            && !message.has_own_attachment()
+            && routing::handle_telegram_handoff_reply(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                update.update_id,
+                text,
+            )?
+        {
             return Ok(());
         }
         if let Some((engine, profile)) = routing::portable_topic(&self.shared, topic_key) {

@@ -120,6 +120,19 @@ impl Store {
                     && super::session_requests::session_input_allowed_on(&tx, id, human)?,
                 "Routed original or handoff retired before Codex submission"
             );
+            if super::session_requests::acknowledgements::exists_on(&tx, id)? {
+                let pin = super::session_requests::acknowledgements::work_pin_on(&tx, id, human)?
+                    .context("Handoff acknowledgement no longer permits work")?;
+                let native: String = tx.query_row(
+                    "SELECT native_thread_id FROM turns WHERE id=?1",
+                    [local],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(
+                    native == pin.0 && pin.1 == "codex",
+                    "Codex handoff work must resume the acknowledged native session"
+                );
+            }
         }
         tx.commit()?;
         Ok(())

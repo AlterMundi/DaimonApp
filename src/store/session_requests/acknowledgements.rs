@@ -298,7 +298,7 @@ pub(in crate::store) fn record_clarification_on(
     if input.phase != crate::interaction::TransportPhase::RetainedUnsent
         || input.native_thread.as_deref() != Some(binding.native.as_str())
         || input.native_turn.is_some()
-        || !super::super::routed_portable::current_on(conn, &input, writer)?
+        || !super::super::routed_portable::handoff_current_on(conn, &input, writer)?
     {
         return Ok(ClarificationReceipt::Closed);
     }
@@ -445,7 +445,11 @@ impl Store {
                 || input.native_turn.is_some()
                 || super::super::stopping::fenced_on(&tx, caller)?
                 || super::super::maintenance_writer_held_on(&tx, caller)?
-                || !super::super::routed_portable::current_on(&tx, &input, &self.instance_id)?
+                || !super::super::routed_portable::handoff_current_on(
+                    &tx,
+                    &input,
+                    &self.instance_id,
+                )?
             {
                 continue;
             }

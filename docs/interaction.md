@@ -1730,8 +1730,17 @@ This fixture covers the native tool boundary. Run it with
 receiver that implements it. It checks that trusted Stop and legacy
 notification commands run in ordinary turns and stay inactive during the
 bounded turn. An older receiver rejects the restriction before submission.
-The Codex acknowledgement route also needs its Gateway read-only callback
-and retained release to be qualified.
+For an owner-selected Codex topic in `handoff_acknowledgement_topics`, Gateway
+runs the acknowledgement through the bounded App Server operation with hooks
+disabled. Its only controller operation reads a small UTF-8 file relative to
+the selected workspace, with no symlink traversal. Gateway waits for the exact
+native terminal receipt and the required publication before releasing work.
+A positive work pin checks the same native session and topic generation before
+submission. A receiver that refuses the bounds, or a turn whose result is
+uncertain, cannot release the original. The Gateway journey in
+`tests/handoff_acknowledgement_io.py` exercises the callback, publication,
+restart and clarification on the Conversation and Telegram entry paths
+with simulated native peers.
 
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted

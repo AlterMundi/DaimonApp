@@ -51,8 +51,68 @@ print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
 """
 
 
-def run(binary, *, telegram):
-    journey = CanonicalRouting(binary)
+class CodexAcknowledgementJourney(CanonicalRouting):
+    def handle_extra_rpc(self, message, send):
+        method, params, ident = message.get("method"), message.get("params", {}), message.get("id")
+        if method == "turn/startBoundedIfIdle":
+            assert params["hostRestrictions"]["permissions"] == ":read-only"
+            assert params["hostRestrictions"]["suppressHooks"] is True
+            assert params["hostRestrictions"]["tools"] == [{"name": "interaction_controller", "namespace": None}]
+            turn = params["turn"]
+            assert turn["input"] == [] and turn["toolOutput"]["name"] == "handoff_acknowledgement"
+            assert turn["outputSchema"]["required"] == ["message", "question"]
+            assert json.loads(turn["toolOutput"]["output"])["request"] == "Review the fixture project."
+            self.ack_native = turn["threadId"]
+            self.ack_turn = "codex-read-only-fixture"
+            send({"id": ident, "result": {"turn": {"id": self.ack_turn}}})
+            self.broadcast(self.ack_native, "turn/started", {"turn": {"id": self.ack_turn}})
+            self.ack_tool(send, "ack-read", "read_acknowledgement_file", "acknowledgement.txt")
+            return True
+        if method is None and ident in ("ack-read", "ack-deny"):
+            result = message["result"]
+            if ident == "ack-read":
+                assert result["success"] and result["contentItems"][0]["text"] == "Checkout fixture."
+                self.ack_tool(send, "ack-deny", "rename", "acknowledgement.txt")
+            else:
+                assert not result["success"]
+                with self.exposures.open("a") as stream:
+                    stream.write(json.dumps({"ack": True, "input": self.ack_turn, "native": self.ack_native}) + "\n")
+                self.broadcast(self.ack_native, "item/completed", {"turnId": self.ack_turn, "item": {
+                    "type": "agentMessage", "id": "ack-visible", "phase": "final_answer",
+                    "text": json.dumps({"message": "I read the project file.", "question": QUESTION}),
+                }})
+                self.broadcast(self.ack_native, "turn/completed", {"turn": {
+                    "id": self.ack_turn, "status": "completed",
+                }})
+            return True
+        if method == "turn/start" and params.get("threadId") == getattr(self, "ack_native", None):
+            text = "\n".join(item.get("text", "") for item in params["input"])
+            if "Review the fixture project." in text:
+                assert CLARIFICATION in text and "paired_human_clarification" in text
+                assert params.get("outputSchema") is None
+                instruction = next(line.removeprefix("Current instruction: ")
+                                   for line in text.splitlines() if line.startswith("Current instruction: "))
+                handled = super().handle_extra_rpc(message, send)
+                assert handled
+                with self.exposures.open("a") as stream:
+                    stream.write(json.dumps({"ack": False, "input": instruction, "native": self.ack_native}) + "\n")
+                requests = json.loads(next(line.removeprefix("Addressed requests: ")
+                                           for line in text.splitlines() if line.startswith("Addressed requests: ")))
+                self.answer_worker(7, "Synthetic work finished.\n<daimon-result>" + json.dumps({
+                    "requests": requests, "completed": requests, "covered": [instruction],
+                }) + "</daimon-result>")
+                return True
+        return super().handle_extra_rpc(message, send)
+
+    def ack_tool(self, send, ident, operation, path):
+        send({"id": ident, "method": "item/tool/call", "params": {
+            "threadId": self.ack_native, "turnId": self.ack_turn, "callId": ident,
+            "tool": "interaction_controller", "arguments": {"operation": operation, "arguments": {"path": path}},
+        }})
+
+
+def run(binary, *, telegram, codex=False):
+    journey = CodexAcknowledgementJourney(binary) if codex else CanonicalRouting(binary)
     try:
         journey.start()
         for topic in (1, 7, 8):
@@ -74,8 +134,14 @@ def run(binary, *, telegram):
             "telegram_projection=true\ntelegram_entry_projection=true\n", 1)
         if not telegram:
             config = config.replace("[telegram]\n", "[telegram]\nenabled=false\n", 1)
-        config += journey.target_config.replace('name="Alpha"', 'name="Alpha"\nharness="claude"')
-        config += f"""
+        if codex:
+            journey.exposures = log
+            cwd, = journey.row("SELECT cwd FROM sessions WHERE thread_id=7")[0]
+            (Path(cwd) / "acknowledgement.txt").write_text("Checkout fixture.")
+            config += journey.target_config
+        else:
+            config += journey.target_config.replace('name="Alpha"', 'name="Alpha"\nharness="claude"')
+            config += f"""
 [interaction.claude_foreground]
 worker_command={json.dumps([sys.executable, str(worker), str(log)])}
 interaction_direct=true
@@ -160,7 +226,7 @@ timeout_seconds=5
         assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
                            (instruction,)) == [(1,)]
         assert len(log.read_text().splitlines()) == 2
-        print(f"PASS {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
+        print(f"PASS {'Codex' if codex else 'Claude'} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
               "paired reply settled the exact question, original ran once on the same native session.")
     finally:
         journey.close()
@@ -169,5 +235,6 @@ timeout_seconds=5
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     binary = str(Path(sys.argv[1]).resolve())
-    run(binary, telegram=False)
-    run(binary, telegram=True)
+    for codex in (False, True):
+        run(binary, telegram=False, codex=codex)
+        run(binary, telegram=True, codex=codex)
