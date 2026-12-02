@@ -198,15 +198,14 @@ def paste(packet):
     ]
     transcript.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
 
-console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
-                          running_session=lambda: native, screen=lambda: "", paste=paste,
-                          server_alive=lambda: True)
+console = SimpleNamespace(state=state, running_session=lambda: native, screen=lambda: "",
+                          paste=paste, owned_server=lambda: True, server_alive=lambda: True)
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
     worker.cmw.send(coordinates, "outcome", outcome=value)
 worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
-                console, False, None)
+                console)
 """
         with TemporaryDirectory(prefix="claude-console-terminal-") as root:
             native = str(uuid4())
@@ -225,7 +224,7 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                     self.assertEqual(read(child)["type"], "input_accepted")
                     result = read(child)["outcome"]
                     self.assertEqual(result, dict(phase="completed", sessionId=native,
-                                                  text="Native answer"))
+                                                  text="Native answer", steerSubmitted=[]))
                     self.assertEqual(child.wait(timeout=4), 0)
                 finally:
                     if child.poll() is None:

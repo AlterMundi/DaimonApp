@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -68,6 +68,37 @@ test('submission is recorded before input and loss leaves the same request uncer
     assert.equal(outcome.sessionId, input.sessionId);
     if (result === budgetExhausted) assert.equal(outcome.reason, 'claude_budget_exhausted');
     else assert.notEqual(outcome.reason, 'claude_budget_exhausted');
+  }
+});
+
+test('a long Unicode result remains a successful turn and is captured in full', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'claude-full-reply-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const result = '🧪ñ'.repeat(12000);
+  for (const outputDirectory of [directory, undefined]) {
+    const outcome = await runClaudeTurn(options({
+      profile: { ...options().profile, outputDirectory },
+      beforeSubmit: () => true,
+      query: ({ prompt }) => ({
+        async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+        async mcpServerStatus() { return connected; },
+        async *[Symbol.asyncIterator]() {
+          for await (const _request of prompt) {}
+          yield { type: 'result', subtype: 'success', is_error: false,
+            session_id: input.sessionId, result };
+        },
+        close() {},
+      }),
+    }));
+    assert.equal(outcome.phase, 'completed');
+    assert.ok(Buffer.byteLength(outcome.text) <= 64 * 1024);
+    assert.ok(!outcome.text.includes('�'));
+    if (outputDirectory) {
+      assert.match(outcome.text, /respuesta-completa\.md/);
+      assert.equal(await readFile(join(directory, 'respuesta-completa.md'), 'utf8'), result);
+    } else {
+      assert.match(outcome.text, /Respuesta parcial/);
+    }
   }
 });
 

@@ -764,16 +764,20 @@ def turn_usage(rows, native):
 
 def full_reply(text, start):
     """Keep a reply longer than one Gateway message whole in the turn's files."""
-    if len(text) <= REPLY_LIMIT:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= REPLY_LIMIT:
         return text
     directory = start.get("outputDirectory")
+    suffix = "\n\n(Respuesta parcial. Se alcanzó el límite de entrega.)"
     if isinstance(directory, str) and Path(directory).is_dir():
         try:
-            (Path(directory) / FULL_REPLY_NAME).write_text(text)
-            return text[:REPLY_LIMIT - 200].rstrip() + f"\n\n(Respuesta completa en {FULL_REPLY_NAME}.)"
+            with (Path(directory) / FULL_REPLY_NAME).open("xb") as attachment:
+                attachment.write(encoded)
+            suffix = f"\n\n(Respuesta completa en {FULL_REPLY_NAME}.)"
         except OSError:
             pass
-    return text[:REPLY_LIMIT]
+    preview = encoded[:REPLY_LIMIT - len(suffix.encode("utf-8"))]
+    return preview.decode("utf-8", errors="ignore").rstrip() + suffix
 
 
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console):
@@ -1044,7 +1048,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                          and not set(line.strip()) <= set("▔─╌━ ")]
                 body = "\n".join(panel[-40:])
                 console.key("Escape")
-                return outcome({"phase": "completed", "sessionId": native, "text": body[:65000] or "(no output)"})
+                return outcome({"phase": "completed", "sessionId": native,
+                                "text": full_reply(body or "(no output)", start)})
             due = time.monotonic() - checkpoint_at >= PROGRESS_INTERVAL_SECONDS
             if progress and root_seen and due and last_text and last_text != checkpoint_text:
                 checkpoints += 1

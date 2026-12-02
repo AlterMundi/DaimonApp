@@ -819,6 +819,11 @@ summary and duration, and for a reply covering each submitted correction. A
 correction queued around the preceding answer keeps the console open; an
 unconfirmed result is retained without another submission.
 
+Ordinary Claude and the console both bound final text by the Gateway's UTF-8
+byte limit. When Gateway supplies the turn's output directory, the complete
+answer is retained there as a deliverable and the visible excerpt refers to
+it. When file output is unavailable, the excerpt is marked partial.
+
 On a Linux host with tmux and a user systemd manager, qualify the actual Claude
 binary with `python3 -B adapters/claude/console-native-goal-test.py CLAUDE_BINARY`.
 The test creates a disposable console, starts from a stale socket, and checks

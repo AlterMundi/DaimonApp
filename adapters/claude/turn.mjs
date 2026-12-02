@@ -2,8 +2,8 @@
 // The caller owns the Matrix broker and the canonical request journal.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { open, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
 
@@ -13,6 +13,25 @@ export const SKILL_NAMESPACE = 'compaii-shared';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
+const FULL_REPLY_NAME = 'respuesta-completa.md';
+
+async function boundedRootReply(text, outputDirectory) {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= MAX_RESULT_BYTES) return text;
+  let suffix = '\n\n(Respuesta parcial. Se alcanzó el límite de entrega.)';
+  if (outputDirectory) {
+    try {
+      await writeFile(join(outputDirectory, FULL_REPLY_NAME), bytes, { flag: 'wx', mode: 0o600 });
+      suffix = `\n\n(Respuesta completa en ${FULL_REPLY_NAME}.)`;
+    } catch {
+      // The native result remains successful even if file delivery is unavailable.
+    }
+  }
+  const preview = bytes.subarray(0, MAX_RESULT_BYTES - Buffer.byteLength(suffix));
+  // Streaming mode leaves an incomplete trailing code point undecoded.
+  return new TextDecoder().decode(preview, { stream: true }).trimEnd() + suffix;
+}
+
 const MAX_ACKNOWLEDGEMENT_BYTES = 4000;
 const MAX_ACKNOWLEDGEMENT_QUESTION_BYTES = 1000;
 const ACKNOWLEDGEMENT_SCHEMA = {
@@ -640,7 +659,7 @@ export async function runClaudeTurn({
       }
       const successful = event.subtype === 'success' && event.is_error === false
         && typeof event.result === 'string' && event.result.trim()
-        && Buffer.byteLength(event.result) <= MAX_RESULT_BYTES;
+        && (!rootOutcome || Buffer.byteLength(event.result) <= MAX_RESULT_BYTES);
       const emptySuccess = event.subtype === 'success' && event.is_error === false
         && typeof event.result === 'string' && !event.result.trim();
       if (!rootOutcome && interruptPending && answered.length === 1 && answered[0] === input.id) {
@@ -664,7 +683,7 @@ export async function runClaudeTurn({
             && receipt.cancelled.every(id => submitted.has(id))) {
           if (successful) {
             return withTurnEvidence({ phase: 'completed', sessionId: input.sessionId,
-              text: event.result, cancelled: receipt.cancelled });
+              text: await boundedRootReply(event.result, profile.outputDirectory), cancelled: receipt.cancelled });
           }
           if (emptySuccess || (event.is_error === true && event.subtype === 'error_during_execution')) {
             return withTurnEvidence({ phase: 'interrupted', sessionId: input.sessionId, cancelled: receipt.cancelled });
@@ -684,7 +703,8 @@ export async function runClaudeTurn({
             ? 'claude_budget_exhausted' : 'claude_result_unqualified';
           return withTurnEvidence({ phase: 'uncertain', reason, sessionId: input.sessionId });
         }
-        rootOutcome = { phase: 'completed', sessionId: input.sessionId, text: event.result };
+        rootOutcome = { phase: 'completed', sessionId: input.sessionId,
+          text: await boundedRootReply(event.result, profile.outputDirectory) };
         steering?.close();
         if (consumed.length) await steering.result(consumed, null);
         if (interruptSignal?.aborted) return withTurnEvidence(rootOutcome);
