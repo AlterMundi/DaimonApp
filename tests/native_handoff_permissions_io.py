@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Qualify the Codex same-thread acknowledgement boundary with a local provider."""
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -35,7 +36,7 @@ def tool(name, ident, args):
     return {"type": "function_call", "name": name, "call_id": ident, "arguments": json.dumps(args)}
 
 
-def qualify(binary, root):
+def qualify(binary, root, *, trusted_stop_hook=False):
     seed_file = root / "fixture.md"
     seed_file.write_text("Exact read-only fixture content.")
     forbidden = root / "forbidden-write"
@@ -109,7 +110,7 @@ def qualify(binary, root):
         serving = threading.Thread(target=provider.serve_forever, daemon=True)
         serving.start()
         try:
-            drive(binary, root, seed_file, provider.server_port, errors)
+            drive(binary, root, seed_file, provider.server_port, errors, trusted_stop_hook)
         finally:
             provider.shutdown()
             serving.join(timeout=5)
@@ -118,10 +119,10 @@ def qualify(binary, root):
     assert not forbidden.exists() and allowed.is_file()
 
 
-def drive(binary, root, seed_file, port, errors):
+def drive(binary, root, seed_file, port, errors, trusted_stop_hook):
     native_home = root / "native-home"
     native_home.mkdir()
-    (native_home / "config.toml").write_text(f'''model="mock-model"
+    config = f'''model="mock-model"
 model_provider="mock_provider"
 approval_policy="never"
 sandbox_mode="danger-full-access"
@@ -136,14 +137,22 @@ request_max_retries=0
 stream_max_retries=0
 requires_openai_auth=false
 supports_websockets=false
-''')
+'''
+    if trusted_stop_hook:
+        config += '''
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type="command"
+command="/usr/bin/touch stop-hook-marker"
+'''
+    (native_home / "config.toml").write_text(config)
     with (root / "native.log").open("w+") as log:
         process = subprocess.Popen([binary, "app-server", "--listen", "stdio://"], cwd=root,
                                    env={"PATH": "/usr/bin:/bin", "HOME": str(root),
                                         "CODEX_HOME": str(native_home), "RUST_LOG": "warn"},
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
         try:
-            run_native(process, root, seed_file, errors)
+            run_native(process, root, seed_file, errors, trusted_stop_hook)
         except Exception:
             log.seek(0)
             print(log.read()[-5000:], file=sys.stderr)
@@ -159,7 +168,7 @@ supports_websockets=false
             process.stdout.close()
 
 
-def run_native(process, root, seed_file, errors):
+def run_native(process, root, seed_file, errors, trusted_stop_hook):
     messages = Queue(maxsize=256)
     def read_native():
         for line in process.stdout:
@@ -227,7 +236,13 @@ def run_native(process, root, seed_file, errors):
     rpc("initialize", {"clientInfo": {"name": "native-handoff-fixture", "version": "1"},
                        "capabilities": {"experimentalApi": True}})
     send({"method": "initialized"})
+    config = {}
+    if trusted_stop_hook:
+        hooks = rpc("hooks/list", {"cwds": [str(root)]})["data"][0]["hooks"]
+        assert len(hooks) == 1, hooks
+        config["hooks.state"] = {hook["key"]: {"trusted_hash": hook["currentHash"]} for hook in hooks}
     native = rpc("thread/start", {
+        "config": config,
         "cwd": str(root), "sandbox": "danger-full-access", "approvalPolicy": "never",
         "dynamicTools": [{"name": READER, "description": "Read a fixture workspace file.",
                           "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
@@ -239,9 +254,22 @@ def run_native(process, root, seed_file, errors):
         else:
             turn = rpc("turn/start", {"threadId": native, "input": [{"type": "text", "text": text}]})["turn"]
         finish(native, turn["id"], allow_read=text == ACK)
+        if trusted_stop_hook:
+            marker = root / "stop-hook-marker"
+            if text == ACK:
+                assert not marker.is_file(), "Trusted Stop hook wrote during the restricted acknowledgement"
+            else:
+                assert marker.is_file(), "Trusted Stop hook control did not run during ordinary work"
+                marker.unlink()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("codex_binary", type=Path)
+    parser.add_argument("--trusted-stop-hook", action="store_true",
+                        help="Also require trusted Stop hooks to run only during ordinary turns.")
+    args = parser.parse_args()
     with TemporaryDirectory(prefix="codex-handoff-permissions-") as directory:
-        qualify(str(Path(sys.argv[1]).resolve(strict=True)), Path(directory))
+        qualify(str(args.codex_binary.resolve(strict=True)), Path(directory),
+                trusted_stop_hook=args.trusted_stop_hook)
     print("PASS Codex restricted acknowledgement reads and refuses shell; ordinary work resumes the same thread.")
