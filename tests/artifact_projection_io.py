@@ -39,8 +39,7 @@ class ProjectedFiles(ArtifactRouting,Projected):
             else:fields[name]=data.decode()
         assert fields['chat_id']=='100' and fields['message_thread_id']=='7',fields
         assert file and file['bytes'] in (self.versions if file['name']=='alpha.txt' else [self.expected[file['name']]]),file
-        assert fields['caption'].startswith('File · '+file['name'])
-        assert 'response' in fields['caption'] and 'daimon-result' not in fields['caption']
+        assert fields['caption'] == 'File · '+file['name']
         assert b'PRIVATE UNRELATED BYTES' not in raw
         file['caption']=fields['caption'];self.uploads.append(file)
         if self.hold:
@@ -83,9 +82,6 @@ def qualify(binary, *, external=False):
         assert len(j.instructions(7))==2
         texts=[file for file in j.uploads if file['name']=='alpha.txt']
         assert set(file['bytes'] for file in texts)==set(j.versions)
-        for file in texts:
-            expected=('First file response','Direct response','Second response')[j.versions.index(file['bytes'])]
-            assert expected in file['caption'],file
         before=j.row('SELECT COUNT(*) FROM turns')
         j.stop();j.start();j.wait_control_socket(j.socket)
         # Exact retained input deduplication does not recapture or resend outputs.

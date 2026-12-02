@@ -77,8 +77,8 @@ canonical artifact/destination identity owns one publication, including after
 restart; a lost acknowledgment remains uncertain and is not retried automatically.
 The primary web return and later native inputs remain independent of this upload.
 Text and files retain separate per-topic leases in that same queue, so slow
-uploads do not hold later text. A short plain caption identifies the file and
-its original canonical answer. Two upload buffers are allowed at once,
+uploads do not hold later text. The Telegram caption identifies the file.
+The complete canonical answer is sent separately. Two upload buffers are allowed at once,
 independently of native worker slots.
 
 A direct turn using these explicit features defers its source-file upload to that

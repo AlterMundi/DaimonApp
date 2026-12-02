@@ -1275,15 +1275,15 @@ impl Store {
 
     pub fn topic_file_caption(&self, id: i64) -> Result<String> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let (name,text):(String,String)=conn.query_row("SELECT a.name,m.text FROM topic_publications p JOIN interaction_artifacts a ON a.id=p.source JOIN interaction_native_messages m ON m.local_turn=a.source_local AND m.native_thread=a.native_thread AND m.native_turn=a.native_turn AND m.item_id=a.native_item WHERE p.id=?1 AND p.kind='artifact'",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        Ok(format!(
-            "File · {}\n{}",
-            name,
-            crate::interaction::visible_answer(&text)
-                .chars()
-                .take(240)
-                .collect::<String>()
-        ))
+        let name: String = conn.query_row(
+            "SELECT a.name FROM topic_publications p
+             JOIN interaction_artifacts a ON a.id=p.source
+             JOIN interaction_native_messages m ON m.local_turn=a.source_local
+               AND m.native_thread=a.native_thread AND m.native_turn=a.native_turn AND m.item_id=a.native_item
+             WHERE p.id=?1 AND p.kind='artifact'",
+            [id], |row| row.get(0),
+        )?;
+        Ok(format!("File · {name}"))
     }
 
     pub fn topic_publication_parts(
