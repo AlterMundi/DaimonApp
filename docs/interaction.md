@@ -412,6 +412,14 @@ receiving it, and whether it opened or resumed a native session. The receiver
 uses that block and the topic's normal workspace and project context to
 recover continuity before acting on the original.
 
+When a previously used harness returns, resume its retained native session
+and send the same block on the first turn back. Include the elapsed time
+since that session's last verified topic activity, when known, and identify
+the interval covered by the Observer update. The receiver already has its
+older native history. It uses the new summary to learn what happened while
+the other harnesses served the topic. An ordinary follow-up in the same
+active harness does not repeat the handoff.
+
 Refresh the topic's Observer summary with the retained delta from the same
 owned conversation before handing it over. Pass the resulting committed
 summary, its source revision and any exact supporting exchanges the receiver
