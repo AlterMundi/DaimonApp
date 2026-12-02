@@ -770,11 +770,21 @@ pub(super) fn recover_on(
                     }
                 }
                 Some(TelegramRecovery::OwnerSocket) => {
+                    let unsent_preparation: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns t
+                         JOIN interaction_instructions i ON i.session_id=t.session_id
+                         WHERE t.id=?1 AND i.id=?2 AND i.phase='retained_unsent'
+                           AND t.from_user_id=?3 AND t.status='failed' AND t.execution_harness='claude'
+                           AND t.native_thread_id IS NULL AND t.resident_attempt IS NULL
+                           AND json_extract(i.doc,'$.preparation_failure')='topic_native_session_unavailable')",
+                        params![instruction.local_turn, id, human],
+                        |row| row.get(0),
+                    )?;
                     // A retained input alone cannot authorize a replay across
                     // the provider exposure boundary.
                     if source.origin.chat_id != instruction.target.chat_id
                         || source.origin.thread_id != instruction.target.thread_id
-                        || instruction.local_turn.is_some()
+                        || (instruction.local_turn.is_some() && !unsent_preparation)
                         || instruction.native_turn.is_some()
                         || instruction.native_muse_command_id.is_some()
                         || instruction.native_input_accepted
@@ -798,7 +808,7 @@ pub(super) fn recover_on(
                                 "SELECT t.native_thread_id FROM turns t
                              JOIN sessions s ON s.id=t.session_id AND s.busy=0
                              JOIN conversation_entry_generations g ON g.session_id=t.session_id
-                             WHERE t.id=(SELECT MAX(id) FROM turns WHERE session_id=?1)
+                             WHERE t.id=(SELECT MAX(id) FROM turns WHERE session_id=?1 AND native_thread_id IS NOT NULL)
                                AND t.from_user_id=?2 AND t.execution_harness='claude'
                                AND t.execution_generation=g.generation
                                AND t.status='completed' AND t.native_thread_id IS NOT NULL
@@ -810,6 +820,9 @@ pub(super) fn recover_on(
                                 |row| row.get(0),
                             )
                             .optional()?;
+                        if unsent_preparation && previous.is_none() {
+                            return Ok(false);
+                        }
                         if instruction
                             .native_thread
                             .as_ref()

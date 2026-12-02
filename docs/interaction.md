@@ -118,6 +118,17 @@ A selector change leaves existing attempts on their original workers. Recover
 an already accepted attempt through its retained receipt and native session.
 Reserve Gateway binary replacement for changes to the Gateway itself.
 
+If a retired Claude console collector lost its final outcome, the local
+owner can run `input recover-claude-console INSTRUCTION` for the exact
+uncertain original. Gateway verifies the retired broker's journal, signed
+body, logical generation, original marker and the native reply's linked
+terminal records. It adopts only a committed original with no brokered
+corrections and stores the result through ordinary publication and return
+writers. Recovery does not start Claude or resubmit the original. A repeat
+reads the same settlement. Recover subsequent definitively unsent Telegram
+originals with `input recover-retained-telegram INSTRUCTION`; that operation
+pins the just-reconciled native session and respects the ingress epoch.
+
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
 `rollout status UUID` reports how many routed portable turns still lack their

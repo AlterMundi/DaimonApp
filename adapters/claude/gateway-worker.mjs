@@ -583,6 +583,25 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
+  if (flag === '--console-terminal-receipt' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
+        || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
+        || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)) {
+      throw new Error('Invalid console receipt coordinates');
+    }
+    const profile = await consoleSelection(request.topicId);
+    if (!profile) throw new Error('No owner-selected console for this receipt');
+    const { topicId, ...coordinates } = request;
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'),
+      '--terminal-receipt', profile], { stdio: ['pipe', 'inherit', 'inherit'] });
+    const finished = once(child, 'exit');
+    child.stdin.end(JSON.stringify(coordinates) + '\n');
+    const [code] = await finished;
+    process.exitCode = code ?? 1;
+    return;
+  }
   if (flag === '--check-profile' && extra.length === 0) {
     const profile = await ownerProfile(path);
     await access(profile.binary, constants.X_OK);
