@@ -2733,15 +2733,16 @@ fn notice_routed_outcome(
     {
         if human_authored
             && instruction.local_turn == Some(local)
-            && store
+            && let Some(reason) = store
                 .retained_portable_preparation_failure(&input.id, input.human_id)?
                 .as_deref()
-                .is_some_and(super::routing::is_native_session_unavailable)
+                .filter(|reason| super::routing::is_native_session_unavailable(reason))
         {
             super::routing::notice_native_session_unavailable(
                 app.shared.clone(),
                 &instruction,
                 local,
+                reason,
             );
         } else if human_authored
             && instruction.context_unavailable

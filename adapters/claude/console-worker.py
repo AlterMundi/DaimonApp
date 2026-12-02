@@ -16,6 +16,7 @@ import re
 import select
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -241,6 +242,56 @@ def prompt_of(row):
     if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
         return attachment.get("prompt") or ""
     return None
+
+
+def retained_terminal_receipt(path, native, input_id):
+    """Read a finished original from the pinned console's native transcript."""
+    marker = f"[Gateway original {input_id}]"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_mode & 0o022:
+            raise ValueError("Unsafe native transcript")
+        offset = max(0, before.st_size - 16 * 1024 * 1024)
+        stream.seek(offset)
+        data = stream.read(before.st_size - offset)
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError("Native transcript changed during observation")
+    if offset:
+        _, _, data = data.partition(b"\n")
+    data = data[:data.rfind(b"\n") + 1]
+    root = answer = summary = terminal = None
+    for line in data.splitlines():
+        row = json.loads(line)
+        if row.get("sessionId") != native or row.get("isSidechain"):
+            continue
+        prompt = prompt_of(row)
+        if prompt is not None and marker in prompt:
+            if root is not None or row.get("type") != "user":
+                raise ValueError("Ambiguous original in native transcript")
+            root = row
+        elif root is not None and terminal is None:
+            if prompt is not None and row.get("type") == "user":
+                raise ValueError("A different prompt precedes the terminal receipt")
+            if row.get("type") == "assistant":
+                message = row.get("message") or {}
+                answer = row if message.get("stop_reason") == "end_turn" and text_of(row).strip() else None
+                summary = None
+            if answer and row.get("type") == "system":
+                if (row.get("subtype") == "stop_hook_summary" and row.get("parentUuid") == answer.get("uuid")
+                        and row.get("preventedContinuation") is False):
+                    summary = row
+                elif (summary and row.get("subtype") == "turn_duration"
+                      and row.get("parentUuid") == summary.get("uuid")):
+                    terminal = row
+    if not all(row and cmw.canonical_uuid(row.get("uuid")) for row in (root, answer, summary, terminal)):
+        raise ValueError("No exact terminal receipt for the original")
+    text = text_of(answer).strip()
+    if len(text.encode()) > 65000:
+        raise ValueError("Native answer exceeds the retained result bound")
+    return {"inputId": input_id, "sessionId": native, "rootId": root["uuid"],
+            "answerId": answer["uuid"], "terminalId": terminal["uuid"], "text": text}
 
 
 def trust_workspace(config, workspace):
@@ -643,9 +694,19 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt"}:
             raise ValueError("Select an owner console profile")
-        if sys.argv[1] == "--check-profile":
+        if sys.argv[1] == "--terminal-receipt":
+            profile, _ = load_profile(sys.argv[2])
+            request = cmw.frame(5)
+            known = {"inputId", "sessionId", "workspace"}
+            if set(request) != known or not all(cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")) \
+                    or request.get("workspace") != profile["workspace"]:
+                raise ValueError("Terminal receipt does not match the selected console")
+            cfg = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
+            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"])))
+        elif sys.argv[1] == "--check-profile":
             profile, _ = load_profile(sys.argv[2])
             cfg = profile.get("configurationDirectory")
             env = dict(cmw.launcher.environment(False, cfg), HOME=profile["home"])

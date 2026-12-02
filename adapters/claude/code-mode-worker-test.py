@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Correlate an isolated PTY fixture with the Gateway worker wire protocol."""
 import fcntl
+import importlib.util
 import json
 from pathlib import Path
 import select
@@ -110,6 +111,41 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_console_retained_terminal_matches_exact_original_and_stop_chain(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        with TemporaryDirectory(prefix="claude-console-receipt-") as root:
+            path = Path(root) / "native.jsonl"
+            native, original, first, answer, summary, terminal = [str(uuid4()) for _ in range(6)]
+            rows = [
+                dict(type="user", uuid=first, message={"content": f"[Gateway original {original}]\nWork."}),
+                dict(type="assistant", uuid=answer, parentUuid=first,
+                     message={"content": "Native reply", "stop_reason": "end_turn"}),
+                dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
+                     preventedContinuation=False),
+                dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary),
+            ]
+
+            def write(entries):
+                path.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in entries))
+
+            write(rows)
+            result = console.retained_terminal_receipt(path, native, original)
+            self.assertEqual(result, dict(inputId=original, sessionId=native, rootId=first,
+                                          answerId=answer, terminalId=terminal, text="Native reply"))
+            with self.assertRaises(ValueError):
+                console.retained_terminal_receipt(path, native, str(uuid4()))
+            write([*rows[:2], dict(rows[2], preventedContinuation=True), rows[3]])
+            with self.assertRaises(ValueError):
+                console.retained_terminal_receipt(path, native, original)
+            write([*rows[:3], dict(rows[3], parentUuid=str(uuid4()))])
+            with self.assertRaises(ValueError):
+                console.retained_terminal_receipt(path, native, original)
+            write([rows[0], dict(type="user", message={"content": "Different input"}), *rows[1:]])
+            with self.assertRaises(ValueError):
+                console.retained_terminal_receipt(path, native, original)
+
     def test_console_finishes_from_native_transcript_without_stop_event(self):
         harness = r"""import importlib.util, json, sys
 from pathlib import Path
