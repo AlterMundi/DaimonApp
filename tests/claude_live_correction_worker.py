@@ -25,7 +25,7 @@ def send(kind, **payload):
 
 
 if forward:
-    assert not start.get("nativeGoalCommand") and not start.get("controller")
+    assert not start.get("nativeGoalCommand") and start.get("controller") is True
     assert start["humanOriginal"] is False
     boundary, quoted = start["text"].split("\n", 1)
     assert "quoted data" in boundary
@@ -49,6 +49,10 @@ if forward:
     decision = receive()
     assert decision["committed"] and decision["observeAcceptance"]
     send("input_accepted", nativeSessionId=native)
+    send("controller_call", nativeSessionId=native, callId=1, operation="capabilities", arguments={})
+    refused = receive()
+    assert refused["type"] == "controller_reply" and refused["success"] is False
+    assert "no controller authority" in refused["text"]
     send("outcome", outcome={"phase": "completed", "sessionId": native,
                              "text": "The original author's text arrived as context."})
     sys.exit(0)

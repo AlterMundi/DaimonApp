@@ -158,6 +158,11 @@ pub(super) fn tool_call(
             let portable_list = |local, request_id: Option<&str>| app.shared.store.routed_portable_session_requests(
                 key,human,&request.native_session,&request.native_turn,local,request_id);
             if let Some(local) = portable_local {
+                let original = app.shared.store.interaction_source(&request.native_turn,human)?;
+                // Keep the selected SDK catalog in the native session's scope.
+                // This source cannot authorize any operation in that catalog.
+                anyhow::ensure!(app.shared.store.routed_telegram_forward(&original)?.is_none(),
+                    "Forwarded Telegram context has no controller authority");
                 portable_list(local, Some(""))?;
             } else {
                 let owned=app.shared.store.interaction_observation(key,human)?.context("Caller ownership unavailable")?;
