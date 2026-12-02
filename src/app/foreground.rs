@@ -1377,16 +1377,20 @@ impl WorkerSteering<'_> {
         if let Some(check) = &request.admission_check {
             check.check().await?;
         }
+        let request_goal_clear = (self.active.harness == Harness::Claude)
+            .then(|| crate::interaction::ClaudeGoalClear::from_command(&request.text))
+            .flatten();
         anyhow::ensure!(
             self.app.shared.store.routed_worker_steer_allowed(
                 self.root,
                 self.active.turn_id,
                 id,
-                self.workspace
+                self.workspace,
+                request_goal_clear.is_some(),
             )?,
             "Native steering admission changed"
         );
-        if let Some(action) = crate::interaction::ClaudeGoalClear::from_command(&request.text) {
+        if let Some(action) = request_goal_clear {
             let original = self
                 .app
                 .shared

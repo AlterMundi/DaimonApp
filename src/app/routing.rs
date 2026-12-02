@@ -1984,7 +1984,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         .interaction_author(&i.id, i.human_id)?
         .is_some();
     let live_claude_goal_clear = claude
-        && !attributed
         && source.transcription.is_none()
         && crate::interaction::ClaudeGoalClear::from_command(&i.text).is_some()
         && active
@@ -1992,8 +1991,12 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
             .lock()
             .expect("goal control mutex poisoned")
             .is_some()
-        && ((source.update_id.is_some() && !relayed(&i))
-            || app.shared.store.routed_conversation_claude_goal(&i)?);
+        && if attributed {
+            app.shared.store.routed_live_claude_goal_request(&i)?
+        } else {
+            (source.update_id.is_some() && !relayed(&i))
+                || app.shared.store.routed_conversation_claude_goal(&i)?
+        };
     let needs_human_turn = !attributed
         && source.tribu_source.is_none()
         && !active.human_steer_allowed(&app.shared.store, i.target, i.human_id)?;
@@ -2005,7 +2008,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .shared
                 .store
                 .routed_claude_preserves_quote(&source, i.target)?
-            || attributed
+            || (attributed && !live_claude_goal_clear)
             || app
                 .shared
                 .store

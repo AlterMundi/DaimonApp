@@ -37,7 +37,7 @@ struct GoalArgs {
 }
 
 fn goal_capability() -> Value {
-    json!({"description":"Set, inspect, pause, resume or clear the native goal of this topic or any owned Claude or Codex topic, also from a result turn. A goal keeps the target working until its condition holds. Claude targets run the command as a fresh turn after the current one; Codex targets update the native thread goal.",
+    json!({"description":"Set, inspect, pause, resume or clear the native goal of this topic or any owned Claude or Codex topic, also from a result turn. A goal keeps the target working until its condition holds. An active Claude console can receive pause or clear immediately when it supports live control. Codex targets use their native thread goal.",
         "arguments":{"action":"set | status | pause | resume | clear | complete (complete: Gateway-run goals, from the working topic)","parent_instruction":"an input of this turn (a result turn may use its own)",
         "request_id":"stable caller-chosen identifier","selector":"optional stable_selector; default this topic",
         "condition":"set only: the goal condition or objective, up to 4000 characters","hold":"optional, as in session_request (Claude targets)",
@@ -261,7 +261,8 @@ pub(super) fn tool_call(
                         format!("/goal {c}")
                     }
                     ("status",None) => "/goal".to_owned(),
-                    ("clear"|"pause",None) => "/goal clear".to_owned(),
+                    ("clear",None) => "/goal clear".to_owned(),
+                    ("pause",None) => "/goal pause".to_owned(),
                     ("resume",None) => match app.shared.store.bot_state_value(&saved)? {
                         Some(c) => format!("/goal {c}"),
                         None => return Ok(json!({"kind":"goal_rejected","admitted":false,

@@ -79,6 +79,22 @@ fn result_status_on(
     result: &str,
     helper: &Instruction,
 ) -> Result<Option<&'static str>> {
+    if delivery.internal == Some(true)
+        && !delivery.declared
+        && helper.phase == crate::interaction::TransportPhase::Accepted
+        && helper.native_input_accepted
+        && let Some(receipt) = helper.claude_goal_control.as_ref()
+            .and_then(|control| control["receipt"].as_str())
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results
+               WHERE id=?1 AND local_turn=?2 AND native_thread=?3 AND native_turn=?4 AND item_id=?5)",
+            params![result, helper.local_turn, helper.native_thread, helper.native_turn,
+                format!("claude-correction:{}:{receipt}", helper.id)],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Some("goal_control_confirmed"));
+    }
     let (current, correction) = super::routing::delivery_freshness(conn, delivery)?;
     if correction || (delivery.declared && (!current || !delivery.covered.contains(&helper.id))) {
         return Ok(None);
@@ -1809,7 +1825,8 @@ impl Store {
         let Some(result_status) = result_status_on(&tx, &d, &result_id, &helper)? else {
             return Ok(None);
         };
-        let progress = result_status != "completed";
+        let goal_control = result_status == "goal_control_confirmed";
+        let progress = !goal_control && result_status != "completed";
         let event = if progress {
             let event = progress_event(&call.id, &result_id);
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_sources WHERE channel='local-session-result' AND event_id=?1)",
@@ -1854,6 +1871,7 @@ impl Store {
             d.body.chars().take(16000).collect()
         };
         let status = match result_status {
+            "goal_control_confirmed" => "Gateway verified the exact native goal control receipt.",
             "progress" => "Worker reported progress and left this dependency open.",
             "final_unconfirmed" => {
                 "Native final answer retained. Task completion was not declared and the dependency stays open."
@@ -1896,6 +1914,9 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut author = json!({"kind":"session_result","session":helper.target,"native_thread":result_native,"native_turn":result_turn,"parent_instruction":call.parent_instruction,"local_request":call.id,"canonical_result":result_id,"authorized_human":human});
+        if goal_control {
+            author["result_origin"] = json!("native_goal_control");
+        }
         if progress {
             author["dependency_status"] = json!("progress");
             author["result_status"] = json!(result_status);

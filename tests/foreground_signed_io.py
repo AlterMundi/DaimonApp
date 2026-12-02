@@ -590,6 +590,8 @@ timeout_seconds=5
                         "claude_live_correction_worker.py")), str(root / "live-correction-release"), console_test]
                     if console_test == "clear" and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1":
                         command.append("restart")
+                    if console_test == "clear" and os.environ.get("FOREGROUND_TEST_CLAUDE_CLEAR_CALLER") == "1":
+                        command.append("caller")
                 if signed_interrupt == "before":
                     command = ["/bin/sh", "-c", 'sleep 60; exec "$@"', "--", *command]
                 journey.config.write_text(journey.config.read_text() + f"""
@@ -2006,6 +2008,7 @@ state_root={json.dumps(str(state_root))}
             path = f"/api/interaction/sessions/{topic['id']}"
             baseline = len(journey.telegram_methods)
             condition = "Finish the isolated fixture after a verified pause."
+            caller = os.environ.get("FOREGROUND_TEST_CLAUDE_CLEAR_CALLER") == "1"
 
             def submit(text):
                 if telegram:
@@ -2018,7 +2021,8 @@ state_root={json.dumps(str(state_root))}
                 journey.wait(lambda: journey.row(
                     """SELECT json_extract(i.doc,'$.native_input_accepted')
                        FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
-                       WHERE t.execution_harness='claude'"""
+                       WHERE t.execution_harness='claude'
+                       AND json_extract(i.doc,'$.text') LIKE '/goal Finish the isolated fixture%'"""
                 ) == [(1,)])
                 resident = os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1"
                 restart_before = resident and os.environ.get("FOREGROUND_TEST_CLAUDE_CLEAR_RESTART") == "before"
@@ -2037,7 +2041,7 @@ state_root={json.dumps(str(state_root))}
 
                 if restart_before:
                     restart()
-                pause_source = submit("/goal pause")
+                pause_source = None if caller else submit("/goal pause")
                 if resident:
                     journey.wait(lambda: release.with_name("goal-clear-written").exists())
                     if not restart_before:
@@ -2055,7 +2059,17 @@ state_root={json.dumps(str(state_root))}
                 phase, state, retained, native_receipt, running = receipt()[0]
                 self.assertEqual((phase, state, retained, running), ("accepted", "paused", condition, "running"))
                 self.assertEqual(str(uuid.UUID(native_receipt)), native_receipt)
-                if telegram:
+                if caller:
+                    journey.wait(lambda: journey.row(
+                        """SELECT c.phase,json_extract(a.doc,'$.result_origin'),
+                                  json_extract(i.doc,'$.native_input_accepted')
+                           FROM interaction_session_requests c
+                           JOIN interaction_instructions i ON i.id=c.target_instruction
+                           JOIN interaction_instructions returned ON returned.id=json_extract(c.doc,'$.return_instruction')
+                           JOIN interaction_session_authors a ON a.input_id=returned.input_id"""
+                    ) == [("returned", "native_goal_control", 1)])
+                    self.assertFalse(journey.has("Goal paused.", 7))
+                elif telegram:
                     journey.wait(lambda: journey.has("Goal paused.", 7))
                     self.assertEqual([payload["reply_parameters"]["message_id"]
                                       for message, payload in journey.messages if message["text"] == "Goal paused."],
@@ -2066,6 +2080,18 @@ state_root={json.dumps(str(state_root))}
             finally:
                 release.with_name("goal-clear-ack").touch()
                 release.touch()
+            if caller:
+                statuses = "SELECT status FROM turns WHERE execution_harness='claude' ORDER BY id"
+                journey.wait(lambda: len(journey.row(statuses)) == 2
+                             and all(row[0] != "running" for row in journey.row(statuses)))
+                self.assertEqual(journey.row(statuses), [("completed",), ("completed",)])
+                self.assertEqual(journey.row(
+                    "SELECT count(*) FROM interaction_results WHERE body='Goal paused.'"), [(1,)])
+                self.assertEqual(journey.row(
+                    "SELECT count(DISTINCT native_thread_id) FROM turns WHERE execution_harness='claude'"), [(1,)])
+                if not telegram:
+                    self.assertEqual(len(journey.telegram_methods), baseline)
+                return
             journey.wait(lambda: journey.row(
                 "SELECT status FROM turns WHERE execution_harness='claude'") == [("completed",)])
             self.assertEqual(journey.row(

@@ -515,6 +515,12 @@ control. A fresh native clear sentinel confirms the outcome. Gateway
 retains the paused condition on the original's receipt and publishes the
 confirmation while the current response can still finish.
 
+The scoped `goal` operation can also admit pause or clear from a
+paired-authorized portable execution, including a request to its own topic.
+Admission returns immediately. The writer publishes the verified control
+receipt as an attributed result for the requesting session, with the
+request's original visibility.
+
 A reattached collector reads the resident worker's recorded negotiation and
 written controls before admitting another one. An unconfirmed write remains
 retained without another submission.

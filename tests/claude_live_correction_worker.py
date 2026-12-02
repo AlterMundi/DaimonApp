@@ -12,7 +12,8 @@ def receive():
 
 start = receive()
 release = Path(sys.argv[1])
-assert start["nativeGoalCommand"] is True
+goal_return = "caller" in sys.argv[2:] and not start.get("nativeGoalCommand")
+assert goal_return or start["nativeGoalCommand"] is True
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 resume = start.get("resume") or {}
 native = resume.get("sessionId", start["freshNativeSessionId"])
@@ -30,7 +31,23 @@ decision = receive()
 assert decision["type"] == "submission_decision" and decision["committed"]
 assert decision["steering"] and decision["liveCorrectionReplies"]
 send("steer_ready")
-send("input_accepted", nativeSessionId=native)
+if decision.get("observeAcceptance"):
+    send("input_accepted", nativeSessionId=native)
+if goal_return:
+    assert "Gateway verified the exact native goal control receipt." in start["text"]
+    assert "Goal paused." in start["text"]
+    send("outcome", outcome={"phase": "completed", "sessionId": native, "text": "Receipt incorporated."})
+    sys.exit(0)
+if "caller" in sys.argv[2:]:
+    assert start["controller"] is True
+    send("controller_call", nativeSessionId=native, callId=1, operation="goal",
+         arguments={"action": "pause", "parent_instruction": start["inputId"],
+                    "request_id": "pause-my-active-fixture", "report_to_topic": False})
+    result = receive()
+    assert result["type"] == "controller_reply" and result["success"], result
+    admitted = json.loads(result["text"])
+    assert admitted["kind"] == "local_session_request" and admitted["new_admission"], admitted
+    assert admitted["instruction"]["phase"] == "steering", admitted
 if "clear" in sys.argv[2:] and release.exists():
     assert resume["sessionId"] == native
     assert start["text"] == "/goal Finish the isolated fixture after a verified pause."

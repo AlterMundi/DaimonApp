@@ -936,6 +936,24 @@ fn paired_host_access_on(conn: &Connection, input: &Instruction) -> Result<bool>
     }
 }
 
+fn authored_claude_goal_clear_on(conn: &Connection, input: &Instruction) -> Result<bool> {
+    Ok(
+        crate::interaction::ClaudeGoalClear::from_command(&input.text).is_some()
+            && super::session_requests::author_on(conn, &input.input_id)?.is_some_and(|author| {
+                author["kind"] == "session_request" && author["claude_goal"] == true
+            })
+            && super::session_requests::paired_request_parent_on(conn, input)?,
+    )
+}
+
+fn live_claude_goal_clear_allowed_on(conn: &Connection, input: &Instruction) -> Result<bool> {
+    if super::session_requests::author_on(conn, &input.input_id)?.is_none() {
+        paired_host_access_on(conn, input)
+    } else {
+        authored_claude_goal_clear_on(conn, input)
+    }
+}
+
 pub(super) fn controller_parent_eligible_steer_on(
     conn: &Connection,
     input: &Instruction,
@@ -2935,12 +2953,18 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn routed_live_claude_goal_request(&self, input: &Instruction) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        authored_claude_goal_clear_on(&conn, input)
+    }
+
     pub(crate) fn routed_worker_steer_allowed(
         &self,
         root: &Instruction,
         local: i64,
         id: &str,
         workspace: &std::path::Path,
+        goal_control: bool,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let Some(active) = super::interaction::instruction_on(&conn, &root.id, root.human_id)?
@@ -2966,8 +2990,13 @@ impl Store {
             && next.target_execution == active.target_execution
             && active.native_thread.is_some()
             && active.native_thread == next.native_thread
-            && super::session_requests::author_on(&conn, &next.input_id)?.is_none()
-            && paired_host_access_on(&conn, &next)?
+            && (if goal_control {
+                crate::interaction::ClaudeGoalClear::from_command(&next.text).is_some()
+                    && live_claude_goal_clear_allowed_on(&conn, &next)?
+            } else {
+                super::session_requests::author_on(&conn, &next.input_id)?.is_none()
+                    && paired_host_access_on(&conn, &next)?
+            })
             && current_on(&conn, &active, &self.instance_id)?
             && current_on(&conn, &next, &self.instance_id)?)
     }
@@ -3150,8 +3179,7 @@ impl Store {
                 && next.native_thread.as_deref() == Some(native)
                 && next.target_execution == active.target_execution
                 && active.active_claude_goal_condition().as_deref() == Some(condition)
-                && paired_host_access_on(&tx, &next)?
-                && super::session_requests::author_on(&tx, &next.input_id)?.is_none()
+                && live_claude_goal_clear_allowed_on(&tx, &next)?
                 && current_on(&tx, &active, &self.instance_id)?
                 && current_on(&tx, &next, &self.instance_id)?,
             "Live Claude goal receipt does not match its admitted execution"
@@ -3163,7 +3191,8 @@ impl Store {
             "condition": if paused { Some(condition) } else { None },
         });
         tx.execute(
-            "UPDATE interaction_instructions SET doc=json_set(doc,'$.claude_goal_control',json(?2))
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.claude_goal_control',json(?2),
+                '$.native_input_accepted',json('true'))
              WHERE id=?1",
             params![operation, doc.to_string()],
         )?;
