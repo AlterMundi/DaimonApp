@@ -229,7 +229,7 @@ async function serveMcp(binding) {
 
 const GOOSE_PROVIDER_KEYS = {
   anthropic: 'ANTHROPIC_API_KEY',
-  deepseek: 'DEEPSEEK_API_KEY',
+  deepseek: 'OPENAI_API_KEY',
   openai: 'OPENAI_API_KEY',
 };
 
@@ -244,9 +244,13 @@ async function gooseEnvironment(profile) {
     HOME: profile.stateRoot, PATH: '/usr/bin:/bin',
     XDG_CONFIG_HOME: join(profile.stateRoot, 'config'), XDG_DATA_HOME: join(profile.stateRoot, 'data'),
     XDG_STATE_HOME: join(profile.stateRoot, 'state'), XDG_CACHE_HOME: join(profile.stateRoot, 'cache'),
-    GOOSE_PROVIDER: profile.provider, GOOSE_MODEL: profile.model, GOOSE_MAX_TURNS: '2',
+    // The pinned Goose executable has no native DeepSeek provider. Its
+    // OpenAI-compatible client can use DeepSeek's fixed official endpoint.
+    GOOSE_PROVIDER: profile.provider === 'deepseek' ? 'openai' : profile.provider,
+    GOOSE_MODEL: profile.model, GOOSE_MAX_TURNS: '2',
     [GOOSE_PROVIDER_KEYS[profile.provider]]: key,
-    ...(profile.providerPort ? { OPENAI_HOST: `http://127.0.0.1:${profile.providerPort}` } : {}),
+    ...(profile.provider === 'deepseek' ? { OPENAI_HOST: 'https://api.deepseek.com' }
+      : profile.providerPort ? { OPENAI_HOST: `http://127.0.0.1:${profile.providerPort}` } : {}),
   };
 }
 

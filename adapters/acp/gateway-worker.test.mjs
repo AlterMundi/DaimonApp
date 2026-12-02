@@ -105,9 +105,9 @@ test('an unselected Goose provider uses the existing DeepSeek credential binding
   const binary = join(root, 'provider-fixture.sh');
   const observed = join(root, 'selection');
   await writeFile(binary, `#!/bin/sh
-test "$DEEPSEEK_API_KEY" = fixture-only || exit 1
-test -z "$OPENAI_API_KEY$ANTHROPIC_API_KEY" || exit 1
-printf '%s %s' "$GOOSE_PROVIDER" "$GOOSE_MODEL" > "${observed}"
+test "$OPENAI_API_KEY" = fixture-only || exit 1
+test -z "$DEEPSEEK_API_KEY$ANTHROPIC_API_KEY" || exit 1
+printf '%s %s %s' "$GOOSE_PROVIDER" "$GOOSE_MODEL" "$OPENAI_HOST" > "${observed}"
 `, { mode: 0o700 });
   const profile = join(root, 'profile.json');
   await writeFile(profile, JSON.stringify({
@@ -115,7 +115,7 @@ printf '%s %s' "$GOOSE_PROVIDER" "$GOOSE_MODEL" > "${observed}"
   }), { mode: 0o600 });
   const { outcome } = await runWorker(t, profile, 'Selected fixture only.', null);
   assert.equal(outcome.phase, 'not_submitted');
-  assert.equal(await readFile(observed, 'utf8'), 'deepseek deepseek-flash');
+  assert.equal(await readFile(observed, 'utf8'), 'openai deepseek-flash https://api.deepseek.com');
 });
 
 test('the acknowledgement file reader keeps the exact workspace boundary', {

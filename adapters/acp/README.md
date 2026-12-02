@@ -43,7 +43,8 @@ with all extensions disabled. Its ACP catalog omits that native operation.
 Use the [pinned native skills patch](goose-v1.60.2-native-skills.patch) on
 [Goose v1.60.2](https://github.com/aaif-goose/goose/tree/v1.60.2)
 (commit `fb55b5a6d7f5b5df96c8f817f1cde6a81880d9f1`, [Apache-2.0](https://github.com/aaif-goose/goose/blob/v1.60.2/LICENSE)) and build
-`cargo build --locked -p goose --bin goose-acp --no-default-features`.
+`cargo build --locked -p goose --bin goose-acp --no-default-features --features rustls-tls`.
+Use the TLS-enabled build for external HTTPS providers such as DeepSeek.
 The worker disables the native skills operation and slash commands in that
 process. It requires the running ACP connection to report skills disabled
 before creating a native session or authorizing provider exposure. Stock
@@ -55,7 +56,7 @@ The private `interaction.goose_foreground` configuration uses the same
 Select a Goose Matrix body, its authorized `/we` transport and the absolute
 Node command invoking `adapters/acp/gateway-worker.mjs --profile PROFILE`.
 The owner-private profile selects `binary`, `cwd`, `stateRoot`, `provider`
-(`openai` or `anthropic`), `model`, `providerKeyFile`,
+(`deepseek`, `openai` or `anthropic`), `model`, `providerKeyFile`,
 `matrixStatusCommand` and the exact signed `body`. The worker uses at most
 two Goose turns for the read and reply. Select an owner-only state directory
 and a workspace suitable for the approved provider. The configured status command must
@@ -131,8 +132,12 @@ synthetic memory and a loopback model responder.
 The Goose owner profile defaults to DeepSeek when it omits `provider`.
 With that provider, omitting `model` selects `deepseek-flash`. Point
 `providerKeyFile` to the existing private DeepSeek credential. The worker
-places it only in the selected native process's `DEEPSEEK_API_KEY`; a
-profile that explicitly selects a different provider keeps its selection.
+uses the pinned client's OpenAI-compatible transport at the fixed
+`https://api.deepseek.com` endpoint. The credential is loaded only into
+that native process. Explicit alternative provider selections still apply.
+A TLS-enabled worker completed an isolated turn with the official DeepSeek
+endpoint and the selected model. The signed production topic is qualified
+separately from provider connectivity.
 
 ## Read-only handoff acknowledgements on Goose
 
