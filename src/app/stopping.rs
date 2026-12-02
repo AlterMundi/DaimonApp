@@ -26,6 +26,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input handoff-recover ")
         || args.starts_with("input recover-retained-telegram ")
         || args.starts_with("input recover-legacy-forward ")
+        || args.starts_with("input retain-codex-final ")
         || args.starts_with("input recover-claude-console ")
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
@@ -240,6 +241,40 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("requests ") {
         return conversation_requests::command(app, human, selected).await;
+    }
+    if let Some(raw) = args.strip_prefix("input retain-codex-final ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selection {
+            local_turn: i64,
+            native_thread: Uuid,
+            native_turn: Uuid,
+        }
+        let selected: Selection = serde_json::from_str(raw)?;
+        let native = selected.native_thread.to_string();
+        let physical = selected.native_turn.to_string();
+        app.shared.store.check_completed_codex_boundary(
+            human,
+            selected.local_turn,
+            &native,
+            &physical,
+        )?;
+        let observed = app
+            .shared
+            .codex
+            .workflow_return_history(&native, &physical)
+            .await?;
+        let inserted = app.shared.store.retain_completed_codex_final(
+            human,
+            selected.local_turn,
+            &native,
+            &physical,
+            &observed,
+        )?;
+        return Ok(
+            json!({"local_turn":selected.local_turn,"native_turn":physical,
+            "new_canonical_finals":inserted,"telegram_publication":false}),
+        );
     }
     if let Some(raw) = args.strip_prefix("input recover-legacy-forward ") {
         #[derive(serde::Deserialize)]

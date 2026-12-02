@@ -910,6 +910,13 @@ exact same topic and latest confirmed session, and refuses evidence of a
 prior dispatch. The native packet labels authorship unverified. A repeated
 selection returns the existing instruction without resending it.
 
+For a failed local Codex collection boundary whose exact native turn completed,
+the local owner socket accepts `input retain-codex-final JSON` with
+`local_turn`, `native_thread` and `native_turn`. Gateway reads the final from
+Codex and retains it in canonical history under the existing owner and
+generation. Duplicate observations reuse the same item. This operation
+preserves the local collection outcome and reserves no Telegram delivery.
+
 ## Durable request state
 
 `interaction_sources` retains immutable source identity, original text, selected

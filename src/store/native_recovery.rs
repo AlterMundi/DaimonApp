@@ -15,7 +15,104 @@ pub(crate) struct NativeCollection {
     pub next_local: Option<i64>,
 }
 
+fn completed_boundary_selected_on(
+    conn: &Connection,
+    human: i64,
+    local: i64,
+    native: &str,
+    physical: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_collections n
+           JOIN turns t ON t.id=n.local_turn
+           JOIN sessions s ON s.id=t.session_id
+           JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+           JOIN conversation_entry_generations g ON g.session_id=s.id
+         WHERE n.local_turn=?1 AND t.from_user_id=?2 AND s.creator_user_id=?2
+           AND n.first_turn=?4 AND n.phase='boundary' AND t.status='failed'
+           AND t.execution_harness='codex' AND t.native_thread_id=?3
+           AND s.codex_thread_id=?3 AND s.force_fresh_thread=0
+           AND t.execution_generation=g.generation)",
+        params![local, human, native, physical],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
+    pub(crate) fn check_completed_codex_boundary(
+        &self,
+        human: i64,
+        local: i64,
+        native: &str,
+        physical: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        anyhow::ensure!(
+            completed_boundary_selected_on(&conn, human, local, native, physical)?,
+            "The original Codex collection boundary is not current and owned"
+        );
+        Ok(())
+    }
+
+    /// Restore an observed final to canonical history. A boundary does not
+    /// authorize an external delivery lifetime.
+    pub(crate) fn retain_completed_codex_final(
+        &self,
+        human: i64,
+        local: i64,
+        native: &str,
+        physical: &str,
+        observation: &Value,
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            observation["id"] == physical && observation["status"] == "completed",
+            "The selected native turn has no confirmed completion"
+        );
+        let finals: Vec<_> = observation["items"]
+            .as_array()
+            .context("Native items unavailable")?
+            .iter()
+            .filter(|item| item["type"] == "agentMessage" && item["phase"] == "final_answer")
+            .collect();
+        anyhow::ensure!(
+            !finals.is_empty(),
+            "The selected native turn has no final answer"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            completed_boundary_selected_on(&tx, human, local, native, physical)?,
+            "The original Codex collection boundary changed during observation"
+        );
+        let mut inserted = 0;
+        for final_item in finals {
+            let item = final_item["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Native final item identity missing")?;
+            let text = final_item["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .context("Native final item text missing")?;
+            tx.execute(
+                "INSERT OR IGNORE INTO native_recovery_baseline(native_thread,native_turn,item_id)
+                 VALUES(?1,?2,?3)",
+                params![native, physical, item],
+            )?;
+            inserted += usize::from(super::interaction::record_native_message_on(
+                &tx,
+                local,
+                native,
+                physical,
+                item,
+                Some("final_answer"),
+                text,
+            )?);
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
     pub(super) fn init_native_recovery(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -464,6 +561,61 @@ mod tests {
     fn snapshot(id: &str, status: &str, text: &str) -> Value {
         json!({"id":id,"status":status,"items":[{"id":format!("{id}-answer"),"type":"agentMessage","phase":"final_answer","text":text}]})
     }
+    #[test]
+    fn exact_terminal_boundary_restores_canonical_output_without_publication() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, _) = start(&s);
+        s.record_turn_finished(local, "failed", None).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE native_collections SET phase='boundary' WHERE local_turn=?1",
+                [local],
+            )
+            .unwrap();
+        assert!(
+            s.check_completed_codex_boundary(101, local, "native", "first")
+                .is_err()
+        );
+        assert!(
+            s.check_completed_codex_boundary(100, local, "native", "second")
+                .is_err()
+        );
+        let pending = snapshot("first", "inProgress", "Exact final");
+        assert!(
+            s.retain_completed_codex_final(100, local, "native", "first", &pending)
+                .is_err()
+        );
+        let final_turn = snapshot("first", "completed", "Exact final");
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "first", &final_turn)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "first", &final_turn)
+                .unwrap(),
+            0
+        );
+        let conn = s.conn.lock().unwrap();
+        let (native_count, publication_count, status): (i64, i64, String) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM interaction_native_messages
+                     WHERE local_turn=?1 AND phase='final_answer' AND text='Exact final'),
+                    (SELECT count(*) FROM topic_publications WHERE local_turn=?1),
+                    (SELECT status FROM turns WHERE id=?1)",
+                [local],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (native_count, publication_count, status),
+            (1, 0, "failed".into())
+        );
+    }
+
     #[test]
     fn routed_successor_bounds_direct_recovery_without_enrolling_an_observer() {
         let file = tempfile::NamedTempFile::new().unwrap();

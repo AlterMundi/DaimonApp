@@ -5379,11 +5379,12 @@ mod tests {
             VALUES(41,?1,'settled','fixture',46,'2026-11-28')", [raw.to_string()]).unwrap();
         assert_eq!(telegram_original_epoch(&conn, &source, key).unwrap(), None);
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((45, "native", "turn"))).unwrap(),
+            telegram_original_epoch_on(&conn, &source, key, Some((45, "native", "turn")), false)
+                .unwrap(),
             None
         );
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")))
+            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")), false)
                 .unwrap()
                 .as_deref(),
             Some("initial")
@@ -5394,7 +5395,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn"))).unwrap(),
+            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")), false)
+                .unwrap(),
             None
         );
         conn.execute(
@@ -5409,12 +5411,12 @@ mod tests {
             (46, "native", "other"),
         ] {
             assert_eq!(
-                telegram_original_epoch_on(&conn, &source, key, Some(parent)).unwrap(),
+                telegram_original_epoch_on(&conn, &source, key, Some(parent), false).unwrap(),
                 None
             );
         }
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")))
+            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")), false)
                 .unwrap()
                 .as_deref(),
             Some("initial")
