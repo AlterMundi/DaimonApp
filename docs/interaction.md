@@ -1741,6 +1741,13 @@ uncertain, cannot release the original. The Gateway journey in
 `tests/handoff_acknowledgement_io.py` exercises the callback, publication,
 restart and clarification on the Conversation and Telegram entry paths
 with simulated native peers.
+Use `python3 -B tests/gateway_native_handoff_io.py GATEWAY_BINARY CODEX_BINARY`
+to run the full Conversation journey against the selected real App Server
+with a local provider. It verifies the published message in both topics,
+the bounded tool calls and ordinary permissions after the original resumes.
+The default test uses the ordinary workspace-write profile. Also run with
+`--sandbox danger-full-access` when qualifying an unrestricted owner profile.
+
 
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted
