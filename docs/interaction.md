@@ -1077,8 +1077,10 @@ marked as a reply to that correction, plus either Claude's receipt that the same
 goal continued or a successfully run follow-up tool from the same native
 response. The transport marker is removed from the reply. Gateway retains it and
 reserves it once through the usual Conversation and Telegram delivery paths.
-A progress preview does not establish a reply, and acknowledging the response
-does not complete the goal or any earlier attributed work.
+The goal's eventual final reply goes to its own original, independently of
+corrections that already received answers. A progress preview does not establish
+a reply. The correction response does not complete the goal or earlier
+attributed work.
 
 The existing owner executions share writer coordination so actual integrator work can reach a busy native session. Ordinary starts through goal, merge and Nexus controls do not consume the integrator capacity quota. A routed
 instruction joins that actual local execution; it does not wait behind an
