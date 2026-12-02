@@ -46,6 +46,19 @@ result to the original request and returns it to the caller. Visible handoff
 reports, outbound controller calls from Muse, mid-turn steering and Matrix
 messaging require separate adapter support.
 
+## Pre-work acknowledgement capability
+
+The installed Muse Code 1.4.25 canary rejects experimental
+`session/start.config.allowedBuiltInTools` with
+`built_in_tool_restriction_unserved` and
+`session/start.config.admitSessionMcpServers` with
+`session_mcp_admission_unserved`. An isolated echo host returned both
+refusals before any turn. The process flags that withhold shell and
+workspace writes do not attest the whole built-in and MCP catalog.
+Enable acknowledgements only after a receiving host can verify the
+restricted catalog before submission and resume the retained session
+under its ordinary policy.
+
 Run the local journey with the real Muse executable and a disposable echo
 account home. The native launcher script can use HOME to resolve its binary, so
 use the exact installed binary for this fixture.

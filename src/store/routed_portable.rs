@@ -8,6 +8,19 @@ use anyhow::bail;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// Terminal evidence obtained from the owner-selected Claude console reader.
+/// Worker outcome frames cannot supply this recovery authority.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConsoleTerminalReceipt {
+    pub input_id: Uuid,
+    pub session_id: Uuid,
+    pub root_id: Uuid,
+    pub answer_id: Uuid,
+    pub terminal_id: Uuid,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct ClaudeContextUnavailable;
 
@@ -844,6 +857,26 @@ pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -
     receiving_binding_current_on(conn, input, writer)
 }
 
+pub(super) fn handoff_current_on(
+    conn: &Connection,
+    input: &Instruction,
+    writer: &str,
+) -> Result<bool> {
+    if input
+        .target_execution
+        .as_ref()
+        .is_none_or(|binding| binding.harness != Harness::Codex)
+    {
+        return current_on(conn, input, writer);
+    }
+    Ok(
+        super::routing::source_on(conn, &input.id, input.human_id)?.channel == "local-session"
+            && super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)?
+            && paired_host_access_on(conn, input)?
+            && writer_binding_current_on(conn, input, writer)?,
+    )
+}
+
 fn receiving_binding_current_on(
     conn: &Connection,
     input: &Instruction,
@@ -853,7 +886,11 @@ fn receiving_binding_current_on(
         .target_execution
         .as_ref()
         .is_some_and(|binding| binding.harness.is_portable())
-        && super::interaction::target_execution_allowed_on(conn, input)?
+        && writer_binding_current_on(conn, input, writer)?)
+}
+
+fn writer_binding_current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+    Ok(super::interaction::target_execution_allowed_on(conn, input)?
         && input.admission_epoch.as_deref()
             == Some(super::stopping::admission_epoch_on(conn, input.target)?.as_str())
         && !super::stopping::fenced_on(conn, input.target)?
@@ -1822,6 +1859,7 @@ impl Store {
 
 #[derive(Default)]
 pub(crate) struct RoutedStartupEvidence<'a> {
+    pub handoff_acknowledgement: bool,
     pub history: Option<&'a Value>,
     pub model_activation: Option<(&'a super::model_activation::ModelLaunch, bool)>,
     pub interruption: Option<&'a Value>,
@@ -1913,6 +1951,15 @@ impl Store {
         input: &Instruction,
         request: &TurnRequest,
     ) -> Result<Option<(i64, bool)>> {
+        self.begin_routed_portable_mode(input, request, false)
+    }
+
+    pub(crate) fn begin_routed_portable_mode(
+        &self,
+        input: &Instruction,
+        request: &TurnRequest,
+        handoff_acknowledgement: bool,
+    ) -> Result<Option<(i64, bool)>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
@@ -1922,9 +1969,25 @@ impl Store {
                 && current.local_turn.is_none()
                 && current.target == request.session_key
                 && current.human_id == request.from_user_id
-                && current_on(&tx, &current, &self.instance_id)?,
+                && if handoff_acknowledgement {
+                    handoff_current_on(&tx, &current, &self.instance_id)?
+                } else {
+                    current_on(&tx, &current, &self.instance_id)?
+                },
             "Routed input retired before native preparation"
         );
+        let acknowledged = super::session_requests::acknowledgements::exists_on(&tx, &current.id)?;
+        if acknowledged
+            && (handoff_acknowledgement
+                || super::session_requests::acknowledgements::work_pin_on(
+                    &tx,
+                    &current.id,
+                    current.human_id,
+                )?
+                .is_none())
+        {
+            return Ok(None);
+        }
         if super::portable_rollout::defer_on(&tx, &self.instance_id, &current)? {
             tx.commit()?;
             return Ok(None);
@@ -1953,6 +2016,18 @@ impl Store {
             "UPDATE sessions SET busy=1 WHERE id=?1",
             [current.target_session],
         )?;
+        if handoff_acknowledgement {
+            anyhow::ensure!(
+                paired
+                    && super::session_requests::acknowledgements::prepare_on(
+                        &tx,
+                        &current,
+                        local,
+                        &self.instance_id,
+                    )?,
+                "Could not reserve one read-only handoff acknowledgement"
+            );
+        }
         super::portable_rollout::claimed_on(&tx, &current.id)?;
         tx.commit()?;
         Ok(Some((local, paired)))
@@ -2554,14 +2629,6 @@ impl Store {
         if changed != 1 {
             return Ok(false);
         }
-        super::interaction::transport_on(
-            &tx,
-            &input.id,
-            input.human_id,
-            local,
-            Phase::Submitting,
-            None,
-        )?;
         if let Some((expected, charge)) = evidence.model_activation
             && !super::model_activation::reserve_on(
                 &tx,
@@ -2573,6 +2640,40 @@ impl Store {
         {
             return Ok(false);
         }
+        if evidence.handoff_acknowledgement {
+            if !super::session_requests::acknowledgements::submit_on(
+                &tx,
+                &input.id,
+                local,
+                &self.instance_id,
+                native,
+            )? {
+                return Ok(false);
+            }
+            tx.commit()?;
+            return Ok(true);
+        }
+        if super::session_requests::acknowledgements::exists_on(&tx, &input.id)? {
+            let pin = super::session_requests::acknowledgements::work_pin_on(
+                &tx,
+                &input.id,
+                input.human_id,
+            )?;
+            if !pin.is_some_and(|(session, pinned_scope)| {
+                session == native && scope.as_deref() == Some(pinned_scope.as_str())
+            }) {
+                return Ok(false);
+            }
+        }
+        super::interaction::transport_on(
+            &tx,
+            &input.id,
+            input.human_id,
+            local,
+            Phase::Submitting,
+            None,
+        )?;
+
         if harness == Harness::Muse {
             let command_id = prepared["native_command_id"]
                 .as_str()
@@ -2762,6 +2863,129 @@ impl Store {
         Ok(changed == 1)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn expose_codex_handoff_acknowledgement(
+        &self,
+        input: &Instruction,
+        local: i64,
+        native: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Handoff instruction disappeared")?;
+        anyhow::ensure!(
+            current.phase == Phase::Queued
+                && current.local_turn == Some(local)
+                && current
+                    .target_execution
+                    .as_ref()
+                    .is_some_and(|binding| binding.harness == Harness::Codex)
+                && handoff_current_on(&tx, &current, &self.instance_id)?,
+            "Codex acknowledgement admission changed"
+        );
+        anyhow::ensure!(tx.execute(
+            "UPDATE turns SET execution_native_scope='codex' WHERE id=?1 AND native_thread_id=?2
+             AND execution_harness='codex' AND status='running'
+             AND EXISTS (SELECT 1 FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
+                WHERE s.id=turns.session_id AND s.codex_thread_id=?2 AND s.force_fresh_thread=0
+                  AND g.generation=turns.execution_generation)",
+            params![local,native],
+        )? == 1, "Codex acknowledgement binding changed");
+        anyhow::ensure!(
+            super::session_requests::acknowledgements::submit_on(
+                &tx,
+                &current.id,
+                local,
+                &self.instance_id,
+                native,
+            )?,
+            "Codex acknowledgement preparation changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_routed_handoff_acknowledgement(
+        &self,
+        input: &Instruction,
+        local: i64,
+        outcome: &Value,
+        wait_for_telegram: bool,
+    ) -> Result<()> {
+        use super::session_requests::acknowledgements;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Handoff instruction disappeared")?;
+        anyhow::ensure!(
+            current.phase == Phase::Queued && current.local_turn == Some(local),
+            "Handoff acknowledgement no longer owns its preparation"
+        );
+        let answered = if outcome["phase"] == "completed"
+            && handoff_current_on(&tx, &current, &self.instance_id)?
+        {
+            let message = outcome["text"]
+                .as_str()
+                .context("Missing acknowledgement text")?;
+            let native = outcome["sessionId"]
+                .as_str()
+                .context("Missing acknowledgement session")?;
+            acknowledgements::answer_on(
+                &tx,
+                &input.id,
+                local,
+                &self.instance_id,
+                native,
+                message,
+                None,
+            )?
+        } else {
+            false
+        };
+        if outcome["phase"] == "not_submitted" {
+            super::model_activation::refund_on(&tx, local)?;
+        }
+        if !answered {
+            anyhow::ensure!(
+                acknowledgements::finish_attempt_on(&tx, &input.id, local, &self.instance_id)?,
+                "Handoff acknowledgement attempt no longer owns its outcome"
+            );
+        }
+        // This is the acknowledgement's local turn. The work original was
+        // never submitted and stays held for a publication-backed release.
+        super::interaction::transport_on(
+            &tx,
+            &input.id,
+            input.human_id,
+            local,
+            Phase::RetainedUnsent,
+            None,
+        )?;
+        tx.execute(
+            "UPDATE turns SET status=?2,assistant_text=?3,completed_at=?4 WHERE id=?1 AND status='running'",
+            params![local, if answered { "completed" } else { "failed" },
+                outcome["text"].as_str().filter(|_| answered), now_string()],
+        )?;
+        if answered {
+            super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            super::retain_native_model_on(&tx, local, outcome)?;
+            super::topic_publications::handoff_acknowledgement_on(
+                &tx,
+                input,
+                local,
+                wait_for_telegram,
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS(
+                SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
+            [input.target_session],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn finish_routed_portable(
         &self,
         input: &Instruction,
@@ -2769,6 +2993,60 @@ impl Store {
         outcome: &Value,
         projection_entry: Option<SessionKey>,
         artifact_job: Option<&Value>,
+    ) -> Result<Vec<Delivery>> {
+        self.finish_routed_portable_inner(
+            input,
+            local,
+            outcome,
+            projection_entry,
+            artifact_job,
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claude_console_recovery_binding(
+        &self,
+        input: &Instruction,
+        local: i64,
+    ) -> Result<(Uuid, Value)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (attempt, body): (String, String) = conn.query_row(
+            "SELECT resident_attempt,execution_body FROM turns
+             WHERE id=?1 AND from_user_id=?2 AND session_id=?3 AND execution_harness='claude'",
+            params![local, input.human_id, input.target_session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((Uuid::parse_str(&attempt)?, serde_json::from_str(&body)?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_claude_console_terminal(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleTerminalReceipt,
+        projection_entry: SessionKey,
+    ) -> Result<Vec<Delivery>> {
+        self.finish_routed_portable_inner(
+            input,
+            local,
+            &json!({"phase":"completed","sessionId":receipt.session_id,"text":receipt.text}),
+            Some(projection_entry),
+            None,
+            Some((attempt, receipt)),
+        )
+    }
+
+    fn finish_routed_portable_inner(
+        &self,
+        input: &Instruction,
+        local: i64,
+        outcome: &Value,
+        projection_entry: Option<SessionKey>,
+        artifact_job: Option<&Value>,
+        recovery: Option<(Uuid, &ConsoleTerminalReceipt)>,
     ) -> Result<Vec<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2778,6 +3056,55 @@ impl Store {
             current.local_turn == Some(local),
             "Retained routed attempt changed"
         );
+        if let Some((attempt, receipt)) = recovery {
+            let native = receipt.session_id.to_string();
+            anyhow::ensure!(
+                receipt.input_id.to_string() == current.id
+                    && current.native_thread.as_deref() == Some(native.as_str())
+                    && !receipt.text.trim().is_empty()
+                    && receipt.text.len() <= 65000
+                    && receipt.root_id != receipt.answer_id
+                    && receipt.answer_id != receipt.terminal_id
+                    && current
+                        .target_execution
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness == Harness::Claude),
+                "Claude terminal receipt changed its original or native session"
+            );
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                 JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                 JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 WHERE t.id=?1 AND t.from_user_id=?2 AND t.resident_attempt=?3 AND t.native_thread_id=?4
+                   AND t.execution_harness='claude' AND t.status='failed' AND s.busy=0
+                   AND NOT EXISTS(SELECT 1 FROM turns newer
+                     WHERE newer.session_id=s.id AND newer.id>t.id
+                     AND (newer.native_thread_id IS NOT NULL OR newer.status='running'))
+                   AND NOT EXISTS(SELECT 1 FROM interaction_instructions correction
+                     WHERE correction.session_id=s.id AND correction.id<>?5
+                     AND json_extract(correction.doc,'$.local_turn')=t.id))",
+                params![local, input.human_id, attempt.to_string(), native, current.id],
+                |row| row.get(0),
+            )?;
+            if current.phase == Phase::Accepted {
+                let recorded: bool = tx.query_row(
+                    "SELECT coalesce(json_extract(doc,'$.console_terminal_recovery.terminal')=?2,0)
+                     FROM interaction_instructions WHERE id=?1",
+                    params![current.id, receipt.terminal_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(
+                    recorded,
+                    "Claude terminal recovery already settled differently"
+                );
+                return Ok(Vec::new());
+            }
+            anyhow::ensure!(
+                current.phase == Phase::Uncertain && valid,
+                "Claude terminal recovery no longer matches the retained execution"
+            );
+        }
         let reply = match (current.phase, outcome["phase"].as_str()) {
             (Phase::Submitting, Some("completed"))
                 if current.native_thread.as_deref() == outcome["sessionId"].as_str() =>
@@ -2788,6 +3115,7 @@ impl Store {
                         .context("Routed native reply missing")?,
                 )
             }
+            (Phase::Uncertain, Some("completed")) if recovery.is_some() => outcome["text"].as_str(),
             (Phase::Submitting | Phase::Queued | Phase::Cancelled, _) => None,
             _ => bail!("Routed native attempt already settled"),
         };
@@ -3183,9 +3511,9 @@ impl Store {
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),
             native_thread_id=coalesce(?7,native_thread_id),execution_body=coalesce(?8,execution_body)
-            WHERE id=?4 AND status='running'
+            WHERE id=?4 AND status=?9
               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)",
-            params![if reply.is_some() {"completed"} else {"failed"},reply,now_string(),local,missing_scope,self.instance_id,missing_session,missing_body])?==1,
+            params![if reply.is_some() {"completed"} else {"failed"},reply,now_string(),local,missing_scope,self.instance_id,missing_session,missing_body,if recovery.is_some() {"failed"} else {"running"}])?==1,
             "Routed result writer changed");
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
@@ -3201,6 +3529,15 @@ impl Store {
             for original in exchange_inputs {
                 super::topic_publications::portable_exchange_on(&tx, &original, local, entry)?;
             }
+        }
+        if let Some((attempt, receipt)) = recovery {
+            let evidence = json!({"attempt":attempt, "root":receipt.root_id, "answer":receipt.answer_id,
+                "terminal":receipt.terminal_id});
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.console_terminal_recovery',json(?2),
+                    '$.native_input_accepted',json('true')) WHERE id=?1",
+                params![current.id, evidence.to_string()],
+            )?;
         }
         tx.commit()?;
         Ok(deliveries)
@@ -3938,11 +4275,13 @@ mod tests {
             override_search_mode: None,
         };
         let (local, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        let attempt = Uuid::new_v4();
         assert!(store.expose_routed_portable(
             &first,
             local,
             &owner,
-            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64),
+                "residentAttempt":attempt,"residentOutputCursor":1}),
             false,
             Default::default()
         )?);
@@ -3952,6 +4291,61 @@ mod tests {
         assert!(store.interaction_requeue_rejected(&later.id, 100)?);
         store.interaction_unfinished(&later.id, 100)?;
         assert!(!store.interaction_recover_telegram_owner(&later.id, 100)?);
+        #[cfg(target_os = "linux")]
+        {
+            store.finish_routed_portable(
+                &first,
+                local,
+                &json!({"phase":"uncertain","sessionId":native}),
+                None,
+                None,
+            )?;
+            let blocked = admit(45)?;
+            let (blocked_turn, _) = store.begin_routed_portable(&blocked, &request)?.unwrap();
+            store.finish_routed_portable(
+                &blocked,
+                blocked_turn,
+                &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+                None,
+                None,
+            )?;
+            assert!(!store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+            let receipt = ConsoleTerminalReceipt {
+                input_id: Uuid::parse_str(&first.id)?,
+                session_id: Uuid::parse_str(native)?,
+                root_id: Uuid::new_v4(),
+                answer_id: Uuid::new_v4(),
+                terminal_id: Uuid::new_v4(),
+                text: "Recovered fixture reply".into(),
+            };
+            assert!(
+                store
+                    .recover_claude_console_terminal(
+                        &first,
+                        local,
+                        Uuid::new_v4(),
+                        &receipt,
+                        cfg.entry()
+                    )
+                    .is_err()
+            );
+            store.recover_claude_console_terminal(&first, local, attempt, &receipt, cfg.entry())?;
+            assert!(
+                store
+                    .recover_claude_console_terminal(&first, local, attempt, &receipt, cfg.entry())?
+                    .is_empty()
+            );
+            let result_count: i64 = store.conn.lock().unwrap().query_row(
+                "SELECT count(*) FROM interaction_results WHERE local_turn=?1 AND body=?2",
+                params![local, receipt.text],
+                |row| row.get(0),
+            )?;
+            assert_eq!(result_count, 1);
+            assert!(store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+            let ready = store.interaction_instruction(&blocked.id, 100)?.unwrap();
+            assert_eq!(ready.recovered_claude_session.as_deref(), Some(native));
+        }
+        #[cfg(not(target_os = "linux"))]
         store.finish_routed_portable(
             &first,
             local,

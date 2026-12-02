@@ -1647,7 +1647,7 @@ impl Store {
             question_versions.retain(|id, version| limit.get(id) == Some(&*version));
         }
         let tribu_paused = tribu.is_some() && super::tribu::paused_on(&tx, entry)?;
-        let input = ConversationInput {
+        let mut input = ConversationInput {
             id: id.into(),
             human,
             entry,
@@ -1701,6 +1701,40 @@ impl Store {
             "INSERT INTO original_ingress_order(channel,event_id) VALUES('conversation',?1)",
             [&input.id],
         )?;
+        if let Some((reply, publication)) = input.reply.as_ref().and_then(|reply| {
+            reply
+                .handoff_question()
+                .map(|publication| (reply, publication))
+        }) {
+            anyhow::ensure!(
+                input.paired_actor
+                    && input.phase == "retained"
+                    && input.voice.is_none()
+                    && input.files.is_empty()
+                    && input.visual.is_none()
+                    && crate::interaction::explicit_selector(&input.text).is_none(),
+                "The selected handoff question requires a paired text reply"
+            );
+            use super::session_requests::acknowledgements::{
+                ClarificationReceipt, clarification_binding_on, record_clarification_on,
+            };
+            let selected =
+                clarification_binding_on(&tx, human, publication, Some(&reply.revision))?
+                    .context("Selected handoff question is unavailable")?;
+            anyhow::ensure!(
+                record_clarification_on(
+                    &tx,
+                    &selected,
+                    human,
+                    "conversation",
+                    &input.id,
+                    &input.text,
+                    &self.instance_id,
+                )? == ClarificationReceipt::Saved,
+                "The selected handoff question is closed"
+            );
+            input.phase = "answered".into();
+        }
         tx.execute("INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![input.id,human,session,input.native,input.phase,serde_json::to_string(&input)?,self.instance_id,now_string()])?;
         tx.commit()?;
         Ok((input, true))

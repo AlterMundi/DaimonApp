@@ -122,6 +122,7 @@ pub(super) fn tool_call(
                 let local_turn=helper.as_ref().and_then(|i|i.local_turn);
                 Ok(json!({
                     "phase":helper.as_ref().map(|i|i.phase),
+                    "acknowledgement":app.shared.store.handoff_acknowledgement(target_instruction,human)?,
                     "subscription_limit":helper.and_then(|i|i.subscription_limit),
                     "native_turn_status":local_turn.map(|id|app.shared.store.turn_status(id)).transpose()?.flatten(),
                     "started_local_turn":local_turn.is_some(),
@@ -372,6 +373,12 @@ pub(super) fn tool_call(
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
+                    if !goal_call && cfg.requires_handoff_acknowledgement(targets[0])
+                        && !cfg.supports_handoff_acknowledgement(targets[0])
+                    {
+                        return Ok(json!({"kind":"handoff_acknowledgement_unavailable","admitted":false,
+                            "detail":"The selected topic connector cannot run an acknowledgement for a routed handoff."}));
+                    }
                     if args.report_to_topic == Some(true)
                         && !cfg.supports_visible_handoff(targets[0])
                     {

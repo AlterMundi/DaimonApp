@@ -84,11 +84,14 @@ requests an immediate interrupt.
 ### Code Mode terminal adapter candidate
 
 `code-mode-worker.py` speaks the Claude Gateway JSONL worker protocol for
-one paired-human turn on an explicitly selected topic. Its private profile
+one paired-human or authorized attributed turn on an explicitly selected topic.
+Its private profile
 fixes the topic, workspace, selected subscription and signed body. An optional
 `configurationDirectory` selects the same Claude configuration for auth status,
 the PTY and native transcripts. Run `--check-profile PROFILE` to verify the
-direct subscription without submitting a prompt. Complete native onboarding
+direct subscription without submitting a prompt. In the Gateway command,
+append `--topic-models-v1` to include the owned topic identifier and optionally
+`--session-selection-v1` to accept the selected model and effort. Complete native onboarding
 and approve the exact dedicated workspace in Claude before selecting the worker.
 It waits for the native Code Mode readiness indicator, obtains Gateway's
 submission decision, and attributes the terminal response through the exact
@@ -344,7 +347,20 @@ uses `permissionMode: 'bypassPermissions'` with
 `allowDangerouslySkipPermissions: true` and Bash sandboxing disabled. The
 paired subscription uses the full native Claude Code tool preset unless
 `hostTools` explicitly selects a subset. The separate API-key worker keeps its
-existing subprocess credential protections and restricted catalog. Startup remains bounded. After the Gateway records submission,
+existing subprocess credential protections and restricted catalog.
+
+The preliminary acknowledgement for a cross-topic handoff has its own
+read-only tool catalog. It does not change the topic's configured permissions.
+The acknowledgement currently qualifies only through the SDK worker with
+explicit test topics in `interaction.handoff_acknowledgement_topics`. Keep this
+list empty on serving profiles until both conversation surfaces and the receiving
+worker are qualified. Gateway writes the preliminary answer to the receiving conversation journal and
+copies it to the origin when requested. DaimonApp can read the committed message
+with Telegram disabled. A Telegram-origin request on an enabled bot waits for
+the selected Telegram receipts. Unconfirmed sends remain in the journal for
+inspection.
+
+Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
 returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers
@@ -764,3 +780,13 @@ return during that activation and save Fable as the standing model. An explicit
 ordinary model selection supersedes the activation. An explicit effort change
 keeps its effect after the return. These controls do not change the account or
 request a new native session. Existing profile selections are not migrated.
+
+
+### Handoff acknowledgement
+
+Selected topics use the ordinary worker protocol for the acknowledgement and
+work. A Code Mode topic uses its selected interactive console for both turns.
+Gateway supplies the acknowledgement prompt, publishes its final text, then
+admits the work once with the same native session and scope. A question in the
+acknowledgement does not hold work for human input. See the
+[Gateway interaction contract](../../docs/interaction.md).

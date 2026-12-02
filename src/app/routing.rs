@@ -252,6 +252,58 @@ pub(super) fn portable_topic(
     profile.portable_route(key)
 }
 
+pub(super) fn handle_telegram_handoff_reply(
+    app: &App,
+    message: &Message,
+    human: i64,
+    key: SessionKey,
+    update: i64,
+    text: &str,
+) -> Result<bool> {
+    if message.reply_to_message.is_none()
+        || text.is_empty()
+        || text.starts_with('/')
+        || text.len() > 16 * 1024
+        || app
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .map(|profile| profile.human_id)
+            != Some(human)
+    {
+        return Ok(false);
+    }
+    let source = SourceInput {
+        channel: format!("telegram:{}", app.shared.bot_id),
+        event_id: update.to_string(),
+        update_id: Some(update),
+        human_id: human,
+        origin: route(message),
+        text: text.to_owned(),
+        target_sessions: Vec::new(),
+        telegram_files: Vec::new(),
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription: None,
+    };
+    match app
+        .shared
+        .store
+        .telegram_handoff_clarification(&source, key)?
+    {
+        crate::store::ClarificationReceipt::Saved => app.shared.handoff_ready.notify_one(),
+        crate::store::ClarificationReceipt::Closed => notice(
+            app.shared.clone(),
+            source.origin,
+            "That question is no longer awaiting a reply. Send a new message to continue here."
+                .into(),
+        ),
+        crate::store::ClarificationReceipt::Unrelated => return Ok(false),
+    }
+    Ok(true)
+}
+
 pub(super) async fn handle_portable_topic(
     app: &App,
     message: &Message,
@@ -551,11 +603,17 @@ pub(super) fn notice_native_session_unavailable(
     shared: Arc<AppShared>,
     input: &Instruction,
     local_turn: i64,
+    reason: &str,
 ) {
+    let message = if reason == "claude_resume_session_missing" {
+        "Your message is saved. This topic's session could not be resumed. To start a fresh session, use /new in the affected topic and send a short handoff with what you want to continue."
+    } else {
+        "Your message is saved. Gateway could not verify that this topic can continue its existing session. The message is still waiting for recovery."
+    };
     notice_when(
         shared,
         input.origin.clone(),
-        "Your message is saved. This topic's session could not be resumed. To start a fresh session, use /new in the affected topic and send a short handoff with what you want to continue.".into(),
+        message.into(),
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,
@@ -1352,7 +1410,14 @@ async fn admit_message(
 
 fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> Result<String> {
     let source = shared.store.interaction_source(&i.id, i.human_id)?;
-    let author = shared.store.interaction_author(&i.id, i.human_id)?;
+    let mut author = shared.store.interaction_author(&i.id, i.human_id)?;
+    if let Some(author) = author
+        .as_mut()
+        .filter(|a| handoff_acknowledgement_author(a))
+        && let Some(answer) = shared.store.handoff_clarification(&i.id, i.human_id)?
+    {
+        author["paired_human_clarification"] = answer;
+    }
     if matches!(
         source.channel.as_str(),
         "local-session"
@@ -1364,12 +1429,8 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
         .as_ref()
         .is_some_and(|binding| binding.harness.is_portable())
     {
-        return crate::interaction::portable_handoff_packet(
-            i,
-            author
-                .as_ref()
-                .context("Attributed portable handoff has no author")?,
-        );
+        let author = author.context("Attributed portable handoff has no author")?;
+        return crate::interaction::portable_handoff_packet(i, &author);
     }
     let original = shared
         .store
@@ -1532,11 +1593,23 @@ pub(super) fn suspend_resident_recovery(shared: &AppShared, key: SessionKey, roo
     }
 }
 
+pub(super) fn handoff_acknowledgement_author(author: &serde_json::Value) -> bool {
+    author["kind"] == "session_request" && author["claude_goal"] != true
+}
+
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
+    let needs_acknowledgement = shared.config.interaction.as_ref().is_some_and(|config| {
+        config.requires_handoff_acknowledgement(i.target)
+            && match shared.store.interaction_author(&i.id, i.human_id) {
+                Ok(author) => author.as_ref().is_some_and(handoff_acknowledgement_author),
+                Err(_) => true,
+            }
+    });
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
         if let Some(run) = runs.get_mut(&i.target) {
             if let Some(active) = &run.active
+                && !needs_acknowledgement
                 && active.harness
                     == i.target_execution
                         .as_ref()
@@ -1562,6 +1635,24 @@ fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnS
     }
 }
 
+pub(super) fn acknowledged_handoffs(
+    shared: &AppShared,
+    chat: i64,
+    human: i64,
+) -> Result<Vec<Instruction>> {
+    // A completed preliminary turn releases its in-memory reservation before
+    // the same instruction can be handed back to the native writer.
+    let runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    let busy_topics: Vec<i64> = runs
+        .keys()
+        .filter(|key| key.chat_id == chat)
+        .map(|key| key.thread_id)
+        .collect();
+    shared
+        .store
+        .requeue_acknowledged_handoffs(human, &busy_topics)
+}
+
 pub(super) fn dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
     dispatch_admission_allowed(shared, i, false)
 }
@@ -1573,6 +1664,18 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
+    if cfg.requires_handoff_acknowledgement(i.target)
+        && !cfg.supports_handoff_acknowledgement(i.target)
+        && shared
+            .store
+            .interaction_author(&i.id, i.human_id)?
+            .as_ref()
+            .is_some_and(handoff_acknowledgement_author)
+    {
+        tracing::warn!(instruction = %i.id, "Read-only acknowledgement unavailable; handoff remains retained");
+        finished(shared, i.target, &i.id, i.human_id);
+        return Ok(false);
+    }
     let configured = cfg
         .portable_route(i.target)
         .map(|(engine, route)| (engine.harness(), &route.transport.source));
@@ -2285,6 +2388,20 @@ pub(super) fn finish_execution(
                 }
             }
         }
+    }
+    if app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|config| {
+            config.chat_id == key.chat_id
+                && config
+                    .handoff_acknowledgement_topics
+                    .contains(&key.thread_id)
+        })
+    {
+        app.shared.handoff_ready.notify_one();
     }
     if let Some(error) = error
         && !reported_root

@@ -88,6 +88,7 @@ pub(super) async fn process_turn(
         queued.request.session_key,
         queued.request.from_user_id,
     )?;
+    let mut acknowledged_codex_work = false;
     if let Some(id) = queued.interaction.as_deref() {
         let instruction = shared
             .store
@@ -98,6 +99,26 @@ pub(super) async fn process_turn(
         }
         if !super::routing::dispatch_allowed(&shared, &instruction)? {
             return Ok(());
+        }
+        acknowledged_codex_work = shared
+            .store
+            .handoff_acknowledgement_work_pin(id, instruction.human_id)?
+            .is_some()
+            && instruction
+                .target_execution
+                .as_ref()
+                .is_some_and(|binding| !binding.harness.is_portable());
+        #[cfg(unix)]
+        if !acknowledged_codex_work
+            && super::handoff_acknowledgement::codex_selected(&shared, &instruction)?
+        {
+            return super::handoff_acknowledgement::run_codex(
+                &app,
+                &queued.request,
+                &instruction,
+                cancel_slot,
+            )
+            .await;
         }
         if instruction
             .target_execution
@@ -112,6 +133,9 @@ pub(super) async fn process_turn(
             )
             .await;
         }
+    }
+    if acknowledged_codex_work {
+        queued.request.prompt = super::handoff_acknowledgement::work_prompt(&queued.request.prompt);
     }
     anyhow::ensure!(!profiled, "This topic uses its retained routed worker");
     if shared
@@ -917,6 +941,7 @@ pub(super) async fn process_turn(
             .push_str(&hint);
     }
     let historical_context = if !attaching
+        && !acknowledged_codex_work
         && queued.goal.is_none()
         && queued.nexus.is_none()
         && queued.merge.is_none()

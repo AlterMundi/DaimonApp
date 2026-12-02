@@ -95,14 +95,39 @@ Use absolute paths for the launcher, selector and interpreter. Prepare a complet
 package in a sibling version directory of the selector. Package the selected
 entry with its shared relative modules. For an in-tree adapter, archive the
 `adapters/` tree from its exact Git revision. Keep the release directory
-immutable while selected or in use. Pin both the command and any matching
-preflight to the same selector, interpreter, entry and profile. Before replacing
-the selector, invoke that preflight against the candidate through a temporary
-sibling selector. Then replace the live selector symlink by atomic rename in
-its parent directory. Future worker processes use the new package.
+immutable while selected or in use. Pin the worker and preflight commands
+to the same selector, interpreter, entry and profile. Activate the candidate
+with the same launcher's selection command:
+
+```text
+PYTHON SELECTED_WORKER --activate SELECTOR CURRENT_RELEASE NEW_RELEASE INTERPRETER RELATIVE_ENTRY [PREFLIGHT_ARGS...]
+```
+
+Use sibling directory names for the releases. This command runs the candidate
+preflight while holding the selection lock and atomically replaces the symlink
+if the preflight passes and the expected selection still matches. Future worker
+processes use the new package.
 An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.
+
+Use this path for Claude console collector fixes and other adapter-only
+changes. Check the serving Gateway PID and the old worker's pinned package
+across selection, then verify a new worker resolves to the selected package.
+A selector change leaves existing attempts on their original workers. Recover
+an already accepted attempt through its retained receipt and native session.
+Reserve Gateway binary replacement for changes to the Gateway itself.
+
+If a retired Claude console collector lost its final outcome, the local
+owner can run `input recover-claude-console INSTRUCTION` for the exact
+uncertain original. Gateway verifies the retired broker's journal, signed
+body, logical generation, original marker and the native reply's linked
+terminal records. It adopts only a committed original with no brokered
+corrections and stores the result through ordinary publication and return
+writers. Recovery does not start Claude or resubmit the original. A repeat
+reads the same settlement. Recover subsequent definitively unsent Telegram
+originals with `input recover-retained-telegram INSTRUCTION`; that operation
+pins the just-reconciled native session and respects the ingress epoch.
 
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
@@ -381,6 +406,49 @@ results, uncertain effects and goal accounting attributable to their source.
 Interaction and TeleDaimon are alternative ingress surfaces. Explicit Matrix
 messaging retains its own signed identity and receipts. A direct human turn
 carries the authenticated human actor to the selected adapter.
+
+#### Continuity when the selected harness changes
+
+The logical topic remains the owner of its workspace, repository bindings,
+project checkpoint, canonical conversation, and pending work. Each execution
+resolves the signed embodiment of the same being and that harness's native
+session, provider credentials and local execution state. A native session ID
+belongs to its harness. Returning to a harness should resume its retained
+session when the binding is still valid.
+
+The receiving contract for the first turn after a harness change is a separate
+Gateway-authored continuity block before the exact current original. It tells
+the receiver which harness previously served the topic, which harness is
+receiving it, and whether it opened or resumed a native session. The receiver
+uses that block and the topic's normal workspace and project context to
+recover continuity before acting on the original.
+
+When a previously used harness returns, resume its retained native session
+and send the same block on the first turn back. Include the elapsed time
+since that session's last verified topic activity, when known, and identify
+the interval covered by the Observer update. The receiver already has its
+older native history. It uses the new summary to learn what happened while
+the other harnesses served the topic. An ordinary follow-up in the same
+active harness does not repeat the handoff.
+
+Refresh the topic's Observer summary with the retained delta from the same
+owned conversation before handing it over. Pass the resulting committed
+summary, its source revision and any exact supporting exchanges the receiver
+needs. The summary must cover decisions, corrections, unfinished work and
+uncertain effects in the observed history. Improve the Observer's source
+coverage or summary when it cannot provide enough context to continue. Use
+this same synthesis for the entry contract. Native compaction remains local
+to the harness. If Observer has a source gap, identify the missing coverage
+and retain the original; a summary cannot authorize replay or carry forward
+privileges from an earlier session.
+
+The common handoff is a target contract. Today the portable startup path
+explicitly attaches a history seed and project context to qualifying Claude
+turns. Observer's semantic refresh still reads the Codex native thread.
+To serve this contract, let Observer reconcile canonical topic history and
+native evidence across harnesses while retaining the source harness and
+cursor for each entry. A retained Observer card alone does not establish that
+the new harness received the current conversation.
 
 | Area | Remaining Codex assumption | Shared contract |
 | --- | --- | --- |
@@ -1719,6 +1787,27 @@ signals into the same receipts and enforces its own packet limits. An adapter
 without early incorporation evidence can publish after a canonical result
 settles if it supports selected reports. The current portable adapter
 qualification for selected reports is Claude.
+For topics selected in `handoff_acknowledgement_topics`, Gateway starts with
+an ordinary turn in the receiving native session. The prompt asks for a brief
+understanding of the handoff and intended approach, with any material concerns.
+It asks the model to read context as needed and leave changes for the work
+turn. The harness uses the topic's ordinary permissions. Gateway publishes the
+final acknowledgement as an ordinary message in the receiving topic and also
+in the caller's topic when the handoff selected visible reporting.
+
+After publication, Gateway automatically admits the original once in the same
+native session. Questions in the text do not require human confirmation. The
+work prompt asks the session to investigate, use existing authorized
+coordination channels when needed, and advance independent parts. If an
+essential prerequisite is still missing, the worker reports the specific
+impediment. The work pin verifies the exact native session and topic
+generation. An unconfirmed acknowledgement does not release the original.
+
+`tests/handoff_acknowledgement_io.py` exercises both surfaces with simulated
+native peers. Run `python3 -B tests/gateway_native_handoff_io.py GATEWAY_BINARY
+CODEX_BINARY` for the native App Server journey with a loopback provider and
+Telegram disabled. Use `--sandbox danger-full-access` for that owner policy.
+
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted
 instruction and queues the attributed handoff for the selected destination

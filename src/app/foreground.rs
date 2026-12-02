@@ -1617,6 +1617,104 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn recover_claude_console(
+    app: &super::App,
+    human: i64,
+    id: &str,
+) -> Result<Value> {
+    use crate::{interaction::MatrixDestination, store::MatrixAuthor};
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let store = &app.shared.store;
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Console recovery requires its owner");
+    let input = store
+        .interaction_instruction(id, human)?
+        .context("Retained input missing")?;
+    let local = input.local_turn.context("Retained console turn missing")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Retained console session missing")?;
+    let session = store
+        .get_session(input.target)?
+        .context("Console topic missing")?;
+    let (engine, worker) = super::routing::portable_topic(&app.shared, input.target)
+        .context("Console topic route changed")?;
+    anyhow::ensure!(
+        engine == ForegroundEngine::Claude
+            && session.id == input.target_session
+            && input
+                .target_execution
+                .as_ref()
+                .and_then(|binding| binding.body.as_ref())
+                == Some(&worker.transport.source),
+        "Console topic or body binding changed"
+    );
+    let (attempt, body) = store.claude_console_recovery_binding(&input, local)?;
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &worker.transport.source
+    else {
+        anyhow::bail!("Console recovery requires a signed body");
+    };
+    let (_, observed_body) = super::matrix::authenticate_foreground_body(
+        &worker.transport,
+        &MatrixAuthor {
+            being_ref: being_ref.clone(),
+            embodiment_id: embodiment_id.clone(),
+        },
+    )
+    .await?;
+    anyhow::ensure!(body == observed_body, "Console body changed");
+    let resident = worker
+        .resident_worker
+        .as_ref()
+        .context("Resident console is unavailable")?;
+    resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+
+    let position = worker
+        .worker_command
+        .iter()
+        .position(|arg| arg == "--profile")
+        .context("No selected Claude worker profile")?;
+    anyhow::ensure!(position > 0, "No selected Claude launcher");
+    let profile = worker
+        .worker_command
+        .get(position + 1)
+        .context("Claude worker profile missing")?;
+    let mut child = tokio::process::Command::new(&worker.worker_command[0])
+        .args(&worker.worker_command[1..position])
+        .args(["--console-terminal-receipt", profile])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("Console receipt pipe missing")?;
+    let mut request = serde_json::to_vec(&json!({"topicId":session.id.to_string(),
+        "inputId":id,"sessionId":native,"workspace":session.cwd}))?;
+    request.push(b'\n');
+    stdin.write_all(&request).await?;
+    drop(stdin);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+        .await??;
+    anyhow::ensure!(
+        output.status.success(),
+        "No matching terminal receipt from this console"
+    );
+    let receipt: crate::store::ConsoleTerminalReceipt = serde_json::from_slice(&output.stdout)?;
+    let deliveries =
+        store.recover_claude_console_terminal(&input, local, attempt, &receipt, cfg.entry())?;
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, human, deliveries);
+    Ok(json!({"instruction":id,"local_turn":local,"phase":"accepted","native_session":native}))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn recover_resident_turn(
     app: &super::App,
     selected: crate::store::ResidentRecovery,
@@ -2100,10 +2198,29 @@ pub(super) async fn run_routed_portable(
             "Selected topic worker workspace changed"
         );
     }
-    let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
+    let author = store.interaction_author(&input.id, input.human_id)?;
+    let acknowledgement_work_pin =
+        store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
+    let handoff_acknowledgement = acknowledgement_work_pin.is_none()
+        && cfg.requires_handoff_acknowledgement(input.target)
+        && author
+            .as_ref()
+            .is_some_and(super::routing::handoff_acknowledgement_author);
+    let acknowledgement_id = handoff_acknowledgement.then(|| {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("handoff-acknowledgement:{}", input.id).as_bytes(),
+        )
+        .to_string()
+    });
+    let begun = if handoff_acknowledgement {
+        store.begin_routed_portable_mode(input, request, true)?
+    } else {
+        store.begin_routed_portable(input, request)?
+    };
+    let Some((local, routed_host_access)) = begun else {
         return Ok(());
     };
-    let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
     let direct_original =
         human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input);
@@ -2176,7 +2293,8 @@ pub(super) async fn run_routed_portable(
                 Some("session_request" | "session_result")
             )
         });
-    let mut steering = (routed_host_access
+    let mut steering = (!handoff_acknowledgement
+        && routed_host_access
         && ((engine == ForegroundEngine::Claude && (human_authored || quota_context.is_some()))
             || (acp_steering && (human_authored || attributed_steer_root))))
         .then(|| {
@@ -2271,6 +2389,14 @@ pub(super) async fn run_routed_portable(
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
             }
         }
+        if engine == ForegroundEngine::Claude
+            && let Some((pinned, scope)) = &acknowledgement_work_pin
+        {
+            resume.retain(|prior| &prior.session_id == pinned && &prior.scope == scope);
+            if resume.is_empty() {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+        }
         if let Some(pinned) = &input.recovered_claude_session {
             resume.retain(|prior| &prior.session_id == pinned);
             anyhow::ensure!(
@@ -2301,6 +2427,12 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
+        if acp_workspace.is_some()
+            && let Some((pinned, _)) = &acknowledgement_work_pin
+            && acp_resume.as_deref() != Some(pinned)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
         if config.agy_cli
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
@@ -2324,6 +2456,12 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
+        if bounded_acp
+            && let Some((pinned, _)) = &acknowledgement_work_pin
+            && bounded_acp_resume.as_deref() != Some(pinned)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
         if engine != ForegroundEngine::Claude
             && let Some(previous) = predecessor.as_deref()
             && acp_resume.as_deref().or(bounded_acp_resume.as_deref()) != Some(previous)
@@ -2392,11 +2530,19 @@ pub(super) async fn run_routed_portable(
             let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
+            let packet = hold_prompt.as_deref().unwrap_or(&request.prompt);
+            let staged_packet = if handoff_acknowledgement {
+                Some(super::handoff_acknowledgement::acknowledgement_prompt(packet))
+            } else if acknowledgement_work_pin.is_some() {
+                Some(super::handoff_acknowledgement::work_prompt(packet))
+            } else {
+                None
+            };
             let result = execute_worker(
                 &config.worker_command,
                 engine,
                 WorkerTurn {
-                    id: &input.id,
+                    id: acknowledgement_id.as_deref().unwrap_or(&input.id),
                     session: &attempt,
                     resume: &resume,
                     acp_topic: acp_workspace.map(|workspace| AcpTopicTurn {
@@ -2429,7 +2575,7 @@ pub(super) async fn run_routed_portable(
                     text: if session_goal {
                         input.text.trim_end()
                     } else {
-                        hold_prompt.as_deref().unwrap_or(&request.prompt)
+                        staged_packet.as_deref().unwrap_or(packet)
                     },
                     attachments: &request.attachments,
                     body: body.clone(),
@@ -2437,14 +2583,14 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    resident: config.resident_worker.as_ref(),
+                    resident: config.resident_worker.as_ref().filter(|_| !handoff_acknowledgement),
                     progress: (engine == ForegroundEngine::Claude
                         && direct_original && routed_host_access
                         && input.target.chat_id > 0
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                    acceptance: (!handoff_acknowledgement && (engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
@@ -2485,6 +2631,7 @@ pub(super) async fn run_routed_portable(
                         return Ok(false);
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
+                        handoff_acknowledgement,
                         output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
                         model_activation,
@@ -2549,6 +2696,28 @@ pub(super) async fn run_routed_portable(
         {
             obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
         }
+    }
+    if handoff_acknowledgement {
+        let wait_for_telegram = app.shared.config.telegram.enabled
+            && author
+                .as_ref()
+                .and_then(|value| value["human_parent"]["channel"].as_str())
+                .is_some_and(|channel| channel.starts_with("telegram:"));
+        if outcome["phase"] == "completed" {
+            let publication = outcome["sessionId"]
+                .as_str()
+                .zip(outcome["text"].as_str())
+                .and_then(|(native, text)| {
+                    super::handoff_acknowledgement::completed_acknowledgement(native, text)
+                });
+            if let Some(publication) = publication {
+                outcome["text"] = publication["text"].clone();
+            } else {
+                outcome["phase"] = json!("uncertain");
+            }
+        }
+        store.finish_routed_handoff_acknowledgement(input, local, &outcome, wait_for_telegram)?;
+        return super::topic_publications::recover_handoffs(app.shared.clone());
     }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
@@ -2624,15 +2793,16 @@ fn notice_routed_outcome(
     {
         if human_authored
             && instruction.local_turn == Some(local)
-            && store
+            && let Some(reason) = store
                 .retained_portable_preparation_failure(&input.id, input.human_id)?
                 .as_deref()
-                .is_some_and(super::routing::is_native_session_unavailable)
+                .filter(|reason| super::routing::is_native_session_unavailable(reason))
         {
             super::routing::notice_native_session_unavailable(
                 app.shared.clone(),
                 &instruction,
                 local,
+                reason,
             );
         } else if human_authored
             && instruction.context_unavailable
@@ -2682,7 +2852,7 @@ fn notice_routed_outcome(
 
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn claude_start_carries_only_the_declared_session_selection() {
+async fn claude_start_forwards_topic_model_and_effort() {
     let root = tempfile::tempdir().unwrap();
     let worker = root.path().join("worker.py");
     let captured = root.path().join("start.json");
@@ -2693,6 +2863,7 @@ import json, sys
 first = json.loads(sys.stdin.readline())
 open(sys.argv[1], "w").write(json.dumps(first))
 ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+assert "handoffAcknowledgement" not in first
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
 "#,
     )
@@ -2710,6 +2881,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
     ] {
         let cancel = tokio_util::sync::CancellationToken::new();
         let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut committed = false;
         let outcome = execute_worker(
             &command,
             ForegroundEngine::Claude,
@@ -2734,7 +2906,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
-                text: "Synthetic prompt",
+                text: "Ordinary input",
                 attachments: &[],
                 body: json!({}),
                 cancel: &cancel,
@@ -2745,11 +2917,14 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 progress: None,
                 resident: None,
             },
-            |_| Ok(false),
+            |_| {
+                committed = true;
+                Ok(true)
+            },
         )
-        .await
-        .unwrap();
-        assert_eq!(outcome["phase"], "not_submitted");
+        .await;
+        assert!(!committed);
+        assert_eq!(outcome.unwrap()["phase"], "not_submitted");
         let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
         assert_eq!(start.get("selection"), selection.as_ref());
     }

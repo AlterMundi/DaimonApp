@@ -1,5 +1,6 @@
 import { once } from 'node:events';
-import { lstat, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,7 @@ import { observeMatrixBody, readDmkObservation, validObservationCommand } from '
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 import { CONTROLLER, callController, controllerBridge, controllerCallKey, controllerError } from './controller-bridge.mjs';
 import { runAntigravityTurn } from './antigravity-turn.mjs';
+import { handoffOutcome } from './handoff-acknowledgement.mjs';
 import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
 import { sharedSkill } from './shared-skills.mjs';
@@ -17,6 +19,7 @@ import { recallProperties, sharedMemory, validSharedMemory } from './shared-memo
 const GOOSE_SCHEMA = 'daimon-gateway.goose-turn/v1';
 const AGY_SCHEMA = 'daimon-gateway.antigravity-turn/v2';
 const STATUS = 'daimon_status';
+const READ_WORKSPACE = 'read_workspace_file';
 const MEMORY = 'dmk_read_selected';
 const SKILL = 'shared_skill';
 const RECALL = 'dmk_recall';
@@ -75,8 +78,45 @@ function toolDefinition(name, description, properties = {}) {
   };
 }
 
+async function readWorkspace(workspace, path) {
+  if (typeof path !== 'string' || !path || Buffer.byteLength(path) > 1024 || path.includes('\0')) {
+    throw new Error('Invalid workspace path');
+  }
+  const parts = workspace.split('/').slice(1).concat(path.split('/'));
+  if (parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid workspace path');
+  const directoryFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY;
+  const handles = [await open('/', directoryFlags)];
+  try {
+    for (let index = 0; index < parts.length; index++) {
+      const parent = handles.at(-1);
+      const flags = index === parts.length - 1
+        ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK : directoryFlags;
+      handles.push(await open(`/proc/self/fd/${parent.fd}/${parts[index]}`, flags));
+    }
+    const file = handles.at(-1);
+    const info = await file.stat();
+    const limit = 16 * 1024;
+    if (!info.isFile() || info.size > limit) throw new Error('Expected a small regular file');
+    const contents = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size <= limit) {
+      const { bytesRead } = await file.read(contents, size, contents.length - size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > limit) throw new Error('File exceeds bound');
+    return new TextDecoder('utf-8', { fatal: true }).decode(contents.subarray(0, size));
+  } finally {
+    await Promise.all(handles.map(handle => handle.close()));
+  }
+}
+
 async function serveMcp(binding) {
   if (!validBinding(binding)) throw new Error('Invalid MCP binding');
+  const workspace = binding.acknowledgementWorkspace;
+  if (workspace !== undefined && (process.platform !== 'linux' || !isAbsolute(workspace))) {
+    throw new Error('Invalid acknowledgement workspace');
+  }
   for await (const request of frames(process.stdin)) {
     if (!Object.hasOwn(request, 'id')) continue;
     const response = { jsonrpc: '2.0', id: request.id };
@@ -89,6 +129,11 @@ async function serveMcp(binding) {
         };
         break;
       case 'tools/list':
+        if (workspace !== undefined) {
+          response.result = { tools: [toolDefinition(READ_WORKSPACE, 'Read a small UTF-8 file in this workspace.',
+            { path: { type: 'string', description: 'Path relative to the workspace.', maxLength: 1024 } })] };
+          break;
+        }
         response.result = { tools: [
           ...(binding.controller ? [{
             name: CONTROLLER,
@@ -109,6 +154,19 @@ async function serveMcp(binding) {
         ] };
         break;
       case 'tools/call':
+        if (workspace !== undefined) {
+          try {
+            if (params?.name !== READ_WORKSPACE || !closed(params.arguments, ['path'])) {
+              throw new Error('Unselected tool');
+            }
+            await observe(binding, AbortSignal.timeout(8000));
+            const text = await readWorkspace(workspace, params.arguments.path);
+            response.result = { content: [{ type: 'text', text }] };
+          } catch {
+            response.result = { isError: true, content: [{ type: 'text', text: 'Workspace file unavailable.' }] };
+          }
+          break;
+        }
         if (params?.name === CONTROLLER && binding.controller) {
           try {
             const args = { ...params.arguments };
@@ -169,6 +227,12 @@ async function serveMcp(binding) {
   }
 }
 
+const GOOSE_PROVIDER_KEYS = {
+  anthropic: 'ANTHROPIC_API_KEY',
+  deepseek: 'OPENAI_API_KEY',
+  openai: 'OPENAI_API_KEY',
+};
+
 async function gooseEnvironment(profile) {
   const state = await lstat(profile.stateRoot);
   if (!state.isDirectory() || state.uid !== process.getuid() || (state.mode & 0o077)) {
@@ -180,9 +244,13 @@ async function gooseEnvironment(profile) {
     HOME: profile.stateRoot, PATH: '/usr/bin:/bin',
     XDG_CONFIG_HOME: join(profile.stateRoot, 'config'), XDG_DATA_HOME: join(profile.stateRoot, 'data'),
     XDG_STATE_HOME: join(profile.stateRoot, 'state'), XDG_CACHE_HOME: join(profile.stateRoot, 'cache'),
-    GOOSE_PROVIDER: profile.provider, GOOSE_MODEL: profile.model, GOOSE_MAX_TURNS: '2',
-    [profile.provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY']: key,
-    ...(profile.providerPort ? { OPENAI_HOST: `http://127.0.0.1:${profile.providerPort}` } : {}),
+    // The pinned Goose executable has no native DeepSeek provider. Its
+    // OpenAI-compatible client can use DeepSeek's fixed official endpoint.
+    GOOSE_PROVIDER: profile.provider === 'deepseek' ? 'openai' : profile.provider,
+    GOOSE_MODEL: profile.model, GOOSE_MAX_TURNS: '2',
+    [GOOSE_PROVIDER_KEYS[profile.provider]]: key,
+    ...(profile.provider === 'deepseek' ? { OPENAI_HOST: 'https://api.deepseek.com' }
+      : profile.providerPort ? { OPENAI_HOST: `http://127.0.0.1:${profile.providerPort}` } : {}),
   };
 }
 
@@ -198,6 +266,10 @@ async function main(path) {
     const schema = agy ? AGY_SCHEMA : GOOSE_SCHEMA;
     const fields = ['binary', 'cwd', 'model', 'matrixStatusCommand', 'body',
       ...(agy ? ['adapter', 'home', 'effort'] : ['stateRoot', 'provider', 'providerKeyFile'])];
+    if (!agy && profile && !Object.hasOwn(profile, 'provider')) profile.provider = 'deepseek';
+    if (!agy && profile?.provider === 'deepseek' && !Object.hasOwn(profile, 'model')) {
+      profile.model = 'deepseek-flash';
+    }
     const absolute = value => typeof value === 'string' && isAbsolute(value);
     if (agy && (!absolute(profile.home) || profile.home.includes(delimiter) || typeof profile.effort !== 'string' || !profile.effort)) {
       throw new Error('Invalid Antigravity owner profile');
@@ -219,7 +291,7 @@ async function main(path) {
     if (!closed(profile, fields) || !validBinding(profile)
         || ![profile.binary, profile.cwd].every(absolute)
         || (!agy && (![profile.stateRoot, profile.providerKeyFile].every(absolute)
-          || !['openai', 'anthropic'].includes(profile.provider)))
+          || !Object.hasOwn(GOOSE_PROVIDER_KEYS, profile.provider)))
         || (fields.includes('providerPort') && (profile.provider !== 'openai'
           || !Number.isInteger(profile.providerPort) || profile.providerPort < 1 || profile.providerPort > 65535))
         || typeof profile.model !== 'string' || !profile.model || profile.model.length > 128) {
@@ -227,8 +299,10 @@ async function main(path) {
     }
     const first = (await pipe.next()).value;
     const topic = agy || Object.hasOwn(first ?? {}, 'workspace');
+    const acknowledgement = !agy && topic && first?.handoffAcknowledgement === true;
     if (!closed(first, ['schema', 'type', 'inputId', 'sessionId', 'text', 'body',
       ...(topic ? ['workspace', 'resumeNativeSessionId', ...(!agy ? ['storeId'] : [])] : []),
+      ...(acknowledgement ? ['handoffAcknowledgement'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'attachments') ? ['attachments'] : []),
       ...(agy && first?.controller === true ? ['controller'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'selectedProfile') ? ['selectedProfile'] : [])])
@@ -274,12 +348,18 @@ async function main(path) {
     const selectedMemory = profile.selectedMemory?.inputId === first.inputId ? profile.selectedMemory : undefined;
     const { sharedSkillsDirectory } = profile;
     const binding = { body: profile.body, matrixStatusCommand: profile.matrixStatusCommand,
-      selectedMemory, sharedSkillsDirectory, sharedMemory: profile.sharedMemory };
+      selectedMemory, sharedSkillsDirectory, sharedMemory: profile.sharedMemory,
+      ...(acknowledgement ? { acknowledgementWorkspace: profile.cwd } : {}) };
     if (first.controller === true) {
       bridge = await controllerBridge(correlation, process.stdout, stop);
       binding.controller = bridge.access;
     }
     let instructions;
+    if (acknowledgement) {
+      instructions = '[Read-only acknowledgement requested by Gateway]\n'
+        + 'State what you understood and how you would approach the attributed handoff. Do not perform the work. '
+        + 'Return only a JSON object with message and question. Set question to null unless an answer is required before starting.';
+    }
     if (agy && profile.bodyGuidanceFile) {
       const document = new TextDecoder('utf-8', { fatal: true })
         .decode(await privateBytes(profile.bodyGuidanceFile, 6 * 1024)).trim();
@@ -313,10 +393,10 @@ async function main(path) {
       return receipt;
     }
     const run = agy ? runAntigravityTurn : runGooseTurn;
-    const outcome = await run({
+    let outcome = await run({
       binary: profile.binary, cwd: profile.cwd, env, signal: stop.signal,
       nativeSessionId: first.resumeNativeSessionId ?? undefined,
-      interruptSignal: topic ? interrupt.signal : undefined,
+      interruptSignal: topic && !acknowledgement ? interrupt.signal : undefined,
       ...(agy ? { model: profile.model, effort: profile.effort,
         instructions, images, nativeTools: profile.nativeTools, allowLongTurn: () => longTurn,
         onInputAccepted: accept,
@@ -336,7 +416,10 @@ async function main(path) {
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],
         env: [{ name: 'DAIMON_OBSERVATION', value: JSON.stringify(binding) }],
       }],
-      toolNames: ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])], text: first.text,
+      toolNames: acknowledgement ? ['matrix__' + READ_WORKSPACE]
+        : ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])],
+      text: first.text,
+      ...(!agy ? { instructions } : {}),
       async beforeSubmit(nativeSessionId) {
         if ((agy && !UUID.test(nativeSessionId))
             || (first.resumeNativeSessionId && first.resumeNativeSessionId !== nativeSessionId)) return false;
@@ -358,16 +441,19 @@ async function main(path) {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission', nativeSessionId,
           ...(topic ? { workspace: profile.cwd, ...(!agy ? { storeId: first.storeId } : {}) } : {}),
           ...(agy ? { inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
-          ...(topic ? { targetedInterrupt: true } : {}) }, stop.signal);
+          ...(topic && !acknowledgement ? { targetedInterrupt: true } : {}),
+          ...(acknowledgement ? { handoffAcknowledgement: true } : {}) }, stop.signal);
         const decision = (await pipe.next()).value;
         const extensions = ['observeAcceptance', 'requireWork'].filter(field => agy && decision?.[field] === true);
         if (topic && decision?.targetedInterrupt === true) extensions.push('targetedInterrupt');
         if (agy && decision?.longTurn === true) extensions.push('longTurn');
+        if (acknowledgement && decision?.handoffAcknowledgement === true) extensions.push('handoffAcknowledgement');
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed', ...extensions])
             || (decision.requireWork === true && decision.observeAcceptance !== true)
             || decision.schema !== schema || decision.type !== 'submission_decision'
             || decision.inputId !== first.inputId || decision.sessionId !== first.sessionId
-            || decision.committed !== true) return false;
+            || decision.committed !== true
+            || (acknowledgement && decision.handoffAcknowledgement !== true)) return false;
         reportAcceptance = decision.observeAcceptance === true;
         longTurn = decision.longTurn === true;
         if (longTurn) clearTimeout(deadline);
@@ -399,6 +485,7 @@ async function main(path) {
         return true;
       },
     });
+    if (acknowledgement) outcome = handoffOutcome(outcome, 'goose_acknowledgement_unqualified');
     if (providerUnavailable && outcome.phase === 'not_submitted') {
       outcome.reason = 'goose_provider_unavailable';
     }

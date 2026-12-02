@@ -514,7 +514,7 @@ window.Conversation = (() => {
     // transcript, labels, native work state or playback backlog is persisted.
     const mutedSessions=new Set(),soloSessions=new Set();let muteBinding,workspaceAudioScope,canReplyUpdates=false;
     function sessionKey(source){
-      if(["integrator_answer","integrator_progress","integrator_live"].includes(source.kind) || source.kind==="native_question" && source.audio_track==="conversation")return "conversation";
+      if(["integrator_answer","integrator_handoff_acknowledgement","integrator_progress","integrator_live"].includes(source.kind) || source.kind==="native_question" && source.audio_track==="conversation")return "conversation";
       const target=source.target;
       if(!["worker_progress","worker_result","native_question"].includes(source.kind) || !target
         || !Number.isSafeInteger(target.chat_id) || target.thread_id!=null && !Number.isSafeInteger(target.thread_id))return;
@@ -747,7 +747,7 @@ window.Conversation = (() => {
     function autoTextEligible(card){
       if(card?.value)return card.textVisible && inputs.get(card.value.id)===card && inputNeedsText(card) && card.autoRevision!==textRevision(card);
       return card && card.textVisible && cards.get(card.source.id)===card
-      && ["integrator_answer","integrator_progress","worker_progress","worker_result","matrix_result"].includes(card.source.kind)
+      && ["integrator_answer","integrator_handoff_acknowledgement","integrator_progress","worker_progress","worker_result","matrix_result"].includes(card.source.kind)
       && Number.isSafeInteger(card.source.text_characters) && card.source.text_characters>Array.from(card.source.preview).length
       && !(card.expanded && card.offset===null) && card.autoRevision!==card.source.revision;}
     function queueText(card){
@@ -2125,7 +2125,7 @@ window.Conversation = (() => {
       const followingLive=atTimelineEnd();
       let card = cards.get(source.id);
       if (!card) {
-        const container = $(source.kind === "integrator_answer" ? "#conversation-answers" : "#conversation-results");
+        const container = $(["integrator_answer","integrator_handoff_acknowledgement"].includes(source.kind) ? "#conversation-answers" : "#conversation-results");
         const box = node("article", undefined, "reply");
         const title = node("h3");
         const status = node("p", "", "reply-status");
@@ -2177,7 +2177,7 @@ window.Conversation = (() => {
         deliveryPhase==="uncertain" ? "Delivery uncertain. The original response intent is retained; it has not been resent." :
         partialDelivery ? "Delivery confirmed for some recipients; the remaining recipients are unconfirmed." :
         deliveryPhase==="submitted" ? "Submitted; recipient delivery is not proved." : "Response intent retained; delivery is not proved."
-        : source.direction==="outgoing" ? "Own message retained in the signed Matrix inbox. Recipient delivery is not established by this copy." : "SDK-authenticated incoming message. Peer speech is not human instruction or proof of completed work.") : progress ? "Progress update." : source.kind === "integrator_answer" ? "Reply from this conversation."
+        : source.direction==="outgoing" ? "Own message retained in the signed Matrix inbox. Recipient delivery is not established by this copy." : "SDK-authenticated incoming message. Peer speech is not human instruction or proof of completed work.") : progress ? "Progress update." : source.kind === "integrator_handoff_acknowledgement" ? "" : source.kind === "integrator_answer" ? "Reply from this conversation."
         : source.correction_pending ? "A later correction is pending."
         : !source.native_binding_current ? "From an earlier session."
         : !source.current ? "Instruction coverage has not been confirmed."
