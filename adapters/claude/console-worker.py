@@ -562,6 +562,7 @@ class GoalCorrectionReply:
         self.answer = None
         self.feedback = None
         self.continuation = None
+        self.tool = None
 
     def observe(self, row, native, condition, pending):
         if row.get("sessionId") != native or row.get("isSidechain"):
@@ -575,7 +576,7 @@ class GoalCorrectionReply:
                 if packet in prompt:
                     self.correction = sid
                     self.parents = {uuid}
-                    self.answer = self.feedback = self.continuation = None
+                    self.answer = self.feedback = self.continuation = self.tool = None
                     return None
         parent = row.get("parentUuid")
         if parent not in self.parents:
@@ -585,13 +586,30 @@ class GoalCorrectionReply:
             return None
         self.parents.add(uuid)
         if row.get("type") == "assistant":
-            self.answer = self.feedback = self.continuation = None
-            if row.get("requestId") and (row.get("message") or {}).get("stop_reason") == "end_turn":
-                body = text_of(row).strip()
-                if body and len(body.encode()) <= 65536:
-                    self.answer = (uuid, body)
-        elif (self.answer and parent == self.answer[0] and row.get("type") == "user"
-              and row.get("isMeta") is True and text_of(row).startswith("Stop hook feedback")):
+            message = row.get("message") or {}
+            request = row.get("requestId")
+            reason = message.get("stop_reason")
+            body = text_of(row).strip()
+            if (self.answer and self.answer[2] == "tool_use" and self.answer[3] == request
+                    and parent == self.answer[0] and reason == "tool_use"):
+                calls = {part.get("id") for part in message.get("content", [])
+                         if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id")}
+                if calls:
+                    self.tool = (uuid, calls)
+                    return None
+            self.answer = self.feedback = self.continuation = self.tool = None
+            if request and reason in {"end_turn", "tool_use"} and body and len(body.encode()) <= 65536:
+                self.answer = (uuid, body, reason, request)
+        elif self.tool and parent == self.tool[0] and row.get("type") == "user":
+            results = (row.get("message") or {}).get("content", [])
+            if isinstance(results, list) and any(
+                    isinstance(part, dict) and part.get("type") == "tool_result"
+                    and part.get("tool_use_id") in self.tool[1] and not part.get("is_error")
+                    for part in results):
+                return self.settle()
+        elif (self.answer and self.answer[2] == "end_turn" and parent == self.answer[0]
+              and row.get("type") == "user" and row.get("isMeta") is True
+              and text_of(row).startswith("Stop hook feedback")):
             self.feedback = uuid
         elif self.feedback and parent == self.feedback and row.get("type") == "attachment":
             status = row.get("attachment") or {}
@@ -601,12 +619,14 @@ class GoalCorrectionReply:
                 self.continuation = uuid
         elif (self.continuation and parent == self.continuation and row.get("type") == "system"
               and row.get("subtype") == "stop_hook_summary" and row.get("preventedContinuation") is False):
-            sid = self.correction
-            reply, text = self.answer
-            self.parents.clear()
-            self.answer = self.feedback = self.continuation = None
-            return sid, reply, text
+            return self.settle()
         return None
+
+    def settle(self):
+        reply, text, _, _ = self.answer
+        self.parents.clear()
+        self.answer = self.feedback = self.continuation = self.tool = None
+        return self.correction, reply, text
 
 
 def correction_outcome(value, submitted, accepted):
@@ -917,7 +937,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
                     final_answer_id = final_summary_id = transcript_finished_at = None
-                if live_replies:
+                if live_replies and goal_verified:
                     response = correction_reply.observe(row, native, goal_condition, pending_steers)
                     if response:
                         sid, reply, text = response

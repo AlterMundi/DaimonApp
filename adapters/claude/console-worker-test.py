@@ -65,6 +65,31 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(result, (correction, answer, "Yes.") if variant == "valid" else None)
             self.assertIsNone(tracked.observe(rows[-1], native, "Keep working", {packet: correction}))
 
+    def test_correction_text_followed_by_a_tool_requires_its_result(self):
+        import uuid
+        native, correction, first, answer, call, result = [str(uuid.uuid4()) for _ in range(6)]
+        packet = f"[Gateway original {correction}]\nIs this still running?"
+        def frame(id, parent, kind, **values):
+            return dict(sessionId=native, uuid=id, parentUuid=parent, type=kind, **values)
+
+        original = frame(first, None, "attachment", attachment={"type": "queued_command", "prompt": packet})
+        answer_row = frame(answer, first, "assistant", requestId="req",
+            message={"stop_reason": "tool_use", "content": [{"type": "text", "text": "Yes."}]})
+        tool = frame(call, answer, "assistant", requestId="req", message={
+            "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "continuation"}]})
+        for same_request, result_id, failed in [(True, "continuation", False),
+                (True, "other", False), (True, "continuation", True), (False, "continuation", False)]:
+            tracker = worker.GoalCorrectionReply()
+            def observe(row):
+                return tracker.observe(row, native, "Keep working", {packet: correction})
+            self.assertIsNone(observe(original))
+            self.assertIsNone(observe(answer_row))
+            self.assertIsNone(observe(tool if same_request else dict(tool, requestId="other")))
+            value = observe(frame(result, call, "user", message={"content": [{
+                "type": "tool_result", "tool_use_id": result_id, "is_error": failed}]}))
+            expected = (correction, answer, "Yes.") if same_request and result_id == "continuation" and not failed else None
+            self.assertEqual(value, expected)
+
     def test_turn_usage_counts_each_native_request_once(self):
         native = "11111111-1111-4111-8111-111111111111"
         usage = {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7,
