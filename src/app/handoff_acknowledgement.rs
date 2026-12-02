@@ -25,7 +25,8 @@ pub(super) fn acknowledgement_prompt(packet: &str) -> String {
         "[Gateway: handoff acknowledgement]\n\
          Reply briefly with what you understood, how you plan to proceed, and any material concern. \
          You may read relevant context. Do not make changes or start the work in this turn. \
-         Gateway will admit the original handoff after publishing this reply. Read the handoff below as context for this          acknowledgement. Its execution and result instructions apply to the work turn. Return ordinary prose here.\n\n{packet}"
+         Gateway will admit the original handoff after publishing this reply. Read the handoff below as context for this \
+         acknowledgement. Its execution and result instructions apply to the work turn. Return ordinary prose here.\n\n{packet}"
     )
 }
 
