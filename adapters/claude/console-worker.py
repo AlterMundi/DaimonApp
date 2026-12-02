@@ -132,6 +132,12 @@ class Console:
         except FileNotFoundError:
             return None
 
+    def has_no_resident_writer(self):
+        unit = subprocess.run(["systemctl", "--user", "is-active", self.name],
+                              env=systemd_env(), capture_output=True, text=True, timeout=10)
+        return (unit.returncode in (3, 4) and unit.stdout.strip() == "inactive"
+                and self.server_pid() is None and not (self.state / "turn-active").exists())
+
     def stop(self):
         subprocess.run(["systemctl", "--user", "stop", self.name], env=systemd_env(),
                        capture_output=True, timeout=20)
@@ -315,9 +321,25 @@ def native_code_mode(path, native):
     return mode
 
 
-def retained_terminal_receipt(path, native, input_id):
-    """Read a finished original from the pinned console's native transcript."""
-    marker = f"[Gateway original {input_id}]"
+def retained_unanswered_receipt(path, native, correction):
+    """Prove the last native correction was ingested without a retained reply."""
+    marker = f"[Gateway original {correction}]"
+    rows = list(retained_transcript_rows(path, native))
+    selected = [index for index, row in enumerate(rows)
+                if row.get("type") == "user" and marker in (prompt_of(row) or "")]
+    if len(selected) != 1:
+        raise ValueError("Expected one exact accepted console correction")
+    index = selected[0]
+    message = rows[index].get("uuid")
+    later = rows[index + 1:]
+    if (not cmw.canonical_uuid(message) or not any(row.get("type") == "api-request" for row in later)
+            or any(row.get("type") in ("user", "assistant")
+                   or row.get("subtype") in ("stop_hook_summary", "turn_duration") for row in later)):
+        raise ValueError("The selected correction has a different native outcome")
+    return {"inputId": correction, "sessionId": native, "rootId": message}
+
+
+def retained_transcript_rows(path, native):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
@@ -332,11 +354,17 @@ def retained_terminal_receipt(path, native, input_id):
     if offset:
         _, _, data = data.partition(b"\n")
     data = data[:data.rfind(b"\n") + 1]
-    root = answer = summary = terminal = None
     for line in data.splitlines():
         row = json.loads(line)
-        if row.get("sessionId") != native or row.get("isSidechain"):
-            continue
+        if row.get("sessionId") == native and not row.get("isSidechain"):
+            yield row
+
+
+def retained_terminal_receipt(path, native, input_id):
+    """Read a finished original from the pinned console's native transcript."""
+    marker = f"[Gateway original {input_id}]"
+    root = answer = summary = terminal = None
+    for row in retained_transcript_rows(path, native):
         prompt = prompt_of(row)
         if prompt is not None and marker in prompt:
             if root is not None or row.get("type") != "user":
@@ -834,7 +862,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--console-status"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--console-status", "--unanswered-receipt"}:
             raise ValueError("Select an owner console profile")
         if sys.argv[1] == "--terminal-receipt":
             profile, _ = load_profile(sys.argv[2])
@@ -846,6 +874,22 @@ if __name__ == "__main__":
             cfg = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
             path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
             print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"])))
+        elif sys.argv[1] == "--unanswered-receipt":
+            profile, _ = load_profile(sys.argv[2])
+            request = cmw.frame(5)
+            if set(request) != {"inputId", "sessionId", "workspace"} or not all(
+                    cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")
+            ) or request.get("workspace") != profile["workspace"]:
+                raise ValueError("Unanswered receipt does not match the selected console")
+            console = Console(profile["topicId"])
+            if not console.has_no_resident_writer():
+                raise ValueError("Selected console still has a writer")
+            config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            path = cmw.workspace_transcript(config, profile["workspace"], request["sessionId"])
+            receipt = retained_unanswered_receipt(path, request["sessionId"], request["inputId"])
+            if not console.has_no_resident_writer():
+                raise ValueError("Selected console acquired a writer during observation")
+            print(json.dumps(receipt))
         elif sys.argv[1] == "--console-status":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)

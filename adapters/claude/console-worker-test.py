@@ -72,6 +72,27 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(worker.settled_console_reply(24, 26, ["first", "late"], ["first", "late"]))
         self.assertTrue(worker.settled_console_reply(24, 27, ["first", "late"], ["first", "late"]))
 
+    def test_unanswered_correction_requires_native_ingestion_and_no_later_reply(self):
+        correction = "13f6b559-a332-4cc4-8221-16dadae8f300"
+        message = "23f6b559-a332-4cc4-8221-16dadae8f300"
+        user = {"type": "user", "sessionId": "same", "uuid": message,
+                "message": {"content": f"[Gateway original {correction}]"}}
+        request = {"type": "api-request", "sessionId": "same"}
+        assistant = {"type": "assistant", "sessionId": "same"}
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            def write(*events):
+                transcript.write_text("".join(json.dumps(event) + "\n" for event in events))
+            write(user)
+            with self.assertRaisesRegex(ValueError, "different native outcome"):
+                worker.retained_unanswered_receipt(transcript, "same", correction)
+            write(user, request, {**assistant, "sessionId": "other"})
+            self.assertEqual(worker.retained_unanswered_receipt(transcript, "same", correction),
+                             {"inputId": correction, "sessionId": "same", "rootId": message})
+            write(user, request, assistant)
+            with self.assertRaisesRegex(ValueError, "different native outcome"):
+                worker.retained_unanswered_receipt(transcript, "same", correction)
+
     def test_mode_requires_the_selected_transcript_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
