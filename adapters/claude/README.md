@@ -790,3 +790,24 @@ Gateway supplies the acknowledgement prompt, publishes its final text, then
 admits the work once with the same native session and scope. A question in the
 acknowledgement does not hold work for human input. See the
 [Gateway interaction contract](../../docs/interaction.md).
+
+### Persistent console ownership and native goal receipts
+
+The worker connects with tmux's no-auto-start option. Before creating a pane,
+it waits for tmux's reported PID to match the active console unit's MainPID.
+A refused stale socket can be removed while the worker holds the topic writer
+lock. A live server outside its expected unit is left alone and startup fails
+before submission. Keeping the console unit alive preserves the native process
+across Gateway turns.
+
+Authorized goal commands are sent as single-line literal input, with line
+breaks in a condition folded to spaces, followed by Enter. A goal set is
+confirmed only by Claude's exact goal-status sentinel for that condition in
+the selected native transcript. A missing receipt remains unconfirmed.
+
+Run the console adapter with `--console-status PROFILE` and pass a JSON line
+containing `sessionId` for the selected native session. It reports the owned
+resident console and Claude's observed REPL mode separately from the requested
+profile mode. A native session using ordinary tools needs an explicitly
+selected successor to begin in Code Mode. Preserve its history and use the
+project handoff for the successor.

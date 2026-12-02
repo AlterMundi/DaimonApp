@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Exercise the console's process, command and native transcript boundaries."""
+import importlib.util
+import json
+import socket
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+spec = importlib.util.spec_from_file_location("console_worker", Path(__file__).with_name("console-worker.py"))
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_stale_socket_is_removed_but_a_live_socket_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(worker, "STATE_ROOT", Path(directory)):
+            console = worker.Console("fixture")
+            console.socket = Path(directory) / "tmux"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(console.socket))
+                listener.listen()
+                with self.assertRaisesRegex(ValueError, "still served"):
+                    console.clear_stale_socket()
+                self.assertTrue(console.socket.exists())
+            console.clear_stale_socket()
+            self.assertFalse(console.socket.exists())
+
+    def test_start_waits_for_the_unit_and_checks_ownership_again_after_new_session(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(worker, "STATE_ROOT", Path(directory)):
+            console = worker.Console("fixture")
+            console.server_pid = Mock(return_value=None)
+            console.stop = Mock()
+            console.clear_stale_socket = Mock()
+            console.owned_server = Mock(side_effect=[False, True, False])
+            console.tmux = Mock()
+            with patch.object(worker.subprocess, "run"), patch.object(worker.time, "sleep"):
+                with self.assertRaisesRegex(ValueError, "outside its systemd unit|did not start inside"):
+                    console.start(["/bin/true"], directory, {})
+            console.clear_stale_socket.assert_called_once()
+            self.assertEqual(console.owned_server.call_count, 3)
+            self.assertEqual(console.tmux.call_args.args[0], "new-session")
+
+    def test_goal_uses_literal_single_line_and_requires_exact_native_set_sentinel(self):
+        condition = "Keep going with the project and preserve its existing work."
+        command = worker.command_input("/goal Keep going with the project\n and preserve its existing work.", True)
+        self.assertEqual(command, "/goal " + condition)
+        self.assertIsNone(worker.command_input("/goal Unsafe\x1bcontrol", True))
+        with tempfile.TemporaryDirectory() as directory, patch.object(worker, "STATE_ROOT", Path(directory)):
+            console = worker.Console("fixture")
+            console.tmux = Mock()
+            console.command(command)
+            self.assertEqual(console.tmux.call_args_list[0].args,
+                             ("send-keys", "-l", "-t", "main", "--", command))
+            self.assertEqual(console.tmux.call_args_list[1].args, ("send-keys", "-t", "main", "Enter"))
+        receipt = {"type": "attachment", "sessionId": "same", "attachment": {
+            "type": "goal_status", "met": False, "sentinel": True, "condition": condition}}
+        self.assertTrue(worker.native_goal_set(receipt, "same", condition))
+        self.assertFalse(worker.native_goal_set(receipt, "same", "Another condition"))
+        self.assertFalse(worker.native_goal_set(receipt, "other", condition))
+        receipt["attachment"]["sentinel"] = False
+        self.assertFalse(worker.native_goal_set(receipt, "same", condition))
+
+    def test_mode_requires_the_selected_transcript_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            events = [{"type": "repl-mode", "sessionId": "another", "replMode": True}]
+            def write():
+                transcript.write_text("".join(json.dumps(event) + "\n" for event in events))
+            write()
+            self.assertEqual(worker.native_code_mode(transcript, "same"), "unobserved")
+            events.append({"type": "system", "subtype": "informational", "sessionId": "same",
+                           "content": "Code Mode is on, but this session isn't using it."})
+            write()
+            self.assertEqual(worker.native_code_mode(transcript, "same"), "ordinary")
+            events.append({"type": "repl-mode", "sessionId": "same", "replMode": True})
+            write()
+            self.assertEqual(worker.native_code_mode(transcript, "same"), "code_mode")
+
+
+if __name__ == "__main__":
+    unittest.main()
