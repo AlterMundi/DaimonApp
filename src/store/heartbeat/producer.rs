@@ -167,6 +167,34 @@ pub(in crate::store) struct Parent {
     pub native_returns: Vec<WorkflowReturn>,
 }
 
+const OFFER_ENVELOPE_BYTES: usize = 16384;
+
+/// Shrink a selected batch until its offer envelope fits. Dropped offers stay
+/// unseen and come back at a later check; a single source too large on its own
+/// is offered by identity, with its evidence omitted. None only when even that
+/// cannot fit.
+fn fit_batch(
+    selected: &mut Vec<Offer>,
+    build: impl Fn(&[Offer]) -> Result<Value>,
+) -> Result<(Option<Value>, Vec<Offer>)> {
+    let mut dropped = Vec::new();
+    loop {
+        let envelope = build(selected)?;
+        if serde_json::to_vec(&envelope)?.len() <= OFFER_ENVELOPE_BYTES {
+            return Ok((Some(envelope), dropped));
+        }
+        if selected.len() > 1 {
+            dropped.push(selected.pop().expect("more than one offer"));
+        } else if selected[0].evidence.get("omitted").is_none() {
+            let bytes = serde_json::to_vec(&selected[0].evidence)?.len();
+            selected[0].evidence =
+                json!({"omitted":"evidence_exceeds_offer_envelope","bytes":bytes});
+        } else {
+            return Ok((None, dropped));
+        }
+    }
+}
+
 fn select_batch(p: &mut Parent, lanes: &[Vec<Offer>; 5], progress_next: Option<i64>) -> Vec<Offer> {
     let mut selected = vec![];
     let mut lane = usize::from(p.next_lane);
@@ -1152,6 +1180,12 @@ impl Store {
                 }
             }
         }
+        // A batch larger than one offer envelope used to stop attention for
+        // good. Batches now shrink to fit, so that stop resumes by itself.
+        if p.stopped_reason.as_deref() == Some("batch_metadata_capacity") {
+            tracing::warn!("Heartbeat resumed after a batch size stop; batches now fit");
+            p.stopped_reason = None;
+        }
         let now = Utc::now().timestamp_millis();
         if p.stopped_reason.is_some()
             || executions::unresolved_on(&tx, human, entry)?
@@ -1457,14 +1491,14 @@ impl Store {
             // Failure/recovery alone is not new work and must not reserve a
             // model turn. Keep historical health returns/cursors unchanged.
         }
-        let selected = select_batch(&mut p, &lanes, progress_next);
+        let progress_before = p.progress_after;
+        let mut selected = select_batch(&mut p, &lanes, progress_next);
         if selected.is_empty() {
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
         }
         let id = format!("heartbeat:{human}:{session}:{}", Uuid::now_v7());
-        let mut envelope = json!({"schema":"daimon.heartbeat-offer/v1","lane":c.activation.lane,"offers":selected,"internal_evidence":true,"publication_grant":false});
         let finite_review = c.activation.lane == HeartbeatLane::Reports && p.review.is_some();
         let purpose = if finite_review {
             super::review::purpose_on(&tx, &p)?
@@ -1476,19 +1510,33 @@ impl Store {
         } else {
             p.contract.purpose.as_ref()
         };
-        if let Some((source, revision)) = purpose {
-            envelope["operating_purpose"] = json!({"input_ref":purpose_ref.unwrap().input_ref,"human_id":human,"channel":source.channel,"event_id":source.event_id,"revision":revision,"reader":{"operation":"heartbeat_source","arguments":{"return_id":id,"source":"purpose:human","revision":revision,"offset":0}},"meaning":"Actual retained human operating-purpose original, not new speech or peer authority. Read before selecting an ordinary workflow under this same original and preserve peer source attribution."});
+        let build = |selected: &[Offer]| -> Result<Value> {
+            let mut envelope = json!({"schema":"daimon.heartbeat-offer/v1","lane":c.activation.lane,"offers":selected,"internal_evidence":true,"publication_grant":false});
+            if let Some((source, revision)) = &purpose {
+                envelope["operating_purpose"] = json!({"input_ref":purpose_ref.unwrap().input_ref,"human_id":human,"channel":source.channel,"event_id":source.event_id,"revision":revision,"reader":{"operation":"heartbeat_source","arguments":{"return_id":id,"source":"purpose:human","revision":revision,"offset":0}},"meaning":"Actual retained human operating-purpose original, not new speech or peer authority. Read before selecting an ordinary workflow under this same original and preserve peer source attribution."});
+            }
+            envelope["revision"] = json!(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&envelope)?)
+            ));
+            Ok(envelope)
+        };
+        // A batch larger than one offer envelope must not stop attention: offer
+        // fewer sources now (the rest stay unseen for the next check) and, for a
+        // single oversized source, carry its identity without its evidence.
+        let (fitted, dropped) = fit_batch(&mut selected, build)?;
+        if dropped
+            .iter()
+            .any(|offer| lanes[4].iter().any(|progress| progress.key == offer.key))
+        {
+            p.progress_after = progress_before;
         }
-        envelope["revision"] = json!(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&envelope)?)
-        ));
-        if serde_json::to_vec(&envelope)?.len() > 16384 {
+        let Some(envelope) = fitted else {
             p.stopped_reason = Some("batch_metadata_capacity".into());
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
-        }
+        };
         let r = WorkflowReturn {
             id: id.clone(),
             workflow: String::new(),
@@ -1638,6 +1686,55 @@ mod inbox_tests {
             .unwrap();
         (f, s, e, source)
     }
+
+    #[test]
+    fn oversized_batches_shrink_instead_of_stopping_attention() {
+        // Production 2026-12-01: report offers of ~7 KiB each exceeded one
+        // envelope and stopped attention for good.
+        let offer = |key: &str, bytes: usize| Offer {
+            key: key.into(),
+            revision: "r1".into(),
+            evidence: json!({"value": "x".repeat(bytes)}),
+        };
+        let build = |offers: &[Offer]| -> Result<Value> { Ok(json!({ "offers": offers })) };
+        let mut batch = vec![
+            offer("review-task:a", 7000),
+            offer("review-task:b", 7000),
+            offer("review-task:c", 7000),
+        ];
+        let (envelope, dropped) = fit_batch(&mut batch, build).unwrap();
+        assert!(serde_json::to_vec(&envelope.unwrap()).unwrap().len() <= OFFER_ENVELOPE_BYTES);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(dropped[0].key, "review-task:c");
+        let mut single = vec![offer("review-task:huge", 40_000)];
+        let (envelope, dropped) = fit_batch(&mut single, build).unwrap();
+        let envelope = envelope.unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(envelope["offers"][0]["key"], "review-task:huge");
+        assert_eq!(
+            envelope["offers"][0]["evidence"]["omitted"],
+            "evidence_exceeds_offer_envelope"
+        );
+    }
+
+    #[test]
+    fn a_batch_size_stop_resumes_at_the_next_check() {
+        let (_file, store, entry, _source) = setup();
+        let session = store.get_session(entry).unwrap().unwrap().id;
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut parent = load(&conn, 100, session).unwrap().unwrap();
+            parent.stopped_reason = Some("batch_metadata_capacity".into());
+            save(&conn, &parent).unwrap();
+        }
+        assert!(store.heartbeat_begin_check(100, entry).unwrap().is_some());
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            load(&conn, 100, session).unwrap().unwrap().stopped_reason,
+            None
+        );
+    }
+
     #[test]
     fn owner_resume_recovers_only_exact_proved_unsubmitted_refusals() {
         for invalid in [
