@@ -2003,15 +2003,15 @@ state_root={json.dumps(str(state_root))}
                     "use at most one four-second wait and then stop the assistant turn so the goal can continue. "
                     "Never use loops, polling jobs or background tasks in tools. If the human asks a check-in, "
                     "answer it in normal assistant text before continuing. Stay inside this directory.")
-            submit("/goal " + goal)
+            goal_original = submit("/goal " + goal)
             try:
                 journey.wait(lambda: journey.row(
                     """SELECT json_extract(i.doc,'$.native_input_accepted')
                        FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
                        WHERE t.execution_harness='claude'"""
                 ) == [(1,)], seconds=65 if real_console else 10)
-                submit("Check-in: is the synthetic correction fixture still waiting? Answer with the exact "
-                       f"sentence {body} Then let the existing goal continue.")
+                correction = submit("Check-in: is the synthetic correction fixture still waiting? "
+                                    f"Answer with the exact sentence {body} Then let the existing goal continue.")
                 if real_console:
                     limit = 75
                 else:
@@ -2034,10 +2034,21 @@ state_root={json.dumps(str(state_root))}
             self.assertEqual(journey.row(
                 "SELECT count(*) FROM interaction_results WHERE item_id LIKE 'claude-correction:%'"
             ), [(1,)])
+            terminal = "The synthetic goal has finished."
             if telegram:
-                self.assertEqual(sum(body in message["text"] for message, _ in journey.messages), 1)
+                replies = [payload["reply_parameters"]["message_id"] for message, payload in journey.messages
+                           if message.get("message_thread_id") == 7 and body in message["text"]]
+                self.assertEqual(replies, [correction])
+                if not real_console:
+                    journey.wait(lambda: journey.has(terminal, 7), seconds=5)
+                    finals = [payload["reply_parameters"]["message_id"] for message, payload in journey.messages
+                              if message.get("message_thread_id") == 7 and terminal in message["text"]]
+                    self.assertEqual(finals, [goal_original])
             else:
-                self.assertEqual(sum(row.get("text") == body for row in browser.get(path)["items"]), 1)
+                items = browser.get(path)["items"]
+                self.assertEqual(sum(row.get("text") == body for row in items), 1)
+                if not real_console:
+                    self.assertEqual(sum(row.get("text") == terminal for row in items), 1)
                 self.assertEqual(len(journey.telegram_methods), count_telegram_calls)
 
         def _conversation_goal(self, journey, provider):

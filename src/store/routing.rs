@@ -227,15 +227,32 @@ pub(super) fn result_on(
             // after later instructions arrive. All reservations commit together.
             return Ok(vec![]);
         }
-    let mut query=tx.prepare("SELECT i.doc,s.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted' AND json_extract(i.doc,'$.local_turn')=?3 AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4) AND (?5 IS NULL OR i.id=?5) AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence DESC")?;
+    let claude_anchor = turn.starts_with("gateway:claude:");
+    let mut query = tx.prepare(
+        "SELECT i.doc,s.doc FROM interaction_instructions i
+         JOIN interaction_sources s ON s.id=i.input_id
+         WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted'
+           AND json_extract(i.doc,'$.local_turn')=?3
+           AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4)
+           AND (NOT ?5 OR i.id=?6)
+           AND (NOT ?7 OR i.id=?6 OR NOT EXISTS (
+                SELECT 1 FROM interaction_results live
+                WHERE live.local_turn=?3 AND live.native_thread=?8 AND live.native_turn=?4
+                  AND live.item_id LIKE ('claude-correction:'||i.id||':%')))
+           AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)
+         ORDER BY i.sequence DESC",
+    )?;
     let inputs = query
         .query_map(
             params![
                 root.target_session,
                 human,
                 local_turn,
-                turn.starts_with("gateway:claude:").then_some(turn),
-                live_correction.then_some(root_id)
+                claude_anchor.then_some(turn),
+                live_correction,
+                root_id,
+                claude_anchor && item == "final",
+                thread
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?
@@ -1740,6 +1757,42 @@ mod tests {
             }
             assert!(observe().is_empty());
         }
+    }
+
+    #[test]
+    fn claude_goal_completion_returns_to_the_root_after_a_live_correction_reply() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let topic = target(&store, 7);
+        let root = admit(&store, &topic, 1, R::New);
+        let correction = admit(&store, &topic, 2, R::New);
+        let local = accept(&store, &topic, &root);
+        let native = topic.codex_thread_id.as_deref().unwrap();
+        let anchor = format!("gateway:claude:{}", root.id);
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn',?2) WHERE id=?1",
+            params![root.id, anchor],
+        ).unwrap();
+        store
+            .interaction_transport(&correction.id, 100, local, P::Submitting, None)
+            .unwrap();
+        store
+            .interaction_transport(&correction.id, 100, local, P::Accepted, Some(&anchor))
+            .unwrap();
+
+        let item = format!("claude-correction:{}:{}", correction.id, Uuid::new_v4());
+        let report = |id, key, text| {
+            store
+                .interaction_record_result(id, 100, local, native, &anchor, key, text, true)
+                .unwrap()
+        };
+        let answer = report(&correction.id, &item, "Still working.");
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].requests(), std::slice::from_ref(&correction.id));
+        assert!(report(&correction.id, &item, "Still working.").is_empty());
+        let final_reply = report(&root.id, "final", "Goal complete.");
+        assert_eq!(final_reply.len(), 1);
+        assert_eq!(final_reply[0].requests(), std::slice::from_ref(&root.id));
     }
 
     #[test]
