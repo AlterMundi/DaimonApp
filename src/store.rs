@@ -622,20 +622,36 @@ impl Store {
         {
             message.media_group_id = None;
         }
+        let forwarded_origin = journal_update
+            .forwarded_origin
+            .take()
+            .map(|origin| serde_json::to_string(&origin))
+            .transpose()?;
         let payload = serde_json::to_string(&journal_update)?;
-        if payload.len() + media_group_id.as_ref().map_or(0, String::len) > 1_048_576 {
+        if payload.len()
+            + media_group_id.as_ref().map_or(0, String::len)
+            + forwarded_origin.as_ref().map_or(0, String::len)
+            > 1_048_576
+        {
             return Err(anyhow!("telegram update exceeds ingress journal bound"));
         }
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let existing: Option<(String, Option<String>)> = tx
+        let existing: Option<(String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT payload_json,media_group_id FROM incoming_updates WHERE update_id=?1",
+                "SELECT payload_json,media_group_id,forwarded_origin_json FROM incoming_updates WHERE update_id=?1",
                 params![update.update_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((existing, group)) = existing {
+        if let Some((existing, group, origin)) = existing {
+            anyhow::ensure!(
+                origin
+                    .as_ref()
+                    .zip(forwarded_origin.as_ref())
+                    .is_none_or(|(retained, observed)| retained == observed),
+                "telegram update ID forwarded origin conflict"
+            );
             anyhow::ensure!(
                 group
                     .as_ref()
@@ -665,10 +681,10 @@ impl Store {
         let (creation_id, control) = creation::creation_scope_for_update(&tx, update)?;
         let retained = creation_id.is_some() && !control;
         tx.execute(
-            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at,topic_creation_id,topic_creation_control,media_group_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at,topic_creation_id,topic_creation_control,media_group_id,forwarded_origin_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![update.update_id, payload, if retained {"retained_creation"} else {"received"},
-                self.instance_id, now_string(), creation_id, control, media_group_id],
+                self.instance_id, now_string(), creation_id, control, media_group_id, forwarded_origin],
         )?;
         tx.execute(
             "INSERT INTO original_ingress_order(channel,event_id,captured_at) VALUES('telegram',?1,?2)",
@@ -2101,6 +2117,7 @@ impl Store {
         add_column_if_missing(&conn, "original_ingress_order", "captured_at", "TEXT")?;
         add_column_if_missing(&conn, "incoming_updates", "topic_creation_id", "TEXT")?;
         add_column_if_missing(&conn, "incoming_updates", "media_group_id", "TEXT")?;
+        add_column_if_missing(&conn, "incoming_updates", "forwarded_origin_json", "TEXT")?;
         add_column_if_missing(
             &conn,
             "incoming_updates",
@@ -2783,6 +2800,31 @@ mod tests {
                 .unwrap();
             assert_eq!(saved, (serde_json::to_string(&predecessor).unwrap(), None));
         }
+    }
+
+    #[test]
+    fn forwarded_origin_journal_is_immutable_and_predecessor_compatible() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let predecessor = input(40, 100, "Forwarded data");
+        let mut modern = predecessor.clone();
+        modern.forwarded_origin = Some(serde_json::json!({
+            "type":"hidden_user", "sender_user_name":"Original author", "date":1
+        }));
+        assert!(store.admit_update(&modern).unwrap());
+        assert!(!store.admit_update(&predecessor).unwrap());
+        assert!(!store.admit_update(&modern).unwrap());
+        let saved: (String, String) = store.conn.lock().unwrap().query_row(
+            "SELECT payload_json,forwarded_origin_json FROM incoming_updates WHERE update_id=40",
+            [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert_eq!(saved.0, serde_json::to_string(&predecessor).unwrap());
+        assert_eq!(
+            saved.1,
+            modern.forwarded_origin.as_ref().unwrap().to_string()
+        );
+        modern.forwarded_origin.as_mut().unwrap()["date"] = serde_json::json!(2);
+        assert!(store.admit_update(&modern).is_err());
     }
 
     #[test]
