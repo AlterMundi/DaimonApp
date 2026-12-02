@@ -435,6 +435,32 @@ Select one authentication mode in the owner profile:
 Source content cannot select these settings. See
 [Claude plan usage with the Agent SDK](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
 
+For subscription rotation, the SDK worker and resident console accept an
+optional `accountPoolFile` in their owner profiles. Both should select the
+same private JSON with an absolute direct Claude binary, a private
+`stateDirectory` and an ordered `accounts` list. Each account records
+`email` and its private absolute `configurationDirectory`, or `null` for one
+default home login. Optional `drainingAt` and `expiresAt` are UNIX seconds.
+Drain excludes an account from fresh sessions. Expiry excludes it from
+future invocations, including resumed sessions. Neither interrupts an
+already running writer.
+
+Gateway workers probe first-party login with the selected binary before
+admitting input, record the cursor and native account binding together, and
+skip excluded or unauthenticated accounts. A structured quota receipt with a
+known reset excludes that account until the observed reset. Native sessions
+remain bound to their verified account and credential directory. If that
+account is unavailable, retain the input without submitting it. This
+selection does not qualify moving an existing native session across
+accounts. Keep the previous profile and worker on rollback.
+
+Log in to each isolated account as the worker user:
+
+```sh
+CLAUDE_CONFIG_DIR="$private_account_directory" claude auth login --claudeai --email "$email"
+CLAUDE_CONFIG_DIR="$private_account_directory" claude auth status
+```
+
 Leave `maxBudgetUsd` unset for ordinary use. Gateway then passes neither an
 SDK dollar estimate ceiling nor a maximum number of SDK turns. The provider's
 quota and the existing Gateway worker deadline still apply. An operator may
