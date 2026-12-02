@@ -16,6 +16,20 @@ spec.loader.exec_module(worker)
 
 class ConsoleTests(unittest.TestCase):
 
+    def test_console_paste_specifies_only_its_current_topic_output(self):
+        workspace = "/workspace"
+        selected = f"{workspace}/.telecodex/topic-turns/71/9005-current/out"
+        frame = {"inputId": str(uuid.uuid4()), "humanOriginal": True, "workspace": workspace,
+                 "topicId": "71", "outputDirectory": selected}
+        packet = worker.cmw.contextual_packet(frame, "Make a file")
+        self.assertIn("[Gateway output directory for this turn]\n" + selected, packet)
+        self.assertIn("Never look for the latest output directory", packet)
+        self.assertIn("[paired-human text]\nMake a file\n[end paired-human text]", packet)
+        with self.assertRaises(ValueError):
+            worker.cmw.contextual_packet(dict(frame, topicId="63"), "Make a file")
+        frame.pop("outputDirectory")
+        self.assertIn("No artifact directory was assigned", worker.cmw.contextual_packet(frame, "Make a file"))
+
     def test_console_settings_deny_terminal_dialog_tools(self):
         settings = worker.hooks_settings(Path("/state"))
         self.assertEqual(settings["permissions"]["deny"], ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"])

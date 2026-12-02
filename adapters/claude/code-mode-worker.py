@@ -209,7 +209,28 @@ def system_options(start):
 
 def contextual_packet(start, text):
     context = {key: start[key] for key in ("sessionInstructions", "historySeed",
-               "projectCheckpoint", "interruption", "outputDirectory") if key in start}
+               "projectCheckpoint", "interruption") if key in start}
+    output = start.get("outputDirectory")
+    output_contract = ""
+    if output is not None:
+        workspace, topic = start.get("workspace"), start.get("topicId")
+        if (not isinstance(output, str) or len(output.encode()) > 4096 or "\0" in output
+                or not isinstance(workspace, str) or not os.path.isabs(workspace)
+                or not isinstance(topic, str) or not re.fullmatch(r"[1-9][0-9]*", topic)):
+            raise ValueError("Invalid selected artifact directory")
+        out = Path(output)
+        base = Path(workspace) / ".telecodex"
+        if out.name != "out" or out.parent.parent not in {base / "topic-turns" / topic, base / "turns"}:
+            raise ValueError("Artifact directory does not match the selected topic")
+        output_contract = (f"\n[Gateway output directory for this turn]\n{output}\n"
+                           "Save final deliverable files for this turn only in this directory. "
+                           "This replaces any output directory mentioned in earlier turns. "
+                           "Never look for the latest output directory or use one from another topic. "
+                           "Gateway can collect the files after successful completion.")
+    elif not start.get("handoffAcknowledgement"):
+        output_contract = ("\n[Gateway output directory for this turn]\n"
+                           "No artifact directory was assigned. Keep any working files in the "
+                           "project workspace. Never use an output directory from another turn or topic.")
     files = start.get("attachments", [])
     if not isinstance(files, list) or len(files) > 10:
         raise ValueError("Invalid selected attachments")
@@ -225,10 +246,10 @@ def contextual_packet(start, text):
         raise ValueError("Gateway context exceeds bound")
     prefix = f"[Gateway original {start['inputId']}]"
     author = "paired-human text" if start.get("humanOriginal") is True else "attributed session context"
-    if not context and start.get("humanOriginal") is True:
+    if not context and not output_contract and start.get("humanOriginal") is True:
         return f"{prefix}\n{text}"
     return (f"{prefix}\n[{author}]\n{text}\n[end {author}]\n"
-            f"Gateway-provided context and authorized file references, if applicable: {extra}")
+            f"Gateway-provided context and authorized file references, if applicable: {extra}{output_contract}")
 
 
 class Controller:
