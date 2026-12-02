@@ -3986,14 +3986,15 @@ mod tests {
                 .phase,
             P::Queued
         );
-        let outcome = json!({"phase":"completed","sessionId":native,"text":"I will read the project.",
-            "handoffAcknowledgement":{"question":"Which workspace?"}});
+        let outcome = json!({"phase":"completed","sessionId":native,
+            "text":"I will read the project. Which workspace?"});
         store.finish_routed_handoff_acknowledgement(&first, local, &outcome, true)?;
         let observed =
             serde_json::to_value(store.handoff_acknowledgement(&first.id, 100)?.unwrap())?;
         assert_eq!(observed["phase"], "answered");
         assert_eq!(observed["native_session"], native);
-        assert_eq!(observed["question"], "Which workspace?");
+        assert_eq!(observed["question"], Value::Null);
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
         assert_eq!(
             store
                 .interaction_instruction(&first.id, 100)?
@@ -4033,7 +4034,11 @@ mod tests {
         assert!(send(target.key.thread_id)?.is_empty());
         assert!(send(caller.key.thread_id)?.is_empty());
 
-        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert!(
+            store
+                .handoff_acknowledgement_work_pin(&first.id, 100)?
+                .is_some()
+        );
 
         let (ready, work_request) = admission("ready-to-work", "Read the project.", true)?;
         let (ready_ack, _) = store
@@ -4050,13 +4055,24 @@ mod tests {
                 ..Default::default()
             }
         )?);
-        let mut no_question = outcome.clone();
-        no_question["handoffAcknowledgement"]["question"] = Value::Null;
-        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &no_question, true)?;
-        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &outcome, true)?;
+        assert!(
+            store
+                .handoff_acknowledgement_work_pin(&ready.id, 100)?
+                .is_none()
+        );
         assert_eq!(send(target.key.thread_id)?.len(), 1);
-        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert!(
+            store
+                .handoff_acknowledgement_work_pin(&ready.id, 100)?
+                .is_none()
+        );
         assert_eq!(send(caller.key.thread_id)?.len(), 1);
+        assert!(
+            store
+                .handoff_acknowledgement_work_pin(&ready.id, 100)?
+                .is_some()
+        );
 
         let (private, request) = admission("private-ack", "Read only the draft.", false)?;
         let (local, _) = store
@@ -4073,7 +4089,7 @@ mod tests {
                 ..Default::default()
             }
         )?);
-        store.finish_routed_handoff_acknowledgement(&private, local, &no_question, true)?;
+        store.finish_routed_handoff_acknowledgement(&private, local, &outcome, true)?;
         // Leave the destination's private acknowledgement exposed but without
         // a Telegram receipt. The other topic must never get a copy.
         let attempted = store.topic_publication_claim(target.key, 100)?.unwrap();
@@ -4117,7 +4133,7 @@ mod tests {
                 ..Default::default()
             },
         )?);
-        let mut app_outcome = no_question.clone();
+        let mut app_outcome = outcome.clone();
         app_outcome["text"] = json!("I can read this from the app.");
         store.finish_routed_handoff_acknowledgement(&app, app_ack, &app_outcome, false)?;
         {
@@ -4194,50 +4210,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ack["completed"], Value::Null);
-        use sha2::{Digest, Sha256};
-        let (publication, generation): (i64, String) = store.conn.lock().unwrap().query_row(
-            "SELECT id,generation FROM visible_handoff_acknowledgements
-             WHERE session_id=?1 AND clarification_pending=1",
-            [target.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let source = format!("handoff-ack:{publication}");
-        let revision = format!("{:x}", Sha256::digest(format!("{source}:{generation}")));
-        let capture = |id: &str, revision: &str, paired: bool| {
-            store.conversation_input_capture_files(
-                100,
-                caller.key,
-                store.conversation_request_binding(100, caller.key)?["binding"]
-                    .as_str()
-                    .unwrap(),
-                id,
-                "Use the project checkout.",
-                Some(crate::store::ConversationReply {
-                    source: source.clone(),
-                    revision: revision.into(),
-                    context_only: false,
-                }),
-                None,
-                None,
-                vec![],
-                paired,
-            )
-        };
-        let answer = Uuid::new_v4().to_string();
-        assert!(capture(&answer, &"a".repeat(64), true).is_err());
-        assert!(capture(&answer, &revision, false).is_err());
-        let (saved, fresh) = capture(&answer, &revision, true)?;
-        assert!(fresh);
-        assert_eq!(saved.phase, "answered");
-        assert!(!capture(&answer, &revision, true)?.1);
-        assert!(capture(&Uuid::new_v4().to_string(), &revision, true).is_err());
-        assert_eq!(
-            store.handoff_clarification(&first.id, 100)?,
-            Some(json!({
-                "channel":"conversation", "original":answer, "text":"Use the project checkout."
-            }))
-        );
-        assert!(store.handoff_clarification(&first.id, 101)?.is_none());
+        assert!(store.handoff_clarification(&first.id, 100)?.is_none());
 
         let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
         assert_eq!(inputs.len(), 3);
