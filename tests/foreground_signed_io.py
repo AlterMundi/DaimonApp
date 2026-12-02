@@ -179,7 +179,7 @@ operator.main()
             self.addCleanup(journey.close)
             harness_switch = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_HARNESS_SWITCH") == "1"
             visible_handoff = os.environ.get("FOREGROUND_TEST_VISIBLE_HANDOFF") if telegram_topic else None
-            if visible_handoff not in {"1", "entry"}:
+            if visible_handoff not in {"1", "entry", "steer"}:
                 visible_handoff = None
             if os.environ.get("FOREGROUND_TEST_NATIVE_CODEX_PROJECT"):
                 journey.fixture_native_thread_id = lambda _: str(uuid.uuid4())
@@ -366,6 +366,18 @@ operator.main()
                         assert (phase, status) == ("submitting", "running")
                         assert '"kind":"session_request"' in prompt
                         assert self.server.handoff_text in json.dumps(data["messages"])
+                        if visible_handoff == "steer":
+                            if not self.server.exposures:
+                                self.server.exposures.append(instruction)
+                                command = self.server.handoff_tool_command
+                                return self.send_fixture_message(data, "visible_handoff_tool",
+                                    {"type": "tool_use", "id": "toolu_attributed_gate", "name": "Bash", "input": {}},
+                                    {"type": "input_json_delta", "partial_json": json.dumps({"command": command})},
+                                    "tool_use")
+                            assert self.server.handoff_steer in json.dumps(data["messages"])
+                            return self.send_fixture_message(data, "visible_handoff_steered",
+                                {"type": "text", "text": ""},
+                                {"type": "text_delta", "text": ANSWER}, "end_turn")
                         self.server.exposures.append(instruction)
                         requests = json.loads(doc)["requests"]
                         claim = {"requests": requests, "covered": [instruction], "completed": requests}
@@ -636,7 +648,8 @@ state_root={json.dumps(str(state_root))}
                             if resident_telegram:
                                 self._telegram_resident_draft(journey, provider, adapter)
                             elif visible_handoff:
-                                self._visible_handoff(journey, provider, entry=visible_handoff == "entry")
+                                self._visible_handoff(journey, provider, entry=visible_handoff == "entry",
+                                                      steer_profile=profile if visible_handoff == "steer" else None)
                             elif os.environ.get("FOREGROUND_TEST_TELEGRAM_STEER") == "1":
                                 self._telegram_steer(journey, provider, profile)
                             elif os.environ.get("FOREGROUND_TEST_CLAUDE_TELEGRAM_QUOTE") == "1":
@@ -929,7 +942,7 @@ state_root={json.dumps(str(state_root))}
             self.assertEqual(journey.telegram_methods, [])
             self.assertEqual(journey.rpc, [])
 
-        def _visible_handoff(self, journey, provider, *, entry=False):
+        def _visible_handoff(self, journey, provider, *, entry=False, steer_profile=None):
             from conversation_cold_entry_http_io import Browser
 
             journey.allow_local_dependencies = True
@@ -942,6 +955,18 @@ state_root={json.dumps(str(state_root))}
             provider.handoff_text = "Check the synthetic design summary."
             provider.handoff_stream = Event()
             provider.handoff_release = Event()
+            if steer_profile:
+                selected = json.loads(steer_profile.read_text())
+                selected["hostTools"] = ["Bash"]
+                steer_profile.write_text(json.dumps(selected))
+                started = journey.root / "attributed-steer-started"
+                release = journey.root / "attributed-steer-release"
+                provider.handoff_steer = "Please answer this paired-human correction in the topic."
+                provider.handoff_tool_command = (
+                    f"touch {shlex.quote(str(started))}; "
+                    f"for n in $(seq 1 150); do if test -f {shlex.quote(str(release))}; "
+                    "then sleep 0.5; exit 0; fi; sleep 0.1; done; exit 1"
+                )
             original = str(uuid.uuid4())
             original_text = "Ask Alpha for a visible report on the synthetic design."
             page = journey.read("presentation", "list", "0", "0")["result"]
@@ -981,6 +1006,35 @@ state_root={json.dumps(str(state_root))}
             self.assertIn("report_to_topic", capabilities["operations"]["session_request"]["arguments"])
             request = {"parent_instruction": parent["instruction"], "request_id": "visible-fixture",
                        "selector": "Alpha", "text": provider.handoff_text, "report_to_topic": True}
+            if steer_profile:
+                try:
+                    first = caller_call("route-visible-admit", "session_request", request)
+                    self.assertTrue(first.get("new_admission"), first)
+                    journey.wait(lambda: provider.failure or started.exists(), seconds=12)
+                    self.assertIsNone(provider.failure)
+                    update = journey.admit(provider.handoff_steer, topic=7)
+
+                    def steer_state():
+                        return journey.row(
+                            """SELECT n.phase,json_extract(n.doc,'$.local_turn')=json_extract(root.doc,'$.local_turn')
+                               FROM interaction_instructions n JOIN interaction_sources s ON s.id=n.input_id
+                               JOIN interaction_instructions root ON root.id=? WHERE s.update_id=?""",
+                            (first["instruction"]["id"], update),
+                        )
+
+                    journey.wait(lambda: steer_state()==[("steering",1)], seconds=6)
+                finally:
+                    release.touch()
+                journey.wait(lambda: provider.failure or journey.has(ANSWER,7), seconds=25)
+                self.assertIsNone(provider.failure)
+                self.assertEqual(steer_state(), [("accepted",1)])
+                self.assertEqual(len(provider.exposures),1)
+                self.assertEqual(journey.row("SELECT count(*) FROM turns WHERE execution_harness='claude'"),[(1,)])
+                self.assertFalse(journey.has(provider.handoff_steer,1))
+                journey.finish(beta, journey.workers[beta])
+                journey.finish(journey.web_thread, journey.web_turn)
+                return
+
             try:
                 first = caller_call("route-visible-admit", "session_request", request)
                 self.assertTrue(first.get("new_admission"), first)
