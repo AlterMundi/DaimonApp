@@ -719,17 +719,21 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.
     full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
+    # A local command owns its terminal panel until it settles. Natural input
+    # stays queued; a verified goal start uses the normal model-turn protocol.
+    steering_offered = full_access and (not command_turn or goal_condition is not None)
     cmw.send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
              inputAcceptance=True, workAcceptance=True,
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
-             **({"steering": True, "targetedInterrupt": True} if full_access else {}))
+             **({"steering": True} if steering_offered else {}),
+             **({"targetedInterrupt": True} if full_access else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):
         outcome({"phase": "not_submitted", "reason": "gateway_submission_not_recorded"})
         return
-    steering = decision.get("steering") is True
+    steering = steering_offered and decision.get("steering") is True
     interruptible = decision.get("targetedInterrupt") is True
     progress = progress_offered and decision.get("progressStream") is True
     observe = decision.get("observeAcceptance") is True
