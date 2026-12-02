@@ -194,7 +194,12 @@ class Console:
             raise ValueError("Console session did not start inside its systemd unit")
 
     def command(self, text):
-        self.tmux("send-keys", "-l", "-t", "main", "--", text)
+        # Claude classifies a single large terminal write as pasted text even
+        # without bracketed-paste markers. Keep each read below that boundary.
+        for start in range(0, len(text), 40):
+            self.tmux("send-keys", "-l", "-t", "main", "--", text[start:start + 40])
+            if len(text) > 40:
+                time.sleep(.07)
         self.key("Enter")
 
     def paste(self, text):

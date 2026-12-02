@@ -50,10 +50,14 @@ class ConsoleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(worker, "STATE_ROOT", Path(directory)):
             console = worker.Console("fixture")
             console.tmux = Mock()
-            console.command(command)
-            self.assertEqual(console.tmux.call_args_list[0].args,
-                             ("send-keys", "-l", "-t", "main", "--", command))
-            self.assertEqual(console.tmux.call_args_list[1].args, ("send-keys", "-t", "main", "Enter"))
+            with patch.object(worker.time, "sleep") as settle:
+                console.command(command)
+            writes = [call.args for call in console.tmux.call_args_list]
+            self.assertEqual("".join(write[-1] for write in writes[:-1]), command)
+            self.assertTrue(all(write[:-1] == ("send-keys", "-l", "-t", "main", "--")
+                                and len(write[-1]) <= 40 for write in writes[:-1]))
+            self.assertGreater(settle.call_count, 1)
+            self.assertEqual(writes[-1], ("send-keys", "-t", "main", "Enter"))
         receipt = {"type": "attachment", "sessionId": "same", "attachment": {
             "type": "goal_status", "met": False, "sentinel": True, "condition": condition}}
         self.assertTrue(worker.native_goal_set(receipt, "same", condition))

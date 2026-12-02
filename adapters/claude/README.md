@@ -801,7 +801,8 @@ before submission. Keeping the console unit alive preserves the native process
 across Gateway turns.
 
 Authorized goal commands are sent as single-line literal input, with line
-breaks in a condition folded to spaces, followed by Enter. A goal set is
+breaks in a condition folded to spaces. Small paced writes keep Claude from
+classifying long commands as pasted text. Enter submits the whole line. A goal set is
 confirmed only by Claude's exact goal-status sentinel for that condition in
 the selected native transcript. A missing receipt remains unconfirmed.
 
