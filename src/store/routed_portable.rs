@@ -21,6 +21,14 @@ pub(crate) struct ConsoleTerminalReceipt {
     pub text: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConsoleUnansweredReceipt {
+    pub input_id: Uuid,
+    pub session_id: Uuid,
+    pub root_id: Uuid,
+}
+
 #[derive(Debug)]
 pub(crate) struct ClaudeContextUnavailable;
 
@@ -3080,6 +3088,61 @@ impl Store {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_unanswered_console_correction(
+        &self,
+        correction: &Instruction,
+        root: &str,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleUnansweredReceipt,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &correction.id, correction.human_id)?
+            .context("Retained correction missing")?;
+        let native = receipt.session_id.to_string();
+        anyhow::ensure!(
+            current.local_turn == Some(local)
+                && current.phase == Phase::Accepted
+                && current.native_thread.as_deref() == Some(native.as_str())
+                && current.id == receipt.input_id.to_string()
+                && current.id != root
+                && super::session_requests::current_bound_turn_on(&tx, &current)?
+                && !super::stopping::fenced_on(&tx, current.target)?
+                && !super::maintenance_writer_held_on(&tx, current.target)?,
+            "Retained correction or topic maintenance changed"
+        );
+        let audit = json!({"correction":current.id,"nativeSession":native,
+            "nativeUserMessage":receipt.root_id,"attempt":attempt,"reply":"unconfirmed"});
+        let changed = tx.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(json_remove(doc,'$.native_claude_resume_fenced'),
+                 '$.native_claude_resume_reconciliation',json(?7))
+             WHERE id=?1 AND phase='accepted' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND json_extract(doc,'$.native_claude_resume_fenced')=1
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                       AND t.resident_attempt=?5 AND t.execution_harness='claude'
+                       AND t.status='completed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![root, current.target_session, local, native, attempt.to_string(), self.instance_id, audit.to_string()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Console continuity fence no longer matches the retired attempt"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     fn finish_routed_portable_inner(
         &self,
         input: &Instruction,
@@ -4385,6 +4448,59 @@ mod tests {
             assert!(store.interaction_recover_telegram_owner(&blocked.id, 100)?);
             let ready = store.interaction_instruction(&blocked.id, 100)?.unwrap();
             assert_eq!(ready.recovered_claude_session.as_deref(), Some(native));
+            let correction = admit(47)?;
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions
+                 SET phase='accepted',doc=json_set(doc,'$.phase','accepted',
+                     '$.local_turn',?2,'$.native_thread',?3) WHERE id=?1",
+                params![correction.id, local, native],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,
+                     '$.native_claude_resume_fenced',json('true')) WHERE id=?1",
+                [&first.id],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{local}"), first.id],
+            )?;
+            drop(conn);
+            let unanswered = ConsoleUnansweredReceipt {
+                input_id: Uuid::parse_str(&correction.id)?,
+                session_id: Uuid::parse_str(native)?,
+                root_id: Uuid::new_v4(),
+            };
+            assert!(
+                store
+                    .reconcile_unanswered_console_correction(
+                        &correction,
+                        &first.id,
+                        local,
+                        Uuid::new_v4(),
+                        &unanswered,
+                    )
+                    .is_err()
+            );
+            store.reconcile_unanswered_console_correction(
+                &correction,
+                &first.id,
+                local,
+                attempt,
+                &unanswered,
+            )?;
+            let retained = store.interaction_instruction(&correction.id, 100)?.unwrap();
+            assert_eq!(retained.phase, Phase::Accepted);
+            let conn = store.conn.lock().unwrap();
+            let fence: (Option<bool>, String, i64) = conn.query_row(
+                "SELECT json_extract(doc,'$.native_claude_resume_fenced'),
+                    json_extract(doc,'$.native_claude_resume_reconciliation.reply'),
+                    (SELECT count(*) FROM interaction_results WHERE local_turn=?2)
+                 FROM interaction_instructions WHERE id=?1",
+                params![first.id, local],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(fence, (None, "unconfirmed".into(), 1));
         }
         #[cfg(not(target_os = "linux"))]
         store.finish_routed_portable(

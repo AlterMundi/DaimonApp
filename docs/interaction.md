@@ -129,6 +129,15 @@ reads the same settlement. Recover subsequent definitively unsent Telegram
 originals with `input recover-retained-telegram INSTRUCTION`; that operation
 pins the just-reconciled native session and respects the ingress epoch.
 
+If a retired Claude console completed an earlier reply but left its last
+accepted correction unanswered, the local owner can run
+`input reconcile-claude-console INSTRUCTION` for that exact correction. Gateway
+requires matching broker and native transcript receipts on the current logical
+generation and an idle receiver without a newer bound turn. It records the reply
+as unconfirmed and releases only that attempt's resume fence. Neither the
+original nor the correction is submitted again. The next admitted input can
+resume the same Claude session with its retained transcript.
+
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
 `rollout status UUID` reports how many routed portable turns still lack their

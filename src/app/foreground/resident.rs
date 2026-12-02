@@ -65,6 +65,123 @@ pub(super) fn verify_console_receipt_boundary(
     Ok(())
 }
 
+/// A retired worker reported completion for an earlier reply while its final
+/// accepted correction lacked a result. Keep the correction accepted.
+pub(super) fn verify_unanswered_console_correction(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    correction: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let directory = config.state_root.join(attempt.simple().to_string());
+    ensure!(
+        directory.join("released").is_file(),
+        "Console worker has not been released"
+    );
+    let db = Connection::open_with_flags(
+        directory.join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let exited: bool = db.query_row(
+        "SELECT count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(exited, "Console worker did not exit cleanly");
+    let mut input =
+        db.prepare("SELECT CAST(frame AS BLOB),status FROM input ORDER BY seq LIMIT 129")?;
+    let mut written = Vec::new();
+    for row in input.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (bytes, state) = row?;
+        ensure!(
+            state == "written" && bytes.len() <= BROKER_FRAME_BYTES as usize,
+            "Unconfirmed console input write"
+        );
+        written.push(serde_json::from_slice::<Value>(&bytes)?);
+    }
+    let mut output = db.prepare("SELECT CAST(frame AS BLOB) FROM output ORDER BY seq LIMIT 129")?;
+    let mut observed = Vec::new();
+    for row in output.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        let bytes = row?;
+        ensure!(
+            bytes.len() <= BROKER_FRAME_BYTES as usize,
+            "Oversized console receipt"
+        );
+        observed.push(serde_json::from_slice::<Value>(&bytes)?);
+    }
+    let attempt = attempt.to_string();
+    ensure!(
+        written.len() < 129
+            && observed.len() < 129
+            && written.len() >= 3
+            && !observed.is_empty()
+            && written
+                .iter()
+                .chain(&observed)
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == root
+                    && frame["sessionId"] == attempt),
+        "Console attempt coordinates changed"
+    );
+    ensure!(
+        written[0]["type"] == "start"
+            && written[1]["type"] == "submission_decision"
+            && written[1]["committed"] == true
+            && observed[0]["type"] == "prepare_submission"
+            && observed[0]["nativeSessionId"] == native,
+        "Console preparation or native binding changed"
+    );
+    ensure!(
+        written[2..]
+            .iter()
+            .all(|frame| matches!(frame["type"].as_str(), Some("steer" | "controller_reply"))),
+        "Console attempt contains additional controls"
+    );
+    let steers = written[2..]
+        .iter()
+        .filter(|frame| frame["type"] == "steer")
+        .map(|frame| {
+            frame["id"]
+                .as_str()
+                .context("Missing console correction ID")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ids = |kind| -> Result<Vec<&str>> {
+        observed
+            .iter()
+            .filter(|frame| frame["type"] == kind)
+            .map(|frame| {
+                frame["ids"]
+                    .as_array()
+                    .context("Malformed console correction receipt")
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().context("Invalid console correction receipt"))
+            .collect()
+    };
+    let terminal = observed.last().context("No terminal collector outcome")?;
+    let accepted = ids("steer_accepted")?;
+    let answered = ids("steer_result")?;
+    ensure!(
+        steers
+            .split_last()
+            .is_some_and(|(last, earlier)| *last == correction && earlier == answered)
+            && accepted == steers
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "completed"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["steerSubmitted"] == json!(steers),
+        "Console journal does not isolate one last accepted, unanswered correction"
+    );
+    Ok(())
+}
+
 type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
 
 #[derive(Clone)]
