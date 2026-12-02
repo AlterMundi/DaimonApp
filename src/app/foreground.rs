@@ -28,7 +28,6 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub bounded_acp_resume: Option<&'a str>,
     pub human_original: bool,
     pub native_goal_command: bool,
-    pub handoff_acknowledgement: bool,
     pub routed_human: bool,
     pub routed_host_access: bool,
     pub session_instructions: Option<&'a str>,
@@ -477,7 +476,6 @@ pub(in crate::app) async fn execute_worker(
         bounded_acp_resume,
         human_original,
         native_goal_command,
-        handoff_acknowledgement,
         routed_human,
         routed_host_access,
         session_instructions,
@@ -508,22 +506,6 @@ pub(in crate::app) async fn execute_worker(
     anyhow::ensure!(
         !cancel.is_cancelled(),
         "Native worker cancelled before preparation"
-    );
-    anyhow::ensure!(
-        !handoff_acknowledgement
-            || ((matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Qwen)
-                || (engine == ForegroundEngine::Goose && acp_topic.is_some()))
-                && routed_human
-                && routed_host_access
-                && !human_original
-                && !native_goal_command
-                && controller.is_none()
-                && steering.is_none()
-                && progress.is_none()
-                && resident.is_none()
-                && attachments.is_empty()
-                && output_directory.is_none()),
-        "Read-only handoff acknowledgement requires the qualified worker path"
     );
     let fresh_native = uuid::Uuid::new_v4().to_string();
     let (mut input, mut output, mut local_process) = if let Some(config) = resident {
@@ -650,9 +632,6 @@ pub(in crate::app) async fn execute_worker(
             if let Some(interruption) = interruption {
                 attach_claude_context(&mut start, "interruption", interruption.clone())?;
             }
-        }
-        if handoff_acknowledgement {
-            start["handoffAcknowledgement"] = json!(true);
         }
         if let Some(topic) = &acp_topic {
             start["workspace"] = json!(topic.workspace);
@@ -818,18 +797,6 @@ pub(in crate::app) async fn execute_worker(
                 );
                 prepared["workspace"] = json!(requested);
             }
-            anyhow::ensure!(
-                if handoff_acknowledgement {
-                    frame["handoffAcknowledgement"] == true
-                        && resume
-                            .first()
-                            .is_none_or(|prior| prior.session_id == selected)
-                        && bounded_acp_resume.is_none_or(|prior| prior == selected)
-                } else {
-                    frame.get("handoffAcknowledgement").is_none()
-                },
-                "Worker did not attest the requested acknowledgement boundary"
-            );
             let committed = commit(prepared)?;
             let allow_long_portable_turn = committed
                 && (agy.is_some() || bounded_acp || engine == ForegroundEngine::Muse)
@@ -846,9 +813,6 @@ pub(in crate::app) async fn execute_worker(
                 "inputId":id,"sessionId":session,"committed":committed});
             if allow_long_portable_turn {
                 decision["longTurn"] = json!(true);
-            }
-            if handoff_acknowledgement && committed {
-                decision["handoffAcknowledgement"] = json!(true);
             }
             observe_acceptance = committed
                 && acceptance.as_ref().is_some_and(|receipt| {
@@ -1137,27 +1101,6 @@ pub(in crate::app) async fn execute_worker(
             frame = Value::Null;
         }
         let outcome = frame["outcome"].take();
-        if handoff_acknowledgement && outcome["phase"] == "completed" {
-            let question = outcome["handoffAcknowledgement"]
-                .as_object()
-                .filter(|value| value.len() == 1)
-                .and_then(|value| value.get("question"));
-            anyhow::ensure!(
-                question.is_some_and(|question| question.is_null()
-                    || question
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty() && text.len() <= 1000))
-                    && outcome["text"]
-                        .as_str()
-                        .is_some_and(|text| text.len() <= 4000),
-                "Unqualified handoff acknowledgement"
-            );
-        } else {
-            anyhow::ensure!(
-                outcome.get("handoffAcknowledgement").is_none(),
-                "Unexpected handoff acknowledgement"
-            );
-        }
         anyhow::ensure!(
             frame["type"] == "outcome"
                 && (outcome["phase"] == "not_submitted"
@@ -1590,7 +1533,6 @@ pub(super) async fn run_portable_turn(
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command,
-                handoff_acknowledgement: false,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -2485,7 +2427,7 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
-        if engine == ForegroundEngine::Goose
+        if acp_workspace.is_some()
             && let Some((pinned, _)) = &acknowledgement_work_pin
             && acp_resume.as_deref() != Some(pinned)
         {
@@ -2514,7 +2456,7 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
-        if engine == ForegroundEngine::Qwen
+        if bounded_acp
             && let Some((pinned, _)) = &acknowledgement_work_pin
             && bounded_acp_resume.as_deref() != Some(pinned)
         {
@@ -2575,7 +2517,7 @@ pub(super) async fn run_routed_portable(
             let mut exposed = false;
             let mut quote_unavailable = false;
             let mut session_changed = false;
-            let controller = (!handoff_acknowledgement && (engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
+            let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
                     key: input.target,
@@ -2588,6 +2530,14 @@ pub(super) async fn run_routed_portable(
             let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
+            let packet = hold_prompt.as_deref().unwrap_or(&request.prompt);
+            let staged_packet = if handoff_acknowledgement {
+                Some(super::handoff_acknowledgement::acknowledgement_prompt(packet))
+            } else if acknowledgement_work_pin.is_some() {
+                Some(super::handoff_acknowledgement::work_prompt(packet))
+            } else {
+                None
+            };
             let result = execute_worker(
                 &config.worker_command,
                 engine,
@@ -2603,7 +2553,6 @@ pub(super) async fn run_routed_portable(
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
                     native_goal_command,
-                    handoff_acknowledgement,
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
@@ -2626,7 +2575,7 @@ pub(super) async fn run_routed_portable(
                     text: if session_goal {
                         input.text.trim_end()
                     } else {
-                        hold_prompt.as_deref().unwrap_or(&request.prompt)
+                        staged_packet.as_deref().unwrap_or(packet)
                     },
                     attachments: &request.attachments,
                     body: body.clone(),
@@ -2754,6 +2703,19 @@ pub(super) async fn run_routed_portable(
                 .as_ref()
                 .and_then(|value| value["human_parent"]["channel"].as_str())
                 .is_some_and(|channel| channel.starts_with("telegram:"));
+        if outcome["phase"] == "completed" {
+            let publication = outcome["sessionId"]
+                .as_str()
+                .zip(outcome["text"].as_str())
+                .and_then(|(native, text)| {
+                    super::handoff_acknowledgement::completed_acknowledgement(native, text)
+                });
+            if let Some(publication) = publication {
+                outcome["text"] = publication["text"].clone();
+            } else {
+                outcome["phase"] = json!("uncertain");
+            }
+        }
         store.finish_routed_handoff_acknowledgement(input, local, &outcome, wait_for_telegram)?;
         return super::topic_publications::recover_handoffs(app.shared.clone());
     }
@@ -2890,7 +2852,7 @@ fn notice_routed_outcome(
 
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn claude_start_and_read_only_acknowledgement_use_the_declared_contract() {
+async fn claude_start_forwards_topic_model_and_effort() {
     let root = tempfile::tempdir().unwrap();
     let worker = root.path().join("worker.py");
     let captured = root.path().join("start.json");
@@ -2901,20 +2863,8 @@ import json, sys
 first = json.loads(sys.stdin.readline())
 open(sys.argv[1], "w").write(json.dumps(first))
 ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
-if first.get("handoffAcknowledgement"):
-    native = first["freshNativeSessionId"]
-    prepared = dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)
-    if first["text"] != "Unattested acknowledgement":
-        prepared["handoffAcknowledgement"] = True
-    print(json.dumps(prepared), flush=True)
-    decision = json.loads(sys.stdin.readline())
-    assert decision["committed"] and decision["handoffAcknowledgement"] is True
-    answer = dict(phase="completed", sessionId=native, text="Read-only reply")
-    if first["text"] != "Unstructured acknowledgement":
-        answer["handoffAcknowledgement"] = {"question": "Which workspace?"}
-    print(json.dumps(dict(ids, type="outcome", outcome=answer)), flush=True)
-else:
-    print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
+assert "handoffAcknowledgement" not in first
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
 "#,
     )
     .unwrap();
@@ -2925,16 +2875,9 @@ else:
     ];
     let id = uuid::Uuid::new_v4().to_string();
     let session = uuid::Uuid::new_v4().to_string();
-    for (selection, acknowledgement, prompt) in [
-        (None, false, "Ordinary input"),
-        (
-            Some(json!({"model":"claude-fable-5-2","effort":"high"})),
-            false,
-            "Ordinary input",
-        ),
-        (None, true, "Acknowledgement"),
-        (None, true, "Unattested acknowledgement"),
-        (None, true, "Unstructured acknowledgement"),
+    for selection in [
+        None,
+        Some(json!({"model":"claude-fable-5-2","effort":"high"})),
     ] {
         let cancel = tokio_util::sync::CancellationToken::new();
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2948,11 +2891,10 @@ else:
                 resume: &[],
                 acp_topic: None,
                 bounded_acp_resume: None,
-                human_original: !acknowledgement,
+                human_original: true,
                 native_goal_command: false,
-                handoff_acknowledgement: acknowledgement,
-                routed_human: acknowledgement,
-                routed_host_access: acknowledgement,
+                routed_human: false,
+                routed_host_access: false,
                 session_instructions: None,
                 standing_identity: None,
                 workspace: None,
@@ -2964,7 +2906,7 @@ else:
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
-                text: prompt,
+                text: "Ordinary input",
                 attachments: &[],
                 body: json!({}),
                 cancel: &cancel,
@@ -2981,39 +2923,9 @@ else:
             },
         )
         .await;
-        match prompt {
-            "Unattested acknowledgement" => {
-                assert!(!committed);
-                assert!(outcome.unwrap_err().to_string().contains("did not attest"));
-            }
-            "Unstructured acknowledgement" => {
-                assert!(committed);
-                assert!(
-                    outcome
-                        .unwrap_err()
-                        .to_string()
-                        .contains("Unqualified handoff")
-                );
-            }
-            "Acknowledgement" => {
-                assert!(committed);
-                let outcome = outcome.unwrap();
-                assert_eq!(outcome["phase"], "completed");
-                assert_eq!(
-                    outcome["handoffAcknowledgement"]["question"],
-                    "Which workspace?"
-                );
-            }
-            _ => {
-                assert!(!committed);
-                assert_eq!(outcome.unwrap()["phase"], "not_submitted");
-            }
-        }
+        assert!(!committed);
+        assert_eq!(outcome.unwrap()["phase"], "not_submitted");
         let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
         assert_eq!(start.get("selection"), selection.as_ref());
-        assert_eq!(
-            start.get("handoffAcknowledgement"),
-            acknowledgement.then_some(&Value::Bool(true))
-        );
     }
 }

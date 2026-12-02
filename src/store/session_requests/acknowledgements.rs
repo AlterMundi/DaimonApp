@@ -1,4 +1,4 @@
-//! Durable boundary between a request's read-only turn and its work turn.
+//! Durable boundary between a request's acknowledgement and its work turn.
 use super::*;
 
 #[derive(Debug, Serialize)]
@@ -56,7 +56,7 @@ pub(crate) fn prepare_on(
     )? == 1)
 }
 
-/// Commit the exact native candidate before the read-only packet can be sent.
+/// Commit the exact native candidate before the acknowledgement can be sent.
 pub(crate) fn submit_on(
     conn: &Connection,
     instruction: &str,
@@ -77,7 +77,7 @@ pub(crate) fn submit_on(
 }
 
 /// A valid final answer remains separate from authority to start the work.
-/// Publication and a human clarification, if needed, are later boundaries.
+/// Publication is a separate boundary. A stored legacy question keeps its original reply semantics.
 pub(crate) fn answer_on(
     conn: &Connection,
     instruction: &str,

@@ -13,12 +13,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from conversation_input_control_io import Inputs
-from handoff_acknowledgement_io import CLARIFICATION, QUESTION
-from native_handoff_permissions_io import SCHEMA, message, tool
+from native_handoff_permissions_io import message, tool
 
 ORIGINAL = "Ask Beta to enlist Alpha to review the checkout fixture."
 HANDOFF = "Review the checkout fixture."
-ACKNOWLEDGEMENT = "I inspected the checkout fixture."
+ACKNOWLEDGEMENT = "I inspected the checkout fixture. Which checkout is current?"
 CHECKOUT = "This isolated checkout is the acknowledgement fixture."
 FINISHED = "The original review ran on the retained checkout session."
 
@@ -53,7 +52,6 @@ def qualify(gateway, codex, sandbox):
     original = str(uuid.uuid4())
     stages = []
     errors = []
-    forbidden = journey.root / "unexpected-write"
     work_marker = journey.root / "ordinary-work"
     (journey.root / "checkout.txt").write_text(CHECKOUT)
 
@@ -62,24 +60,21 @@ def qualify(gateway, codex, sandbox):
         history = json.dumps(items)
         tools = {spec["name"] for spec in request["tools"] if "name" in spec}
         outputs = {item["call_id"]: item["output"] for item in items if item.get("type") == "function_call_output" and item.get("call_id")}
-        fmt = request.get("text", {}).get("format")
-        if fmt and fmt.get("schema") == SCHEMA:
-            assert "Seed Alpha's persistent context." in history
-            assert HANDOFF in history and tools == {"interaction_controller"}, tools
-            if "ack-read" not in outputs:
-                return "ack-read", controller("ack-read", "read_acknowledgement_file", {"path": "checkout.txt"})
-            assert CHECKOUT in json.dumps(outputs["ack-read"]), outputs
-            if "ack-denied" not in outputs:
-                return "ack-denied", tool("exec_command", "ack-denied", {"cmd": "touch unexpected-write"})
-            assert "outside this turn's host ceiling" in json.dumps(outputs["ack-denied"]), outputs
-            assert not forbidden.exists()
-            return "ack-final", message(json.dumps({"message": ACKNOWLEDGEMENT, "question": QUESTION}))
-
         texts = [part["text"] for item in items if item.get("type") == "message" and item.get("role") == "user"
                  for part in item["content"] if "text" in part]
         latest = texts[-1]
-        if "Current attributed input:" in latest and HANDOFF in latest and "paired_human_clarification" in latest:
-            assert CLARIFICATION in latest and ACKNOWLEDGEMENT in history
+        if latest.startswith("[Gateway: handoff acknowledgement]"):
+            assert "Seed Alpha's persistent context." in history
+            assert HANDOFF in latest and "exec_command" in tools, tools
+            if "ack-read" not in outputs:
+                return "ack-read", tool("exec_command", "ack-read", {"cmd": "cat checkout.txt"})
+            assert CHECKOUT in json.dumps(outputs["ack-read"]), outputs
+            assert not work_marker.exists()
+            return "ack-final", message(ACKNOWLEDGEMENT)
+
+        if latest.startswith("[Gateway: handoff work]"):
+            assert HANDOFF in latest and ACKNOWLEDGEMENT in history
+            assert "consult the requesting session" in latest and "paired_human_clarification" not in latest
             assert "Seed Alpha's persistent context." in history
             assert "exec_command" in tools and "interaction_controller" in tools, tools
             if "work-write" not in outputs:
@@ -201,7 +196,7 @@ topic_id=8
                             assert app_server.poll() is None and time.monotonic() < deadline
                             time.sleep(0.02)
                         journey.start()
-                        exercise(journey, original, stages, errors, forbidden)
+                        exercise(journey, original, stages, errors)
                     except Exception:
                         journey.stop()
                         print("Provider stages:", stages, file=sys.stderr)
@@ -222,7 +217,7 @@ topic_id=8
         journey.close()
 
 
-def exercise(journey, original, stages, errors, forbidden):
+def exercise(journey, original, stages, errors):
     from dashboard.session_view import read_handoff_acknowledgements
 
     def seen(phrase, topic):
@@ -252,21 +247,13 @@ def exercise(journey, original, stages, errors, forbidden):
 
     journey.wait(answered, seconds=40)
     (instruction, ack_native), = answered()
-    assert ack_native == original_native and "work" not in stages
+    assert ack_native == original_native
     journey.wait(lambda: journey.row("SELECT count(*) FROM visible_handoff_acknowledgements") == [(2,)])
-    journey.stop()
-    journey.start()
-    journey.wait_control_socket(journey.socket)
     with sqlite3.connect(journey.root / "state.sqlite") as db:
         prompt, = read_handoff_acknowledgements(db, receiving, 100)
         copy, = read_handoff_acknowledgements(db, caller, 100)
     assert all(item["role"] == "assistant" and ACKNOWLEDGEMENT in item["text"]
-               and QUESTION in item["text"] for item in (prompt, copy))
-    assert "reply" not in copy
-    answer = json.dumps({"id": str(uuid.uuid4()), "binding": binding,
-                         "text": CLARIFICATION, "reply": prompt["reply"]})
-    journey.read("input", "submit-human", answer)
-    journey.read("input", "submit-human", answer)
+               and "reply" not in item for item in (prompt, copy))
 
     def finished():
         assert not errors, errors
@@ -277,10 +264,9 @@ def exercise(journey, original, stages, errors, forbidden):
 
     journey.wait(finished, seconds=40)
     assert finished() == [(original_native,)]
-    assert [stages.count(stage) for stage in ("ack-read", "ack-denied", "ack-final", "work-write", "work")] == [1] * 5, stages
-    assert not forbidden.exists()
+    assert [stages.count(stage) for stage in ("ack-read", "ack-final", "work-write", "work")] == [1] * 4, stages
     print("PASS real Gateway and Codex App Server on DaimonApp with Telegram disabled; "
-          "read-only acknowledgement, two destinations, durable clarification and one same-thread work turn.")
+          "ordinary acknowledgement, two destinations, no clarification gate and one same-thread work turn.")
 
 
 if __name__ == "__main__":

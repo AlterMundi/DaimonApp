@@ -806,20 +806,15 @@ impl InteractionConfig {
         }
         self.portable_route(key).map_or_else(
             || cfg!(unix) && self.codex_visible_handoff(key),
-            |(engine, worker)| match engine {
-                ForegroundEngine::Claude => true,
-                ForegroundEngine::Goose | ForegroundEngine::Qwen => {
-                    worker.supports_attributed_handoffs(engine)
-                }
-                _ => false,
-            },
+            |(engine, worker)| worker.supports_attributed_handoffs(engine),
         )
     }
 
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.codex_visible_handoff(key)
             || self.portable_route(key).is_some_and(|(engine, config)| {
-                engine != ForegroundEngine::Muse && config.supports_attributed_handoffs(engine)
+                (engine != ForegroundEngine::Muse || self.requires_handoff_acknowledgement(key))
+                    && config.supports_attributed_handoffs(engine)
             })
     }
 
