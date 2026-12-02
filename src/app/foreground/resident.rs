@@ -942,6 +942,58 @@ mod unreleased_console_tests {
     use super::*;
 
     #[test]
+    fn sdk_abort_proof_rejects_an_existing_outcome_or_a_different_scope() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = uuid::Uuid::new_v4();
+        let directory = root.path().join(attempt.simple().to_string());
+        std::fs::create_dir(&directory)?;
+        let db = rusqlite::Connection::open(directory.join("journal.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE input(seq INTEGER,frame BLOB,status TEXT);
+             CREATE TABLE output(seq INTEGER,frame BLOB);
+             CREATE TABLE terminal(status TEXT,code INTEGER);",
+        )?;
+        let frame = |event: Value| {
+            let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+                "inputId":"root","sessionId":attempt});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(event.as_object().unwrap().clone());
+            frame.to_string()
+        };
+        let start = frame(json!({"type":"start","resume":{"sessionId":"native","scope":"scope"}}));
+        let decision =
+            frame(json!({"type":"submission_decision","committed":true,"observeAcceptance":true}));
+        let prepared = frame(
+            json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope"}),
+        );
+        let accepted = frame(json!({"type":"input_accepted","nativeSessionId":"native"}));
+        db.execute(
+            "INSERT INTO input VALUES(1,?1,'written'),(2,?2,'written')",
+            [start, decision],
+        )?;
+        db.execute(
+            "INSERT INTO output VALUES(1,?1),(2,?2)",
+            [prepared, accepted],
+        )?;
+        db.execute("INSERT INTO terminal VALUES('explicit_abort',-9)", [])?;
+        let config = ResidentWorkerConfig {
+            state_root: root.path().into(),
+            broker_command: vec![],
+            systemd_run: PathBuf::new(),
+        };
+        verify_retired_claude_sdk(&config, attempt, "root", "native", "scope")?;
+        assert!(verify_retired_claude_sdk(&config, attempt, "root", "native", "other").is_err());
+        db.execute(
+            "INSERT INTO output VALUES(3,?1)",
+            [frame(json!({"type":"outcome"}))],
+        )?;
+        assert!(verify_retired_claude_sdk(&config, attempt, "root", "native", "scope").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn interruption_recovery_requires_the_same_session_and_every_correction() -> Result<()> {
         let correction = uuid::Uuid::new_v4();
         let native = "pinned-session";
