@@ -1200,6 +1200,18 @@ pub(in crate::app) async fn execute_worker(
     result
 }
 
+fn supports_attributed_steering(engine: ForegroundEngine, author: Option<&Value>) -> bool {
+    matches!(
+        engine,
+        ForegroundEngine::Claude | ForegroundEngine::Qwen | ForegroundEngine::MiniMax
+    ) && author.is_some_and(|value| {
+        matches!(
+            value["kind"].as_str(),
+            Some("session_request" | "session_result")
+        )
+    })
+}
+
 impl WorkerSteering<'_> {
     async fn prepare(
         &mut self,
@@ -1863,13 +1875,7 @@ pub(super) async fn recover_resident_turn(
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
-    let attributed_root = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-        && author.as_ref().is_some_and(|value| {
-            matches!(
-                value["kind"].as_str(),
-                Some("session_request" | "session_result")
-            )
-        });
+    let attributed_root = supports_attributed_steering(engine, author.as_ref());
     let quota_resume = engine == ForegroundEngine::Claude
         && author
             .as_ref()
@@ -2355,18 +2361,14 @@ pub(super) async fn run_routed_portable(
             }
         }
     });
-    let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
-    let attributed_steer_root = acp_steering
-        && author.as_ref().is_some_and(|a| {
-            matches!(
-                a["kind"].as_str(),
-                Some("session_request" | "session_result")
-            )
-        });
+    let attributed_steer_root = supports_attributed_steering(engine, author.as_ref());
     let mut steering = (!handoff_acknowledgement
         && routed_host_access
-        && ((engine == ForegroundEngine::Claude && (human_authored || quota_context.is_some()))
-            || (acp_steering && (human_authored || attributed_steer_root))))
+        && (attributed_steer_root
+            || (engine == ForegroundEngine::Claude
+                && (human_authored || quota_context.is_some()))
+            || (matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+                && human_authored)))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
