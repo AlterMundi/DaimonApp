@@ -173,6 +173,8 @@ pub(super) fn result_on(
         _ => false,
     };
     let (body, claim) = worker_result(text);
+    let live_correction = item.starts_with("claude-correction:");
+    let claim = if live_correction { None } else { claim };
     if capture {
         super::interaction::record_native_message_on(
             tx,
@@ -225,14 +227,15 @@ pub(super) fn result_on(
             // after later instructions arrive. All reservations commit together.
             return Ok(vec![]);
         }
-    let mut query=tx.prepare("SELECT i.doc,s.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted' AND json_extract(i.doc,'$.local_turn')=?3 AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4) AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence DESC")?;
+    let mut query=tx.prepare("SELECT i.doc,s.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted' AND json_extract(i.doc,'$.local_turn')=?3 AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4) AND (?5 IS NULL OR i.id=?5) AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence DESC")?;
     let inputs = query
         .query_map(
             params![
                 root.target_session,
                 human,
                 local_turn,
-                turn.starts_with("gateway:claude:").then_some(turn)
+                turn.starts_with("gateway:claude:").then_some(turn),
+                live_correction.then_some(root_id)
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?
@@ -297,7 +300,8 @@ pub(super) fn result_on(
         };
         let original:String=tx.query_row("SELECT s.doc FROM interaction_requests r JOIN interaction_sources s ON s.id=r.input_id WHERE r.id=?1 AND r.human_id=?2",params![request,human],|r|r.get(0))?;
         let original: crate::interaction::SourceInput = serde_json::from_str(&original)?;
-        let origin = if source.channel == original.channel
+        let origin = if !live_correction
+            && source.channel == original.channel
             && source.origin.chat_id == original.origin.chat_id
             && source.origin.thread_id == original.origin.thread_id
         {
@@ -1674,6 +1678,36 @@ mod tests {
                     )
                     .unwrap()
             };
+            if claimed {
+                let item = format!("claude-correction:{}:{}", direct.id, uuid::Uuid::new_v4());
+                let live = || {
+                    store
+                        .interaction_record_result(
+                            &direct.id, 100, local, native, &anchor, &item, &text, true,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(
+                    store.turn_status(local).unwrap().as_deref(),
+                    Some("running")
+                );
+                let live_answers = live();
+                let [answer] = live_answers.as_slice() else {
+                    panic!("Expected one answer to the accepted human correction");
+                };
+                assert_eq!(
+                    (answer.origin.clone(), answer.body.as_str()),
+                    (source.origin.clone(), "Direct answer")
+                );
+                assert_eq!(answer.requests(), std::slice::from_ref(&direct.id));
+                assert_eq!(answer.internal, Some(false));
+                assert!(!answer.completed);
+                assert!(live().is_empty());
+                assert_eq!(
+                    store.turn_status(local).unwrap().as_deref(),
+                    Some("running")
+                );
+            }
             let deliveries = observe();
             if private || !matching {
                 assert!(deliveries.is_empty());

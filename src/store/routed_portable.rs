@@ -2907,6 +2907,70 @@ impl Store {
         Ok(())
     }
 
+    /// A finished reply while a native goal is continuing is a result of
+    /// one incorporated human correction. The physical turn stays open.
+    pub(crate) fn record_live_claude_correction(
+        &self,
+        root: &Instruction,
+        local: i64,
+        correction_id: Uuid,
+        reply_id: Uuid,
+        text: &str,
+    ) -> Result<Vec<Delivery>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = super::interaction::instruction_on(&tx, &root.id, root.human_id)?
+            .context("Live Claude reply has no retained root")?;
+        let correction_id = correction_id.to_string();
+        let next = super::interaction::instruction_on(&tx, &correction_id, root.human_id)?
+            .context("Live Claude reply has no retained correction")?;
+        let anchor = format!("gateway:claude:{}", root.id);
+        let native = active
+            .native_thread
+            .as_deref()
+            .context("No Claude native session")?;
+        if active.phase != Phase::Submitting
+            || active.local_turn != Some(local)
+            || !current_on(&tx, &active, &self.instance_id)?
+            || super::stopping::fenced_on(&tx, active.target)?
+            || next.id == active.id
+            || next.phase != Phase::Accepted
+            || next.local_turn != Some(local)
+            || next.native_thread.as_deref() != Some(native)
+            || next.native_turn.as_deref() != Some(anchor.as_str())
+            || next.target_execution != active.target_execution
+            || !paired_host_access_on(&tx, &next)?
+            || !current_on(&tx, &next, &self.instance_id)?
+            || super::session_requests::author_on(&tx, &next.input_id)?.is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("claude-correction:{correction_id}:");
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results WHERE local_turn=?1
+                AND native_thread=?2 AND native_turn=?3 AND item_id LIKE (?4||'%'))",
+            params![local, native, anchor, prefix],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(Vec::new());
+        }
+        let result = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &correction_id,
+            root.human_id,
+            local,
+            native,
+            &anchor,
+            &format!("{prefix}{reply_id}"),
+            text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Record incorporation separately from result settlement. Preparation and
     /// transport commitment alone supply no native acceptance evidence.
     pub(crate) fn record_routed_input_acceptance(
@@ -3709,10 +3773,24 @@ impl Store {
                 job["portable_projection"] = json!(true);
                 super::artifacts::artifact_job_stage_on(&tx, local, input.human_id, &job)?;
             }
+            let live_steers: usize = if harness == Harness::Claude {
+                tx.query_row(
+                    "SELECT count(DISTINCT i.id) FROM interaction_instructions i
+                     JOIN interaction_results z ON z.local_turn=?1 AND z.native_turn=?2
+                        AND z.item_id LIKE ('claude-correction:'||i.id||':%')
+                     WHERE i.session_id=?3 AND json_extract(i.doc,'$.local_turn')=?1 AND i.id<>?4",
+                    params![local, anchor, current.target_session, input.id],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
             if harness == Harness::Claude
                 && outcome["steerSubmitted"]
                     .as_array()
-                    .is_some_and(|submitted| submitted.len() > covered_steers + cancelled_steers)
+                    .is_some_and(|submitted| {
+                        submitted.len() > covered_steers + cancelled_steers + live_steers
+                    })
             {
                 tx.execute(
                     "UPDATE interaction_instructions

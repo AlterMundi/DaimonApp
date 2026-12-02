@@ -682,6 +682,7 @@ pub(in crate::app) async fn execute_worker(
         let mut frame = receive(&mut output, schema, id, session).await?;
         let mut native_session = None;
         let mut negotiated_steering = false;
+        let mut live_correction_replies = false;
         let mut observe_acceptance = false;
         let mut negotiated_progress = false;
         let mut muse_command = None;
@@ -835,6 +836,11 @@ pub(in crate::app) async fn execute_worker(
             if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
+                live_correction_replies =
+                    engine == ForegroundEngine::Claude && frame["liveCorrectionReplies"] == true;
+                if live_correction_replies {
+                    decision["liveCorrectionReplies"] = json!(true);
+                }
             }
             if committed
                 && frame["targetedInterrupt"] == true
@@ -854,6 +860,7 @@ pub(in crate::app) async fn execute_worker(
         let interrupt_command =
             json!({"schema":schema,"type":"interrupt","inputId":id,"sessionId":session});
         let mut steer_results = Vec::new();
+        let mut accepted_steers = std::collections::HashSet::new();
         loop {
             if frame.is_null() {
                 let next = receive(&mut output, schema, id, session);
@@ -999,7 +1006,24 @@ pub(in crate::app) async fn execute_worker(
                         .map(|config| config.entry()),
                     false,
                 )?;
+                accepted_steers.extend(selected.into_iter().map(str::to_owned));
                 super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
+                frame = Value::Null;
+                continue;
+            }
+            if frame["type"] == "steer_reply" {
+                anyhow::ensure!(live_correction_replies, "Unexpected live correction reply");
+                let adapter = steering
+                    .as_deref()
+                    .filter(|_| steer_ready)
+                    .context("Unexpected live correction reply")?;
+                publish_live_claude_correction(
+                    adapter.app,
+                    adapter.root,
+                    adapter.active.turn_id,
+                    &frame,
+                    &accepted_steers,
+                )?;
                 frame = Value::Null;
                 continue;
             }
@@ -1146,7 +1170,7 @@ pub(in crate::app) async fn execute_worker(
             let adapter = steering
                 .as_deref_mut()
                 .context("Missing native steering adapter")?;
-            adapter.validate_outcome(&outcome, &steer_results)?;
+            adapter.validate_outcome(&outcome, &steer_results, &accepted_steers)?;
             outcome["steerResults"] = json!(steer_results);
         }
         if outcome["reason"] == "claude_resume_session_missing"
@@ -1263,13 +1287,19 @@ impl WorkerSteering<'_> {
         }
     }
 
-    fn validate_outcome(&self, outcome: &Value, results: &[Value]) -> Result<()> {
+    fn validate_outcome(
+        &self,
+        outcome: &Value,
+        results: &[Value],
+        accepted: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         validate_steer_outcome(
             self.active.harness,
             self.sent.len(),
             |id| self.sent.iter().any(|(sent, _)| sent == id),
             outcome,
             results,
+            accepted,
         )
     }
 
@@ -1375,12 +1405,46 @@ fn submitted_worker_outcome_matches(
     }
 }
 
+fn publish_live_claude_correction(
+    app: &super::App,
+    root: &crate::interaction::Instruction,
+    local: i64,
+    frame: &Value,
+    accepted: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let id = frame["id"]
+        .as_str()
+        .filter(|id| accepted.contains(*id))
+        .context("Live answer lacks an accepted correction")?;
+    let reply = frame["replyId"]
+        .as_str()
+        .context("Live answer lacks its native reply ID")?;
+    let text = frame["text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.len() <= 65536)
+        .context("Live correction answer has invalid text")?;
+    anyhow::ensure!(
+        frame.as_object().is_some_and(|object| object.len() == 7),
+        "Invalid live correction reply"
+    );
+    let deliveries = app.shared.store.record_live_claude_correction(
+        root,
+        local,
+        uuid::Uuid::parse_str(id)?,
+        uuid::Uuid::parse_str(reply)?,
+        text,
+    )?;
+    super::routing::publish_results(app, root.human_id, deliveries);
+    Ok(())
+}
+
 fn validate_steer_outcome(
     harness: Harness,
     sent_count: usize,
     sent: impl Fn(&str) -> bool,
     outcome: &Value,
     results: &[Value],
+    accepted: &std::collections::HashSet<String>,
 ) -> Result<()> {
     if outcome.get("cancelled").is_none()
         && outcome["phase"] != "interrupted"
@@ -1413,7 +1477,11 @@ fn validate_steer_outcome(
             .collect::<std::collections::HashSet<_>>();
         anyhow::ensure!(
             cancelled.len() == cancelled_ids.len()
-                && cancelled_ids == submitted_ids
+                && cancelled_ids.is_subset(&submitted_ids)
+                && cancelled_ids.iter().all(|id| !accepted.contains(*id))
+                && submitted_ids
+                    .difference(&cancelled_ids)
+                    .all(|id| accepted.contains(*id))
                 && results.is_empty(),
             "Claude interrupt receipt differs from the submitted corrections"
         );
@@ -1436,6 +1504,48 @@ fn validate_steer_outcome(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn claude_confirmed_interrupt_keeps_an_already_accepted_correction() {
+    let outcome = json!({"phase":"interrupted","cancelled":[],"steerSubmitted":["accepted"]});
+    let known = ["accepted".to_owned()].into_iter().collect();
+    assert!(
+        validate_steer_outcome(
+            Harness::Claude,
+            1,
+            |id| id == "accepted",
+            &outcome,
+            &[],
+            &known
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_steer_outcome(
+            Harness::Claude,
+            1,
+            |id| id == "accepted",
+            &outcome,
+            &[],
+            &Default::default()
+        )
+        .is_err()
+    );
+    let falsely_cancelled =
+        json!({"phase":"interrupted","cancelled":["accepted"],"steerSubmitted":["accepted"]});
+    assert!(
+        validate_steer_outcome(
+            Harness::Claude,
+            1,
+            |id| id == "accepted",
+            &falsely_cancelled,
+            &[],
+            &known
+        )
+        .is_err()
+    );
 }
 
 #[cfg(not(unix))]
@@ -1949,6 +2059,7 @@ pub(super) async fn recover_resident_turn(
         .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
     let muse_command = input.native_muse_command_id.map(|id| id.to_string());
     let mut steer_results = Vec::new();
+    let mut accepted_steers = std::collections::HashSet::new();
     let mut outcome = loop {
         let observed = tokio::select! {
             biased;
@@ -2056,7 +2167,11 @@ pub(super) async fn recover_resident_turn(
                     accepted.push(id);
                 }
                 store.acknowledge_claude_steer(input, local, &accepted, Some(cfg.entry()), true)?;
+                accepted_steers.extend(accepted.into_iter().map(str::to_owned));
                 super::topic_publications::wake(app.shared.clone(), input.target);
+            }
+            Some("steer_reply") if steering && engine == ForegroundEngine::Claude => {
+                publish_live_claude_correction(app, input, local, &frame, &accepted_steers)?;
             }
             Some("steer_result") if steering => {
                 anyhow::ensure!(steer_results.len() < MAX_WORKER_STEERS
@@ -2157,6 +2272,7 @@ pub(super) async fn recover_resident_turn(
                     |id| steer_ids.iter().any(|sent| sent == id),
                     &outcome,
                     &steer_results,
+                    &accepted_steers,
                 )?;
                 if steering {
                     outcome["steerResults"] = json!(steer_results);
