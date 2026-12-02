@@ -95,11 +95,18 @@ Use absolute paths for the launcher, selector and interpreter. Prepare a complet
 package in a sibling version directory of the selector. Package the selected
 entry with its shared relative modules. For an in-tree adapter, archive the
 `adapters/` tree from its exact Git revision. Keep the release directory
-immutable while selected or in use. Pin both the command and any matching
-preflight to the same selector, interpreter, entry and profile. Before replacing
-the selector, invoke that preflight against the candidate through a temporary
-sibling selector. Then replace the live selector symlink by atomic rename in
-its parent directory. Future worker processes use the new package.
+immutable while selected or in use. Pin the worker and preflight commands
+to the same selector, interpreter, entry and profile. Activate the candidate
+with the same launcher's selection command:
+
+```text
+PYTHON SELECTED_WORKER --activate SELECTOR CURRENT_RELEASE NEW_RELEASE INTERPRETER RELATIVE_ENTRY [PREFLIGHT_ARGS...]
+```
+
+Use sibling directory names for the releases. This command runs the candidate
+preflight while holding the selection lock and atomically replaces the symlink
+if the preflight passes and the expected selection still matches. Future worker
+processes use the new package.
 An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.
