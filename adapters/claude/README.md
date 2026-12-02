@@ -818,3 +818,10 @@ collector waits for the selected transcript's final answer, linked Stop hook
 summary and duration, and for a reply covering each submitted correction. A
 correction queued around the preceding answer keeps the console open; an
 unconfirmed result is retained without another submission.
+
+On a Linux host with tmux and a user systemd manager, qualify the actual Claude
+binary with `python3 -B adapters/claude/console-native-goal-test.py CLAUDE_BINARY`.
+The test creates a disposable console, starts from a stale socket, and checks
+that a status command and a long goal share the same owned tmux server. The
+registered goal must match the native session and condition. Synthetic
+credentials are directed to a reserved, refused loopback socket.
