@@ -920,6 +920,11 @@ pub(in crate::app) async fn execute_worker(
                                         let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(error.to_string())));
                                     }
                                 }
+                            } else if engine == ForegroundEngine::Claude
+                                && crate::interaction::ClaudeGoalClear::from_command(&request.text).is_some()
+                            {
+                                let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                                    "This turn cannot accept another goal control".into())));
                             } else if let Some(wire) = adapter.prepare(request).await {
                                 send(&mut input, json!({"schema":schema,"type":"steer",
                                     "inputId":id, "sessionId":session, "id":wire.0, "text":wire.1})).await?;
@@ -1018,56 +1023,23 @@ pub(in crate::app) async fn execute_worker(
                 let adapter = steering
                     .as_deref()
                     .context("No owning Claude goal collector")?;
-                anyhow::ensure!(
-                    frame["operationId"] == operation
-                        && frame.as_object().is_some_and(|fields| fields.len()
-                            == if frame["phase"] == "applied" { 7 } else { 6 }),
-                    "Claude goal control receipt ID changed"
-                );
-                let result = match frame["phase"].as_str() {
-                    Some("applied") => {
-                        let receipt = frame["nativeReceiptId"]
-                            .as_str()
-                            .context("Claude omitted the clear receipt")?;
-                        let deliveries = adapter.app.shared.store.settle_live_claude_goal_clear(
-                            adapter.root,
-                            adapter.active.turn_id,
-                            uuid::Uuid::parse_str(&operation)?,
-                            uuid::Uuid::parse_str(receipt)?,
-                            condition,
-                            adapter
-                                .app
-                                .shared
-                                .config
-                                .interaction
-                                .as_ref()
-                                .map(|config| config.entry()),
-                        )?;
-                        super::routing::publish_results(
-                            adapter.app,
-                            adapter.root.human_id,
-                            deliveries,
-                        );
-                        super::topic_publications::wake(
-                            adapter.app.shared.clone(),
-                            adapter.root.target,
-                        );
-                        adapter
-                            .active
-                            .claude_goal_clear
-                            .lock()
-                            .expect("goal control mutex poisoned")
-                            .take();
-                        Ok(Some(format!("gateway:claude:{}", adapter.root.id)))
-                    }
-                    Some("known_unsent") => Err(crate::codex::CodexSteerError::Rejected(
-                        "Claude did not submit the goal control".into(),
-                    )),
-                    Some("uncertain") => Err(crate::codex::CodexSteerError::Undetermined(
-                        "Claude did not confirm the goal control".into(),
-                    )),
-                    _ => anyhow::bail!("Invalid Claude goal control receipt"),
-                };
+                let result = settle_claude_goal_control(
+                    adapter.app,
+                    adapter.root,
+                    adapter.active.turn_id,
+                    &operation,
+                    condition,
+                    &frame,
+                )?;
+                if frame["phase"] != "known_unsent" {
+                    live_goal_clear = None;
+                    adapter
+                        .active
+                        .claude_goal_clear
+                        .lock()
+                        .expect("goal control mutex poisoned")
+                        .take();
+                }
                 let _ = response.send(result);
                 frame = Value::Null;
                 continue;
@@ -1334,6 +1306,54 @@ fn supports_attributed_steering(engine: ForegroundEngine, author: Option<&Value>
             value["kind"].as_str(),
             Some("session_request" | "session_result")
         )
+    })
+}
+
+fn settle_claude_goal_control(
+    app: &super::App,
+    root: &crate::interaction::Instruction,
+    local: i64,
+    operation: &str,
+    condition: &str,
+    frame: &Value,
+) -> Result<crate::codex::CodexSteerResponse> {
+    use crate::codex::CodexSteerError;
+
+    anyhow::ensure!(
+        frame["operationId"] == operation
+            && frame.as_object().is_some_and(
+                |fields| fields.len() == if frame["phase"] == "applied" { 7 } else { 6 }
+            ),
+        "Invalid Claude goal control receipt"
+    );
+    Ok(match frame["phase"].as_str() {
+        Some("applied") => {
+            let receipt = frame["nativeReceiptId"]
+                .as_str()
+                .context("Claude omitted the clear receipt")?;
+            let deliveries = app.shared.store.settle_live_claude_goal_clear(
+                root,
+                local,
+                uuid::Uuid::parse_str(operation)?,
+                uuid::Uuid::parse_str(receipt)?,
+                condition,
+                app.shared
+                    .config
+                    .interaction
+                    .as_ref()
+                    .map(|config| config.entry()),
+            )?;
+            super::routing::publish_results(app, root.human_id, deliveries);
+            super::topic_publications::wake(app.shared.clone(), root.target);
+            Ok(Some(format!("gateway:claude:{}", root.id)))
+        }
+        Some("known_unsent") => Err(CodexSteerError::Rejected(
+            "Claude did not submit the goal control".into(),
+        )),
+        Some("uncertain") => Err(CodexSteerError::Undetermined(
+            "Claude did not confirm the goal control".into(),
+        )),
+        _ => anyhow::bail!("Invalid Claude goal control receipt"),
     })
 }
 
@@ -2145,7 +2165,8 @@ pub(super) async fn recover_resident_turn(
         mut replied_call,
         controller,
         mut steer_ids,
-        goal_clear_ids,
+        mut goal_clear_ids,
+        live_goal_clear,
         mut interrupt_sent,
         targeted_interrupt,
         steering,
@@ -2205,6 +2226,20 @@ pub(super) async fn recover_resident_turn(
                 sent: Vec::new(),
             }
         });
+    let mut goal_condition = if live_goal_clear {
+        Some(
+            input
+                .active_claude_goal_condition()
+                .context("Resident Claude goal condition is missing")?,
+        )
+    } else {
+        None
+    };
+    let mut unsettled_goal_clears = goal_clear_ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let mut pending_goal_response = None;
     let mut steer_ready = false;
     let mut progress = (engine == ForegroundEngine::Claude
         && human_authored
@@ -2235,7 +2270,39 @@ pub(super) async fn recover_resident_turn(
                 }
             } => {
                 if let Some(request) = queued {
-                    if request.client_message_id.as_deref().is_some_and(|id| steer_ids.iter().any(|prior| prior == id)) {
+                    let adapter = recovered_steering.as_mut()
+                        .context("Recovered steering became unavailable")?;
+                    if engine == ForegroundEngine::Claude
+                        && crate::interaction::ClaudeGoalClear::from_command(&request.text).is_some()
+                    {
+                        let eligible = goal_condition.as_deref().filter(|_| {
+                            unsettled_goal_clears.is_empty()
+                                && goal_clear_ids.len() < MAX_WORKER_STEERS
+                        });
+                        let Some(condition) = eligible else {
+                            let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                                "This turn cannot accept another goal control".into())));
+                            continue;
+                        };
+                        if request.client_message_id.as_ref().is_some_and(|id| goal_clear_ids.contains(id)) {
+                            let _ = request.response.send(Err(crate::codex::CodexSteerError::Undetermined(
+                                "This goal control already has a retained native write".into())));
+                            continue;
+                        }
+                        match adapter.authorize(&request).await {
+                            Ok(operation) => {
+                                wire_input.send(json!({"schema":schema,"type":"goal_clear",
+                                    "inputId":input.id,"sessionId":selected.attempt,
+                                    "operationId":operation,"nativeSessionId":native,"condition":condition})).await?;
+                                unsettled_goal_clears.insert(operation.clone());
+                                goal_clear_ids.push(operation.clone());
+                                pending_goal_response = Some((operation, request.response));
+                            }
+                            Err(error) => {
+                                let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(error.to_string())));
+                            }
+                        }
+                    } else if request.client_message_id.as_deref().is_some_and(|id| steer_ids.iter().any(|prior| prior == id)) {
                         let _ = request.response.send(Err(crate::codex::CodexSteerError::Undetermined(
                             "This correction already has a retained native write".into(),
                         )));
@@ -2243,8 +2310,7 @@ pub(super) async fn recover_resident_turn(
                         let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
                             "This turn cannot accept more corrections".into(),
                         )));
-                    } else if let Some((id, text)) = recovered_steering.as_mut()
-                        .context("Recovered steering became unavailable")?.prepare(request).await {
+                    } else if let Some((id, text)) = adapter.prepare(request).await {
                         wire_input.send(json!({"schema":schema,"type":"steer","inputId":input.id,
                             "sessionId":selected.attempt,"id":id,"text":text})).await?;
                         steer_ids.push(id);
@@ -2299,6 +2365,11 @@ pub(super) async fn recover_resident_turn(
                     "Recovered steering readiness changed"
                 );
                 if let Some(adapter) = &recovered_steering {
+                    *adapter
+                        .active
+                        .claude_goal_clear
+                        .lock()
+                        .expect("goal control mutex poisoned") = goal_condition.clone();
                     super::routing::started(app, input.target, &input.id, adapter.active.clone())?;
                     steer_ready = true;
                 }
@@ -2330,43 +2401,44 @@ pub(super) async fn recover_resident_turn(
             Some("steer_reply") if steering && engine == ForegroundEngine::Claude => {
                 publish_live_claude_correction(app, input, local, &frame, &accepted_steers)?;
             }
-            Some("goal_control_result") if steering && engine == ForegroundEngine::Claude => {
+            Some("goal_control_result")
+                if live_goal_clear && engine == ForegroundEngine::Claude =>
+            {
                 let operation = frame["operationId"]
                     .as_str()
-                    .filter(|id| goal_clear_ids.iter().any(|prior| prior == id))
-                    .context("Resident Claude goal receipt has no retained write")?;
-                match frame["phase"].as_str() {
-                    Some("applied") => {
-                        let receipt = frame["nativeReceiptId"]
-                            .as_str()
-                            .context("Resident Claude goal receipt is missing its native ID")?;
-                        let condition = input
-                            .active_claude_goal_condition()
-                            .context("Resident Claude goal condition is missing")?;
-                        let deliveries = store.settle_live_claude_goal_clear(
-                            input,
-                            local,
-                            uuid::Uuid::parse_str(operation)?,
-                            uuid::Uuid::parse_str(receipt)?,
-                            &condition,
-                            Some(cfg.entry()),
-                        )?;
-                        super::routing::publish_results(app, input.human_id, deliveries);
+                    .filter(|id| unsettled_goal_clears.remove(*id))
+                    .context("Resident Claude goal receipt has no unsettled write")?;
+                let condition = input
+                    .active_claude_goal_condition()
+                    .context("Resident Claude goal condition is missing")?;
+                let result =
+                    settle_claude_goal_control(app, input, local, operation, &condition, &frame)?;
+                if frame["phase"] != "known_unsent" {
+                    goal_condition = None;
+                    if let Some(adapter) = &recovered_steering {
+                        adapter
+                            .active
+                            .claude_goal_clear
+                            .lock()
+                            .expect("goal control mutex poisoned")
+                            .take();
                     }
-                    Some(phase @ ("known_unsent" | "uncertain")) => {
-                        store.interaction_transport(
-                            operation,
-                            input.human_id,
-                            local,
-                            if phase == "known_unsent" {
-                                crate::interaction::TransportPhase::Rejected
-                            } else {
-                                crate::interaction::TransportPhase::Uncertain
-                            },
-                            None,
-                        )?;
-                    }
-                    _ => anyhow::bail!("Invalid resident Claude goal control receipt"),
+                }
+                if pending_goal_response
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == operation)
+                {
+                    let (_, response) = pending_goal_response
+                        .take()
+                        .expect("matched goal operation");
+                    let _ = response.send(result);
+                } else if let Err(error) = result {
+                    let phase = if matches!(error, crate::codex::CodexSteerError::Rejected(_)) {
+                        crate::interaction::TransportPhase::Rejected
+                    } else {
+                        crate::interaction::TransportPhase::Uncertain
+                    };
+                    store.interaction_transport(operation, input.human_id, local, phase, None)?;
                 }
             }
             Some("steer_result") if steering => {

@@ -602,7 +602,8 @@ source={{kind="body", being_ref="{being}", embodiment_id="{body}"}}
 timeout_seconds=5
 """ + original_host)
                 resident_telegram = telegram_topic and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1"
-                if resident_telegram:
+                if resident_telegram or (console_test == "clear" and
+                                         os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1"):
                     state_root = journey.root / "resident"
                     state_root.mkdir(mode=0o700)
                     broker = foreground.ROOT / "scripts" / "resident_worker.py"
@@ -2019,20 +2020,28 @@ state_root={json.dumps(str(state_root))}
                        FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
                        WHERE t.execution_harness='claude'"""
                 ) == [(1,)])
-                pause_source = submit("/goal pause")
-                if telegram and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1":
-                    journey.wait(lambda: release.with_name("goal-clear-written").exists())
-                    [(local, native, attempt)] = journey.row(
-                        "SELECT id,native_thread_id,resident_attempt FROM turns WHERE execution_harness='claude'")
+                resident = os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1"
+                restart_before = resident and os.environ.get("FOREGROUND_TEST_CLAUDE_CLEAR_RESTART") == "before"
+                turn = "SELECT id,native_thread_id,resident_attempt FROM turns WHERE execution_harness='claude'"
+                if resident:
+                    [(local, native, attempt)] = journey.row(turn)
                     self.assertTrue(native and attempt)
+
+                def restart():
                     pid = journey.process.pid
                     journey.stop()
                     journey.start()
                     journey.wait_control_socket(journey.socket)
                     self.assertNotEqual(journey.process.pid, pid)
-                    self.assertEqual(journey.row(
-                        "SELECT id,native_thread_id,resident_attempt FROM turns WHERE execution_harness='claude'"),
-                        [(local, native, attempt)])
+                    self.assertEqual(journey.row(turn), [(local, native, attempt)])
+
+                if restart_before:
+                    restart()
+                pause_source = submit("/goal pause")
+                if resident:
+                    journey.wait(lambda: release.with_name("goal-clear-written").exists())
+                    if not restart_before:
+                        restart()
                     release.with_name("goal-clear-ack").touch()
 
                 def receipt():
@@ -2061,7 +2070,7 @@ state_root={json.dumps(str(state_root))}
                 "SELECT status FROM turns WHERE execution_harness='claude'") == [("completed",)])
             self.assertEqual(journey.row(
                 "SELECT count(*) FROM interaction_results WHERE body='Goal paused.'"), [(1,)])
-            if telegram and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1":
+            if resident:
                 journal = journey.root / "resident" / uuid.UUID(attempt).hex / "journal.sqlite"
                 with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
                     self.assertEqual(db.execute(

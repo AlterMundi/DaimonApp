@@ -515,7 +515,9 @@ control. A fresh native clear sentinel confirms the outcome. Gateway
 retains the paused condition on the original's receipt and publishes the
 confirmation while the current response can still finish.
 
-An unconfirmed write remains retained without another submission.
+A reattached collector reads the resident worker's recorded negotiation and
+written controls before admitting another one. An unconfirmed write remains
+retained without another submission.
 
 On a routed topic, an explicit paired `/goal resume` uses the confirmed pause
 in the same native session, scope and conversation generation. Gateway keeps the
