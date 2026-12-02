@@ -13,6 +13,58 @@ const PROTOCOL: &str = "daimon.resident-worker/v1";
 const BROKER_FRAME_BYTES: u64 = 529_408;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(super) fn verify_console_receipt_boundary(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    input_id: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags, params};
+    let path = config
+        .state_root
+        .join(attempt.simple().to_string())
+        .join("journal.sqlite");
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let frame = |table: &str, seq| -> Result<Value> {
+        let bytes: Vec<u8> = db.query_row(
+            &format!("SELECT CAST(frame AS BLOB) FROM {table} WHERE seq=?1"),
+            params![seq],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let start = frame("input", 1)?;
+    let decision = frame("input", 2)?;
+    let prepared = frame("output", 1)?;
+    let attempt = attempt.to_string();
+    for evidence in [&start, &decision, &prepared] {
+        ensure!(
+            evidence["schema"] == "daimon-gateway.claude-turn/v2"
+                && evidence["inputId"] == input_id
+                && evidence["sessionId"] == attempt,
+            "Terminal recovery has a different resident attempt"
+        );
+    }
+    let closed: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM input)=2
+             AND (SELECT count(*) FROM input WHERE status='written')=2
+             AND (SELECT count(*) FROM output)=1
+             AND (SELECT count(*) FROM terminal WHERE status='exited')=1",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        closed
+            && start["type"] == "start"
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native,
+        "Terminal recovery requires one committed original and a retired collector"
+    );
+    Ok(())
+}
+
 type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
 
 #[derive(Clone)]

@@ -74,6 +74,8 @@ pub(crate) mod model_activation;
 mod portable_rollout;
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
+#[cfg(target_os = "linux")]
+pub(crate) use routed_portable::ConsoleTerminalReceipt;
 pub(crate) use routed_portable::{
     ClaudeContextUnavailable, RoutedOutputAnchor, RoutedStartupEvidence, album_text,
 };

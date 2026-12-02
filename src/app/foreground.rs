@@ -1617,6 +1617,104 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn recover_claude_console(
+    app: &super::App,
+    human: i64,
+    id: &str,
+) -> Result<Value> {
+    use crate::{interaction::MatrixDestination, store::MatrixAuthor};
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let store = &app.shared.store;
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Console recovery requires its owner");
+    let input = store
+        .interaction_instruction(id, human)?
+        .context("Retained input missing")?;
+    let local = input.local_turn.context("Retained console turn missing")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Retained console session missing")?;
+    let session = store
+        .get_session(input.target)?
+        .context("Console topic missing")?;
+    let (engine, worker) = super::routing::portable_topic(&app.shared, input.target)
+        .context("Console topic route changed")?;
+    anyhow::ensure!(
+        engine == ForegroundEngine::Claude
+            && session.id == input.target_session
+            && input
+                .target_execution
+                .as_ref()
+                .and_then(|binding| binding.body.as_ref())
+                == Some(&worker.transport.source),
+        "Console topic or body binding changed"
+    );
+    let (attempt, body) = store.claude_console_recovery_binding(&input, local)?;
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &worker.transport.source
+    else {
+        anyhow::bail!("Console recovery requires a signed body");
+    };
+    let (_, observed_body) = super::matrix::authenticate_foreground_body(
+        &worker.transport,
+        &MatrixAuthor {
+            being_ref: being_ref.clone(),
+            embodiment_id: embodiment_id.clone(),
+        },
+    )
+    .await?;
+    anyhow::ensure!(body == observed_body, "Console body changed");
+    let resident = worker
+        .resident_worker
+        .as_ref()
+        .context("Resident console is unavailable")?;
+    resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+
+    let position = worker
+        .worker_command
+        .iter()
+        .position(|arg| arg == "--profile")
+        .context("No selected Claude worker profile")?;
+    anyhow::ensure!(position > 0, "No selected Claude launcher");
+    let profile = worker
+        .worker_command
+        .get(position + 1)
+        .context("Claude worker profile missing")?;
+    let mut child = tokio::process::Command::new(&worker.worker_command[0])
+        .args(&worker.worker_command[1..position])
+        .args(["--console-terminal-receipt", profile])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("Console receipt pipe missing")?;
+    let mut request = serde_json::to_vec(&json!({"topicId":session.id.to_string(),
+        "inputId":id,"sessionId":native,"workspace":session.cwd}))?;
+    request.push(b'\n');
+    stdin.write_all(&request).await?;
+    drop(stdin);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+        .await??;
+    anyhow::ensure!(
+        output.status.success(),
+        "No matching terminal receipt from this console"
+    );
+    let receipt: crate::store::ConsoleTerminalReceipt = serde_json::from_slice(&output.stdout)?;
+    let deliveries =
+        store.recover_claude_console_terminal(&input, local, attempt, &receipt, cfg.entry())?;
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, human, deliveries);
+    Ok(json!({"instruction":id,"local_turn":local,"phase":"accepted","native_session":native}))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn recover_resident_turn(
     app: &super::App,
     selected: crate::store::ResidentRecovery,
@@ -2624,15 +2722,16 @@ fn notice_routed_outcome(
     {
         if human_authored
             && instruction.local_turn == Some(local)
-            && store
+            && let Some(reason) = store
                 .retained_portable_preparation_failure(&input.id, input.human_id)?
                 .as_deref()
-                .is_some_and(super::routing::is_native_session_unavailable)
+                .filter(|reason| super::routing::is_native_session_unavailable(reason))
         {
             super::routing::notice_native_session_unavailable(
                 app.shared.clone(),
                 &instruction,
                 local,
+                reason,
             );
         } else if human_authored
             && instruction.context_unavailable

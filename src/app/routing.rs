@@ -551,11 +551,17 @@ pub(super) fn notice_native_session_unavailable(
     shared: Arc<AppShared>,
     input: &Instruction,
     local_turn: i64,
+    reason: &str,
 ) {
+    let message = if reason == "claude_resume_session_missing" {
+        "Your message is saved. This topic's session could not be resumed. To start a fresh session, use /new in the affected topic and send a short handoff with what you want to continue."
+    } else {
+        "Your message is saved. Gateway could not verify that this topic can continue its existing session. The message is still waiting for recovery."
+    };
     notice_when(
         shared,
         input.origin.clone(),
-        "Your message is saved. This topic's session could not be resumed. To start a fresh session, use /new in the affected topic and send a short handoff with what you want to continue.".into(),
+        message.into(),
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,
