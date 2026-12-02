@@ -1737,6 +1737,7 @@ pub(super) async fn recover_claude_console(
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
         );
     }
+    let sdk_abort = receipt_flag == "--sdk-topic-receipt";
     let correction = receipt_flag == "--console-correction-receipt";
     let unanswered = receipt_flag == "--console-unanswered-receipt";
     let root = if unanswered || correction {
@@ -1750,6 +1751,8 @@ pub(super) async fn recover_claude_console(
             resident::verify_unanswered_console_correction(resident, attempt, &root, id, native)?;
         }
         Some(root)
+    } else if sdk_abort {
+        None
     } else {
         resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
         None
@@ -1786,6 +1789,21 @@ pub(super) async fn recover_claude_console(
         output.status.success(),
         "No matching native receipt from this console"
     );
+    if sdk_abort {
+        anyhow::ensure!(
+            serde_json::from_slice::<Value>(&output.stdout)?
+                == json!({"topicId":session.id.to_string(),
+                "inputId":id,"sessionId":native,"workspace":session.cwd,"mode":"sdk"}),
+            "Selected topic is not on the ordinary Claude worker"
+        );
+        let scope = store.claude_sdk_abort_scope(&input, local, native)?;
+        resident::verify_retired_claude_sdk(resident, attempt, id, native, &scope)?;
+        store.reconcile_retired_claude_sdk(&input, local, attempt, native, &scope)?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
     if unanswered && let Some(root) = root.as_ref() {
         let receipt: crate::store::ConsoleUnansweredReceipt =
             serde_json::from_slice(&output.stdout)?;

@@ -816,16 +816,24 @@ pub(super) fn recover_on(
                                AND t.native_thread_id IS NOT NULL
                                AND (t.status='completed' OR (t.status='failed' AND EXISTS(
                                  SELECT 1 FROM interaction_instructions root
-                                 WHERE root.session_id=t.session_id AND root.phase='cancelled'
+                                 WHERE root.session_id=t.session_id
                                  AND json_extract(root.doc,'$.local_turn')=t.id
                                  AND json_extract(root.doc,'$.native_thread')=t.native_thread_id
-                                 AND json_extract(root.doc,'$.native_interrupt_confirmed')=1)))
+                                 AND ((root.phase='cancelled' AND json_extract(root.doc,'$.native_interrupt_confirmed')=1)
+                                   OR (root.phase='uncertain'
+                                      AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
+                                      AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)))))
+
                                AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
                                  WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
                                AND EXISTS(SELECT 1 FROM interaction_instructions i
-                                 WHERE i.session_id=t.session_id AND i.phase='accepted'
+                                 WHERE i.session_id=t.session_id
                                  AND json_extract(i.doc,'$.local_turn')=t.id
-                                 AND json_extract(i.doc,'$.native_thread')=t.native_thread_id)",
+                                 AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+                                 AND (i.phase='accepted' OR (i.phase='uncertain'
+                                      AND json_extract(i.doc,'$.native_input_accepted')=1
+                                      AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
+                                      AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)))",
                                 params![instruction.target_session, human],
                                 |row| row.get(0),
                             )

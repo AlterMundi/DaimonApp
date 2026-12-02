@@ -1062,6 +1062,14 @@ same native session, its committed input, the interruption, and acceptance of
 every submitted correction. This records the interruption and leaves the reply
 unconfirmed. The next eligible original can continue in the same session.
 
+For the ordinary Claude SDK, a retired worker can leave an accepted original
+without a terminal reply. Use `input reconcile-claude-sdk-abort INSTRUCTION`
+only when the resident journal proves an explicit worker abort after acceptance
+of the one committed original, with no additional submissions. Gateway checks
+the current ordinary worker, signed body, native scope and generation. The
+original and its outcome remain uncertain. Only a different, definitely unsent
+message may use the pinned session after reconciliation.
+
 The existing owner executions share writer coordination so actual integrator work can reach a busy native session. Ordinary starts through goal, merge and Nexus controls do not consume the integrator capacity quota. A routed
 instruction joins that actual local execution; it does not wait behind an
 unregistered native start. Native acceptance is matched to the individual

@@ -2190,6 +2190,8 @@ impl Store {
                    WHERE exposed.native_thread_id=ranked.native_thread_id AND exposed.scope=ranked.scope
                      AND (json_extract(i.doc,'$.native_claude_resume_fenced')=1
                           OR (exposed.status='failed' AND i.phase='uncertain'
+                              AND (json_extract(i.doc,'$.native_claude_sdk_abort_observed.native') IS NOT exposed.native_thread_id
+                                   OR json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn') IS NOT exposed.id)
                               AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)
                               AND NOT EXISTS (
@@ -2219,6 +2221,9 @@ impl Store {
                       AND ((i.phase='cancelled'
                             AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
                             AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id)
+                        OR (i.phase='uncertain'
+                            AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=ranked.native_thread_id
+                            AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=ranked.id)
                         OR (i.phase='retained_unsent'
                             AND json_extract(i.doc,'$.preparation_failure')='claude_resume_session_missing')
                         OR (i.phase IN ('rejected','uncertain')
@@ -3185,6 +3190,63 @@ impl Store {
             ],
         )?;
 
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claude_sdk_abort_scope(
+        &self,
+        input: &Instruction,
+        local: i64,
+        native: &str,
+    ) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT execution_native_scope FROM turns WHERE id=?1 AND session_id=?2
+               AND native_thread_id=?3 AND execution_harness='claude' AND status='failed'",
+            params![local, input.target_session, native],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_retired_claude_sdk(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        native: &str,
+        scope: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            "Topic is held"
+        );
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i
+             SET doc=json_set(doc,'$.native_claude_sdk_abort_observed',json_object('native',?4,'turn',?3,'attempt',?5))
+             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND json_extract(doc,'$.native_input_accepted')=1
+               AND json_type(doc,'$.native_claude_sdk_abort_observed') IS NULL
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                       AND t.resident_attempt=?5 AND t.execution_native_scope=?7 AND t.execution_harness='claude'
+                       AND t.status='failed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope],
+        )?;
+        anyhow::ensure!(changed == 1, "SDK turn or selected topic changed");
         tx.commit()?;
         Ok(())
     }

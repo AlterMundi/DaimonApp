@@ -382,6 +382,60 @@ fn interrupted_console_steers(
         .collect()
 }
 
+/// An SDK worker was killed and reaped after the original reached Claude,
+/// with no other writes. Its reply remains uncertain; its writer is retired.
+pub(super) fn verify_retired_claude_sdk(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let frames: (String, String, String, String) = db.query_row(
+        "SELECT CAST(s.frame AS TEXT),CAST(d.frame AS TEXT),CAST(p.frame AS TEXT),CAST(a.frame AS TEXT)
+         FROM input s,input d,output p,output a
+         WHERE s.seq=1 AND d.seq=2 AND p.seq=1 AND a.seq=2
+           AND s.status='written' AND d.status='written'
+           AND length(s.frame)<=?1 AND length(d.frame)<=?1 AND length(p.frame)<=?1 AND length(a.frame)<=?1
+           AND (SELECT count(*) FROM input)=2 AND (SELECT count(*) FROM output)=2
+           AND (SELECT count(*) FROM terminal)=1
+           AND EXISTS(SELECT 1 FROM terminal WHERE status='explicit_abort' AND code=-9)",
+        [BROKER_FRAME_BYTES],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).context("No retired SDK worker with exactly one accepted original")?;
+    let [start, decision, prepared, accepted] =
+        [frames.0, frames.1, frames.2, frames.3].map(|frame| serde_json::from_str::<Value>(&frame));
+    let (start, decision, prepared, accepted) = (start?, decision?, prepared?, accepted?);
+    let attempt = attempt.to_string();
+    ensure!(
+        [&start, &decision, &prepared, &accepted]
+            .iter()
+            .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                && frame["inputId"] == root
+                && frame["sessionId"] == attempt)
+            && start["type"] == "start"
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && decision["observeAcceptance"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && accepted["type"] == "input_accepted"
+            && accepted["nativeSessionId"] == native,
+        "Retired SDK worker did not accept an original in this pinned session"
+    );
+    Ok(())
+}
+
 type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
 
 #[derive(Clone)]
