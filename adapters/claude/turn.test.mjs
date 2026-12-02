@@ -558,6 +558,7 @@ test('Claude progress keeps tool names, child status and only the active draft',
         yield stream(text('No active message.'), false);
         yield stream({ type: 'message_start' }, false);
         yield stream(text('Later message for the same original.'), false);
+        yield stream(text('x'.repeat(511) + '🧪'), false);
         yield stream({ type: 'message_stop' }, false);
         yield assistant('streamed', 'Selected draft duplicate.');
         yield assistant('full', 'Text from an attributed assistant message.');
@@ -581,6 +582,7 @@ test('Claude progress keeps tool names, child status and only the active draft',
     { kind: 'subagent', status: 'started' },
     { kind: 'subagent', status: 'completed' },
     { kind: 'draft', text: 'Later message for the same original.' },
+    { kind: 'draft', text: 'x'.repeat(511) },
     { kind: 'draft', text: 'Text from an attributed assistant message.' },
   ]);
   assert.equal(result.text, 'Selected final.');

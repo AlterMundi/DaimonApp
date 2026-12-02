@@ -17,6 +17,11 @@ const MAX_COMPLETE_TEXT_BYTES = 256 * 1024;
 const MAX_REPLY_FIELDS_BYTES = 480 * 1024;
 const FULL_REPLY_NAME = 'respuesta-completa.md';
 
+function utf8Prefix(bytes, limit) {
+  // Streaming mode leaves an incomplete trailing code point undecoded.
+  return new TextDecoder().decode(bytes.subarray(0, limit), { stream: true });
+}
+
 async function boundedRootReply(text, outputDirectory) {
   const bytes = Buffer.from(text);
   if (bytes.length <= MAX_RESULT_BYTES) return { text };
@@ -31,9 +36,8 @@ async function boundedRootReply(text, outputDirectory) {
       // The native result remains successful even if file delivery is unavailable.
     }
   }
-  const preview = bytes.subarray(0, MAX_RESULT_BYTES - Buffer.byteLength(suffix));
-  // Streaming mode leaves an incomplete trailing code point undecoded.
-  const reply = { text: new TextDecoder().decode(preview, { stream: true }).trimEnd() + suffix };
+  const preview = utf8Prefix(bytes, MAX_RESULT_BYTES - Buffer.byteLength(suffix));
+  const reply = { text: preview.trimEnd() + suffix };
   if (!attached && bytes.length <= MAX_COMPLETE_TEXT_BYTES) {
     const complete = { ...reply, completeText: text };
     // Leave room for native usage/correlation fields in the worker frame.
@@ -70,7 +74,7 @@ function acknowledgementResult(value) {
   }
   return { text: value.message.trim(), handoffAcknowledgement: { question: value.question?.trim() ?? null } };
 }
-const MAX_CHECKPOINT_CHARS = 3000;
+const MAX_CHECKPOINT_BYTES = 3000;
 const TOOL_SEARCH_MIN_CATALOG = 10;
 
 // Operational guidance for the identity-first variant. Verify the native
@@ -246,7 +250,7 @@ export async function runClaudeTurn({
       if (rootDraft && native?.type === 'content_block_delta' && native.delta?.type === 'text_delta'
           && typeof native.delta.text === 'string' && native.delta.text.length > 0) {
         if (streamingMessage) displayedMessages.add(streamingMessage);
-        progress = { kind: 'draft', text: native.delta.text.slice(0, 512) };
+        progress = { kind: 'draft', text: utf8Prefix(Buffer.from(native.delta.text), 512) };
       }
       const block = native?.content_block;
       if (rootDraft && native?.type === 'content_block_start' && block?.type === 'tool_use'
@@ -261,9 +265,10 @@ export async function runClaudeTurn({
     if (event.type === 'assistant' && attributedReply && !event.ambient
         && typeof event.message?.id === 'string' && !displayedMessages.has(event.message.id)
         && Array.isArray(event.message.content)) {
-      const text = event.message.content
+      const joined = event.message.content
         .filter(block => block?.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text.slice(0, 512)).join('').slice(0, 512);
+        .map(block => utf8Prefix(Buffer.from(block.text), 512)).join('');
+      const text = utf8Prefix(Buffer.from(joined), 512);
       if (text.trim()) {
         displayedMessages.add(event.message.id);
         progress = { kind: 'draft', text };
@@ -588,7 +593,8 @@ export async function runClaudeTurn({
           goalIteration = iterations;
           if (goalReply && remainingCheckpoints) {
             remainingCheckpoints--;
-            await onProgress({ kind: 'checkpoint', iteration: iterations, text: goalReply.slice(0, MAX_CHECKPOINT_CHARS) });
+            const text = utf8Prefix(Buffer.from(goalReply), MAX_CHECKPOINT_BYTES);
+            await onProgress({ kind: 'checkpoint', iteration: iterations, text });
           }
           goalReply = undefined;
         }
