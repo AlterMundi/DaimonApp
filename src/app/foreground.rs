@@ -1617,6 +1617,49 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn recover_unreleased_claude_console(
+    app: &super::App,
+    human: i64,
+    id: &str,
+) -> Result<Value> {
+    let store = &app.shared.store;
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Console recovery requires its owner");
+    let input = store
+        .interaction_instruction(id, human)?
+        .context("Retained input missing")?;
+    let local = input.local_turn.context("Retained turn missing")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Retained session missing")?;
+    let (engine, worker) = super::routing::portable_topic(&app.shared, input.target)
+        .context("Console topic route changed")?;
+    anyhow::ensure!(
+        engine == ForegroundEngine::Claude
+            && input
+                .target_execution
+                .as_ref()
+                .and_then(|execution| execution.body.as_ref())
+                == Some(&worker.transport.source),
+        "Console topic or body binding changed"
+    );
+    let (attempt, _) = store.claude_console_recovery_binding(&input, local)?;
+    resident::verify_unreleased_console_original(
+        worker
+            .resident_worker
+            .as_ref()
+            .context("Resident console is unavailable")?,
+        attempt,
+        id,
+        native,
+    )?;
+    store.reconcile_unreleased_claude_console(&input, local, attempt)?;
+    let (recovered, phase) = super::routing::recover_retained_telegram(app, human, id).await?;
+    Ok(json!({"recovered":recovered,"phase":phase,"previous_attempt":attempt}))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn recover_claude_console(
     app: &super::App,
     human: i64,
@@ -2696,7 +2739,9 @@ pub(super) async fn run_routed_portable(
             {
                 return Ok(json!({"phase":"not_submitted","contextUnavailable":true}));
             }
-            let mut outcome = result?;
+            let mut outcome = result.inspect_err(|error| {
+                tracing::warn!(local_turn=local, harness=engine.harness().name(), cause=%error, "Portable native turn failed");
+            })?;
             if !cancel.is_cancelled() && missing_resume_scope(&outcome).is_some() {
                 outcome["contextUnavailable"] = json!(true);
             }

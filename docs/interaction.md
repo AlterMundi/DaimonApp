@@ -138,6 +138,13 @@ as unconfirmed and releases only that attempt's resume fence. Neither the
 original nor the correction is submitted again. The next admitted input can
 resume the same Claude session with its retained transcript.
 
+If a Claude console worker exited after preparation and its broker never
+recorded any release decision, the local owner can use
+`input recover-unreleased-claude-console INSTRUCTION` for the exact direct
+Telegram original. Gateway requires a terminal, matching broker journal with
+no second input and no native acceptance receipt. It keeps that failed attempt
+and uses the ordinary same-session recovery writer to submit the original once.
+
 For a Gateway binary replacement, the owner socket can arm
 `rollout begin UUID` before checking active resident workers.
 `rollout status UUID` reports how many routed portable turns still lack their

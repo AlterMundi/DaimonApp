@@ -27,6 +27,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input recover-retained-telegram ")
         || args.starts_with("input recover-claude-console ")
         || args.starts_with("input reconcile-claude-console ")
+        || args.starts_with("input recover-unreleased-claude-console ")
         || args.starts_with("input topic-projects ")
     {
         bail!("Paired Conversation input controls require the local owner socket");
@@ -247,6 +248,12 @@ pub(super) async fn command(
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
         return super::foreground::recover_claude_console(app, human, &id, false).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_unreleased_claude_console(app, human, &id).await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console ") {

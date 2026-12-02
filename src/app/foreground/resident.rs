@@ -65,6 +65,50 @@ pub(super) fn verify_console_receipt_boundary(
     Ok(())
 }
 
+/// The resident console never writes an original before a committed decision.
+pub(super) fn verify_unreleased_console_original(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    original: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (start, prepared): (String, String) = db
+        .query_row(
+            "SELECT CAST(i.frame AS TEXT),CAST(o.frame AS TEXT) FROM input i,output o
+         WHERE i.seq=1 AND i.status='written' AND o.seq=1
+           AND length(i.frame)<=?1 AND length(o.frame)<=?1
+           AND (SELECT count(*) FROM input)=1 AND (SELECT count(*) FROM output)=1
+           AND (SELECT count(*) FROM terminal)=1
+           AND EXISTS(SELECT 1 FROM terminal WHERE status='exited' AND code<>0)",
+            [BROKER_FRAME_BYTES],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("No terminal, unreleased console receipt")?;
+    let start: Value = serde_json::from_str(&start)?;
+    let prepared: Value = serde_json::from_str(&prepared)?;
+    let attempt = attempt.to_string();
+    ensure!(
+        start["type"] == "start"
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && [start, prepared]
+                .iter()
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == original
+                    && frame["sessionId"] == attempt),
+        "Console receipt coordinates changed"
+    );
+    Ok(())
+}
+
 /// A retired worker reported completion for an earlier reply while its final
 /// accepted correction lacked a result. Keep the correction accepted.
 pub(super) fn verify_unanswered_console_correction(
@@ -681,4 +725,53 @@ fn collect(
         }
     });
     Broker(requests)
+}
+
+#[cfg(test)]
+mod unreleased_console_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_requires_terminal_without_any_decision_frame() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = uuid::Uuid::new_v4();
+        let directory = root.path().join(attempt.simple().to_string());
+        std::fs::create_dir(&directory)?;
+        let db = rusqlite::Connection::open(directory.join("journal.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE input(seq INTEGER,frame BLOB,status TEXT);
+             CREATE TABLE output(seq INTEGER,frame BLOB);
+             CREATE TABLE terminal(status TEXT,code INTEGER);",
+        )?;
+        let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+            "inputId":"original","sessionId":attempt,"type":"start"});
+        db.execute(
+            "INSERT INTO input VALUES(1,?1,'written')",
+            [frame.to_string()],
+        )?;
+        frame["type"] = json!("prepare_submission");
+        frame["nativeSessionId"] = json!("original-native");
+        db.execute("INSERT INTO output VALUES(1,?1)", [frame.to_string()])?;
+        let config = ResidentWorkerConfig {
+            state_root: root.path().into(),
+            broker_command: vec![],
+            systemd_run: PathBuf::new(),
+        };
+        assert!(
+            verify_unreleased_console_original(&config, attempt, "original", "original-native")
+                .is_err()
+        );
+        db.execute("INSERT INTO terminal VALUES('exited',1)", [])?;
+        verify_unreleased_console_original(&config, attempt, "original", "original-native")?;
+        assert!(
+            verify_unreleased_console_original(&config, attempt, "other", "original-native")
+                .is_err()
+        );
+        db.execute("INSERT INTO input VALUES(2,'{}','unconfirmed')", [])?;
+        assert!(
+            verify_unreleased_console_original(&config, attempt, "original", "original-native")
+                .is_err()
+        );
+        Ok(())
+    }
 }

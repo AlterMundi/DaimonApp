@@ -2159,6 +2159,8 @@ impl Store {
                 FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
                 WHERE p.id<t.id AND p.id>?4 AND p.execution_harness='claude'
                   AND p.execution_generation=t.execution_generation
+                  AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
+                        AND value=json_quote(p.resident_attempt))
                   AND (p.execution_native_scope='resume_unavailable'
                        OR (p.native_thread_id IS NOT NULL
                            AND json_extract(p.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
@@ -3125,6 +3127,66 @@ impl Store {
             None,
             Some((attempt, receipt)),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_unreleased_claude_console(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            "Topic is held"
+        );
+        let source = super::routing::source_on(&tx, &input.id, input.human_id)?;
+        let update = source
+            .update_id
+            .context("Expected a direct Telegram original")?;
+        anyhow::ensure!(
+            source.origin.chat_id == input.target.chat_id
+                && source.origin.thread_id == input.target.thread_id
+                && source.channel.starts_with("telegram:"),
+            "Expected the owning Telegram original"
+        );
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i SET phase='retained_unsent',
+               doc=json_set(doc,'$.phase','retained_unsent','$.console_unreleased_attempt',?4)
+             WHERE i.id=?1 AND i.phase='uncertain'
+               AND json_extract(doc,'$.local_turn')=?2
+               AND coalesce(json_extract(doc,'$.native_input_accepted'),0)=0
+               AND json_extract(doc,'$.native_turn') IS NULL
+               AND NOT EXISTS(SELECT 1 FROM native_input_receipts WHERE update_id=?5)
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?2 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+                 JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 WHERE t.id=?2 AND t.session_id=i.session_id AND s.creator_user_id=?3 AND s.busy=0
+                   AND t.resident_attempt=?4 AND t.status='failed' AND t.execution_harness='claude'
+                   AND t.native_thread_id=json_extract(i.doc,'$.native_thread')
+                   AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.session_id=s.id
+                     AND (newer.status='running' OR (newer.id>t.id AND newer.native_thread_id IS NOT NULL))))",
+            params![input.id,local,input.human_id,attempt.to_string(),update,self.instance_id],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Unreleased Claude attempt or selected topic changed"
+        );
+        tx.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+            params![
+                format!("claude_console_unreleased:{local}"),
+                attempt.to_string()
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

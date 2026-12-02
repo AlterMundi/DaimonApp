@@ -775,7 +775,8 @@ pub(super) fn recover_on(
                          JOIN interaction_instructions i ON i.session_id=t.session_id
                          WHERE t.id=?1 AND i.id=?2 AND i.phase='retained_unsent'
                            AND t.from_user_id=?3 AND t.status='failed' AND t.execution_harness='claude'
-                           AND t.native_thread_id IS NULL AND t.resident_attempt IS NULL)",
+                           AND ((t.native_thread_id IS NULL AND t.resident_attempt IS NULL)
+                           OR json_extract(i.doc,'$.console_unreleased_attempt')=t.resident_attempt))",
                         params![instruction.local_turn, id, human],
                         |row| row.get(0),
                     )?;
@@ -807,7 +808,9 @@ pub(super) fn recover_on(
                                 "SELECT t.native_thread_id FROM turns t
                              JOIN sessions s ON s.id=t.session_id AND s.busy=0
                              JOIN conversation_entry_generations g ON g.session_id=t.session_id
-                             WHERE t.id=(SELECT MAX(id) FROM turns WHERE session_id=?1 AND native_thread_id IS NOT NULL)
+                             WHERE t.id=(SELECT MAX(p.id) FROM turns p WHERE p.session_id=?1 AND p.native_thread_id IS NOT NULL
+                               AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
+                                  AND value=json_quote(p.resident_attempt)))
                                AND t.from_user_id=?2 AND t.execution_harness='claude'
                                AND t.execution_generation=g.generation
                                AND t.status='completed' AND t.native_thread_id IS NOT NULL
