@@ -657,6 +657,7 @@ pub(super) struct ReattachedWorker {
     pub replied_call: u64,
     pub controller: bool,
     pub steer_ids: Vec<String>,
+    pub goal_clear_ids: Vec<String>,
     pub interrupt_sent: bool,
     pub targeted_interrupt: bool,
     pub steering: bool,
@@ -686,6 +687,7 @@ pub(super) async fn reattach_committed(
         controller,
         steering,
         steer_ids,
+        goal_clear_ids,
         interrupt_sent,
         targeted_interrupt,
         progress_after,
@@ -716,7 +718,9 @@ pub(super) async fn reattach_committed(
         let mut seq = 2;
         let mut last_call = 0;
         let steering = decision["receipt"]["steering"] == true;
+        let live_goal_clear = steering && decision["receipt"]["liveGoalClear"] == true;
         let mut steer_ids = Vec::new();
+        let mut goal_clear_ids = Vec::new();
         let mut interrupt_sent = false;
         let targeted_interrupt = decision["receipt"]["targetedInterrupt"] == true;
         loop {
@@ -752,6 +756,19 @@ pub(super) async fn reattach_committed(
                 Some("interrupt") if targeted_interrupt && !interrupt_sent => {
                     interrupt_sent = true;
                 }
+                Some("goal_clear")
+                    if live_goal_clear && goal_clear_ids.len() < super::MAX_WORKER_STEERS =>
+                {
+                    let id = frame["operationId"]
+                        .as_str()
+                        .context("Resident goal control has no retained ID")?;
+                    ensure!(
+                        uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+                            && !goal_clear_ids.iter().any(|prior| prior == id),
+                        "Resident goal control ID changed or was repeated"
+                    );
+                    goal_clear_ids.push(id.to_owned());
+                }
                 _ => anyhow::bail!("Resident input requires independent reconciliation"),
             }
             seq += 1;
@@ -762,6 +779,7 @@ pub(super) async fn reattach_committed(
             controller,
             steering,
             steer_ids,
+            goal_clear_ids,
             interrupt_sent,
             targeted_interrupt,
             progress_after,
@@ -785,6 +803,7 @@ pub(super) async fn reattach_committed(
         replied_call: last_call,
         controller,
         steer_ids,
+        goal_clear_ids,
         interrupt_sent,
         targeted_interrupt,
         steering,

@@ -2566,9 +2566,9 @@ mod tests {
             let mut recovery = store.resident_recoveries().unwrap().pop().unwrap();
             assert_eq!(recovery.instruction.id, delivered.id);
             recovery.cursor += 1;
-            assert!(!store.adopt_resident_recovery(&recovery, &[]).unwrap());
+            assert!(!store.adopt_resident_recovery(&recovery, &[], &[]).unwrap());
             recovery.cursor -= 1;
-            assert!(store.adopt_resident_recovery(&recovery, &[]).unwrap());
+            assert!(store.adopt_resident_recovery(&recovery, &[], &[]).unwrap());
             assert!(
                 !store
                     .interaction_session_input_allowed(&delivered.id, 100)

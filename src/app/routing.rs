@@ -1978,13 +1978,24 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         .store
         .interaction_author(&i.id, i.human_id)?
         .is_some();
+    let live_claude_goal_clear = claude
+        && !attributed
+        && source.transcription.is_none()
+        && crate::interaction::ClaudeGoalClear::from_command(&i.text).is_some()
+        && active
+            .claude_goal_clear
+            .lock()
+            .expect("goal control mutex poisoned")
+            .is_some()
+        && ((source.update_id.is_some() && !relayed(&i))
+            || app.shared.store.routed_conversation_claude_goal(&i)?);
     let needs_human_turn = !attributed
         && source.tribu_source.is_none()
         && !active.human_steer_allowed(&app.shared.store, i.target, i.human_id)?;
     let needs_fresh_worker_turn = portable_steer
         && (source.tribu_source.is_some()
             || !source.telegram_files.is_empty()
-            || native_claude_goal(&i.text)
+            || (native_claude_goal(&i.text) && !live_claude_goal_clear)
             || app
                 .shared
                 .store
@@ -2037,7 +2048,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         }
         return Ok(());
     }
-    let text = if claude && source.update_id.is_some() && !relayed(&i) {
+    let text = if live_claude_goal_clear || (claude && source.update_id.is_some() && !relayed(&i)) {
         i.text.clone()
     } else {
         match super::nexus::input_prompt(
@@ -2186,6 +2197,20 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         .is_ok_and(|input| {
                             input.is_some_and(|input| input.phase == P::Cancelled)
                         }) => {}
+            Some(Err(CodexSteerError::Rejected(_))) if live_claude_goal_clear => {
+                let _ = app.shared.store.interaction_transport(
+                    &i.id,
+                    i.human_id,
+                    active.turn_id,
+                    P::Rejected,
+                    None,
+                );
+                notice(
+                    app.shared.clone(),
+                    i.origin,
+                    "The goal control was not sent.".into(),
+                );
+            }
             Some(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired)) => {
                 if app
                     .shared

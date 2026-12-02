@@ -504,3 +504,16 @@ A live quota continuation can read its topic's retained requests and canonical
 results once the pinned Claude session is bound. Those reads use the current
 owner, generation and active continuation claim. Reading a result in this turn
 does not start a helper, dispatch a return or establish new delegation authority.
+
+## Live Claude console control
+
+A paired human can send `/goal pause` or `/goal clear` to the topic that
+owns a running Claude console goal. This path requires the active worker
+to negotiate `liveGoalClear`. Gateway correlates the retained original,
+turn binding, native session and selected condition before sending the
+control. A fresh native clear sentinel confirms the outcome. Gateway
+retains the paused condition on the original's receipt and publishes the
+confirmation while the current response can still finish.
+
+An unconfirmed write remains retained without another submission.
+The active collector path is separate from any subsequent resume.

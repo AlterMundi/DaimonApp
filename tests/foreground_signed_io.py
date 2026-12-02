@@ -177,7 +177,8 @@ operator.main()
                 initial_database = database.read_bytes()
             journey = CanonicalRouting(gateway) if mixed or inverse else Inputs(gateway)
             self.addCleanup(journey.close)
-            live_correction = os.environ.get("FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION") == "1"
+            console_test = os.environ.get("FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION")
+            live_correction = console_test in {"1", "clear"}
             output_mode = os.environ.get("FOREGROUND_TEST_CLAUDE_OUTPUT_ARTIFACTS")
             output_artifacts = output_mode in {"1", "text"}
             harness_switch = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_HARNESS_SWITCH") == "1"
@@ -586,7 +587,9 @@ timeout_seconds=5
                                os.environ["CLAUDE_TEST_LIVE_CONSOLE_PROFILE"], marker]
                 elif live_correction:
                     command = [sys.executable, "-B", str(Path(__file__).with_name(
-                        "claude_live_correction_worker.py")), str(root / "live-correction-release")]
+                        "claude_live_correction_worker.py")), str(root / "live-correction-release"), console_test]
+                    if console_test == "clear" and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1":
+                        command.append("restart")
                 if signed_interrupt == "before":
                     command = ["/bin/sh", "-c", 'sleep 60; exec "$@"', "--", *command]
                 journey.config.write_text(journey.config.read_text() + f"""
@@ -636,7 +639,10 @@ state_root={json.dumps(str(state_root))}
                     journey.start()
                     journey.wait_control_socket(journey.socket)
                     if live_correction and not telegram_topic:
-                        self._live_correction(journey, root, telegram=False, real_console=real_console)
+                        if console_test == "clear":
+                            self._live_goal_pause(journey, root, telegram=False)
+                        else:
+                            self._live_correction(journey, root, telegram=False, real_console=real_console)
                         return
                     if output_artifacts and not telegram_topic:
                         if output_mode == "text":
@@ -671,7 +677,10 @@ state_root={json.dumps(str(state_root))}
                         )
                         try:
                             if live_correction:
-                                self._live_correction(journey, root, telegram=True, real_console=real_console)
+                                if console_test == "clear":
+                                    self._live_goal_pause(journey, root, telegram=True)
+                                else:
+                                    self._live_correction(journey, root, telegram=True, real_console=real_console)
                             elif resident_telegram:
                                 self._telegram_resident_draft(journey, provider, adapter)
                             elif visible_handoff:
@@ -1984,6 +1993,80 @@ state_root={json.dumps(str(state_root))}
                 self.assertEqual(journey.process.pid, gateway_pid)
             finally:
                 stop_adapter(adapter)
+
+        def _live_goal_pause(self, journey, root, *, telegram):
+            from conversation_cold_entry_http_io import Browser
+
+            browser = Browser(journey, companion=True, companion_workspace=True)
+            self.addCleanup(browser.provider.close)
+            self.addCleanup(browser.client.close)
+            topic = next(row for row in browser.get("/api/interaction/sessions")["sessions"]
+                         if row["audio_key"] == "100:7")
+            path = f"/api/interaction/sessions/{topic['id']}"
+            baseline = len(journey.telegram_methods)
+            condition = "Finish the isolated fixture after a verified pause."
+
+            def submit(text):
+                if telegram:
+                    return journey.admit(text, topic=7)
+                return browser.text(text, reply=topic["destination"])[0]
+
+            submit("/goal " + condition)
+            release = root / "live-correction-release"
+            try:
+                journey.wait(lambda: journey.row(
+                    """SELECT json_extract(i.doc,'$.native_input_accepted')
+                       FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+                       WHERE t.execution_harness='claude'"""
+                ) == [(1,)])
+                pause_source = submit("/goal pause")
+                if telegram and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1":
+                    journey.wait(lambda: release.with_name("goal-clear-written").exists())
+                    [(local, native, attempt)] = journey.row(
+                        "SELECT id,native_thread_id,resident_attempt FROM turns WHERE execution_harness='claude'")
+                    self.assertTrue(native and attempt)
+                    pid = journey.process.pid
+                    journey.stop()
+                    journey.start()
+                    journey.wait_control_socket(journey.socket)
+                    self.assertNotEqual(journey.process.pid, pid)
+                    self.assertEqual(journey.row(
+                        "SELECT id,native_thread_id,resident_attempt FROM turns WHERE execution_harness='claude'"),
+                        [(local, native, attempt)])
+                    release.with_name("goal-clear-ack").touch()
+
+                def receipt():
+                    return journey.row("""SELECT i.phase,json_extract(i.doc,'$.claude_goal_control.state'),
+                                  json_extract(i.doc,'$.claude_goal_control.condition'),
+                                  json_extract(i.doc,'$.claude_goal_control.receipt'),t.status
+                        FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+                        WHERE json_extract(i.doc,'$.text')='/goal pause'""")
+
+                journey.wait(lambda: any(row[1] == "paused" for row in receipt()))
+                phase, state, retained, native_receipt, running = receipt()[0]
+                self.assertEqual((phase, state, retained, running), ("accepted", "paused", condition, "running"))
+                self.assertEqual(str(uuid.UUID(native_receipt)), native_receipt)
+                if telegram:
+                    journey.wait(lambda: journey.has("Goal paused.", 7))
+                    self.assertEqual([payload["reply_parameters"]["message_id"]
+                                      for message, payload in journey.messages if message["text"] == "Goal paused."],
+                                     [pause_source])
+                else:
+                    journey.wait(lambda: any(item.get("text") == "Goal paused." for item in browser.get(path)["items"]))
+                    self.assertEqual(len(journey.telegram_methods), baseline)
+            finally:
+                release.with_name("goal-clear-ack").touch()
+                release.touch()
+            journey.wait(lambda: journey.row(
+                "SELECT status FROM turns WHERE execution_harness='claude'") == [("completed",)])
+            self.assertEqual(journey.row(
+                "SELECT count(*) FROM interaction_results WHERE body='Goal paused.'"), [(1,)])
+            if telegram and os.environ.get("FOREGROUND_TEST_TELEGRAM_RESIDENT") == "1":
+                journal = journey.root / "resident" / uuid.UUID(attempt).hex / "journal.sqlite"
+                with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT status FROM input WHERE json_extract(frame,'$.type')='goal_clear'"
+                    ).fetchall(), [("written",)])
 
         def _live_correction(self, journey, root, *, telegram, real_console=None):
             from conversation_cold_entry_http_io import Browser

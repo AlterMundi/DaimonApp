@@ -1836,6 +1836,7 @@ impl Store {
         &self,
         selected: &ResidentRecovery,
         steers: &[String],
+        goal_clears: &[String],
     ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1863,11 +1864,17 @@ impl Store {
             ],
         )?;
         if adopted == 1 {
-            for id in steers {
+            for (id, goal_control) in steers
+                .iter()
+                .map(|id| (id, false))
+                .chain(goal_clears.iter().map(|id| (id, true)))
+            {
                 let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
                     .context("Resident correction is not retained")?;
                 anyhow::ensure!(
-                    matches!(steer.phase, Phase::Steering | Phase::Accepted)
+                    (matches!(steer.phase, Phase::Steering | Phase::Accepted)
+                        || (goal_control
+                            && matches!(steer.phase, Phase::Uncertain | Phase::Rejected)))
                         && steer.local_turn == input.local_turn
                         && steer.target_execution == input.target_execution
                         && steer.native_thread == input.native_thread
@@ -2964,6 +2971,106 @@ impl Store {
             &anchor,
             &format!("{prefix}{reply_id}"),
             text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn settle_live_claude_goal_clear(
+        &self,
+        root: &Instruction,
+        local: i64,
+        operation: Uuid,
+        receipt: Uuid,
+        condition: &str,
+        projection_entry: Option<SessionKey>,
+    ) -> Result<Vec<Delivery>> {
+        use crate::interaction::ClaudeGoalClear;
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = super::interaction::instruction_on(&tx, &root.id, root.human_id)?
+            .context("Live Claude goal control has no retained root")?;
+        let operation = operation.to_string();
+        let next = super::interaction::instruction_on(&tx, &operation, root.human_id)?
+            .context("Live Claude goal control has no retained original")?;
+        let action = ClaudeGoalClear::from_command(&next.text)
+            .context("Retained original is not a Claude goal clear or pause")?;
+        let native = active
+            .native_thread
+            .as_deref()
+            .context("No Claude native session")?;
+        let anchor = format!("gateway:claude:{}", active.id);
+        let receipt = receipt.to_string();
+        if next.phase == Phase::Accepted
+            && next.local_turn == Some(local)
+            && next.native_thread.as_deref() == Some(native)
+            && tx.query_row(
+                "SELECT coalesce(json_extract(doc,'$.claude_goal_control.receipt')=?2,0)
+                 FROM interaction_instructions WHERE id=?1",
+                params![operation, receipt],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            active.phase == Phase::Submitting
+                && active.local_turn == Some(local)
+                && active
+                    .target_execution
+                    .as_ref()
+                    .is_some_and(|b| b.harness == Harness::Claude)
+                && matches!(next.phase, Phase::Steering | Phase::Uncertain)
+                && next.local_turn == Some(local)
+                && next.native_thread.as_deref() == Some(native)
+                && next.target_execution == active.target_execution
+                && crate::interaction::claude_live_goal_condition(&active.text).as_deref()
+                    == Some(condition)
+                && paired_host_access_on(&tx, &next)?
+                && super::session_requests::author_on(&tx, &next.input_id)?.is_none()
+                && current_on(&tx, &active, &self.instance_id)?
+                && current_on(&tx, &next, &self.instance_id)?,
+            "Live Claude goal receipt does not match its admitted execution"
+        );
+        let paused = action == ClaudeGoalClear::Pause;
+        let doc = json!({
+            "receipt": receipt,
+            "state": if paused { "paused" } else { "cleared" },
+            "condition": if paused { Some(condition) } else { None },
+        });
+        tx.execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.claude_goal_control',json(?2))
+             WHERE id=?1",
+            params![operation, doc.to_string()],
+        )?;
+        let admitted = super::interaction::transport_on(
+            &tx,
+            &operation,
+            root.human_id,
+            local,
+            Phase::Accepted,
+            Some(&anchor),
+        )?;
+        if let Some(entry) = projection_entry {
+            super::topic_publications::accepted_portable_original_on(&tx, &admitted, local, entry)?;
+        }
+        let result = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &operation,
+            root.human_id,
+            local,
+            native,
+            &anchor,
+            &format!("claude-correction:{operation}:{receipt}"),
+            if paused {
+                "Goal paused."
+            } else {
+                "Goal cleared."
+            },
             true,
             true,
         )?;

@@ -882,6 +882,45 @@ pub(crate) fn native_claude_goal_control(text: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeGoalClear {
+    Clear,
+    Pause,
+}
+
+impl ClaudeGoalClear {
+    pub(crate) fn from_command(text: &str) -> Option<Self> {
+        let argument = text.trim_end().strip_prefix("/goal ")?.trim();
+        if argument.eq_ignore_ascii_case("pause") {
+            Some(Self::Pause)
+        } else if native_claude_goal_control(text) {
+            Some(Self::Clear)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn claude_live_goal_condition(text: &str) -> Option<String> {
+    if native_claude_goal_control(text) || ClaudeGoalClear::from_command(text).is_some() {
+        return None;
+    }
+    let argument = text.trim_end().strip_prefix("/goal ")?;
+    let condition = argument
+        .split([
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}',
+            '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!condition.is_empty()
+        && !condition.eq_ignore_ascii_case("resume")
+        && condition.chars().count() <= 4000)
+        .then_some(condition)
+}
+
 /// A selector is deliberate only at the beginning of the human's message.
 /// Quoted text, code blocks and incidental mentions remain ordinary content.
 pub fn explicit_selector(text: &str) -> Option<(&str, &str)> {
@@ -1157,6 +1196,8 @@ pub struct Instruction {
     pub context_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_control_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_goal_control: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_tool_declined: bool,
     /// Captured for this dispatch attempt; async continuations must not adopt a
@@ -1303,6 +1344,25 @@ pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_goal_controls_distinguish_commands_from_goal_conditions() {
+        assert!(matches!(
+            ClaudeGoalClear::from_command("/goal pause"),
+            Some(ClaudeGoalClear::Pause)
+        ));
+        assert!(matches!(
+            ClaudeGoalClear::from_command("/goal CANCEL"),
+            Some(ClaudeGoalClear::Clear)
+        ));
+        assert!(ClaudeGoalClear::from_command("/goal pause after review").is_none());
+        assert!(ClaudeGoalClear::from_command("/goal").is_none());
+        assert!(claude_live_goal_condition("/goal resume").is_none());
+        assert_eq!(
+            claude_live_goal_condition("/goal First line\r\n second line").as_deref(),
+            Some("First line second line")
+        );
+    }
 
     #[test]
     fn native_claude_goal_inspection_and_clear_use_the_selected_session() {
