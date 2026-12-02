@@ -326,9 +326,20 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     accepted = """FROM interaction_instructions i
         JOIN interaction_sources s ON s.id=i.input_id
         JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')"""
-    final = """r.local_turn=t.id AND r.native_thread=t.native_thread_id
-          AND r.native_turn=json_extract(i.doc,'$.native_turn') AND r.item_id='final'
-          AND length(trim(r.body))>0 AND t.status='completed'"""
+    live_correction = """t.execution_harness='claude'
+          AND r.item_id LIKE ('claude-correction:'||i.id||':%')"""
+    final = f"""r.local_turn=t.id AND r.native_thread=t.native_thread_id
+          AND r.native_turn=json_extract(i.doc,'$.native_turn')
+          AND length(trim(r.body))>0
+          AND ((r.item_id='final' AND t.status='completed' AND NOT EXISTS (
+                SELECT 1 FROM interaction_results live WHERE live.local_turn=t.id
+                AND live.native_thread=t.native_thread_id AND live.native_turn=r.native_turn
+                AND live.item_id LIKE ('claude-correction:'||i.id||':%')))
+               OR ({human_original} AND {live_correction}))"""
+    answer_time = f"""CASE WHEN {live_correction} THEN
+          (SELECT m.observed_at FROM interaction_native_messages m WHERE m.native_thread=r.native_thread
+           AND m.native_turn=r.native_turn AND m.item_id=r.item_id)
+          ELSE t.completed_at END"""
     # An older Gateway can serve this dashboard during a rolling update. Its
     # selected answer remains readable before it exposes the scoped request view.
     has_request_view = db.execute("""SELECT 1 FROM sqlite_schema
@@ -417,7 +428,7 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
         where, bound = 'r.rowid=?', event // 2
     else:
         where = 'r.rowid>=?' if ordered else 'r.rowid<=?'
-    rows = db.execute(f'''SELECT r.rowid,t.started_at,t.completed_at,
+    rows = db.execute(f'''SELECT r.rowid,t.started_at,{answer_time},
         CASE WHEN p.id IS NULL THEN json_extract(s.doc,'$.text') ELSE handoff.body END,
         r.body,{original_id},handoff.id IS NOT NULL {source} AND {where}
         ORDER BY r.rowid {order} LIMIT {MAX_ITEMS + 1}''', (*scope, bound))

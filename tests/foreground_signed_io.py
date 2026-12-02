@@ -177,6 +177,7 @@ operator.main()
                 initial_database = database.read_bytes()
             journey = CanonicalRouting(gateway) if mixed or inverse else Inputs(gateway)
             self.addCleanup(journey.close)
+            live_correction = os.environ.get("FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION") == "1"
             harness_switch = telegram_topic and os.environ.get("FOREGROUND_TEST_CLAUDE_HARNESS_SWITCH") == "1"
             visible_handoff = os.environ.get("FOREGROUND_TEST_VISIBLE_HANDOFF") if telegram_topic else None
             if visible_handoff not in {"1", "entry", "steer"}:
@@ -187,7 +188,7 @@ operator.main()
                 # The seeded topics represent an existing embedded Telegram
                 # install. Only that predecessor runs in the legacy role.
                 selected_binary = journey.binary
-                if Path(selected_binary).name == "daimon-gateway" and telegram_topic:
+                if Path(selected_binary).name == "daimon-gateway" and (telegram_topic or live_correction):
                     predecessor = journey.root / "telecodex"
                     predecessor.symlink_to(Path(selected_binary).resolve())
                     journey.binary = str(predecessor)
@@ -251,6 +252,11 @@ operator.main()
                     '[telegram]\nexternal_polling=true\nexternal_bot_id=123\n'
                     'api_base="http://127.0.0.1:1"\n',
                 )
+                if live_correction and not telegram_topic:
+                    gateway_config = gateway_config.replace(
+                        '[telegram]\nexternal_polling=true\nexternal_bot_id=123\n',
+                        '[telegram]\nenabled=false\n', 1,
+                    )
                 journey.config.write_text(gateway_config)
                 if not (mixed or inverse):
                     (journey.root / "codex").write_text("#!/bin/sh\nexit 7\n")
@@ -571,6 +577,9 @@ command={json.dumps([*sender,"--we-origin",body])}
 source={{kind="body",being_ref="{being}",embodiment_id="{sender_source["embodiment_id"]}"}}
 timeout_seconds=5
 """
+                if live_correction:
+                    command = [sys.executable, "-B", str(Path(__file__).with_name(
+                        "claude_live_correction_worker.py")), str(root / "live-correction-release")]
                 if signed_interrupt == "before":
                     command = ["/bin/sh", "-c", 'sleep 60; exec "$@"', "--", *command]
                 journey.config.write_text(journey.config.read_text() + f"""
@@ -619,6 +628,9 @@ state_root={json.dumps(str(state_root))}
                 try:
                     journey.start()
                     journey.wait_control_socket(journey.socket)
+                    if live_correction and not telegram_topic:
+                        self._live_correction(journey, root, telegram=False)
+                        return
                     if harness_switch:
                         self._claude_harness_switch(journey, provider)
                         return
@@ -645,7 +657,9 @@ state_root={json.dumps(str(state_root))}
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                         )
                         try:
-                            if resident_telegram:
+                            if live_correction:
+                                self._live_correction(journey, root, telegram=True)
+                            elif resident_telegram:
                                 self._telegram_resident_draft(journey, provider, adapter)
                             elif visible_handoff:
                                 self._visible_handoff(journey, provider, entry=visible_handoff == "entry",
@@ -1947,6 +1961,57 @@ state_root={json.dumps(str(state_root))}
                 self.assertEqual(journey.process.pid, gateway_pid)
             finally:
                 stop_adapter(adapter)
+
+        def _live_correction(self, journey, root, *, telegram):
+            from conversation_cold_entry_http_io import Browser
+
+            browser = Browser(journey, companion=True, companion_workspace=True)
+            self.addCleanup(browser.provider.close)
+            self.addCleanup(browser.client.close)
+            alpha = next(row for row in browser.get("/api/interaction/sessions")["sessions"]
+                         if row["audio_key"] == "100:7")
+            path = f"/api/interaction/sessions/{alpha['id']}"
+            body = "The synthetic goal is still running."
+            release = root / "live-correction-release"
+
+            def submit(text):
+                if telegram:
+                    return journey.admit(text, topic=7)
+                return browser.text(text, reply=alpha["destination"])[0]
+
+            def worker_turn():
+                return journey.row("SELECT status FROM turns WHERE execution_harness='claude'")
+
+            count_telegram_calls = len(journey.telegram_methods)
+            submit("/goal This isolated fixture continues after answering.")
+            try:
+                journey.wait(lambda: journey.row(
+                    """SELECT json_extract(i.doc,'$.native_input_accepted')
+                       FROM interaction_instructions i JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+                       WHERE t.execution_harness='claude'"""
+                ) == [(1,)], seconds=10)
+                submit("Please answer this synthetic correction before finishing.")
+                if telegram:
+                    journey.wait(lambda: journey.has(body, 7), seconds=12)
+                else:
+                    journey.wait(lambda: any(row.get("text") == body for row in
+                        browser.get(path)["items"]), seconds=12)
+                    self.assertEqual(len(journey.telegram_methods), count_telegram_calls)
+                self.assertEqual(worker_turn(), [("running",)])
+                self.assertEqual(journey.row(
+                    "SELECT count(*) FROM interaction_results WHERE item_id LIKE 'claude-correction:%'"
+                ), [(1,)])
+            finally:
+                release.touch()
+            journey.wait(lambda: worker_turn() == [("completed",)], seconds=10)
+            self.assertEqual(journey.row(
+                "SELECT count(*) FROM interaction_results WHERE item_id LIKE 'claude-correction:%'"
+            ), [(1,)])
+            if telegram:
+                self.assertEqual(sum(body in message["text"] for message, _ in journey.messages), 1)
+            else:
+                self.assertEqual(sum(row.get("text") == body for row in browser.get(path)["items"]), 1)
+                self.assertEqual(len(journey.telegram_methods), count_telegram_calls)
 
         def _conversation_goal(self, journey, provider):
             from conversation_cold_entry_http_io import Browser
