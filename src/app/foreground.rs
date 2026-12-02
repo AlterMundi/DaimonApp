@@ -511,7 +511,7 @@ pub(in crate::app) async fn execute_worker(
     );
     anyhow::ensure!(
         !handoff_acknowledgement
-            || ((engine == ForegroundEngine::Claude
+            || ((matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Qwen)
                 || (engine == ForegroundEngine::Goose && acp_topic.is_some()))
                 && routed_human
                 && routed_host_access
@@ -824,6 +824,7 @@ pub(in crate::app) async fn execute_worker(
                         && resume
                             .first()
                             .is_none_or(|prior| prior.session_id == selected)
+                        && bounded_acp_resume.is_none_or(|prior| prior == selected)
                 } else {
                     frame.get("handoffAcknowledgement").is_none()
                 },
@@ -2415,6 +2416,12 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
+        if engine == ForegroundEngine::Qwen
+            && let Some((pinned, _)) = &acknowledgement_work_pin
+            && bounded_acp_resume.as_deref() != Some(pinned)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
         if engine != ForegroundEngine::Claude
             && let Some(previous) = predecessor.as_deref()
             && acp_resume.as_deref().or(bounded_acp_resume.as_deref()) != Some(previous)

@@ -9,6 +9,7 @@ import { observeMatrixBody, readDmkObservation, validObservationCommand } from '
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 import { CONTROLLER, callController, controllerBridge, controllerCallKey, controllerError } from './controller-bridge.mjs';
 import { runAntigravityTurn } from './antigravity-turn.mjs';
+import { handoffOutcome } from './handoff-acknowledgement.mjs';
 import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
 import { sharedSkill } from './shared-skills.mjs';
@@ -108,22 +109,6 @@ async function readWorkspace(workspace, path) {
   } finally {
     await Promise.all(handles.map(handle => handle.close()));
   }
-}
-
-function handoffOutcome(outcome) {
-  if (outcome.phase !== 'completed') return outcome;
-  let value;
-  try { value = JSON.parse(outcome.text); } catch { /* The original stays held. */ }
-  const message = value?.message;
-  const question = value?.question;
-  const validText = (text, limit) => typeof text === 'string' && text.trim()
-    && Buffer.byteLength(text.trim()) <= limit;
-  if (!closed(value, ['message', 'question']) || !validText(message, 4000)
-      || (question !== null && !validText(question, 1000))) {
-    return { phase: 'uncertain', sessionId: outcome.sessionId, reason: 'goose_acknowledgement_unqualified' };
-  }
-  return { ...outcome, text: message.trim(),
-    handoffAcknowledgement: { question: question === null ? null : question.trim() } };
 }
 
 async function serveMcp(binding) {
@@ -496,7 +481,7 @@ async function main(path) {
         return true;
       },
     });
-    if (acknowledgement) outcome = handoffOutcome(outcome);
+    if (acknowledgement) outcome = handoffOutcome(outcome, 'goose_acknowledgement_unqualified');
     if (providerUnavailable && outcome.phase === 'not_submitted') {
       outcome.reason = 'goose_provider_unavailable';
     }

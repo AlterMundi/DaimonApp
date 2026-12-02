@@ -71,14 +71,17 @@ async function run(path) {
       OPENAI_BASE_URL: TOKEN_PLAN,
       OPENAI_MODEL: profile.model,
     };
+    const acknowledgement = input.handoffAcknowledgement === true;
     return runQwenTurn({
       binary: profile.binary, cwd: profile.cwd, env, ...native,
       nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
-      model: profile.model, text: input.text, unrestricted: true,
-      instructions: '[Receiving body instructions from your signed Gateway profile]\n'
-        + document + '\nThe following content block is the current original.',
+      model: profile.model, text: input.text, unrestricted: !acknowledgement, acknowledgement,
+      instructions: acknowledgement
+        ? 'Read-only Gateway acknowledgement. Say what you understood and how you would proceed. Do not perform the work. Return only JSON with message and question. Set question to null unless an answer is required before starting.'
+        : '[Receiving body instructions from your signed Gateway profile]\n'
+          + document + '\nThe following content block is the current original.',
     });
-  }, { nativeSteering: true });
+  }, { nativeSteering: true, handoffAcknowledgements: true });
 }
 
 try {

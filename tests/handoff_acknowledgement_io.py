@@ -19,11 +19,17 @@ import sys
 packet = json.loads(sys.stdin.readline())
 ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
 ack = packet.get("handoffAcknowledgement") is True
+automatic = sys.argv[2] == "automatic"
 goose = packet["schema"].startswith("daimon-gateway.goose")
+qwen = packet["schema"].startswith("daimon-gateway.qwen")
 if goose:
     previous = packet["resumeNativeSessionId"]
     native = previous or "goose-native-handoff-fixture"
     native_fields = {"storeId": packet["storeId"]}
+elif qwen:
+    previous = packet["resume"]
+    native = previous or packet["sessionId"]
+    native_fields = {}
 else:
     previous = packet.get("resume")
     native = previous["sessionId"] if previous else packet["freshNativeSessionId"]
@@ -35,8 +41,9 @@ if ack:
     prepared["handoffAcknowledgement"] = True
 else:
     prepared["inputAcceptance"] = True
-    assert previous and "paired_human_clarification" in packet["text"]
-    assert "Use the project checkout." in packet["text"]
+    assert previous
+    assert ("paired_human_clarification" in packet["text"]) == (not automatic)
+    assert ("Use the project checkout." in packet["text"]) == (not automatic)
 print(json.dumps(prepared), flush=True)
 decision = json.loads(sys.stdin.readline())
 assert decision["committed"] and decision.get("handoffAcknowledgement", False) == ack
@@ -45,7 +52,7 @@ with pathlib.Path(sys.argv[1]).open("a") as output:
                              "text":packet["text"]}) + "\n")
 if ack:
     outcome = dict(phase="completed", sessionId=native, text="I can review the project.",
-                   handoffAcknowledgement={"question":"Which checkout should I use?"})
+                   handoffAcknowledgement={"question":None if automatic else "Which checkout should I use?"})
 else:
     if decision.get("observeAcceptance"):
         print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
@@ -118,7 +125,7 @@ class CodexAcknowledgementJourney(CanonicalRouting):
         }})
 
 
-def run(binary, *, telegram, harness="claude"):
+def run(binary, *, telegram, harness="claude", automatic=False):
     journey = CodexAcknowledgementJourney(binary) if harness == "codex" else CanonicalRouting(binary)
     try:
         journey.start()
@@ -148,10 +155,11 @@ def run(binary, *, telegram, harness="claude"):
             config += journey.target_config
         else:
             store = f'goose_topic_store_id="{uuid.uuid4()}"\n' if harness == "goose" else ""
+            args = [sys.executable, str(worker), str(log), "automatic" if automatic else "question"]
             config += journey.target_config.replace('name="Alpha"', f'name="Alpha"\nharness="{harness}"')
             config += f"""
 [interaction.{harness}_foreground]
-{store}worker_command={json.dumps([sys.executable, str(worker), str(log)])}
+{store}worker_command={json.dumps(args)}
 interaction_direct=true
 [interaction.{harness}_foreground.transport]
 command={json.dumps([sys.executable, str(host)])}
@@ -202,12 +210,17 @@ timeout_seconds=5
             return
         assert admission.get("new_admission"), admission
         instruction = admission["instruction"]["id"]
-        journey.wait(lambda: journey.row("SELECT phase FROM interaction_handoff_acknowledgements "
+        if not automatic:
+            journey.wait(lambda: journey.row("SELECT phase FROM interaction_handoff_acknowledgements "
                                         "WHERE instruction=?", (instruction,)) == [("answered",)])
-        assert journey.row("SELECT phase FROM interaction_instructions WHERE id=?", (instruction,)) == [
-            ("retained_unsent",)]
-        assert len(log.read_text().splitlines()) == 1
-        if telegram:
+            assert journey.row("SELECT phase FROM interaction_instructions WHERE id=?", (instruction,)) == [
+                ("retained_unsent",)]
+            assert len(log.read_text().splitlines()) == 1
+        if automatic:
+            if telegram:
+                message = "I can review the project."
+                journey.wait(lambda: journey.has(message, 7) and journey.has(message, 8))
+        elif telegram:
             journey.wait(lambda: journey.has(QUESTION, 7) and journey.has(QUESTION, 8))
             reply = next(message["message_id"] for message, _ in journey.messages
                          if message.get("message_thread_id") == 7 and QUESTION in message["text"])
@@ -240,10 +253,11 @@ timeout_seconds=5
                WHERE i.id=? AND t.status='completed' AND r.body LIKE 'Synthetic work finished.%'""",
             (instruction,),) == [(1,)])
         assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
-                           (instruction,)) == [(1,)]
+                           (instruction,)) == [(0 if automatic else 1,)]
         assert len(log.read_text().splitlines()) == 2
         print(f"PASS {harness.capitalize()} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
-              "paired reply settled the exact question, original ran once on the same native session.")
+              + ("no question needed, original ran once on the same native session." if automatic else
+                 "paired reply settled the exact question, original ran once on the same native session."))
     finally:
         journey.close()
 
@@ -251,7 +265,9 @@ timeout_seconds=5
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     binary = str(Path(sys.argv[1]).resolve())
-    for harness in ("claude", "codex", "goose"):
+    for harness in ("claude", "codex", "goose", "qwen"):
         for telegram in (False, True):
             run(binary, telegram=telegram, harness=harness)
+    for telegram in (False, True):
+        run(binary, telegram=telegram, harness="qwen", automatic=True)
     run(binary, telegram=False, harness="muse")

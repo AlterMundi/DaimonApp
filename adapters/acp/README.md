@@ -316,6 +316,13 @@ submitted again automatically. The pinned real CLI test exercises the
 tool boundary with a loopback provider and checks the readback without
 additional inference. Attachments and native goals remain separate.
 
+On topics that require handoff acknowledgement, the pinned Qwen worker opens
+the same native session in bare plan mode. It excludes every built-in tool
+outside the read-only file catalog and registers no MCP servers, controller
+or corrections for that turn. The worker requires Gateway's confirmation
+of that boundary before submission. The ordinary work turn restores the
+configured tools and resumes the exact native session.
+
 The Qwen and MiniMax topic workers negotiate targeted interruption with
 Gateway. The interrupt applies to the already selected native ACP session.
 Gateway records cancellation only after that prompt returns `cancelled`.

@@ -808,7 +808,9 @@ impl InteractionConfig {
             || cfg!(unix) && self.codex_visible_handoff(key),
             |(engine, worker)| match engine {
                 ForegroundEngine::Claude => true,
-                ForegroundEngine::Goose => worker.supports_attributed_handoffs(engine),
+                ForegroundEngine::Goose | ForegroundEngine::Qwen => {
+                    worker.supports_attributed_handoffs(engine)
+                }
                 _ => false,
             },
         )
