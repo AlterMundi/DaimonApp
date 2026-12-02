@@ -172,6 +172,7 @@ class Worker(unittest.TestCase):
                 console.retained_terminal_receipt(path, native, original)
 
     def test_console_finishes_from_native_transcript_without_stop_event(self):
+        answer = "Texto de prueba." + "🧪ñ" * 12000 + "Fin íntegro."
         harness = r"""import importlib.util, json, sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,7 +192,7 @@ def paste(packet):
     rows = [
         dict(type="user", uuid=root, message={"content": packet}),
         dict(type="assistant", uuid=answer, parentUuid=root,
-             message={"content": "Native answer", "stop_reason": "end_turn"}),
+             message={"content": sys.argv[4], "stop_reason": "end_turn"}),
         dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
              preventedContinuation=False),
         dict(type="system", subtype="turn_duration", parentUuid=summary),
@@ -211,7 +212,7 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
             native = str(uuid4())
             coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
             child = subprocess.Popen(
-                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native],
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, answer],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             with child:
@@ -223,8 +224,11 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                                      observeAcceptance=True))
                     self.assertEqual(read(child)["type"], "input_accepted")
                     result = read(child)["outcome"]
-                    self.assertEqual(result, dict(phase="completed", sessionId=native,
-                                                  text="Native answer", steerSubmitted=[]))
+                    self.assertEqual(result["phase"], "completed")
+                    self.assertEqual(result["sessionId"], native)
+                    self.assertEqual(result["completeText"], answer)
+                    self.assertLessEqual(len(result["text"].encode()), 65000)
+                    self.assertEqual(result["steerSubmitted"], [])
                     self.assertEqual(child.wait(timeout=4), 0)
                 finally:
                     if child.poll() is None:
