@@ -434,7 +434,7 @@ fn conversation_profile_does_not_spread_to_created_workers() {
     assert_eq!(actual.reasoning_effort, source.reasoning_effort);
 }
 
-fn sample_app() -> (App, NamedTempFile) {
+pub(super) fn sample_app() -> (App, NamedTempFile) {
     let db = NamedTempFile::new().unwrap();
     let config = sample_config(db.path().to_path_buf(), sample_workspace());
     let store = Store::open(db.path(), &[100], &sample_defaults()).unwrap();
@@ -1396,6 +1396,7 @@ async fn sends_plain_text_to_the_active_turn() {
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
             }))),
         },
     );
@@ -1446,6 +1447,7 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
             }))),
         },
     );
@@ -1483,6 +1485,7 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
             }))),
         },
     );

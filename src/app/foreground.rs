@@ -1079,6 +1079,13 @@ pub(in crate::app) async fn execute_worker(
                         .map(|config| config.entry()),
                     false,
                 )?;
+                // Held attributed inputs may enter after this native boundary.
+                super::routing::steers_settled(
+                    adapter.app,
+                    adapter.root.target,
+                    &adapter.active,
+                    &selected,
+                );
                 accepted_steers.extend(selected.into_iter().map(str::to_owned));
                 super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
                 frame = Value::Null;
@@ -2237,6 +2244,7 @@ pub(super) async fn recover_resident_turn(
                     sender,
                     attachments: Default::default(),
                     controller_hint: None,
+                    steer_gate: Default::default(),
                 },
                 receiver,
                 sent: Vec::new(),
@@ -2411,6 +2419,9 @@ pub(super) async fn recover_resident_turn(
                     accepted.push(id);
                 }
                 store.acknowledge_claude_steer(input, local, &accepted, Some(cfg.entry()), true)?;
+                if let Some(adapter) = &recovered_steering {
+                    super::routing::steers_settled(app, input.target, &adapter.active, &accepted);
+                }
                 accepted_steers.extend(accepted.into_iter().map(str::to_owned));
                 super::topic_publications::wake(app.shared.clone(), input.target);
             }
@@ -2837,6 +2848,7 @@ pub(super) async fn run_routed_portable(
                     sender,
                     attachments: Default::default(),
                     controller_hint: None,
+                    steer_gate: Default::default(),
                 },
                 receiver,
                 sent: Vec::new(),

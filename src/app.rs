@@ -220,6 +220,8 @@ struct ActiveTurnSteerHandle {
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
     attachments: Arc<SteeredFiles>,
     controller_hint: Option<String>,
+    /// Shared by every clone of this turn's handle.
+    steer_gate: Arc<StdMutex<routing::SteerGate>>,
 }
 
 impl ActiveTurnSteerHandle {
