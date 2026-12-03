@@ -194,7 +194,10 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 return JSONResponse({'detail':exc.detail}, status_code=exc.status_code)
         if request.method == 'POST':
             allowed = launcher_origins if request.url.path == '/api/alerts/attention' else [origin, *additional_origins]
-            if request.headers.get('origin') not in allowed:
+            # A worker's scoped Home publisher call is not a browser request: it
+            # carries only its per-topic credential and no ambient session.
+            from .gateway_client import home_publisher_request
+            if request.headers.get('origin') not in allowed and not home_publisher_request(request):
                 return JSONResponse({'detail': 'Wrong request origin'}, status_code=403)
             # Bound chunked bodies as well as Content-Length before parsing them.
             if request.url.path in ('/api/interaction/voice','/api/interaction/voice/limited','/api/interaction/voice/openai','/api/interaction/voice/openai/limited','/api/interaction/voice/previous','/api/interaction/voice/previous/limited','/api/interaction/voice/openai-live','/api/interaction/voice/openai-live/limited','/api/interaction/voice/openai-live/interrupt','/api/interaction/voice/previous-live','/api/interaction/voice/previous-live/limited','/api/interaction/voice/recover','/api/interaction/visual','/api/interaction/files'):
@@ -1146,7 +1149,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     from .gateway_client import install as install_gateway_client
-    install_gateway_client(app, conversation_selected_session, lambda: Path(provider.receiver['db_path']))
+    from .home_publisher import HomePublisher
+    install_gateway_client(app, conversation_selected_session, lambda: Path(provider.receiver['db_path']),
+                           authorize_async, HomePublisher(config, provider))
 
     @app.get('/api/interaction/sonic')
     async def conversation_sonic_state(request: Request):

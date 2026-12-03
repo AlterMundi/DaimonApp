@@ -1,85 +1,124 @@
-# Gateway client API v1 proposal
+# Gateway client API v1
 
 One paired conversation binding, native input writer and retained history serve
 DaimonApp web, hosted Conversation in Holodeck and TeleDaimon. Home owns its
 resources and access decisions. Gateway owns topic selection and turn attribution.
 Clients keep their draft and presentation state.
 
-## First slice
+Status: the first slice below is implemented in the receiving dashboard and
+fixture-qualified (`tests/dashboard_gateway_home_io.py`, `tests/dashboard_sonic.py`).
+Nothing in this document records a deployment. The client migrations and the
+per-harness publisher registration remain open.
 
-1. Serve an authenticated, paged topic history and an SSE stream over that same
-   projection. A page includes a high-water cursor. SSE resumes from that cursor
-   or its last event ID. Use durable IDs scoped to the binding. Clients deduplicate
-   by ID. If the cursor expired, return a typed resync response and load a new
-   page. Bound each page, connection and catch-up buffer.
-2. Add text and references to already admitted files through the existing
-   original-input writer. The client allocates the original ID before preparation
-   and sends the binding revision. An identical retry returns the existing
-   receipt. A changed payload or retired write binding refuses. An interrupted
-   HTTP response is resolved by reading the original receipt. Keep admission,
-   native acceptance, completion and projection delivery distinct.
-3. Migrate the standalone web Conversation first. Holodeck follows through its
-   existing authenticated Conversation frame, retaining its situation attachment
-   handshake. TeleDaimon maps its transport IDs into originals and stores its
-   own delivery receipts. Keep voice, upload preparation and administrative
-   controls on their existing routes for this slice.
+## One versioned surface
 
-Reuse existing shared sign-in and receiving identity. Browser clients use the
-same-origin session and CSRF protection on writes. The TeleDaimon service uses
-a scoped bearer in the Authorization header, limited to its receiving binding
-and required operations. Resolve actor and permissions server-side per request
-and invalidate live streams on revocation or binding replacement. Keep tokens
-out of URLs, event data and logs.
+All routes live under `/api/gateway/v1`. One JSON Schema,
+[`dashboard/contracts/gateway-client-v1.json`](../dashboard/contracts/gateway-client-v1.json),
+defines the descriptor, history page, Home tool input, Home result and typed
+refusal. A breaking change gets a new path version and schema; v1 stays served
+until its clients have moved.
 
-Conformance runs all three adapters against one synthetic Gateway fixture.
-Assert that history and stream expose the same ordered native items, that
-reconnect and Gateway restart preserve IDs, and that a disconnected POST followed
-by receipt lookup produces one original. Include own, wrong-binding, anonymous
-and revoked clients, expired cursors, stale writes and a slow subscriber. A
-Telegram echo cannot enter the native writer as a new human input.
+`GET /api/gateway/v1` returns the descriptor for the calling credential: the API
+version, the client kind (`browser` or `device`) and the operations that
+credential may use. It grants nothing by itself. Every route authorizes again
+per request with the existing permission check, so a revoked or narrowed grant
+takes effect at once.
 
-### Owned browser API
+| Operation | Route | Existing owner |
+| --- | --- | --- |
+| `topic.history` | `GET /api/gateway/v1/topics/{topic}/history` | owned session reader |
+| `topic.events` | `GET /api/gateway/v1/topics/{topic}/events` | same projection as SSE |
+| `original.submit` | `POST /api/gateway/v1/originals` | paired Conversation entry writer |
+| `original.receipt` | `GET /api/gateway/v1/originals/{original}` | original receipt |
+| `home.read` | `GET /api/gateway/v1/topics/{topic}/home` | scoped Home publisher |
+| `home.publish` | `POST /api/gateway/v1/topics/{topic}/home/publications` | scoped Home publisher |
+| `home.set-visibility` | `POST /api/gateway/v1/topics/{topic}/home/visibility` | scoped Home publisher |
 
-The receiving dashboard exposes the existing owned session projection as
-`GET /api/gateway/v1/topics/{topic}/history` and `GET
-/api/gateway/v1/topics/{topic}/events`. Use the workspace session identifier
-and the browser's current grant. Send the history page's opaque `earlier` on
-older-page reads. A stream starts from the latest page's `resume` and
-reconnects with its last event ID. Discard a stale cursor on HTTP 409 or an
-SSE `resync` event. IDs and message rows come from the native projection.
+## Authentication per client
 
-`POST /api/gateway/v1/originals` and
-`GET /api/gateway/v1/originals/{original}` use the existing paired
-Conversation entry writer and receipt. The writer still requires its entry
-binding revision, client-allocated original ID and CSRF header. Browser
-workspace scope, original binding and native acceptance remain independently
-checked. The topic reads do not add a direct topic writer or a transport grant.
+Each client keeps its own credential; the API adds no shared secret.
 
-## Home publication from a topic
+- Web Conversation and the Conversation frame hosted in Holodeck use the
+  same-origin dashboard session or the shared Home browser session, with the
+  CSRF header on writes.
+- TeleDaimon and other device clients use an operator-enrolled `Companion`
+  device grant. Its scope and its workspace, file and decision flags select
+  the operations the descriptor lists.
+- A topic's being uses a `HomePublisher` grant (below). It reaches only the
+  three `home.*` routes of its own topic. A client credential never reaches
+  them, and a publisher credential reaches nothing else.
 
-The [Home journey](https://github.com/AlterMundi/daimon-home/pull/3) already
-exercises a real Gateway topic and a synthetic Codex provider. Its private test
-profile registers a local Home MCP publisher and verifies the actor, stable
-publication ID, the same snapshot in web and house, and access revocation.
-The fixture publisher is loopback-only. The test profile registers it in Codex
-configuration and supplies a private binding file. This qualifies the journey and
-the Home tool contract. Per-topic registration and served custody are still open.
+Resolve actor and permissions server-side per request. Keep tokens out of URLs,
+event data and logs.
 
-Reuse the Home DAC read and publish actions with their expected revision and
-idempotency key. Select the Home binding from the verified topic execution
-identity and grant. Expose a narrowly scoped tool endpoint to workers. Resolve
-its topic, actor and Home destination at the trusted receiving boundary. Keep
-the Home bearer in the existing paired custody path behind the broker, out of
-worker arguments, environment, MCP responses, prompts and native histories.
-Verify Home's own actor readback against the selected binding before writes.
-An ungranted topic, changed generation, wrong actor or unknown Home binding must
-fail without a write. A same-UID private file by itself does not isolate a
-credential from a native tool that can read host files.
+## Topic history, events and originals
 
-Wire the same tool contract into each harness's supported registration path.
-Qualify one synthetic native turn per adapter through the actual registration
-and the same Home journey. Include an identical retry, a same-host wrong-topic
-attempt, a stale binding, and assertions on the resulting Home author and
-absence of the bearer in worker-visible material. Use the supported release
-route with rollback and an effect receipt. Verify the Gateway broker itself
-with an authenticated production readback.
+Use the workspace session identifier and the browser's current grant. Send the
+history page's opaque `earlier` on older-page reads. A stream starts from the
+latest page's `resume` and reconnects with its last event ID. Discard a stale
+cursor on HTTP 409 or an SSE `resync` event. IDs and message rows come from the
+native projection.
+
+The originals routes use the existing paired Conversation entry writer and
+receipt. The writer still requires its entry binding revision, client-allocated
+original ID and CSRF header. An identical retry returns the existing receipt; an
+interrupted HTTP response is resolved by reading the receipt. Admission, native
+acceptance, completion and projection delivery stay distinct. The topic reads
+do not add a direct topic writer or a transport grant.
+
+## Scoped Home publisher
+
+A topic's being publishes to its Home through Gateway. Home's DAC is the one
+access decision; the publisher only selects the actor and destination.
+
+1. The paired human (owner) enrolls a grant for one current topic:
+   `python -m dashboard.home_publisher --config CONFIG enroll TOPIC OUTPUT`.
+   Enrollment refuses a topic that is not the paired human's current binding.
+   The credential file names the topic and a `HomePublisher` authorization.
+   `revoke GRANT_ID` removes it.
+2. The worker registers `adapters/home/home_publisher_mcp.py --base URL
+   --credential FILE` through its harness's MCP configuration. Its tools
+   (`read`, `publish`, `set-visibility`) have the same names and inputs as
+   daimon-home's own publisher, so a harness registers either the same way.
+3. On each call the receiving boundary checks the grant, that the path topic
+   is the granted topic, that the topic is still the paired human's binding at
+   the same native generation, and that the paired human is still authorized.
+   It then reads the being's private `dm.home-dac-publisher/v1` binding
+   (loopback Home DAC base, home, daimon actor, token) and requires Home's
+   `/access/self` readback to name that daimon actor in that Home. It checks the
+   grant and topic again immediately before forwarding one Home DAC action with
+   the worker's expected revision and idempotency key.
+4. Home decides readers and validates the publication. `hiddenOn` (`web`,
+   `holodeck`) is the owner's per-surface filter from daimon-home #17: Home web
+   projects the `publications` surface and the Holodeck house the
+   `house-publications` surface. A filter only hides what Home already allows.
+
+A wrong topic, an expired or revoked grant, a changed topic generation, a
+binding for another actor or role, an unknown surface or a Home refusal returns
+a typed refusal and writes nothing. The Home bearer stays in the receiving
+process; it is never in worker arguments, environment, MCP responses or the API
+responses. The per-topic grant is visible to the worker that holds it. A
+same-UID private file does not isolate it from a native tool that can read host
+files; its reach is one topic's Home actions until expiry or revocation.
+
+## Next slices
+
+- Register the publisher tool through each harness's supported topic path and
+  qualify one synthetic native turn per adapter through the real registration
+  and daimon-home's Gateway journey: identical retry, same-host wrong topic,
+  stale binding, Home author and absence of the bearer in worker-visible
+  material.
+- Migrate the standalone web Conversation to the v1 routes. Holodeck follows
+  through its hosted Conversation frame, retaining its situation attachment
+  handshake; its sidecar topic-room reads move to `topic.history` and
+  `topic.events`. TeleDaimon maps its transport IDs into originals and stores
+  its own delivery receipts. Voice, upload preparation and administrative
+  controls stay on their existing routes for now.
+- Conformance runs all three adapters against one synthetic Gateway fixture:
+  same ordered native items in history and stream, stable IDs across reconnect
+  and restart, one original after a disconnected POST and receipt lookup, own,
+  wrong-binding, anonymous and revoked clients, expired cursors, stale writes
+  and a slow subscriber. A Telegram echo cannot enter the native writer as a
+  new human input.
+- Release through the supported route with rollback and an effect receipt, and
+  verify the served publisher with an authenticated readback.

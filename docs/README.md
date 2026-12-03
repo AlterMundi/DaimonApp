@@ -9,6 +9,6 @@
 | Follow Telegram activity or control a session | [Activity indicator](activity-indicator.md), [session stop](session-stop.md), [native goals](native-goals.md) |
 | Bind a workspace and recover project context | [Topic workspaces](interaction-session-workspace.md), [project checkpoints](project-checkpoint-shadow.md) |
 | Build a Conversation client or integrate a projection | [Conversation surface](conversation-surface.md), [native clients](interaction-native-clients.md), [topic projections](topic-projections.md) |
-| Review the proposed shared client and Home publication contracts | [Gateway client API v1](gateway-client-api-v1.md) |
+| Use the shared client API or publish to Home from a topic | [Gateway client API v1](gateway-client-api-v1.md) |
 | Work with voice, uploads or generated files | [Voice](interaction-voice.md), [conversation files](conversation-files.md), [retained artifacts](retained-artifacts.md) |
 | Run checks or trace current development | [Contributing](../CONTRIBUTING.md), [qualification](interaction-qualification.md), [roadmap](interaction-roadmap.md), [release records](releases/) |
