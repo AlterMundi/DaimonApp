@@ -67,6 +67,11 @@ pub struct InteractionConfig {
     pub matrix_publication: Option<crate::store::PublicationConfig>,
     /// One owner-selected incoming channel; no automatic reader is enabled.
     pub matrix_inbox_channel: Option<String>,
+    /// Model-free mailbox reading and distribution, at most once per minute.
+    /// Omitted means on whenever an owner-selected inbox is configured, as the
+    /// messaging plan requires; `false` keeps the previous heartbeat-only read.
+    #[serde(default)]
+    pub matrix_mailbox_observation: Option<bool>,
     #[serde(default = "default_active_workers")]
     pub max_active_workers: usize,
 }
@@ -449,6 +454,14 @@ impl InteractionConfig {
         SessionKey::new(self.chat_id, Some(self.topic_id))
     }
 
+    /// The selected integrator reads its mailbox without a model; see
+    /// docs/interaction-matrix.md#mailbox-distribution.
+    pub fn mailbox_observation(&self) -> bool {
+        self.matrix_mailbox_observation
+            .unwrap_or(self.matrix_inbox_channel.is_some())
+            && self.matrix_inbox_channel.is_some()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(a) = &self.artifact_store
             && (!a.directory.is_absolute()
@@ -687,6 +700,9 @@ impl InteractionConfig {
             {
                 bail!("Select one bounded owner inbox channel with its existing host transport");
             }
+        }
+        if self.matrix_mailbox_observation == Some(true) && self.matrix_inbox_channel.is_none() {
+            bail!("Continuous mailbox observation requires an owner-selected inbox");
         }
         for target in &self.targets {
             if target
@@ -1359,6 +1375,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: None,
             matrix_publication: None,
             targets: vec![
                 Target {
@@ -1421,6 +1438,24 @@ mod tests {
             native_host_restrictions: None,
         });
         incoming.validate().unwrap();
+        assert!(
+            incoming.mailbox_observation(),
+            "An owner-selected inbox reads its mailbox by default"
+        );
+        incoming.matrix_mailbox_observation = Some(false);
+        assert!(!incoming.mailbox_observation());
+        incoming.validate().unwrap();
+        incoming.matrix_mailbox_observation = Some(true);
+        incoming.validate().unwrap();
+        let mut unselected = cfg.clone();
+        assert!(!unselected.mailbox_observation());
+        unselected.matrix_mailbox_observation = Some(true);
+        assert!(
+            unselected.validate().is_err(),
+            "Explicit mailbox reading requires an owner-selected inbox"
+        );
+        assert!(!unselected.mailbox_observation());
+        incoming.matrix_mailbox_observation = None;
         incoming.matrix_inbox_channel = None;
         assert!(incoming.validate().is_err());
         incoming.matrix_inbox_channel = Some("not a channel".into());

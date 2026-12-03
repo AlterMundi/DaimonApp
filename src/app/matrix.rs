@@ -185,7 +185,14 @@ pub(super) async fn tool(
                 !closed.is_cancelled(),
                 "Inbox closed before canonical retention"
             );
-            return app.shared.store.matrix_inbox_retain(&selected, page);
+            // The same cursor serves the mailbox observation: mail read here
+            // still becomes exactly one distribution job for the next admission.
+            return app.shared.store.matrix_inbox_retain_distributed(
+                &selected,
+                page,
+                profile.mailbox_observation(),
+                Utc::now().timestamp_millis(),
+            );
         }
         if args.receive_next
             && (args.receive_after.is_some()
