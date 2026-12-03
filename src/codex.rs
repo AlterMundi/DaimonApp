@@ -6068,6 +6068,69 @@ while True:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn historical_recovery_gets_an_exact_final_beyond_tool_heavy_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut lifecycle_pages = 0;
+            let mut item_pages = 0;
+            while let Some(Ok(WsMessage::Text(request))) = socket.next().await {
+                let request: Value = serde_json::from_str(request.as_ref()).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "initialized" => continue,
+                    "thread/turns/list" => {
+                        lifecycle_pages += 1;
+                        if lifecycle_pages == 12 {
+                            json!({"data":[{"id":"exact-turn","status":"completed"}]})
+                        } else {
+                            json!({"data":[{"id":format!("later-{lifecycle_pages}"),"status":"completed"}],
+                                "nextCursor":lifecycle_pages.to_string()})
+                        }
+                    }
+                    "thread/items/list" => {
+                        assert_eq!(request["params"]["turnId"], "exact-turn");
+                        item_pages += 1;
+                        if item_pages == 34 {
+                            json!({"data":[{"turnId":"exact-turn","item":{
+                                "type":"agentMessage","id":"exact-final","phase":"final_answer","text":"Recovered."}}]})
+                        } else {
+                            json!({"data":[{"turnId":"exact-turn","item":{
+                                "type":"commandExecution","aggregatedOutput":"x".repeat(270_000)}}],
+                                "nextCursor":item_pages.to_string()})
+                        }
+                    }
+                    other => panic!("Unexpected observation request: {other}"),
+                };
+                socket
+                    .send(WsMessage::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!((lifecycle_pages, item_pages), (12, 34));
+        });
+        let runner = CodexRunner::new(binary).with_shared_app_server(true);
+        let (turns, goal) = runner
+            .scoped_recovery_history("owned-thread", "exact-turn", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!goal);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(turns[0]["items"][0]["id"], "exact-final");
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn native_proxy_receives_history_above_default_frame_limit() {
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
