@@ -67,8 +67,11 @@ the command requires an exact Telegram original delivered through an accepted
 first-hop handoff to the current integrating conversation. To select a directly
 incorporated Telegram original from an owned topic in the same forum, also
 supply its numeric `origin_topic`. Gateway verifies the original's native
-receipt, current binding and holds. A failed answer can still have a
-verified input receipt. The current integrating entry stays the
+receipt, current binding and holds. A routed Claude root can prove
+acceptance from its exact retained instruction and native turn. This path
+requires an authenticated direct Telegram original and rejects forwards,
+session-authored handoffs, withdrawn originals and superseded topic bindings.
+A failed answer can still have a verified input receipt. The current integrating entry stays the
 owner of the new topic. Both paths use the same creation journal and reserve
 one creation per original. Neither can import observer context or send the
 original to the new topic. Use `--control CONFIG creation status-original UPDATE`
