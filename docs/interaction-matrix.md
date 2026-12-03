@@ -876,3 +876,13 @@ attribution, revisions, reply binding, cursor and publication journals are
 unchanged. Payload-to-speech formatting and suppression of authorization-control
 payloads remain with the Matrix producer's existing compact-text projection;
 this presentation change adds no parser, router, publication or provider call.
+
+## Passive mailbox observation
+
+`interaction.matrix_mailbox_observation` opts the selected general conversation
+into reading its `matrix_inbox_channel` through the existing attention loop at
+most once per minute. It requires a reader that confirms the passive mailbox
+contract. The inbox rows, distribution jobs and new cursor commit together.
+Reading creates no provider attempt and does not acknowledge admission.
+Keep this option disabled until the distribution consumer and mailbox admission
+receipt are available on both sides.

@@ -1756,6 +1756,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: false,
             matrix_publication: None,
             targets: vec![Target {
                 name: "Explicit".into(),
@@ -2353,6 +2354,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: false,
             matrix_publication: None,
             targets: vec![Target {
                 name: "Alpha".into(),

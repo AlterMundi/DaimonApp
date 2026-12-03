@@ -57,6 +57,8 @@ pub(crate) struct Item {
     coordination: Value,
     text: Option<String>,
     state: String,
+    #[serde(default)]
+    mailbox: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,13 +179,108 @@ fn current(conn: &Connection, s: &Selection) -> Result<bool> {
 }
 fn identity(item: &Item) -> Result<Value> {
     let mut value = serde_json::to_value(item)?;
-    value
-        .as_object_mut()
-        .context("Inbox source object")?
-        .remove("inbox_sequence");
+    let fields = value.as_object_mut().context("Inbox source object")?;
+    fields.remove("inbox_sequence");
+    fields.remove("mailbox");
     Ok(value)
 }
 impl Store {
+    /// The existing receiver tick reserves one passive read per minute.
+    /// No producer contract, native return slot, or attempt ledger is used.
+    pub(crate) fn mailbox_observation_begin(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        now_ms: i64,
+    ) -> Result<Option<(i64, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        if super::super::stopping::fenced_on(&conn, entry)?
+            || super::super::maintenance_writer_held_on(&conn, entry)?
+        {
+            return Ok(None);
+        }
+        let count = conn.execute(
+            "INSERT INTO mailbox_observations(session_id,attempted_ms) VALUES(?1,?2)
+             ON CONFLICT(session_id) DO UPDATE SET attempted_ms=excluded.attempted_ms
+             WHERE mailbox_observations.attempted_ms<=?2-60000",
+            params![session, now_ms],
+        )?;
+        Ok((count == 1).then_some((session, now_ms)))
+    }
+
+    /// Retention, account-scoped distribution identity and the source cursor
+    /// share one commit. Merely reading the source cannot produce a taken receipt.
+    pub(crate) fn mailbox_observation_finish(
+        &self,
+        scan: (i64, i64),
+        read: Result<(Selection, Page)>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut tx = conn.transaction()?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mailbox_observations WHERE session_id=?1 AND attempted_ms=?2)",
+            params![scan.0, scan.1],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let failure = match read {
+            Ok((selected, page)) if selected.session == scan.0 => {
+                let mut kept = tx.savepoint()?;
+                if retain_mailbox_jobs_on(&kept, &selected, page).is_ok() {
+                    kept.commit()?;
+                    None
+                } else {
+                    kept.rollback()?;
+                    Some("page_not_retained")
+                }
+            }
+            _ => Some("source_unavailable"),
+        };
+        tx.execute(
+            "UPDATE mailbox_observations SET failure=?3,
+             succeeded_ms=CASE WHEN ?3 IS NULL THEN ?4 ELSE succeeded_ms END
+             WHERE session_id=?1 AND attempted_ms=?2",
+            params![scan.0, scan.1, failure, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn mailbox_observation_status(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        now_ms: i64,
+    ) -> Result<Value> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        let observed = conn.query_row(
+            "SELECT attempted_ms,succeeded_ms,failure FROM mailbox_observations WHERE session_id=?",
+            [session],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?)),
+        ).optional()?;
+        let pending = conn.query_row(
+            "SELECT count(*) FROM distribution_jobs WHERE destination=? AND human_id=? AND phase='pending'",
+            params![session,human], |row| row.get::<_, i64>(0),
+        )?;
+        let health = match &observed {
+            None => "awaiting_first_check",
+            Some((attempted, _, _)) if now_ms.saturating_sub(*attempted) > 180_000 => {
+                "observation_stopped"
+            }
+            Some((_, _, Some(_))) => "source_unavailable",
+            Some((_, Some(_), None)) => "healthy",
+            Some(_) => "awaiting_observation",
+        };
+        Ok(json!({"state":health,"pending":pending,
+            "last_attempted_ms":observed.as_ref().map(|row|row.0),
+            "last_succeeded_ms":observed.and_then(|row|row.1)}))
+    }
+
     /// Internal owner selection, not model-supplied channel or SDK credentials.
     pub(crate) fn matrix_inbox_selection(
         &self,
@@ -229,6 +326,55 @@ impl Store {
         Ok(value)
     }
 }
+
+fn retain_mailbox_jobs_on(conn: &Connection, selection: &Selection, page: Page) -> Result<()> {
+    let mut jobs = Vec::new();
+    for item in &page.items {
+        if !item.mailbox || item.state != "available" {
+            continue;
+        }
+        // Sender identity is invariant across embodiments. A reply is an
+        // independent effect; its original remains in the authenticated page.
+        let effect = if item.response_context["in_reply_to"].is_string() {
+            "reply"
+        } else {
+            "peer_mail"
+        };
+        let fingerprint = json!([
+            item.author.being_ref,
+            item.message_id,
+            effect,
+            selection.session
+        ]);
+        jobs.push((
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, fingerprint.to_string().as_bytes()),
+            item.author.being_ref.clone(),
+            item.message_id.clone(),
+            item.message_hash.clone(),
+            effect,
+        ));
+    }
+    retain_on(conn, selection, page)?;
+    for (id, sender, message, hash, effect) in jobs {
+        conn.execute(
+            "INSERT OR IGNORE INTO distribution_jobs
+             (id,sender,message_id,message_hash,effect,destination,human_id,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id.to_string(),
+                sender,
+                message,
+                hash,
+                effect,
+                selection.session,
+                selection.human,
+                now_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn retain_on(
     conn: &Connection,
     selected: &Selection,
@@ -459,7 +605,7 @@ mod tests {
         );
         assert_eq!(
             reopened
-                .matrix_inbox_selection(100, entry, owner, "tribe")
+                .matrix_inbox_selection(100, entry, owner.clone(), "tribe")
                 .unwrap()
                 .after,
             2
@@ -591,5 +737,128 @@ mod tests {
                 .unwrap(),
             255
         );
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+
+    #[test]
+    fn passive_mailbox_jobs_and_cursor_recover_together_without_a_provider_attempt() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let open = || Store::open(file.path(), &[100], &crate::store::tests::defaults()).unwrap();
+        let store = open();
+        let entry = SessionKey::new(100, Some(7));
+        let session = store
+            .ensure_session(entry, 100, &crate::store::tests::defaults())
+            .unwrap();
+        let owner = MatrixAuthor {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: "embodiment:receiver".into(),
+        };
+        let message = Uuid::now_v7();
+        let thread = Uuid::now_v7();
+        let page = || {
+            serde_json::from_value(json!({
+                "schema":"daimon.matrix-inbox-page/v1","source":owner,
+                "channel_id":"tribe","after":0,"next_cursor":1,"page_full":false,
+                "meaning":"Synthetic authenticated mailbox page",
+                "items":[{"inbox_sequence":1,"message_id":message,"message_hash":"b".repeat(64),
+                    "author":{"being_ref":format!("dm:being:v1:{}", "B".repeat(43)),
+                              "embodiment_id":"embodiment:sender"},
+                    "thread_id":thread,"destination":null,"response_context":null,
+                    "coordination":null,"text":"Peer content","state":"available","mailbox":true}]
+            }))
+            .unwrap()
+        };
+
+        let lost = store
+            .mailbox_observation_begin(100, entry, 60_000)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .mailbox_observation_begin(100, entry, 119_999)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(lost.0, session.id);
+        drop(store);
+        let store = open();
+        let scan = store
+            .mailbox_observation_begin(100, entry, 120_000)
+            .unwrap()
+            .unwrap();
+        let selection = store
+            .matrix_inbox_selection(100, entry, owner.clone(), "tribe")
+            .unwrap();
+        assert_eq!(selection.after, 0);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_job BEFORE INSERT ON distribution_jobs BEGIN
+             SELECT RAISE(ABORT, 'fixture failure after inbox retention'); END;",
+            )
+            .unwrap();
+        store
+            .mailbox_observation_finish(scan, Ok((selection.clone(), page())), 120_001)
+            .unwrap();
+        assert_eq!(
+            store
+                .matrix_inbox_selection(100, entry, owner.clone(), "tribe")
+                .unwrap()
+                .after,
+            0
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_job")
+            .unwrap();
+        let scan = store
+            .mailbox_observation_begin(100, entry, 180_000)
+            .unwrap()
+            .unwrap();
+        store
+            .mailbox_observation_finish(scan, Ok((selection.clone(), page())), 180_001)
+            .unwrap();
+        drop(store);
+
+        let store = open();
+        assert_eq!(
+            store
+                .matrix_inbox_selection(100, entry, owner.clone(), "tribe")
+                .unwrap()
+                .after,
+            1
+        );
+        let scan = store
+            .mailbox_observation_begin(100, entry, 240_000)
+            .unwrap()
+            .unwrap();
+        store
+            .mailbox_observation_finish(scan, Ok((selection, page())), 240_001)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let (jobs, pending, executions): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM distribution_jobs),
+                    (SELECT count(*) FROM distribution_jobs WHERE phase='pending'),
+                    (SELECT count(*) FROM turns)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((jobs, pending, executions), (1, 1, 0));
+        drop(conn);
+        let view = store
+            .mailbox_observation_status(100, entry, 420_001)
+            .unwrap();
+        assert_eq!(view["state"], "observation_stopped");
+        assert_eq!(view["pending"], 1);
     }
 }
