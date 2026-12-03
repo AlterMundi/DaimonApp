@@ -454,6 +454,25 @@ impl Store {
     }
 }
 
+/// The normal collector already retained the exact physical final and terminal.
+/// Closing this checkpoint does not change delivery state or publish anything.
+pub(super) fn complete_live_collection_on(
+    conn: &Connection,
+    local: i64,
+    physical: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE native_collections SET phase='complete',detail='Native output collected live'
+         WHERE local_turn=?1 AND phase='open' AND anchor=?2 AND first_turn=?2
+         AND EXISTS(SELECT 1 FROM turns t JOIN interaction_native_messages m
+           ON m.local_turn=t.id AND m.native_thread=t.native_thread_id AND m.native_turn=?2
+           WHERE t.id=?1 AND t.execution_harness='codex' AND t.status='completed'
+           AND m.phase='final_answer' AND length(trim(m.text))>0)",
+        params![local, physical],
+    )?;
+    Ok(())
+}
+
 /// A replacement collector may finish the exact physical turn a previous
 /// process had admitted. Reconcile the original input only from its own
 /// matching acceptance receipt. The successor remains the sole final writer.
@@ -600,6 +619,36 @@ mod tests {
     fn snapshot(id: &str, status: &str, text: &str) -> Value {
         json!({"id":id,"status":status,"items":[{"id":format!("{id}-answer"),"type":"agentMessage","phase":"final_answer","text":text}]})
     }
+    #[test]
+    fn live_collection_closes_only_with_exact_terminal_and_canonical_final() {
+        for (physical, final_retained, complete) in [
+            (Some("first"), true, true),
+            (Some("different"), true, false),
+            (None, true, false),
+            (Some("first"), false, false),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let (local, _) = start(&store);
+            if final_retained {
+                store
+                    .record_native_message(
+                        local,
+                        "native",
+                        "first",
+                        "answer",
+                        Some("final_answer"),
+                        "Done",
+                    )
+                    .unwrap();
+            }
+            store
+                .record_collected_codex_finish(local, "Done", physical)
+                .unwrap();
+            assert_eq!(store.native_collection_next().unwrap().is_none(), complete);
+        }
+    }
+
     #[test]
     fn exact_terminal_boundary_restores_canonical_output_without_publication() {
         let file = tempfile::NamedTempFile::new().unwrap();

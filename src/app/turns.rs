@@ -1614,7 +1614,15 @@ pub(super) async fn process_turn(
             false
         };
         if !adopted {
-            shared.store.record_turn_finished(turn_id, status, text)?;
+            if let Ok(summary) = &run_result {
+                shared.store.record_collected_codex_finish(
+                    turn_id,
+                    &summary.assistant_text,
+                    summary.collected_terminal.as_deref(),
+                )?;
+            } else {
+                shared.store.record_turn_finished(turn_id, status, text)?;
+            }
         }
         shared.store.set_session_busy(session.key, false)?;
         // A visible handoff may have settled with a non-success state.
@@ -1891,10 +1899,10 @@ where
         finish_success()
             .await
             .context("failed to finalize Telegram turn message")?;
-        context.store.record_turn_finished(
+        context.store.record_collected_codex_finish(
             context.turn_id,
-            "completed",
-            Some(&context.summary.assistant_text),
+            &context.summary.assistant_text,
+            context.summary.collected_terminal.as_deref(),
         )?;
         Ok(())
     }
@@ -1902,10 +1910,10 @@ where
 
     if let Err(error) = success_result {
         if error.is::<crate::telegram::PublicationRetired>() {
-            context.store.record_turn_finished(
+            context.store.record_collected_codex_finish(
                 context.turn_id,
-                "completed",
-                Some(&context.summary.assistant_text),
+                &context.summary.assistant_text,
+                context.summary.collected_terminal.as_deref(),
             )?;
             return Ok(());
         }

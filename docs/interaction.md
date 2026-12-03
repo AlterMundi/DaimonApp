@@ -2182,6 +2182,16 @@ See [retained generated files](retained-artifacts.md) for the explicitly configu
 immutable artifact store, logical audiences, device file entitlement and recovery.
 File preparation runs independently of native conversation progress.
 
+### Codex live turn completion
+
+The shared Codex collector waits for its exact physical turn terminal even if
+Core reports the thread idle first. The normal successful finish closes the
+collection checkpoint when the matching native final is already retained.
+Publication retains its own receipts. A missing terminal or final, an
+unconfirmed submission, and a yield to an active goal leave the corresponding
+observation available for recovery. Existing historical observations keep
+their original receipts and may still require exact native reconciliation.
+
 ### Long observer source turns
 
 The native source reader keeps a 48,000-byte history window. Individual turns

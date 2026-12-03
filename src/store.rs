@@ -1853,6 +1853,22 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn record_collected_codex_finish(
+        &self,
+        local: i64,
+        text: &str,
+        physical: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        self.record_turn_finished_on(&tx, local, "completed", Some(text))?;
+        if let Some(physical) = physical {
+            native_recovery::complete_live_collection_on(&tx, local, physical)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn record_turn_finished_on(
         &self,
         conn: &Connection,

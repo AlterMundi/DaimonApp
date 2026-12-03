@@ -203,6 +203,7 @@ pub struct RunSummary {
     pub assistant_text: String,
     pub stderr_text: String,
     pub(crate) draft_item: Option<(String, String, String)>,
+    pub(crate) collected_terminal: Option<String>,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct AvailableModel {
@@ -1961,6 +1962,7 @@ where
         assistant_text: String::new(),
         stderr_text: String::new(),
             draft_item: None,
+        collected_terminal: None,
     };
     if cold_project {
         steer_rx.close();
@@ -2524,9 +2526,9 @@ where
                 if cold_project && method == "thread/started" {
                     continue;
                 }
-                // Current Core can announce idle before the exact terminal receipt.
-                // Owned heartbeat and cold adoption need that receipt.
-                if (idle_only || single_native_turn || cold_project) && method == "thread/status/changed" && params["status"]["type"]=="idle" {
+                // Shared Core can announce idle before the exact terminal.
+                // Keep the live collector attached through that ordered receipt.
+                if (shared_app_server || idle_only || single_native_turn || cold_project) && method == "thread/status/changed" && params["status"]["type"]=="idle" {
                     continue;
                 }
                 if method == "thread/goal/updated" {
@@ -2698,6 +2700,7 @@ where
                 if matches!(on_event(CodexEvent::NativeGoalIdle).await?,CodexEventOutcome::YieldGoalCollector) {
                     // Local collection ends at an acknowledged physical terminal;
                     // no native goal state, input or continuation is changed.
+                    summary.collected_terminal = None;
                     goal_active=false;goal_gap=None;goal_snapshot_request_id=None;
                 }
             }
@@ -2999,6 +3002,7 @@ where
             {
                 *active_turn_id = Some(turn_id.to_string());
                 summary.draft_item = None;
+                summary.collected_terminal = None;
                 let _ = on_event(CodexEvent::NativeTurnStarted(turn_id.to_string())).await?;
                 *assistant_message_completed = false;
             }
@@ -3026,6 +3030,9 @@ where
                     .await?;
                 }
                 if let Some(id) = turn.get("id").and_then(Value::as_str) {
+                    if turn["status"] == "completed" {
+                        summary.collected_terminal = Some(id.to_string());
+                    }
                     let _ = on_event(CodexEvent::NativeTurnTerminal {
                         id: id.to_string(),
                         status: status.to_string(),
@@ -3288,6 +3295,7 @@ where
         assistant_text: String::new(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     loop {
         tokio::select! {
@@ -5078,6 +5086,8 @@ mod tests {
                             socket.send(WsMessage::Text(json!({"id":request["id"],"result":{"turn":{"id":"owned-turn"}}}).to_string().into())).await.unwrap();
                             finished.await.unwrap();
                             socket.send(WsMessage::Text(json!({"method":"item/completed","params":{"threadId":"owned-thread","turnId":"owned-turn","item":{"type":"agentMessage","id":"answer","phase":"final_answer","text":"Original work preserved"}}}).to_string().into())).await.unwrap();
+                            socket.send(WsMessage::Text(json!({"method":"thread/status/changed","params":{"threadId":"owned-thread","status":{"type":"idle"}}}).to_string().into())).await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(20)).await;
                             socket.send(WsMessage::Text(json!({"method":"turn/completed","params":{"threadId":"owned-thread","turn":{"id":"owned-turn","status":"completed"}}}).to_string().into())).await.unwrap();
                             break;
                         }
@@ -5147,6 +5157,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(result.assistant_text, "Original work preserved");
+            assert_eq!(result.collected_terminal.as_deref(), Some("owned-turn"));
             server.await.unwrap();
         }
     }
@@ -6577,6 +6588,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active = Some("turn".into());
         let mut error = None;
@@ -6618,6 +6630,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active = Some("turn".into());
         let mut error = None;
@@ -6651,6 +6664,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active = Some("turn".into());
         let mut error = None;
@@ -6857,6 +6871,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -6915,6 +6930,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -6950,6 +6966,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -6990,6 +7007,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -7049,6 +7067,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;

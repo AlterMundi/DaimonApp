@@ -2800,6 +2800,7 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
         assistant_text: "answer".to_string(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     let failure_messages = Arc::new(StdMutex::new(Vec::<String>::new()));
     let failure_messages_sink = failure_messages.clone();
