@@ -611,9 +611,9 @@ pub(super) fn notice_native_session_unavailable(
     reason: &str,
 ) {
     let message = if reason == "claude_resume_session_missing" {
-        "Your message is saved. This topic's session could not be resumed. To start a fresh session, use /new in the affected topic and send a short handoff with what you want to continue."
+        "Tu mensaje quedó guardado. La sesión anterior no está disponible. Si querés seguir en una sesión nueva, usá /new en este topic y contale qué querés retomar. El mensaje guardado no se enviará solo a la sesión nueva."
     } else {
-        "Your message is saved. Gateway could not verify that this topic can continue its existing session. The message is still waiting for recovery."
+        "Tu mensaje quedó guardado y todavía no llegó a la sesión. Gateway no pudo confirmar que puede retomar la conversación anterior. Hace falta recuperar esa sesión antes de entregar el mensaje."
     };
     notice_when(
         shared,

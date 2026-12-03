@@ -64,9 +64,11 @@ test('worker sends one native input only after exact owner persistence decision'
       const inventory = text => hash(JSON.stringify(['sample', skill, hash(text)]));
       const skillResumeAnchor = [inventory(initialSkill),
         inventory(skillDocument('1.2.2', 'Older approved skill text.'))];
+      const sampleLayout = hash(JSON.stringify(['sample', skill, ['name: sample', 'metadata:', ['metadata.version', 'semver'], '']]));
       const skillContinuity = {
-        layoutRevision: hash(JSON.stringify(['sample', skill, ['name: sample', 'metadata:', ['metadata.version', 'semver'], '']])),
+        layoutRevision: sampleLayout,
         previousRevision: inventory(initialSkill),
+        layoutMembers: { sample: sampleLayout },
       };
       assert.ok(!skillResumeAnchor.includes(inventory(updatedSkill)));
       await writeFile(apiKeyFile, fixtureKey + '\n', { mode: 0o600 });
@@ -79,7 +81,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
       email: ${JSON.stringify(subscriptionEmail)}, apiKeySource: key ?? null }));
 `, { mode: 0o700 });
       await writeFile(sdk, `
-        import { writeFile } from 'node:fs/promises';
+        import { readdir, writeFile } from 'node:fs/promises';
         import assert from 'node:assert/strict';
         const matrixChatTools = ['messaging_delivery', 'messaging_inbox', 'messaging_reply', 'messaging_send'];
         export const tool = (name) => ({ name });
@@ -101,7 +103,8 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
             assert.equal(Object.hasOwn(options, 'maxBudgetUsd'), false);
           }
           assert.equal(options.systemPrompt.snapshot, false);
-          assert.deepEqual(options.skills, ['compaii-shared:sample']);
+          const fixtureSkills = readdir(${JSON.stringify(sharedSkillsDirectory)})
+            .then(names => names.sort().map(name => 'compaii-shared:' + name));
           assert.match(options.systemPrompt.append, /Design fixture · claude@fixture-host/);
           assert.ok(!options.systemPrompt.append.includes(${JSON.stringify(subscriptionEmail)}));
           return {
@@ -112,7 +115,11 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 apiProvider: 'firstParty', subscriptionType: 'fixture-plan',
               }};
             },
-            async supportedCommands() { return [{name: 'compaii-shared:sample'}]; },
+            async supportedCommands() {
+              const installed = await fixtureSkills;
+              assert.deepEqual(options.skills, installed);
+              return installed.map(name => ({ name }));
+            },
             async mcpServerStatus() { return [{
               name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools
             }, ...(options.mcpServers.matrix_chat ? [{
@@ -287,6 +294,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         if (decision === 'updated-guidance-resume') {
           await writeFile(bodyGuidanceFile, 'Synthetic body guidance: updated.');
           await writeFile(skill, updatedSkill);
+          const addedSkill = join(sharedSkillsDirectory, 'added');
+          await mkdir(addedSkill);
+          await writeFile(join(addedSkill, 'SKILL.md'), '---\nname: added\n---\nAdditional compatible skill.');
           await writeFile(selection, JSON.stringify({ ...profile, skillContinuity }));
         }
         if (decision === 'changed-skill-metadata') {

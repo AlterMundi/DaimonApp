@@ -201,6 +201,15 @@ frontmatter, including native tool and context settings. A different layout
 does not inherit this compatibility. The worker still checks the complete
 inventory digest at the submission boundary.
 
+Use `--skill-resume-anchor PROFILE --layout-members` to obtain a reviewed
+baseline that also accepts additive installs from the same selected skill root.
+Set `skillContinuity.layoutMembers` to the returned map alongside its
+`layoutRevision`. Each baseline name, resolved path and layout must still
+match. Removal, path changes or frontmatter changes of baseline skills keep
+their ordinary scope check. This does not change account, workspace,
+permission or body checks. Keep the existing continuity anchor when adopting
+a reviewed compatible layout for a topic with native history.
+
 When adopting the feature for a retained native session, set
 `skillContinuity.previousRevision` to the exact verified inventory value that
 named its existing scope. A new profile can omit that field. Older

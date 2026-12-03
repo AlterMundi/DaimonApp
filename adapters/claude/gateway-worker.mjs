@@ -19,6 +19,25 @@ const VERSION = 'daimon-gateway.claude-turn/v2';
 const HOST_TOOLS = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'NotebookEdit'];
 const exec = promisify(execFile);
 
+const SCOPE_HASH = /^[a-f0-9]{64}$/;
+
+function validSkillContinuity(value) {
+  const fields = ['layoutRevision'];
+  if (Object.hasOwn(value ?? {}, 'previousRevision')) fields.push('previousRevision');
+  if (Object.hasOwn(value ?? {}, 'layoutMembers')) fields.push('layoutMembers');
+  if (!closed(value, fields) || typeof value.layoutRevision !== 'string'
+    || !SCOPE_HASH.test(value.layoutRevision)
+    || (fields.includes('previousRevision') && (typeof value.previousRevision !== 'string'
+      || !SCOPE_HASH.test(value.previousRevision)))) return false;
+  if (!fields.includes('layoutMembers')) return true;
+  const members = value.layoutMembers;
+  return members && typeof members === 'object' && !Array.isArray(members)
+    && Object.keys(members).length >= 1 && Object.keys(members).length <= 128
+    && Object.entries(members).every(([name, hash]) =>
+      /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name)
+      && typeof hash === 'string' && SCOPE_HASH.test(hash));
+}
+
 function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, controller, sessionInstructions, messaging) {
   const selector = profile.sharedDmk;
   return createHash('sha256')
@@ -107,10 +126,7 @@ async function ownerProfile(path) {
         || value.skillResumeAnchor.length < 2 || value.skillResumeAnchor.length > 16
         || new Set(value.skillResumeAnchor).size !== value.skillResumeAnchor.length
         || !value.skillResumeAnchor.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
-      || (skillContinuity.length > 0 && (!skills.length
-        || !closed(value.skillContinuity, ['layoutRevision',
-          ...(Object.hasOwn(value.skillContinuity ?? {}, 'previousRevision') ? ['previousRevision'] : [])])
-        || !Object.values(value.skillContinuity).every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
+      || (skillContinuity.length > 0 && (!skills.length || !validSkillContinuity(value.skillContinuity)))
       || (messaging.length > 0 && !(typeof value.matrixMessaging === 'string'
         ? isAbsolute(value.matrixMessaging)
         : closed(value.matrixMessaging, ['connection', 'objectToolSchemas'])
@@ -361,6 +377,7 @@ async function sharedSkillInventory(root) {
   const names = [];
   const revision = createHash('sha256');
   const layout = createHash('sha256');
+  const layoutMembers = Object.create(null);
   for (const name of (await readdir(root)).sort()) {
     if (name.startsWith('.')) continue;
     const file = join(root, name, 'SKILL.md');
@@ -373,17 +390,21 @@ async function sharedSkillInventory(root) {
     const bytes = await readFile(path);
     const digest = createHash('sha256').update(bytes).digest('hex');
     revision.update(JSON.stringify([name, path, digest]));
-    layout.update(JSON.stringify([name, path, skillFrontmatter(bytes, digest)]));
+    const member = JSON.stringify([name, path, skillFrontmatter(bytes, digest)]);
+    layout.update(member);
+    layoutMembers[name] = createHash('sha256').update(member).digest('hex');
     names.push(`${SKILL_NAMESPACE}:${name}`);
   }
   if (!names.length) throw new Error('Selected shared skills directory is empty');
-  return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex') };
+  return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex'), layoutMembers };
 }
 
 function skillScopeRevision(profile, inventory) {
   const continuity = profile.skillContinuity;
-  if (continuity && continuity.layoutRevision === inventory.layoutRevision) {
-    return continuity.previousRevision ?? 'skill-layout/v1:' + inventory.layoutRevision;
+  if (continuity && (continuity.layoutRevision === inventory.layoutRevision
+    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
+      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)))) {
+    return continuity.previousRevision ?? 'skill-layout/v1:' + continuity.layoutRevision;
   }
   const anchor = profile.skillResumeAnchor;
   return anchor?.includes(inventory.revision) ? anchor[0] : inventory.revision;
@@ -626,11 +647,13 @@ async function main() {
     process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0])) + '\n');
     return;
   }
-  if (flag === '--skill-resume-anchor' && extra.length === 0) {
+  if (flag === '--skill-resume-anchor'
+    && (extra.length === 0 || (extra.length === 1 && extra[0] === '--layout-members'))) {
     const profile = await ownerProfile(path);
     if (!profile.sharedSkillsDirectory) throw new Error('Shared skill selection required');
-    const { revision, layoutRevision } = await sharedSkillInventory(profile.sharedSkillsDirectory);
-    process.stdout.write(JSON.stringify({ revision, layoutRevision }) + '\n');
+    const { revision, layoutRevision, layoutMembers } = await sharedSkillInventory(profile.sharedSkillsDirectory);
+    process.stdout.write(JSON.stringify({ revision, layoutRevision,
+      ...(extra.length ? { layoutMembers } : {}) }) + '\n');
     return;
   }
   const declared = new Set(extra);
