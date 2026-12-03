@@ -17,6 +17,7 @@ import re
 import select
 import shlex
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -26,6 +27,9 @@ from pathlib import Path
 _spec = importlib.util.spec_from_file_location("code_mode_worker", Path(__file__).with_name("code-mode-worker.py"))
 cmw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cmw)
+_pool_spec = importlib.util.spec_from_file_location("claude_account_pool", Path(__file__).with_name("account-pool.py"))
+account_pool = importlib.util.module_from_spec(_pool_spec)
+_pool_spec.loader.exec_module(account_pool)
 
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
@@ -79,7 +83,7 @@ def load_profile(path):
     raw = cmw.private_bytes(path)
     profile = json.loads(raw)
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
-    optional = {"configurationDirectory", "sharedDmk", "effort", "codeMode", "forward",
+    optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
@@ -88,6 +92,8 @@ def load_profile(path):
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
             raise ValueError("Console profile paths must be absolute")
+    if "accountPoolFile" in profile and not os.path.isabs(profile["accountPoolFile"]):
+        raise ValueError("Console subscription pool must be absolute")
     return profile, hashlib.sha256(b"claude-console/v1\n" + raw).hexdigest()
 
 
@@ -700,15 +706,19 @@ def correction_outcome(value, submitted, accepted):
     return value
 
 
+def selected_config(profile, native):
+    directory = profile.get("configurationDirectory")
+    if "accountPoolFile" in profile:
+        pool = account_pool.load_pool(profile["accountPoolFile"])
+        with account_pool.closing(account_pool.database(pool)) as db:
+            pin = db.execute("SELECT config FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is not None:
+            directory = pin[0]
+    return directory or str(Path(profile["home"]) / ".claude")
+
+
 def main(path):
     profile, scope = load_profile(path)
-    config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
-    env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
-                                        config if "configurationDirectory" in profile else None),
-               HOME=profile["home"])
-    # The owner's tools (language servers, CLIs) live in the owner's bin
-    # directories; the console reaches them like an interactive login would.
-    env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     start = cmw.frame(10)
     if not all(cmw.canonical_uuid(start.get(k)) for k in ("inputId", "sessionId", "freshNativeSessionId")):
         raise ValueError("Missing exact Gateway coordinates")
@@ -737,7 +747,40 @@ def main(path):
         except BlockingIOError:
             send_outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
             return
-        run_turn(profile, scope, config, env, start, coordinates, send_outcome, console)
+        pool = None
+        prior = start.get("resume")
+        native = prior["sessionId"] if prior else start["freshNativeSessionId"]
+        if "accountPoolFile" in profile:
+            pool = account_pool.load_pool(profile["accountPoolFile"])
+            member = account_pool.select_account(
+                pool, home=profile["home"], workspace=profile["workspace"], native=native,
+                resumed=bool(prior), original={"email": profile["subscriptionEmail"],
+                    "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
+            )
+            if "reason" in member:
+                refused = {"phase": "not_submitted", "reason": member["reason"]}
+                if "resetsAt" in member:
+                    refused["nextAccountReset"] = member["resetsAt"]
+                return send_outcome(refused)
+            profile.update(binary=member["binary"], subscriptionEmail=member["email"])
+            profile["configurationDirectory"] = member["configurationDirectory"]
+            start = dict(start, resumeAlternates=[])
+        config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
+        env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
+                                            profile.get("configurationDirectory")), HOME=profile["home"])
+        # The owner's tools are available as in an interactive login.
+        env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+        def pooled_outcome(value):
+            if pool is not None and value.get("phase") == "subscription_limited":
+                try:
+                    account_pool.record_limit(pool, native, value["limit"].get("resets_at"))
+                except (OSError, sqlite3.Error):
+                    # Quota accounting must not suppress the native outcome.
+                    pass
+            send_outcome(value)
+
+        run_turn(profile, scope, config, env, start, coordinates, pooled_outcome, console)
 
 
 GOAL_CLEAR = {"clear", "stop", "off", "reset", "none", "cancel"}
@@ -1234,7 +1277,7 @@ if __name__ == "__main__":
             if set(request) != known or not all(cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")) \
                     or request.get("workspace") != profile["workspace"]:
                 raise ValueError("Terminal receipt does not match the selected console")
-            cfg = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            cfg = selected_config(profile, request["sessionId"])
             path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
             print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
                                                        correction=sys.argv[1] == "--correction-receipt")))
@@ -1248,7 +1291,7 @@ if __name__ == "__main__":
             console = Console(profile["topicId"])
             if not console.has_no_resident_writer():
                 raise ValueError("Selected console still has a writer")
-            config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            config = selected_config(profile, request["sessionId"])
             path = cmw.workspace_transcript(config, profile["workspace"], request["sessionId"])
             receipt = retained_unanswered_receipt(path, request["sessionId"], request["inputId"])
             if not console.has_no_resident_writer():
@@ -1260,7 +1303,7 @@ if __name__ == "__main__":
             native = request.get("sessionId")
             if set(request) != {"sessionId"} or not cmw.canonical_uuid(native):
                 raise ValueError("Select the exact native session")
-            config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            config = selected_config(profile, native)
             path = cmw.workspace_transcript(config, profile["workspace"], native)
             console = Console(profile["topicId"])
             owned = console.owned_server() and console.running_session() == native
