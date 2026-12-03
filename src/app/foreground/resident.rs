@@ -774,7 +774,7 @@ pub(super) struct ReattachedWorker {
     pub targeted_interrupt: bool,
     pub steering: bool,
     /// The worker may cut one safe tool call for a paired human's correction.
-    pub steer_tool_cancel: bool,
+    pub steer_modes: Option<crate::app::steer_modes::SteerModes>,
     pub progress_after: u64,
     pub workspace: Option<PathBuf>,
 }
@@ -805,7 +805,7 @@ pub(super) async fn reattach_committed(
         live_goal_clear,
         interrupt_sent,
         targeted_interrupt,
-        steer_tool_cancel,
+        steer_modes,
         progress_after,
         workspace,
     ) = tokio::time::timeout(ATTACH_TIMEOUT, async {
@@ -834,7 +834,9 @@ pub(super) async fn reattach_committed(
         let mut seq = 2;
         let mut last_call = 0;
         let steering = decision["receipt"]["steering"] == true;
-        let steer_tool_cancel = steering && decision["receipt"]["steerToolCancel"] == true;
+        let steer_modes = steering
+            .then(|| crate::app::steer_modes::SteerModes::from_frame(&decision["receipt"]))
+            .flatten();
         let live_goal_clear = steering && decision["receipt"]["liveGoalClear"] == true;
         let mut steer_ids = Vec::new();
         let mut goal_clear_ids = Vec::new();
@@ -900,7 +902,7 @@ pub(super) async fn reattach_committed(
             live_goal_clear,
             interrupt_sent,
             targeted_interrupt,
-            steer_tool_cancel,
+            steer_modes,
             progress_after,
             workspace,
         ))
@@ -927,7 +929,7 @@ pub(super) async fn reattach_committed(
         interrupt_sent,
         targeted_interrupt,
         steering,
-        steer_tool_cancel,
+        steer_modes,
         progress_after,
         workspace,
     })

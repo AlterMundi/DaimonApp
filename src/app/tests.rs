@@ -1397,6 +1397,7 @@ async fn sends_plain_text_to_the_active_turn() {
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
                 steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -1448,6 +1449,7 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
                 steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -1486,6 +1488,7 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
                 steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );

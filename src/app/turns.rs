@@ -505,6 +505,7 @@ pub(super) async fn process_turn(
             attachments: steered_files.clone(),
             controller_hint: controller_hint.clone(),
             steer_gate: Default::default(),
+            steer_modes: Default::default(),
         };
         *steer_slot.lock().expect("steer mutex poisoned") = Some(active.clone());
         if let Some(id) = registration.as_deref() {

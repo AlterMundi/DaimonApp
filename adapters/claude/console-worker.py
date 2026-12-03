@@ -23,9 +23,14 @@ import sys
 import time
 from pathlib import Path
 
-_spec = importlib.util.spec_from_file_location("code_mode_worker", Path(__file__).with_name("code-mode-worker.py"))
-cmw = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cmw)
+def _load_sibling(name, filename=None):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename or name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cmw = _load_sibling("code_mode_worker", "code-mode-worker.py")
 
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
@@ -39,7 +44,7 @@ def load_profile(path):
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
     optional = {"configurationDirectory", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
-                "aggressiveSteer"}
+                "aggressiveSteer", "aggressiveSteerVoice"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
     for key in ("binary", "home", "workspace"):
@@ -454,51 +459,21 @@ def _row_epoch(row):
         return None
 
 
-# Aggressive steering mode per console profile: "off" | "auto" | "on".
-# Booleans stay accepted: true means "on", false or a missing key means "off".
-STEER_MODES = ("off", "auto", "on")
+# Aggressive steering modes per console profile, one per input kind:
+# "aggressiveSteer" for typed text ("off" | "auto" | "on"; true means "on")
+# and "aggressiveSteerVoice" for voice ("off" | "auto" | "on" | "reactive";
+# true means "reactive"). false or a missing key means "off".
+TEXT_STEER_MODES = ("off", "auto", "on")
+VOICE_STEER_MODES = ("off", "auto", "on", "reactive")
 
 
-def steer_mode(profile):
-    value = profile.get("aggressiveSteer")
-    if value is True:
-        return "on"
-    return value if value in STEER_MODES else "off"
+def steer_modes(profile):
+    text, voice = profile.get("aggressiveSteer"), profile.get("aggressiveSteerVoice")
+    return {"text": "on" if text is True else text if text in TEXT_STEER_MODES else "off",
+            "voice": "reactive" if voice is True else voice if voice in VOICE_STEER_MODES else "off"}
 
 
-# Model-free urgency check for "auto". Extend these lists only: each entry is a
-# lowercase word or space-separated phrase matched on whole words, accents kept
-# ("pará" is urgent, "para" is not). Tone never overrides the tool decider.
-URGENCY_WORDS = (
-    # Spanish
-    "pará", "pare", "paren", "pará ya", "frená", "frene", "frenen", "detené", "detenete", "detente",
-    "deténgase", "alto", "urgente", "urgencia", "ya mismo", "ahora", "ahora mismo", "cancelá",
-    "cancele", "cancelalo", "esperá", "espere", "no sigas", "basta",
-    # English
-    "stop", "halt", "wait", "cancel", "abort", "urgent", "asap", "right now", "immediately",
-    "hold on", "emergency",
-)
-SHOUT_MIN_LETTERS = 4  # shorter all-caps words are treated as acronyms (PR, CI, API)
-
-
-def steer_urgency(text):
-    """(urgent, reason label) for a human correction; never returns its text."""
-    if not isinstance(text, str):
-        return False, "not_urgent"
-    if "!!" in text:
-        return True, "double_exclamation"
-    if text.lstrip().startswith("!"):
-        return True, "leading_exclamation"
-    words = re.findall(r"[^\W\d_]+", text)
-    long_words = [word for word in words if len(word) >= SHOUT_MIN_LETTERS]
-    shouted = [word for word in long_words if word.isupper()]
-    if shouted and len(shouted) * 2 > len(long_words) and (len(shouted) >= 2 or len(long_words) == 1):
-        return True, "uppercase"
-    joined = " " + " ".join(word.lower() for word in words) + " "
-    if any(f" {phrase} " in joined for phrase in URGENCY_WORDS):
-        return True, "urgency_word"
-    return False, "not_urgent"
-
+steer_intent = _load_sibling("steer_intent")
 
 class SteerDecider:
     """Cut one exact running tool call for a waiting human correction, or defer it."""
@@ -933,12 +908,14 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.
     full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
+    modes = steer_modes(profile)
+    offer_modes = full_access and set(modes.values()) != {"off"}
     cmw.send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
              inputAcceptance=True, workAcceptance=True,
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True, "targetedInterrupt": True} if full_access else {}),
-             **({"steerToolCancel": True} if full_access and steer_mode(profile) != "off" else {}))
+             **({"steerToolCancel": True, "steerModes": modes} if offer_modes else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):
@@ -949,8 +926,10 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     progress = progress_offered and decision.get("progressStream") is True
     observe = decision.get("observeAcceptance") is True
     decider = None
-    mode = steer_mode(profile) if full_access else "off"
-    if steering and mode != "off" and decision.get("steerToolCancel") is True:
+    if not (steering and offer_modes and decision.get("steerToolCancel") is True
+            and decision.get("steerModes") == modes):
+        modes = {"text": "off", "voice": "off"}
+    if set(modes.values()) != {"off"}:
         log_decision = steer_decision_log(console.state)
         reported = []
 
@@ -961,6 +940,16 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                 reported.append(entry["toolUseId"])
                 cmw.send(coordinates, "steer_tool_decision", **entry)
         decider = SteerDecider(console.native_pid, record_decision)
+    submitted = []
+
+    def finish(value):
+        # Account for every correction written to the console; Gateway returns
+        # the rest (including a withheld stop order) to its queue.
+        if steering and value.get("phase") in ("completed", "interrupted", "uncertain"):
+            value = dict(value, steerSubmitted=list(submitted))
+            if value["phase"] == "interrupted":
+                value["cancelled"] = [sid for sid in submitted if sid not in accepted_steers]
+        return outcome(value)
 
     listener = None
     sock = console.state / "controller.sock"
@@ -1009,15 +998,23 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                 elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
                     sid = message.get("id")
                     if cmw.canonical_uuid(sid) and isinstance(message.get("text"), str):
+                        kind = message.get("kind") if message.get("kind") in ("text", "voice") else "text"
+                        mode = modes[kind] if message.get("priority") == "human" and decider else "off"
+                        verdict, reason = ("normal", "off") if mode == "off" else steer_intent.classify(
+                            message["text"], kind, reactive=mode == "reactive")
+                        if mode != "off":
+                            log_decision({"steerId": sid, "kind": kind, "outcome": verdict, "reason": reason})
+                        if verdict == "stop" and not interrupted:
+                            # The explicit interruption, decided by Gateway;
+                            # this message then starts the next turn.
+                            cmw.send(coordinates, "steer_stop", id=sid, reason=reason)
+                            continue
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
                         pending_steers[steer_packet] = sid
+                        submitted.append(sid)
                         console.paste(steer_packet)
-                        if decider is not None and message.get("priority") == "human":
-                            urgent, reason = (True, "mode_on") if mode == "on" else steer_urgency(message["text"])
-                            log_decision({"steerId": sid, "decision": "early" if urgent else "next_safe_point",
-                                          "reason": reason})
-                            if urgent:
-                                decider.steer(sid)
+                        if verdict == "urgent" or (mode in ("on", "reactive") and verdict == "normal"):
+                            decider.steer(sid)
             if listener is not None and listener in ready:
                 bridge.serve()
             for row in journal.poll():
@@ -1081,7 +1078,7 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                          and not set(line.strip()) <= set("▔─╌━ ")]
                 body = "\n".join(panel[-40:])
                 console.key("Escape")
-                return outcome({"phase": "completed", "sessionId": native, "text": body[:65000] or "(no output)"})
+                return finish({"phase": "completed", "sessionId": native, "text": body[:65000] or "(no output)"})
             events, event_offset = events_since(console.state, event_offset)
             if os.environ.get("CONSOLE_DEBUG"):
                 print(json.dumps({"root": root_seen, "stop": stop_seen_at, "text": bool(last_text),
@@ -1100,14 +1097,14 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                 settle = (time.monotonic() - finished_at) if finished_at else 3
                 if settle >= 3 and last_text:
                     if interrupted:
-                        return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
-                    return outcome({"phase": "completed", "sessionId": native,
+                        return finish({"phase": "interrupted", "sessionId": native, "cancelled": []})
+                    return finish({"phase": "completed", "sessionId": native,
                                     "text": last_text[:65000]})
             if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
-                return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
+                return finish({"phase": "interrupted", "sessionId": native, "cancelled": []})
             if not console.server_alive():
-                return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
-        return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_turn_deadline"})
+                return finish({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
+        return finish({"phase": "uncertain", "sessionId": native, "reason": "console_turn_deadline"})
     finally:
         try:
             size = transcript.stat().st_size if transcript.exists() else 0

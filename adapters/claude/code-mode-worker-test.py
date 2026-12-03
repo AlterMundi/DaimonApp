@@ -279,8 +279,8 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
             self.assertEqual(console.decide_tool(tool, {"command": "sleep 60"}), (False, "may_have_effects"))
         self.assertEqual(console.decide_tool("Poll", {}), (False, "in_process_tool"))
 
-    def run_aggressive_steer(self, command, *, priority="human", mode="on",
-                             text="Stop waiting; do this instead"):
+    def run_aggressive_steer(self, command, *, priority="human", mode="on", voice_mode="off",
+                             kind=None, text="Stop waiting; do this instead", stop=False):
         """Drive one console turn whose single Bash tool runs command when a steer arrives."""
         harness = r"""import importlib.util, json, subprocess, sys, time
 from pathlib import Path
@@ -306,13 +306,15 @@ def paste(packet):
 
 console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
                           running_session=lambda: native, screen=lambda: "", paste=paste,
-                          server_alive=lambda: True, native_pid=lambda: fake.pid)
+                          server_alive=lambda: True, native_pid=lambda: fake.pid,
+                          key=lambda name: (state / "escape").write_text(name), working=lambda: False)
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
     worker.cmw.send(coordinates, "outcome", outcome=value)
 try:
-    worker.run_turn({"workspace": str(state), "aggressiveSteer": json.loads(sys.argv[5])}, "fixture-scope", "", {}, start,
+    worker.run_turn({"workspace": str(state), "aggressiveSteer": json.loads(sys.argv[5]),
+                     "aggressiveSteerVoice": json.loads(sys.argv[6])}, "fixture-scope", "", {}, start,
                     coordinates, outcome, console, False, None)
 finally:
     fake.wait(timeout=60)
@@ -350,6 +352,18 @@ began = time.monotonic()
 shell = subprocess.Popen(["/bin/bash", "-c", "true && eval " + quoted + " < /dev/null && pwd -P >| /dev/null"],
                          cwd=state, start_new_session=True)
 (state / "tool-running").write_text(str(shell.pid))
+while shell.poll() is None:
+    if (state / "escape").exists():
+        # Escape: the native turn ends interrupted without a final answer.
+        os.killpg(shell.pid, 15)
+        code = shell.wait()
+        row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "toolu_fixture",
+                                               "is_error": True, "content": "Interrupted by user"}]})
+        row(type="user", message={"content": [{"type": "text", "text": "[Request interrupted by user]"}]})
+        (state / "tool-exit").write_text(json.dumps({"code": code, "elapsed": time.monotonic() - began,
+                                                      "escaped": True}))
+        raise SystemExit
+    time.sleep(.05)
 code = shell.wait()
 elapsed = time.monotonic() - began
 row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "toolu_fixture",
@@ -372,7 +386,8 @@ row(type="system", subtype="turn_duration")
             coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
             steer = str(uuid4())
             child = subprocess.Popen(
-                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, str(fixture), json.dumps(mode)],
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, str(fixture), json.dumps(mode),
+                 json.dumps(voice_mode)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             frames = []
@@ -381,9 +396,13 @@ row(type="system", subtype="turn_duration")
                     send(child, dict(**coords, type="start", freshNativeSessionId=native,
                                      text="Fixture original", humanOriginal=True))
                     prepared = read(child)
-                    self.assertIs(prepared.get("steerToolCancel", False), mode not in (False, "off"))
+                    offered = {mode, voice_mode} - {False, "off"}
+                    self.assertIs(prepared.get("steerToolCancel", False), bool(offered))
+                    # Gateway echoes the offered modes; an unoffered echo must not enable cuts.
                     send(child, dict(**coords, type="submission_decision", committed=True, steering=True,
-                                     steerToolCancel=True, observeAcceptance=True))
+                                     targetedInterrupt=True, steerToolCancel=True,
+                                     steerModes=prepared.get("steerModes", {"text": "on", "voice": "on"}),
+                                     observeAcceptance=True))
                     deadline = time.monotonic() + 20
                     while not (base / "tool-running").exists():
                         self.assertLess(time.monotonic(), deadline)
@@ -392,10 +411,15 @@ row(type="system", subtype="turn_duration")
                     correction = dict(**coords, type="steer", id=steer, text=text)
                     if priority:
                         correction["priority"] = priority
+                    if kind:
+                        correction["kind"] = kind
                     send(child, correction)
                     while True:
                         frame = read(child)
                         frames.append(frame)
+                        if frame["type"] == "steer_stop" and stop:
+                            # Gateway answers a stop order with the explicit interruption.
+                            send(child, dict(**coords, type="interrupt"))
                         if frame["type"] == "outcome":
                             break
                     self.assertEqual(child.wait(timeout=60), 0)
@@ -407,6 +431,8 @@ row(type="system", subtype="turn_duration")
             decisions = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             for entry in decisions:
                 self.assertNotIn(text, json.dumps(entry))
+            decisions = [(entry["outcome"] if "outcome" in entry else entry["decision"], entry["reason"])
+                         for entry in decisions]
             effect = (base / "effect.txt").read_text() if (base / "effect.txt").exists() else None
             return frames, exit_, decisions, effect, steer, native
 
@@ -428,9 +454,8 @@ row(type="system", subtype="turn_duration")
         self.assertEqual(result["phase"], "completed")
         self.assertEqual(result["sessionId"], native)
         self.assertIn("correction applied", result["text"])
-        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
-                         [("early", "mode_on"), ("cancelled", "wait")])
-        self.assertNotIn("sleep", json.dumps(decisions))
+        self.assertEqual(decisions,
+                         [("normal", "no_signal"), ("cancelled", "wait")])
 
     def test_human_steer_never_interrupts_a_write(self):
         frames, exit_, decisions, effect, steer, _ = self.run_aggressive_steer(
@@ -441,8 +466,8 @@ row(type="system", subtype="turn_duration")
         decision = [frame for frame in frames if frame["type"] == "steer_tool_decision"]
         self.assertEqual([(frame["decision"], frame["reason"]) for frame in decision],
                          [("deferred", "writes_file")])
-        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
-                         [("early", "mode_on"), ("deferred", "writes_file")])
+        self.assertEqual(decisions,
+                         [("normal", "no_signal"), ("deferred", "writes_file")])
         self.assertIn(steer, [frame.get("ids", [None])[0] for frame in frames if frame["type"] == "steer_accepted"])
         self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
 
@@ -451,15 +476,15 @@ row(type="system", subtype="turn_duration")
             "sleep 45", mode="auto", text="PARÁ, eso no!!")
         self.assertNotEqual(exit_["code"], 0)
         self.assertLess(exit_["elapsed"], 20)
-        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
-                         [("early", "double_exclamation"), ("cancelled", "wait")])
+        self.assertEqual(decisions,
+                         [("urgent", "exclamation"), ("cancelled", "wait")])
         self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
         frames, exit_, decisions, _, steer, _ = self.run_aggressive_steer(
             "sleep 3", mode="auto", text="cuando termines, revisá también el README")
         self.assertEqual(exit_["code"], 0)
         self.assertGreaterEqual(exit_["elapsed"], 2.5)
-        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
-                         [("next_safe_point", "not_urgent")])
+        self.assertEqual(decisions,
+                         [("normal", "no_signal")])
         self.assertFalse([frame for frame in frames if frame["type"] == "steer_tool_decision"])
         self.assertIn(steer, [frame.get("ids", [None])[0] for frame in frames if frame["type"] == "steer_accepted"])
 
@@ -468,8 +493,8 @@ row(type="system", subtype="turn_duration")
             "sleep 3 && echo written > effect.txt", mode="auto", text="STOP!! URGENTE")
         self.assertEqual(exit_["code"], 0)
         self.assertEqual(effect, "written\n")
-        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
-                         [("early", "double_exclamation"), ("deferred", "writes_file")])
+        self.assertEqual(decisions,
+                         [("urgent", "exclamation"), ("deferred", "writes_file")])
 
     def test_off_mode_never_cuts_even_if_gateway_offers(self):
         for mode in ("off", False):
@@ -479,35 +504,46 @@ row(type="system", subtype="turn_duration")
             self.assertEqual(decisions, [])
             self.assertFalse([frame for frame in frames if frame["type"] == "steer_tool_decision"])
 
-    def test_steer_mode_and_urgency_check(self):
+    def test_steer_modes_per_input_kind(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         console = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(console)
-        for value, mode in ((True, "on"), ("on", "on"), ("auto", "auto"), ("off", "off"), (False, "off"),
-                            (None, "off"), ("loud", "off")):
-            profile = {} if value is None else {"aggressiveSteer": value}
-            self.assertEqual(console.steer_mode(profile), mode, value)
-        urgent = {
-            "esto está mal!! revisá": "double_exclamation",
-            "  !cambiá de rama": "leading_exclamation",
-            "NO HAGAS ESO TODAVIA": "uppercase",
-            "STOP": "uppercase",
-            "pará, eso no": "urgency_word",
-            "Frená el deploy": "urgency_word",
-            "esto es urgente": "urgency_word",
-            "hacelo ya mismo": "urgency_word",
-            "ahora usá la otra rama": "urgency_word",
-            "wait, wrong file": "urgency_word",
-            "please halt the job": "urgency_word",
-            "cancel that": "urgency_word",
-        }
-        for text, reason in urgent.items():
-            self.assertEqual(console.steer_urgency(text), (True, reason), text)
-        calm = ("cuando puedas, mirá el README", "use the CI and PR links para revisar",
-                "this is for the API docs", "Gracias! Seguimos después.", "Check the JSON and HTTP output",
-                "stopwatch values look fine", "", None)
-        for text in calm:
-            self.assertEqual(console.steer_urgency(text), (False, "not_urgent"), text)
+        for text, voice, expected in (
+                (True, True, {"text": "on", "voice": "reactive"}),
+                ("auto", "reactive", {"text": "auto", "voice": "reactive"}),
+                ("on", "auto", {"text": "on", "voice": "auto"}),
+                (False, None, {"text": "off", "voice": "off"}),
+                (None, "on", {"text": "off", "voice": "on"}),
+                ("reactive", "loud", {"text": "off", "voice": "off"})):
+            profile = {key: value for key, value in (("aggressiveSteer", text), ("aggressiveSteerVoice", voice))
+                       if value is not None}
+            self.assertEqual(console.steer_modes(profile), expected, profile)
+
+    def test_reactive_voice_stop_interrupts_and_leaves_the_message_for_the_next_turn(self):
+        frames, exit_, decisions, _, steer, native = self.run_aggressive_steer(
+            "sleep 45", mode="auto", voice_mode="reactive", kind="voice", text="para, para", stop=True)
+        stops = [frame for frame in frames if frame["type"] == "steer_stop"]
+        self.assertEqual([(frame["id"], frame["reason"], len(frame)) for frame in stops],
+                         [(steer, "repeated_token", 6)])
+        self.assertTrue(exit_["escaped"])
+        self.assertLess(exit_["elapsed"], 20)
+        self.assertFalse([frame for frame in frames if frame["type"] in ("steer_accepted", "steer_tool_decision")])
+        self.assertEqual(frames[-1]["outcome"],
+                         dict(phase="interrupted", sessionId=native, cancelled=[], steerSubmitted=[]))
+        self.assertEqual(decisions, [("stop", "repeated_token")])
+
+    def test_voice_mode_applies_only_to_voice_input(self):
+        # Text "off" with voice "reactive": a typed message is a plain steer.
+        frames, exit_, decisions, _, steer, _ = self.run_aggressive_steer(
+            "sleep 3", mode="off", voice_mode="reactive", kind="text", text="para, para")
+        self.assertEqual(exit_["code"], 0)
+        self.assertEqual(decisions, [])
+        self.assertEqual(frames[-1]["outcome"]["steerSubmitted"], [steer])
+        # Voice "reactive": every voice correction is a safe early steer.
+        frames, exit_, decisions, _, _, _ = self.run_aggressive_steer(
+            "sleep 45", mode="off", voice_mode="reactive", kind="voice", text="mirá el otro archivo")
+        self.assertNotEqual(exit_["code"], 0)
+        self.assertEqual(decisions, [("normal", "no_signal"), ("cancelled", "wait")])
 
     def test_attributed_steer_waits_for_the_next_tool_boundary(self):
         frames, exit_, decisions, _, steer, _ = self.run_aggressive_steer("sleep 3", priority=None)

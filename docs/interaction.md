@@ -1153,21 +1153,50 @@ and may still need to reach a native tool boundary before accepting a steer.
 Inside the running turn, an attributed steer also waits for earlier steers
 of that turn, as described under session requests.
 
-Aggressive steering lets such a paired original reach that boundary sooner in
-the resident Claude console. The owner console profile selects it per topic
-with `"aggressiveSteer": "off" | "auto" | "on"` (`true` means `"on"`; `false`
-or a missing key means `"off"`). With `"off"` nothing changes. Otherwise
-the console offers `steerToolCancel` per turn, and Gateway marks a steer
-`"priority":"human"` only for a direct paired original (never an attributed
-request, return or Tribu source). With `"on"`, every such message tries to
-enter early. With `"auto"`, only a message that reads as urgent does, by a
-model-free check: `!!` anywhere, a leading `!`, mostly uppercase words of at
-least four letters (shorter ones count as acronyms), or a stop/urgency word or
-phrase from `URGENCY_WORDS` in `adapters/claude/console-worker.py` (for
-example pará, frená, urgente, ya mismo, ahora, stop, wait, halt, cancel). A
-calm message waits for the next safe point. An explicit interruption still
-takes precedence. Tone never changes the safety decider, which then looks at
-the one running native tool call. Only a foreground `Bash` command it recognizes as a wait,
+Aggressive steering lets such a paired original reach the running turn sooner
+in the resident Claude console. The owner console profile selects a mode per
+input kind: `"aggressiveSteer"` for typed text (`"off" | "auto" | "on"`;
+`true` means `"on"`) and `"aggressiveSteerVoice"` for voice transcriptions
+(`"off" | "auto" | "on" | "reactive"`; `true` means `"reactive"`). A missing
+key or `false` is `"off"`, which behaves exactly as before. Otherwise the
+console offers `steerToolCancel` with `steerModes`, Gateway echoes them, and
+marks a direct paired original (never an attributed request, return or Tribu
+source) with `"priority":"human"` and its `"kind"` (`text` or `voice`). A
+direct Telegram voice original then also steers the running turn, with its
+machine-transcription attribution, instead of waiting for the next turn.
+
+The console classifies each marked message as `stop`, `urgent` or `normal`
+without a model and without logic tied to a language
+(`adapters/claude/steer_intent.py`). Every language lives in the data file
+`adapters/claude/steer_lexicon.json` (stop, voice_stop, urgent, negation,
+question and filler phrases; es, en, pt, fr, de, it, ru, ja and zh today), so a
+language or phrase is added without code changes. Matching is case- and
+accent-insensitive on whole words, or on substrings in scripts written without
+spaces.
+
+- A stop order is a short message whose core, after fillers and a separated
+  vocative such as the being's name, is exactly one stop phrase. Questions
+  never are, and negated or prepositional uses ("no pares", "para mañana",
+  "don't stop") are not the core phrase, so they stay normal.
+- Voice in `"reactive"` also accepts the voice_stop phrases (such as "esperá",
+  "wait", "待って") and a short utterance made only of one repeated token
+  ("para, para", "wait wait", "停停停") in any language.
+- `!!` or a leading `!`, a high uppercase ratio among cased letters (scripts
+  without case skip it), a repeated short token, or an urgent phrase anywhere
+  raise urgency only.
+
+Outcomes:
+
+- `stop`: the console withholds the message and reports `steer_stop`. Gateway
+  returns it to the queue and sends the existing explicit turn interruption,
+  so the message itself starts the next turn.
+- `urgent`: delivered early by cutting one safe tool call (below).
+- `normal`: delivered early in `"on"` and `"reactive"`, and at the next safe
+  point in `"auto"`.
+
+An explicit interruption still takes precedence. Tone never changes the
+safety decider, which then looks at the one running native tool call.
+Only a foreground `Bash` command it recognizes as a wait,
 an observation or a read with no file output (for example `sleep`, polling
 loops of `test`/`sleep`, `gh run watch`, `tail -f`, `rg`, `git log`) is cut:
 the worker sends SIGTERM (then SIGKILL after three seconds) to that call's own
@@ -1179,13 +1208,20 @@ launches, in-process tools (`Read`, `Poll`, `Edit`, `REPL`, MCP, subagents)
 and parallel tool calls are never cut; the correction waits for the next tool
 boundary as before. At most one call is cut per waiting correction.
 
-Each decision is diagnostics only. The worker appends the urgency decision
-`{steerId, decision: early|next_safe_point, reason}` and each tool decision
+Each decision is diagnostics only. The worker appends the intent decision
+`{steerId, kind, outcome, reason}` and each tool decision
 `{toolUseId, tool, decision, reason}` to `steer-decisions.jsonl` in its console
 state (rotated at 256 KiB) and reports the tool labels to Gateway as a
-`steer_tool_decision` frame, which Gateway logs under the
+`steer_tool_decision` frame and stop labels with `steer_stop`, which Gateway logs under the
 `daimon_gateway::steer_decider` target. Command and message text are never reported, and no
-reply, draft or user surface shows the decision.
+reply, draft or user surface shows the decision. The console reports
+`steerSubmitted` (and, when interrupted, `cancelled`) for every correction it
+wrote, so a withheld stop order or an unwritten correction returns to the queue.
+
+A voice stop interrupts the native turn only. Spoken playback runs on the
+human's device and is not reachable from Gateway; stopping it on a voice stop
+is follow-up work in the device clients. Playback interruption alone never
+interrupts the native turn.
 
 During a native Claude Code Mode goal, a correction can receive its own
 reply before the goal finishes. Gateway accepts the reply only for the exact

@@ -73,6 +73,7 @@ mod rename;
 mod routing;
 mod scoped_maintenance;
 mod session_requests;
+mod steer_modes;
 mod stopping;
 mod support;
 mod telegram_ingress;
@@ -222,6 +223,8 @@ struct ActiveTurnSteerHandle {
     controller_hint: Option<String>,
     /// Shared by every clone of this turn's handle.
     steer_gate: Arc<StdMutex<routing::SteerGate>>,
+    /// Aggressive steering modes the worker negotiated for this turn.
+    steer_modes: Arc<StdMutex<Option<steer_modes::SteerModes>>>,
 }
 
 impl ActiveTurnSteerHandle {
