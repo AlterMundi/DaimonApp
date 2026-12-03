@@ -1532,10 +1532,11 @@ only receiver metadata: it does not enumerate unrelated native histories, synthe
 summaries or start work. The resulting registry is shared by observer inventory,
 explicit selectors and dispatch; ownership is checked again by those operations.
 
-Configured and created destinations retain their assigned names. Discovered
-single-token owner titles select the current topic after /rename. Duplicate labels require `#tID`.
-Other titles use `#tID` directly, including titles that could impersonate a stable
-selector or collide with a Matrix target. Discovery does not change client grant
+An explicit owner rename updates the routing selector of an existing
+destination, including a target declared in configuration. This carries over
+the same stable topic ID, worker and native binding. Single-token titles can
+select a topic by name. Use `#tID` for duplicate names, multiword titles and
+titles reserved by another route. Discovery does not change client grant
 scope or expiry. Changing the receiving configuration changes its binding bytes;
 existing companion credentials require the supported explicit owner
 reauthorization before they can use that binding. The shared limit is 127 local targets plus the entry,
