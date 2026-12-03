@@ -25,10 +25,11 @@ function validSkillContinuity(value) {
   const fields = ['layoutRevision'];
   if (Object.hasOwn(value ?? {}, 'previousRevision')) fields.push('previousRevision');
   if (Object.hasOwn(value ?? {}, 'layoutMembers')) fields.push('layoutMembers');
+  if (Object.hasOwn(value ?? {}, 'inventoryRevision')) fields.push('inventoryRevision');
   if (!closed(value, fields) || typeof value.layoutRevision !== 'string'
     || !SCOPE_HASH.test(value.layoutRevision)
-    || (fields.includes('previousRevision') && (typeof value.previousRevision !== 'string'
-      || !SCOPE_HASH.test(value.previousRevision)))) return false;
+    || ['previousRevision', 'inventoryRevision'].some(field => fields.includes(field)
+      && (typeof value[field] !== 'string' || !SCOPE_HASH.test(value[field])))) return false;
   if (!fields.includes('layoutMembers')) return true;
   const members = value.layoutMembers;
   return members && typeof members === 'object' && !Array.isArray(members)
@@ -399,11 +400,15 @@ async function sharedSkillInventory(root) {
   return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex'), layoutMembers };
 }
 
+function compatibleSkillLayout(continuity, inventory) {
+  return continuity && (continuity.layoutRevision === inventory.layoutRevision
+    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
+      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)));
+}
+
 function skillScopeRevision(profile, inventory) {
   const continuity = profile.skillContinuity;
-  if (continuity && (continuity.layoutRevision === inventory.layoutRevision
-    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
-      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)))) {
+  if (compatibleSkillLayout(continuity, inventory)) {
     return continuity.previousRevision ?? 'skill-layout/v1:' + continuity.layoutRevision;
   }
   const anchor = profile.skillResumeAnchor;
@@ -864,14 +869,23 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const scopeInputs = [profile, binding ?? '', skillScopeRevision(profile, skills), foundation,
-      hostTools, fullAccess, scopeController, sessionInstructions];
-    const continuityScope = turnScope(...scopeInputs);
-    const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
-    // Messaging is an owner-selected capability for this turn. Keep the same
-    // paired history when it is added, and retain already indexed chat scopes.
-    const previous = [first.resume, ...alternates].find(prior =>
-      prior?.scope === continuityScope || prior?.scope === activeScope);
+    const forSkills = (revision, chat) => turnScope(profile, binding ?? '', revision,
+      foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
+    const selectedSkillRevision = skillScopeRevision(profile, skills);
+    const continuityScope = forSkills(selectedSkillRevision);
+    const activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
+    const resumeScopes = new Set([continuityScope, activeScope]);
+    // Topics started before an owner selected the compatible layout may be
+    // indexed by its exact inventory digest. Keep the original scope for
+    // those sessions. All other scope coordinates are still recomputed.
+    if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+      for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+        if (!revision) continue;
+        resumeScopes.add(forSkills(revision));
+        if (messaging) resumeScopes.add(forSkills(revision, messaging));
+      }
+    }
+    const previous = [first.resume, ...alternates].find(prior => resumeScopes.has(prior?.scope));
     if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
         phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
@@ -897,6 +911,7 @@ async function main() {
       const currentTools = fullAccess ? [...(current.hostTools ?? HOST_TOOLS)].sort() : [];
       return current.bodyGuidanceFile === profile.bodyGuidanceFile && currentGuidance === guidance
         && inventory.revision === skills.revision
+        && current.skillContinuity?.inventoryRevision === profile.skillContinuity?.inventoryRevision
         && currentMessaging?.objectToolSchemas === messaging?.objectToolSchemas
         && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, scopeController, sessionInstructions, currentMessaging) === activeScope
         && (!currentFoundation || await probeFoundation(currentFoundation.server, expectedBody, current.cwd, stop.signal));

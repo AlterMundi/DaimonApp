@@ -297,7 +297,10 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
           const addedSkill = join(sharedSkillsDirectory, 'added');
           await mkdir(addedSkill);
           await writeFile(join(addedSkill, 'SKILL.md'), '---\nname: added\n---\nAdditional compatible skill.');
-          await writeFile(selection, JSON.stringify({ ...profile, skillContinuity }));
+          await writeFile(selection, JSON.stringify({ ...profile, skillContinuity: {
+            ...skillContinuity, previousRevision: hash('different canonical anchor'),
+            inventoryRevision: inventory(initialSkill),
+          } }));
         }
         if (decision === 'changed-skill-metadata') {
           await writeFile(skill, '---\nname: sample\nallowed-tools: Read\n---\nSynthetic skill: updated.');
@@ -488,6 +491,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
           assert.equal((await exited)[0], 0);
           if (decision === 'profile-changed') await writeFile(selection, JSON.stringify(profile));
           if (decision === 'skill-changed-during-submission') await writeFile(skill, initialSkill);
+          if (decision === 'updated-guidance-resume') {
+            await writeFile(selection, JSON.stringify({ ...profile, skillContinuity }));
+          }
           if (decision === 'changed-skill-metadata') await writeFile(skill, updatedSkill);
         } finally {
           worker.kill();

@@ -208,7 +208,12 @@ Set `skillContinuity.layoutMembers` to the returned map alongside its
 match. Removal, path changes or frontmatter changes of baseline skills keep
 their ordinary scope check. This does not change account, workspace,
 permission or body checks. Keep the existing continuity anchor when adopting
-a reviewed compatible layout for a topic with native history.
+a reviewed compatible layout for a topic with native history. Preserve the
+baseline's exact `revision` in `skillContinuity.inventoryRevision` when topics
+were also opened using the raw inventory digest. With a compatible selected
+layout, the worker recognizes that exact historical digest and the current
+raw digest during resume. It retains the original admitted scope, and new
+topics use the selected canonical scope.
 
 When adopting the feature for a retained native session, set
 `skillContinuity.previousRevision` to the exact verified inventory value that
