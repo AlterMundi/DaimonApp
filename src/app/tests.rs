@@ -1245,6 +1245,20 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
         .unwrap();
     let before = store.conversation_request_binding(100, key).unwrap();
     let selected = format!("adopt 13 {}", stored.id);
+    let plan = format!("plan 13 {}", stored.id);
+    let preview = creation::workspace_owner_command(&app, 100, &plan).unwrap();
+    assert_eq!(preview["changes_applied"], false);
+    assert_eq!(preview["native_relocation"], "requires_exact_resume_proof");
+    assert_eq!(
+        preview["workspace"]["working_directory"],
+        serde_json::json!(checkout.path())
+    );
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &plan).unwrap(),
+        preview
+    );
+    assert!(creation::workspace_owner_command(&app, 101, &plan).is_err());
     assert!(creation::workspace_owner_command(&app, 101, &selected).is_err());
     assert!(creation::workspace_owner_command(&app, 100, "adopt 13 1000").is_err());
     assert!(

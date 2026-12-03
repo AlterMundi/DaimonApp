@@ -916,10 +916,81 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         ["status", _] => workspace_for_topic(app, key, human, None),
         ["adopt", _, session] => workspace_for_topic(app, key, human, Some(session.parse()?)),
         ["set-cwd", _, session, path] => set_topic_cwd(app, key, human, session.parse()?, path),
+        ["plan", _, session] => workspace_migration_plan(app, key, human, session.parse()?, None),
+        ["plan", _, session, repo] => {
+            workspace_migration_plan(app, key, human, session.parse()?, Some(repo))
+        }
+
         _ => bail!(
-            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID or set-cwd TOPIC SESSION_ID PATH"
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH or plan TOPIC SESSION_ID [CANONICAL_REPO]"
         ),
     }
+}
+
+fn workspace_migration_plan(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+    repository: Option<&str>,
+) -> Result<Value> {
+    let binding = workspace_for_topic(app, key, human, None)?;
+    let cfg = super::routing::profile(&app.shared)?;
+    let root = cfg
+        .topic_workspace_root
+        .as_deref()
+        .context("No topic workspace root selected")?;
+    let root = App::validate_independent_topic_workspace(root)?;
+    let current = app
+        .shared
+        .store
+        .get_session(key)?
+        .filter(|row| row.id == session && binding["session_id"] == session)
+        .context("Topic session changed")?;
+    let repository = repository
+        .map(|path| -> Result<Value> {
+            let repo = App::validate_independent_topic_workspace(Path::new(path))?;
+            anyhow::ensure!(
+                !repo.starts_with(&root),
+                "Select a canonical repository outside topic workspaces"
+            );
+            let revision = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--show-toplevel", "HEAD"])
+                .output()?;
+            anyhow::ensure!(
+                revision.status.success(),
+                "Canonical repository has no readable HEAD"
+            );
+            let coordinates = std::str::from_utf8(&revision.stdout)?;
+            let (top, commit) = coordinates
+                .trim_end()
+                .split_once('\n')
+                .context("Canonical repository identity is incomplete")?;
+            anyhow::ensure!(
+                Path::new(top).canonicalize()? == repo
+                    && matches!(commit.len(), 40 | 64)
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Select the canonical repository root with an exact HEAD"
+            );
+            Ok(json!({"origin":repo,"commit":commit,"locator":format!("git:{}",repo.display())}))
+        })
+        .transpose()?;
+    let harness = cfg
+        .portable_route(key)
+        .map(|(engine, _)| engine.harness().name())
+        .unwrap_or("codex");
+    Ok(json!({
+        "schema":"daimon.topic-workspace-migration-plan/v1",
+        "workspace":binding,
+        "workspace_root":root,
+        "repository":repository,
+        "harness":harness,
+        "active":current.busy,
+        "native_relocation":"requires_exact_resume_proof",
+        "changes_applied":false,
+    }))
 }
 
 pub(super) fn set_topic_cwd(
