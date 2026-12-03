@@ -1100,6 +1100,7 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     offer_modes = full_access and set(modes.values()) != {"off"}
     cmw.send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
              inputAcceptance=True, workAcceptance=True,
+             **({"previousSessionScope": prior["scope"]} if prior and start.get("ownerAccountContinuation") else {}),
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True, "targetedInterrupt": True} if full_access else {}),
