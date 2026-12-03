@@ -1049,5 +1049,185 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
             self.assertFalse((project / (native + ".jsonl")).exists())
 
 
+QUOTA_HARNESS = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state = Path(sys.argv[2])
+native = sys.argv[3]
+scenario = sys.argv[4]
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+limit = {"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"}
+
+def refusal(parent):
+    return dict(type="assistant", uuid=str(uuid4()), parentUuid=parent, error="rate_limit",
+                isApiErrorMessage=True, quotaLimits=limit,
+                message={"model": "<synthetic>", "stop_reason": "stop_sequence",
+                         "content": [{"type": "text", "text": "You've hit your 5-hour limit"}]})
+
+def paste(packet):
+    (state / "pasted.txt").write_text(packet)
+    root = str(uuid4())
+    rows = [dict(type="user", uuid=root, message={"content": packet})]
+    parent = root
+    if scenario == "after-work":
+        work = str(uuid4())
+        rows.append(dict(type="assistant", uuid=work, parentUuid=root,
+                         message={"model": "claude-fixture", "content": [{"type": "tool_use", "name": "Read"}]}))
+        parent = work
+    rows.append(refusal(parent))
+    rows.append(dict(type="system", subtype="turn_duration", uuid=str(uuid4()), parentUuid=rows[-1]["uuid"]))
+    with transcript.open("a") as out:
+        out.write("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+
+console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True, working=lambda: False)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
+                console, False, None)
+"""
+
+
+def load_console():
+    spec = importlib.util.spec_from_file_location("console", CONSOLE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ConsoleQuota(unittest.TestCase):
+    def run_quota_turn(self, scenario, root, native, prior=None, start_extra=None, decide=True):
+        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        child = subprocess.Popen(
+            ["/usr/bin/python3", "-B", "-c", QUOTA_HARNESS, str(CONSOLE), root, native, scenario],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+        )
+        frames = []
+        with child:
+            try:
+                send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()) if prior else native,
+                                 text="Fixture original", humanOriginal=True, **(start_extra or {})))
+                first = read(child)
+                frames.append(first)
+                if first["type"] == "prepare_submission" and decide:
+                    send(child, dict(**coords, type="submission_decision", committed=True,
+                                     observeAcceptance=True))
+                    while frames[-1]["type"] != "outcome":
+                        frames.append(read(child))
+                self.assertEqual(child.wait(timeout=4), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        return frames
+
+    def test_native_quota_limit_reads_the_typed_refusal_first(self):
+        console = load_console()
+        row = dict(type="assistant", error="rate_limit", message={"model": "<synthetic>", "content": [
+            {"type": "text", "text": "You've hit your 5-hour limit · resets 4:40pm (UTC)"}]})
+        typed = dict(row, quotaLimits={"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"})
+        self.assertEqual(console.native_quota_limit(typed), {"window": "five_hour", "resets_at": 1796316000})
+        params = dict(row, apiErrorParams={"rate_limit_info": {
+            "status": "rejected", "resetsAt": 1796316000, "rateLimitType": "seven_day"}})
+        self.assertEqual(console.native_quota_limit(params), {"window": "seven_day", "resets_at": 1796316000})
+        # 2026-12-03T13:25:50Z; the fixed UTC text resolves to the same day's 16:40.
+        self.assertEqual(console.native_quota_limit(row, now=1796304350),
+                         {"window": "five_hour", "resets_at": 1796316000})
+        self.assertEqual(console.native_quota_limit(row, now=1796316001)["resets_at"], 1796316000 + 86400)
+        weekly = dict(row, message={"model": "<synthetic>", "content": [
+            {"type": "text", "text": "You've hit your weekly limit · resets 1am (UTC)"}]})
+        self.assertEqual(console.native_quota_limit(weekly, now=1796304350), {"window": "seven_day"})
+        for other in (dict(typed, isSidechain=True), dict(typed, error="overloaded"),
+                      dict(typed, message={"model": "claude-fixture", "content": []}), dict(typed, type="user")):
+            self.assertIsNone(console.native_quota_limit(other))
+
+    def test_refusal_before_work_reports_a_resumable_quota_boundary(self):
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            frames = self.run_quota_turn("before-work", root, native)
+            self.assertEqual([frame["type"] for frame in frames],
+                             ["prepare_submission", "input_accepted", "outcome"])
+            self.assertEqual(frames[-1]["outcome"], dict(
+                phase="subscription_limited", sessionId=native,
+                limit={"window": "five_hour", "resets_at": 1796316000},
+                workObserved=False, terminalObserved=True, quotaResumeBound=True, steerSubmitted=[]))
+
+    def test_refusal_after_work_stays_unbound(self):
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            outcome = self.run_quota_turn("after-work", root, native)[-1]["outcome"]
+            self.assertEqual(outcome["phase"], "subscription_limited")
+            self.assertTrue(outcome["workObserved"])
+            self.assertFalse(outcome["quotaResumeBound"])
+
+    def test_stopped_agents_are_listed_for_the_continuation(self):
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-agents-") as root:
+            transcript = Path(root) / "session.jsonl"
+            agents = transcript.with_suffix("") / "subagents"
+            agents.mkdir(parents=True)
+            refused = dict(type="assistant", isSidechain=True, error="rate_limit")
+            answered = dict(type="assistant", isSidechain=True, message={"content": "done"})
+            for name, rows in (("agent-a5c6e0496a033859b", [answered, refused]),
+                               ("agent-a7642218e9ec2ce25", [refused, answered]),
+                               ("agent-../escape", [refused]), ("notes", [refused])):
+                (agents / (name.replace("/", "_") + ".jsonl")).write_text(
+                    "".join(json.dumps(row) + "\n" for row in rows))
+            self.assertEqual(console.quota_stopped_agents(transcript), ["a5c6e0496a033859b"])
+            packet = console.quota_continuation_packet("[Gateway original x]\nwork", transcript)
+            self.assertTrue(packet.startswith("[Gateway original x]\nwork\n\n[Gateway resume context]\n"))
+            self.assertIn(console.QUOTA_BOUNDARY_CONTEXT, packet)
+            self.assertIn("a5c6e0496a033859b", packet)
+            self.assertIn("SendMessage", packet)
+            self.assertNotIn("a7642218e9ec2ce25", packet)
+            self.assertEqual(console.quota_stopped_agents(Path(root) / "missing.jsonl"), [])
+
+    def test_continuation_never_repeats_a_native_auto_continue(self):
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            transcript = Path(root) / "transcript.jsonl"
+            refusal = dict(sessionId=native, type="assistant", error="rate_limit",
+                           quotaLimits={"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"},
+                           message={"model": "<synthetic>", "content": []})
+            resumed = dict(sessionId=native, type="assistant", message={"model": "claude-fixture", "content": []})
+            transcript.write_text(json.dumps(refusal) + "\n" + json.dumps(resumed) + "\n")
+            resume = {"resume": {"sessionId": native, "scope": "a" * 64, "quotaBoundary": True}}
+            frames = self.run_quota_turn("before-work", root, native, prior=True, start_extra=resume)
+            self.assertEqual(frames, [dict(schema=SCHEMA, inputId=frames[0]["inputId"],
+                                           sessionId=frames[0]["sessionId"], type="outcome",
+                                           outcome={"phase": "not_submitted",
+                                                    "reason": "console_native_continued_after_quota"})])
+            self.assertFalse((Path(root) / "pasted.txt").exists())
+
+    def test_continuation_carries_the_quota_context_when_still_paused(self):
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            transcript = Path(root) / "transcript.jsonl"
+            refusal = dict(sessionId=native, type="assistant", error="rate_limit",
+                           quotaLimits={"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"},
+                           message={"model": "<synthetic>", "content": []})
+            transcript.write_text(json.dumps(refusal) + "\n")
+            agents = transcript.with_suffix("") / "subagents"
+            agents.mkdir(parents=True)
+            (agents / "agent-aebd2415d4cdc3899.jsonl").write_text(
+                json.dumps(dict(type="assistant", isSidechain=True, error="rate_limit")) + "\n")
+            resume = {"resume": {"sessionId": native, "scope": "a" * 64, "quotaBoundary": True}}
+            frames = self.run_quota_turn("before-work", root, native, prior=True, start_extra=resume)
+            self.assertEqual(frames[0]["type"], "prepare_submission")
+            pasted = (Path(root) / "pasted.txt").read_text()
+            self.assertIn("Fixture original", pasted)
+            self.assertIn("[Gateway resume context]", pasted)
+            self.assertIn("aebd2415d4cdc3899", pasted)
+
+
 if __name__ == "__main__":
     unittest.main()
