@@ -905,7 +905,13 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         .as_ref()
         .context("Interaction is unavailable")?;
     anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
-    let parts: Vec<_> = args.splitn(4, ' ').collect();
+    // Migration commands take an ID; set-cwd and plan keep a trailing path intact.
+    let limit = if matches!(args.split(' ').next(), Some("prepare" | "commit" | "abort")) {
+        5
+    } else {
+        4
+    };
+    let parts: Vec<_> = args.splitn(limit, ' ').collect();
     let topic = parts
         .get(1)
         .context("A specific topic is required")?
@@ -920,14 +926,25 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         ["plan", _, session, repo] => {
             workspace_migration_plan(app, key, human, session.parse()?, Some(repo))
         }
-
+        ["prepare", _, session, id] => {
+            super::workspace_migration::prepare(app, key, human, session.parse()?, id, None)
+        }
+        ["prepare", _, session, id, repo] => {
+            super::workspace_migration::prepare(app, key, human, session.parse()?, id, Some(repo))
+        }
+        ["commit", _, session, id] => {
+            super::workspace_migration::commit(app, key, human, session.parse()?, id)
+        }
+        ["abort", _, session, id] => {
+            super::workspace_migration::abort(app, key, human, session.parse()?, id)
+        }
         _ => bail!(
-            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH or plan TOPIC SESSION_ID [CANONICAL_REPO]"
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID or abort TOPIC SESSION_ID MIGRATION_ID"
         ),
     }
 }
 
-fn workspace_migration_plan(
+pub(super) fn workspace_migration_plan(
     app: &App,
     key: SessionKey,
     human: i64,
@@ -954,31 +971,7 @@ fn workspace_migration_plan(
         .context("Topic execution changed")?;
     let repository = repository
         .map(|path| -> Result<Value> {
-            let repo = App::validate_independent_topic_workspace(Path::new(path))?;
-            anyhow::ensure!(
-                !repo.starts_with(&root),
-                "Select a canonical repository outside topic workspaces"
-            );
-            let revision = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["rev-parse", "--show-toplevel", "HEAD"])
-                .output()?;
-            anyhow::ensure!(
-                revision.status.success(),
-                "Canonical repository has no readable HEAD"
-            );
-            let coordinates = std::str::from_utf8(&revision.stdout)?;
-            let (top, commit) = coordinates
-                .trim_end()
-                .split_once('\n')
-                .context("Canonical repository identity is incomplete")?;
-            anyhow::ensure!(
-                Path::new(top).canonicalize()? == repo
-                    && matches!(commit.len(), 40 | 64)
-                    && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Select the canonical repository root with an exact HEAD"
-            );
+            let (repo, commit) = super::workspace_migration::canonical_repository(path, &root)?;
             Ok(json!({"origin":repo,"commit":commit,"locator":format!("git:{}",repo.display())}))
         })
         .transpose()?;

@@ -42,6 +42,8 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
+    /// A committed workspace migration the Claude worker must apply first.
+    pub relocation: Option<&'a crate::store::WorkspaceRelocation>,
     pub text: &'a str,
     pub attachments: &'a [crate::models::LocalAttachment],
     pub body: Value,
@@ -489,6 +491,7 @@ pub(in crate::app) async fn execute_worker(
         interruption,
         project_checkpoint,
         project_checkpoint_required,
+        relocation,
         text,
         attachments,
         body,
@@ -591,6 +594,17 @@ pub(in crate::app) async fn execute_worker(
                     "Invalid Claude workspace"
                 );
                 start["workspace"] = json!(path);
+            }
+            if let Some(relocation) = relocation {
+                // Only the selected workspace can receive the relocated native session.
+                anyhow::ensure!(
+                    workspace.is_some(),
+                    "Claude relocation requires the selected workspace"
+                );
+                start["relocation"] = json!({
+                    "sessionId": relocation.session_id,
+                    "from": relocation.from.to_str().context("Previous Claude workspace is not UTF-8")?,
+                });
             }
             if let Some(topic) = topic_id {
                 start["topicId"] = json!(topic.to_string());
@@ -1854,6 +1868,7 @@ pub(super) async fn run_portable_turn(
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
+                relocation: None,
                 text: prompt.as_deref().unwrap_or(&input.text),
                 attachments: &[],
                 body: body.clone(),
@@ -3081,6 +3096,13 @@ pub(super) async fn run_routed_portable(
                 });
             let (turn_selection, activation) = super::model_selection::turn_selection(
                 &app.shared, engine, config, session.id)?;
+            // A committed workspace migration resumes the same native session
+            // from the new directory; the worker relocates its transcript first.
+            let relocation = if engine == ForegroundEngine::Claude && routed_host_access {
+                store.claude_workspace_relocation(input.target, session.id, &session.cwd)?
+            } else {
+                None
+            };
             let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
@@ -3124,6 +3146,7 @@ pub(super) async fn run_routed_portable(
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
+                    relocation: relocation.as_ref(),
                     text: if let Some(command) = goal_resume_command.as_deref() {
                         command
                     } else if session_goal {
@@ -3469,6 +3492,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
+                relocation: None,
                 text: "Ordinary input",
                 attachments: &[],
                 body: json!({}),
@@ -3490,5 +3514,101 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
         assert_eq!(outcome.unwrap()["phase"], "not_submitted");
         let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
         assert_eq!(start.get("selection"), selection.as_ref());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn claude_start_names_the_exact_workspace_relocation() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = root.path().join("worker.py");
+    let captured = root.path().join("start.json");
+    std::fs::write(
+        &worker,
+        r#"
+import json, sys
+first = json.loads(sys.stdin.readline())
+open(sys.argv[1], "w").write(json.dumps(first))
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
+"#,
+    )
+    .unwrap();
+    let command = vec![
+        "/usr/bin/python3".to_owned(),
+        worker.display().to_string(),
+        captured.display().to_string(),
+    ];
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    let native = uuid::Uuid::new_v4().to_string();
+    let resume = [crate::store::ClaudeContinuation {
+        session_id: native.clone(),
+        scope: "a".repeat(64),
+        quota_boundary: false,
+    }];
+    let relocation = crate::store::WorkspaceRelocation {
+        migration_id: uuid::Uuid::new_v4().to_string(),
+        session_id: native.clone(),
+        from: root.path().join("shared checkout"),
+    };
+    let new = root.path().join("Design--1-2");
+    for workspace in [Some(new.as_path()), None] {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let outcome = execute_worker(
+            &command,
+            ForegroundEngine::Claude,
+            WorkerTurn {
+                id: &id,
+                session: &session,
+                resume: &resume,
+                acp_topic: None,
+                bounded_acp_resume: None,
+                human_original: false,
+                native_goal_command: false,
+                routed_human: true,
+                routed_host_access: true,
+                session_instructions: None,
+                standing_identity: None,
+                workspace,
+                topic_id: None,
+                selection: None,
+                selected_profile: None,
+                output_directory: None,
+                history_seed: None,
+                interruption: None,
+                project_checkpoint: None,
+                project_checkpoint_required: false,
+                relocation: Some(&relocation),
+                text: "Ordinary input",
+                attachments: &[],
+                body: json!({}),
+                cancel: &cancel,
+                shutdown: &shutdown,
+                controller: None,
+                steering: None,
+                acceptance: None,
+                progress: None,
+                resident: None,
+            },
+            |_| Ok(true),
+        )
+        .await;
+        if workspace.is_none() {
+            assert!(
+                outcome.is_err(),
+                "a relocation needs its selected workspace"
+            );
+            continue;
+        }
+        assert_eq!(outcome.unwrap()["phase"], "not_submitted");
+        let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
+        assert_eq!(start["workspace"], json!(new));
+        assert_eq!(start["resume"]["sessionId"], json!(native));
+        assert_eq!(
+            start["relocation"],
+            json!({"sessionId": native, "from": root.path().join("shared checkout")})
+        );
     }
 }

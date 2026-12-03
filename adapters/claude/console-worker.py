@@ -490,10 +490,41 @@ def main(path):
         run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, lease.fileno())
 
 
+def console_workspace(console):
+    """The workspace the resident console was started in, when recorded."""
+    try:
+        return (console.state / "workspace").read_text()
+    except FileNotFoundError:
+        return None
+
+
 def run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, writer_fd):
     text = start["text"]
     workspace = profile["workspace"]
     selected = [start.get("resume"), *start.get("resumeAlternates", [])]
+    try:
+        relocation = cmw.selected_relocation(start, workspace)
+    except ValueError:
+        outcome({"phase": "not_submitted", "reason": "console_relocation_not_supported"})
+        return
+    restart = False
+    if relocation and any(item and item.get("sessionId") == relocation["sessionId"] for item in selected):
+        # A resident console still started in the previous directory is the
+        # only other writer of this transcript; close it before the move.
+        if console.server_alive() and console_workspace(console) != workspace:
+            if acknowledgement:
+                outcome({"phase": "not_submitted", "reason": "console_acknowledgement_resident_writer_present"})
+                return
+            if console.working():
+                outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
+                return
+            console.stop()
+            restart = True
+        try:
+            cmw.relocate_transcript(config, relocation["from"], workspace, relocation["sessionId"])
+        except cmw.RelocationConflict:
+            outcome({"phase": "not_submitted", "reason": "claude_workspace_relocation_conflict"})
+            return
     prior = next((item for item in selected if item and cmw.canonical_uuid(item.get("sessionId"))
                   and cmw.workspace_transcript(config, workspace, item["sessionId"]).exists()), None)
     if selected[0] and (not prior or (acknowledgement and selected[0] is not prior)):
@@ -526,11 +557,13 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
     unit_active = console.unit_status().stdout.strip() == "active"
-    if console.running_session() != native or not unit_active:
+    recorded = console_workspace(console)
+    if restart or console.running_session() != native or not unit_active or recorded not in (None, workspace):
         trust_workspace(config, workspace)
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
         console.start(command, workspace, env)
         console.session_file().write_text(native)
+        (console.state / "workspace").write_text(workspace)
         try:
             console.ready(code_mode=profile.get("codeMode") is True)
         except ValueError as error:

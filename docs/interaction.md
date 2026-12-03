@@ -1666,7 +1666,10 @@ An explicitly selected empty Claude topic starts in its new permanent folder
 when a root is configured. Existing topics keep their current binding until
 relocation is qualified. Use
 `topics workspace plan TOPIC SESSION_ID [CANONICAL_REPO]` to read the binding
-and selected Git commit before preparing a migration. See
+and selected Git commit before preparing a migration. The local operator then
+uses `topics workspace prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO]`,
+`commit TOPIC SESSION_ID MIGRATION_ID` and, before new input, `abort` with
+the same arguments. See
 [Preparing topic workspace migration](topic-workspace-migration.md).
 
 During an active paired-human turn in a Claude work topic, discover

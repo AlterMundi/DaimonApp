@@ -13,6 +13,69 @@ It also reports the exact execution binding and retained output identity
 available to Gateway and whether a writer is active or fenced.
 It does not allocate a folder, clone, write checkpoints, or switch cwd.
 
+## Prepare, commit and abort
+
+The local operator runs these through the same control route. The migration ID
+is a canonical UUID chosen by the operator; reuse it for every retry.
+
+- `topics workspace prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO]`
+  refuses an active topic, a held writer, a fixed portable profile and harnesses
+  other than Claude and Codex. It adopts the permanent folder through the owner
+  adoption path. With a canonical repository it clones it into a staging
+  directory inside the folder, detaches it at the canonical HEAD, publishes it
+  as the checkout named after the repository, and verifies the origin, commit
+  and a clean tree. It writes `CONTINUITY.md` only when the folder has none.
+  It records the topic, session, harness, native session, previous and target
+  directories in `topic_workspace_migrations`. It changes no execution state.
+  A retry with the same ID reuses the folder and checkout, keeps the commit
+  pinned by the first preparation and preserves an edited `CONTINUITY.md`. A
+  different selection under the same ID, a second unfinished migration of the
+  topic, or a checkout that differs from the selection is refused and preserved.
+- `topics workspace commit TOPIC SESSION_ID MIGRATION_ID` re-reads the folder
+  claim and checkout and then, in one SQLite transaction, requires an idle,
+  unheld topic with the same directory and native session and switches its
+  directory. The native session is not changed. A retry returns the committed
+  record.
+- `topics workspace abort TOPIC SESSION_ID MIGRATION_ID` withdraws a prepared
+  migration, or restores the previous directory of a committed one while no turn
+  has been admitted since the commit. After that, recover forward. Prepared
+  folders and checkouts are kept.
+
+The readback reports `native_resume_pending` until a turn of the same native
+session completes from the new directory.
+
+## Claude resume from the new directory
+
+Claude stores a native transcript under the configuration directory, in
+`projects/<cwd with non-alphanumeric characters replaced by ->/<session>.jsonl`.
+While a committed Claude migration is pending, Gateway adds
+`relocation: {sessionId, from}` to the routed Claude start frame with the
+selected new `workspace` and the usual `resume` candidates. The worker then:
+
+1. Selects only the named session among Gateway's resume candidates. The SDK
+   worker accepts its recorded scope recomputed with the previous directory.
+   The console and Code Mode workers accept it by session ID because their
+   profile, and hence their scope, moves with the topic.
+2. Closes the previous writer. The console worker stops a resident console
+   that was started in another directory, refuses when it is still working, and
+   records the directory of each console it starts. A handoff acknowledgement
+   never stops a resident console.
+3. Relocates the transcript: it hard-links the file into the new project
+   directory and then unlinks the previous name, moving the session directory
+   alongside. The transcript keeps its inode and contents. A retry finishes a
+   partly completed move. A different transcript for the same session in both
+   places is refused with `claude_workspace_relocation_conflict` and both are
+   kept.
+4. Resumes the same native session in the new directory. The next
+   `prepare_submission` reports the new workspace and the scope Gateway
+   records for later turns.
+
+The console and Code Mode workers have a fixed private workspace. Select the
+new workspace in the worker profile at the commit, before the next turn. A
+relocation whose `from` equals the profile workspace or whose `workspace`
+differs from it is refused. For Codex, the committed directory is the cwd of
+the next turn on the same thread.
+
 ## Operation contract
 
 1. Resolve the immutable logical topic and signed owner, current harness,
@@ -70,6 +133,16 @@ Claude topic created with an older shared-directory binding (such as Bridge)
 must keep that binding until exact relocation is qualified. Newly created
 empty Claude topics with a configured permanent root can begin directly in
 their own folder, before a native transcript exists.
+
+## Qualification status
+
+Synthetic fixtures cover idempotent preparation with a canonical Git
+repository, refusal of other owners, IDs, selections, an active topic, a held
+writer and a dirty checkout, commit and restart readback, abort before input,
+the start-frame relocation, and same-session resume from the new directory in
+the SDK, console and Code Mode workers. A real Claude CLI resume from a moved
+transcript and the project checkpoint writer for the new checkout have not been
+qualified. No live topic has been migrated.
 
 ## First isolated acceptance
 
