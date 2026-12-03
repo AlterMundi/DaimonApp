@@ -888,6 +888,52 @@ different destination. Only deliberate top-level selectors route: quoted code,
 quoted hashtags and incidental mentions remain ordinary content. An explicit
 selector overrides inherited reply focus.
 
+### Change the backend of an existing topic
+
+Use the paired human's request and the topic's stable selector to resolve its
+owned logical session. A backend change selects where future turns run.
+The topic, saved instructions, workspace, native histories, goal state and
+accounting remain associated with their existing records. Each harness keeps
+its own native history. Pass relevant work across harnesses through the
+existing project checkpoint or attributed topic history.
+
+1. Read the current effective harness, selected worker and account, workspace,
+   target activity and native goal state. Wait for the target's active turn to
+   finish. Inspect queued or unresolved originals against their existing
+   execution bindings before proceeding. Keep uncertain receipts for
+   reconciliation.
+2. Use the receiving Gateway's scoped topic selection control if it advertises
+   one. In a configuration-managed deployment, edit the existing target's
+   `harness` in the profile selected by the running service. If the topic is
+   currently discovered, add exactly one target for that same topic ID. For
+   example, with an existing direct Claude worker configured:
+
+   ```toml
+   [[interaction.targets]]
+   name = "Research"
+   topic_id = 8
+   harness = "claude"
+   ```
+
+   Keep the current selector for an already configured target. For a new
+   configuration entry, use an eligible unique routing alias and keep the
+   Telegram title. Preserve the target's current workspace, account and other
+   settings unless the request changes them. Apply the profile through the
+   receiving service's maintained selection procedure. If selection requires a
+   listener replacement, follow [collector verification](interaction-fleet-updates.md#collector-verification-after-a-listener-replacement)
+   and keep the exact identities of unrelated in-flight turns.
+3. Read back the effective harness and selected worker for the same topic.
+   Verify the prior native history and any existing goal/accounting snapshot
+   against their original bindings. Report the next-turn selection from that
+   readback. Verify actual execution separately using the first ordinary
+   message on the new backend. The switch itself sends zero prompts.
+4. To reverse the change, restore that topic's previous selection through the
+   same writer and verify it again. Leave input, native and delivery journals
+   in place. On an ambiguous apply result, inspect the effective binding and
+   retained receipt before taking another action.
+
+### Direct portable Telegram ingress
+
 For an existing work topic, set `harness = "claude"` on its target and enable
 the configured direct Claude worker. The topic keeps its logical session and
 retained Codex history. New messages use Claude's native session and the
