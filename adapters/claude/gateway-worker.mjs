@@ -7,7 +7,7 @@ import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink,
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
@@ -19,6 +19,26 @@ import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.
 const VERSION = 'daimon-gateway.claude-turn/v2';
 const HOST_TOOLS = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'NotebookEdit'];
 const exec = promisify(execFile);
+const POOL_HELPER = fileURLToPath(new URL('./account-pool.py', import.meta.url));
+
+async function subscriptionPool(profile, operation, request, signal) {
+  const process = spawn('/usr/bin/python3', ['-B', POOL_HELPER, operation, profile.accountPoolFile], {
+    stdio: ['pipe', 'pipe', 'ignore'], signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+  });
+  const done = once(process, 'close');
+  let response = '';
+  process.stdout.setEncoding('utf8');
+  process.stdout.on('data', chunk => { response += chunk; });
+  process.stdin.on('error', () => {});
+  process.stdin.end(JSON.stringify(request));
+  if ((await done)[0] !== 0) throw new Error('Private Claude subscription pool unavailable');
+  return response ? JSON.parse(response) : undefined;
+}
+
+function withSubscription(profile, account) {
+  return { ...profile, binary: account.binary, subscriptionEmail: account.email,
+    configurationDirectory: account.configurationDirectory ?? undefined };
+}
 
 const SCOPE_HASH = /^[a-f0-9]{64}$/;
 
@@ -96,6 +116,7 @@ async function ownerProfile(path) {
   const subscription = Object.hasOwn(value ?? {}, 'subscriptionEmail');
   const authFields = subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
   const paths = subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
+  const pool = Object.hasOwn(value ?? {}, 'accountPoolFile') ? ['accountPoolFile'] : [];
   const effort = Object.hasOwn(value ?? {}, 'effort') ? ['effort'] : [];
   const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
   const validEffort = effort => ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
@@ -114,10 +135,12 @@ async function ownerProfile(path) {
   const hostTools = Object.hasOwn(value ?? {}, 'hostTools') ? ['hostTools'] : [];
   const hostToolDirectory = Object.hasOwn(value ?? {}, 'hostToolDirectory') ? ['hostToolDirectory'] : [];
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
-  if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields,
+  if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool,
       'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
+      || (pool.length && (!subscription || typeof value.accountPoolFile !== 'string'
+        || !isAbsolute(value.accountPoolFile)))
       || ![value.sdk, value.binary, value.cwd, value.home, ...paths]
         .every(item => typeof item === 'string' && isAbsolute(item))
       || (skills.length > 0 && (typeof value.sharedSkillsDirectory !== 'string'
@@ -429,6 +452,8 @@ async function providerEnvironment(profile, signal) {
     const key = (await privateBytes(profile.apiKeyFile, 4096)).toString('utf8').trim();
     if (!/^[!-~]+$/.test(key)) throw new Error('Invalid provider credential');
     env.ANTHROPIC_API_KEY = key;
+    env.CLAUDE_CONFIG_DIR = profile.configurationDirectory;
+  } else if (profile.configurationDirectory) {
     env.CLAUDE_CONFIG_DIR = profile.configurationDirectory;
   }
   const { stdout } = await exec(profile.binary, ['auth', 'status'], {
@@ -836,6 +861,26 @@ async function main() {
       profile = { ...profile, cwd: workspace };
     }
     profile = selectedProfile(topicProfile(profile, topicId), selection);
+    let account;
+    let poolSelection;
+    if (profile.accountPoolFile) {
+      poolSelection = {
+        home: profile.home, workspace: profile.cwd,
+        native: first.resume?.sessionId ?? first.freshNativeSessionId,
+        resumed: !!first.resume,
+        original: { email: profile.subscriptionEmail,
+          configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
+      };
+      account = await subscriptionPool(profile, 'select', poolSelection, stop.signal);
+      if (account.reason) {
+        await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+          outcome: { phase: 'not_submitted', reason: account.reason,
+            ...(account.resetsAt ? { nextAccountReset: account.resetsAt } : {}) },
+        }, stop.signal);
+        return;
+      }
+      profile = withSubscription(profile, account);
+    }
     let env;
     try {
       env = await providerEnvironment(profile, stop.signal);
@@ -919,12 +964,26 @@ async function main() {
       } }, stop.signal);
       return;
     }
-    const scope = previous?.scope ?? continuityScope;
-    const resume = previous !== undefined;
-    const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
+    const retained = previous;
+    if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+        outcome: { phase: 'not_submitted', reason: 'claude_pinned_subscription_scope_unavailable' },
+      }, stop.signal);
+      return;
+    }
+    const scope = retained?.scope ?? continuityScope;
+    const resume = retained !== undefined;
+    const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
       if (subscriptionRequired && !current.subscriptionEmail) return false;
+      if (current.accountPoolFile !== profile.accountPoolFile) return false;
+      if (account) {
+        const latest = await subscriptionPool(current, 'select', poolSelection, stop.signal);
+        if (latest.email !== account.email || latest.configurationDirectory !== account.configurationDirectory
+            || latest.binary !== account.binary) return false;
+        current = withSubscription(current, latest);
+      }
       if (workspace !== undefined) {
         if (current.cwd !== profileCwd
           || await directoryIdentity(workspace).catch(() => undefined) !== selectedDirectory) return false;
@@ -1135,6 +1194,11 @@ async function main() {
     });
     if (outcome.reason === 'claude_resume_session_missing' && previous) {
       outcome.resumeUnavailable = previous;
+    }
+    if (account && outcome.phase === 'subscription_limited' && outcome.limit?.resets_at) {
+      await subscriptionPool(profile, 'limit', {
+        native: nativeSessionId, resetsAt: outcome.limit.resets_at,
+      }, stop.signal).catch(() => {});
     }
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);
   } finally {

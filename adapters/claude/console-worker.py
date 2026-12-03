@@ -17,6 +17,7 @@ import select
 import shlex
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -31,6 +32,7 @@ def _load_sibling(name, filename=None):
 
 
 cmw = _load_sibling("code_mode_worker", "code-mode-worker.py")
+account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
@@ -42,7 +44,7 @@ def load_profile(path):
     raw = cmw.private_bytes(path)
     profile = json.loads(raw)
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
-    optional = {"configurationDirectory", "sharedDmk", "effort", "codeMode", "forward",
+    optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
                 "aggressiveSteer", "aggressiveSteerVoice"}
     if required - profile.keys() or profile.keys() - required - optional:
@@ -50,6 +52,8 @@ def load_profile(path):
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
             raise ValueError("Console profile paths must be absolute")
+    if "accountPoolFile" in profile and not os.path.isabs(profile["accountPoolFile"]):
+        raise ValueError("Console subscription pool must be absolute")
     return profile, hashlib.sha256(b"claude-console/v1\n" + raw).hexdigest()
 
 
@@ -808,12 +812,129 @@ def idle_now(console):
     return not console.working()
 
 
+def goal_reply_body(text, correction):
+    marker = f"[Gateway reply {correction}]"
+    if not text.startswith(marker + "\n"):
+        return None
+    answer = text[len(marker) + 1:]
+    closing = f"[Gateway end reply {correction}]"
+    lines = answer.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.strip() == closing:
+            return "".join(lines[:index]).strip() or None
+    # The native result footer also ends the answer. Strip only a complete,
+    # valid coverage object; later goal progress has its own audience.
+    body, opening, tail = answer.partition("<daimon-result>")
+    if opening:
+        claim, closing_tag, _ = tail.partition("</daimon-result>")
+        try:
+            if closing_tag and isinstance(json.loads(claim), dict):
+                return body.strip() or None
+        except ValueError:
+            pass
+    return None
+
+
+class GoalCorrectionReply:
+    """Follow a human correction until Claude acknowledges continuing its goal."""
+    def __init__(self):
+        self.correction = None
+        self.parents = set()
+        self.answer = None
+        self.feedback = None
+        self.continuation = None
+        self.tool = None
+
+    def observe(self, row, native, condition, pending):
+        if row.get("sessionId") != native or row.get("isSidechain"):
+            return None
+        uuid = row.get("uuid")
+        if not cmw.canonical_uuid(uuid):
+            return None
+        prompt = prompt_of(row)
+        if prompt:
+            for packet, sid in pending.items():
+                if packet in prompt:
+                    self.correction = sid
+                    self.parents = {uuid}
+                    self.answer = self.feedback = self.continuation = self.tool = None
+                    return None
+        parent = row.get("parentUuid")
+        if parent not in self.parents:
+            return None
+        if len(self.parents) >= 2048:
+            self.parents.clear()
+            return None
+        self.parents.add(uuid)
+        if row.get("type") == "assistant":
+            message = row.get("message") or {}
+            request = row.get("requestId")
+            reason = message.get("stop_reason")
+            body = text_of(row).strip()
+            if (self.answer and self.answer[2] == "tool_use" and self.answer[3] == request
+                    and parent == self.answer[0] and reason == "tool_use"):
+                calls = {part.get("id") for part in message.get("content", [])
+                         if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id")}
+                if calls:
+                    self.tool = (uuid, calls)
+                    return None
+            self.answer = self.feedback = self.continuation = self.tool = None
+            reply = goal_reply_body(body, self.correction)
+            if request and reason in {"end_turn", "tool_use"} and reply and len(reply.encode()) <= 65536:
+                self.answer = (uuid, reply, reason, request)
+        elif self.tool and parent == self.tool[0] and row.get("type") == "user":
+            results = (row.get("message") or {}).get("content", [])
+            if isinstance(results, list) and any(
+                    isinstance(part, dict) and part.get("type") == "tool_result"
+                    and part.get("tool_use_id") in self.tool[1] and not part.get("is_error")
+                    for part in results):
+                return self.settle()
+        elif (self.answer and self.answer[2] == "end_turn" and parent == self.answer[0]
+              and row.get("type") == "user" and row.get("isMeta") is True
+              and text_of(row).startswith("Stop hook feedback")):
+            self.feedback = uuid
+        elif self.feedback and parent == self.feedback and row.get("type") == "attachment":
+            status = row.get("attachment") or {}
+            if (status.get("type") == "goal_status" and status.get("met") is False
+                    and not status.get("failed") and not status.get("sentinel")
+                    and status.get("condition") == condition):
+                self.continuation = uuid
+        elif (self.continuation and parent == self.continuation and row.get("type") == "system"
+              and row.get("subtype") == "stop_hook_summary" and row.get("preventedContinuation") is False):
+            return self.settle()
+        return None
+
+    def settle(self):
+        reply, text, _, _ = self.answer
+        self.parents.clear()
+        self.answer = self.feedback = self.continuation = self.tool = None
+        return self.correction, reply, text
+
+
+def correction_outcome(value, submitted, accepted):
+    if value["phase"] == "interrupted" and set(submitted).difference(accepted):
+        # The console cannot attest which queued pastes Escape discarded.
+        return {"phase": "uncertain", "sessionId": value["sessionId"],
+                "reason": "console_interrupted_with_corrections",
+                "steerSubmitted": list(submitted)}
+    if value["phase"] in ("completed", "interrupted", "uncertain"):
+        return {**value, "steerSubmitted": list(submitted)}
+    return value
+
+
+def selected_config(profile, native):
+    directory = profile.get("configurationDirectory")
+    if "accountPoolFile" in profile:
+        pool = account_pool.load_pool(profile["accountPoolFile"])
+        with account_pool.closing(account_pool.database(pool)) as db:
+            pin = db.execute("SELECT config FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is not None:
+            directory = pin[0]
+    return directory or str(Path(profile["home"]) / ".claude")
+
+
 def main(path):
     profile, scope = load_profile(path)
-    config = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
-    env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
-                                        config if "configurationDirectory" in profile else None),
-               HOME=profile["home"])
     start = cmw.frame(10)
     if not all(cmw.canonical_uuid(start.get(k)) for k in ("inputId", "sessionId", "freshNativeSessionId")):
         raise ValueError("Missing exact Gateway coordinates")
@@ -853,7 +974,40 @@ def main(path):
         except BlockingIOError:
             outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
             return
-        run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, lease.fileno())
+        pool = None
+        prior = start.get("resume")
+        native = prior["sessionId"] if prior else start["freshNativeSessionId"]
+        if "accountPoolFile" in profile:
+            pool = account_pool.load_pool(profile["accountPoolFile"])
+            member = account_pool.select_account(
+                pool, home=profile["home"], workspace=profile["workspace"], native=native,
+                resumed=bool(prior), original={"email": profile["subscriptionEmail"],
+                    "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
+            )
+            if "reason" in member:
+                refused = {"phase": "not_submitted", "reason": member["reason"]}
+                if "resetsAt" in member:
+                    refused["nextAccountReset"] = member["resetsAt"]
+                return send_outcome(refused)
+            profile.update(binary=member["binary"], subscriptionEmail=member["email"])
+            profile["configurationDirectory"] = member["configurationDirectory"]
+            start = dict(start, resumeAlternates=[])
+        config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
+        env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
+                                            profile.get("configurationDirectory")), HOME=profile["home"])
+        # The owner's tools are available as in an interactive login.
+        env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+        def pooled_outcome(value):
+            if pool is not None and value.get("phase") == "subscription_limited":
+                try:
+                    account_pool.record_limit(pool, native, value["limit"].get("resets_at"))
+                except (OSError, sqlite3.Error):
+                    # Quota accounting must not suppress the native outcome.
+                    pass
+            outcome(value)
+
+        run_turn(profile, scope, config, env, start, coordinates, pooled_outcome, console, acknowledgement, lease.fileno())
 
 
 def console_workspace(console):
@@ -1164,9 +1318,39 @@ if __name__ == "__main__":
             if set(request) != known or not all(cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")) \
                     or request.get("workspace") != profile["workspace"]:
                 raise ValueError("Terminal receipt does not match the selected console")
-            cfg = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            cfg = selected_config(profile, request["sessionId"])
             path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
-            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"])))
+            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
+                                                       correction=sys.argv[1] == "--correction-receipt")))
+        elif sys.argv[1] == "--unanswered-receipt":
+            profile, _ = load_profile(sys.argv[2])
+            request = cmw.frame(5)
+            if set(request) != {"inputId", "sessionId", "workspace"} or not all(
+                    cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")
+            ) or request.get("workspace") != profile["workspace"]:
+                raise ValueError("Unanswered receipt does not match the selected console")
+            console = Console(profile["topicId"])
+            if not console.has_no_resident_writer():
+                raise ValueError("Selected console still has a writer")
+            config = selected_config(profile, request["sessionId"])
+            path = cmw.workspace_transcript(config, profile["workspace"], request["sessionId"])
+            receipt = retained_unanswered_receipt(path, request["sessionId"], request["inputId"])
+            if not console.has_no_resident_writer():
+                raise ValueError("Selected console acquired a writer during observation")
+            print(json.dumps(receipt))
+        elif sys.argv[1] == "--console-status":
+            profile, _ = load_profile(sys.argv[2])
+            request = cmw.frame(5)
+            native = request.get("sessionId")
+            if set(request) != {"sessionId"} or not cmw.canonical_uuid(native):
+                raise ValueError("Select the exact native session")
+            config = selected_config(profile, native)
+            path = cmw.workspace_transcript(config, profile["workspace"], native)
+            console = Console(profile["topicId"])
+            owned = console.owned_server() and console.running_session() == native
+            print(json.dumps({"sessionId": native, "resident": owned,
+                              "codeMode": native_code_mode(path, native),
+                              "codeModeRequested": profile.get("codeMode") is True}))
         elif sys.argv[1] == "--check-profile":
             profile, _ = load_profile(sys.argv[2])
             cfg = profile.get("configurationDirectory")
