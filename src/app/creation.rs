@@ -1004,17 +1004,7 @@ pub(super) fn set_topic_cwd(
     anyhow::ensure!(binding["session_id"] == session, "Topic session changed");
     let cwd = App::validate_independent_topic_workspace(Path::new(path))?;
     let cfg = super::routing::profile(&app.shared)?;
-    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
-        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-            || worker.agy_cli
-            || worker.goose_topic_store_id.is_some()
-    });
-    let pinned_empty_worker = app
-        .shared
-        .store
-        .empty_topic_profile(key, human)?
-        .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
-    if fixed_worker || pinned_empty_worker {
+    if topic_workspace_pinned(&app.shared.store, &cfg, key, human)? {
         anyhow::ensure!(
             binding["working_directory"] == json!(cwd),
             "The selected worker requires its configured directory"
@@ -1024,6 +1014,23 @@ pub(super) fn set_topic_cwd(
         .store
         .set_owned_topic_cwd(key, human, session, &cwd)?;
     workspace_for_topic(app, key, human, None)
+}
+
+pub(super) fn topic_workspace_pinned(
+    store: &crate::store::Store,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+) -> Result<bool> {
+    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
+        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+            || worker.agy_cli
+            || worker.goose_topic_store_id.is_some()
+    });
+    let pinned_empty_worker = store
+        .empty_topic_profile(key, human)?
+        .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
+    Ok(fixed_worker || pinned_empty_worker)
 }
 
 pub(super) fn workspace_for_topic(

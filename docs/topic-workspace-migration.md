@@ -54,6 +54,11 @@ It does not allocate a folder, clone, write checkpoints, or switch cwd.
    or automatically revert an uncertain native effect.
 
 The actor holding an attributed result can inspect its own workspace status.
+Use `capabilities` in the turn to read the available actions. A regular
+paired Claude work turn advertises whether its profile pins cwd and includes
+the checkpoint control. An attributed return advertises workspace status
+only. Git checkout creation uses the shell in an authorized work turn, and the
+checkpoint writer validates the result against the workspace claim.
 Changing a present topic's cwd is still a distinct owner operation. A pinned
 Claude topic created with an older shared-directory binding (such as Bridge)
 must keep that binding until exact relocation is qualified. Newly created
