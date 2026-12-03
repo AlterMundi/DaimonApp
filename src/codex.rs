@@ -986,7 +986,8 @@ impl CodexRunner {
 
                 let mut output = Vec::new();
                 let mut pages = 0;
-                let mut bytes = 0;
+                let mut received_bytes = 0;
+                let mut message_bytes = 0;
                 for (physical, status, error) in turns {
                     let mut items = Vec::new();
                     if stop_before != Some(physical.as_str()) && !(stop_before.is_none() && status == "inProgress") {
@@ -994,7 +995,7 @@ impl CodexRunner {
                         let mut seen = HashSet::new();
                         loop {
                             pages += 1;
-                            anyhow::ensure!(pages <= 32,"Native recovery item page limit reached");
+                            anyhow::ensure!(pages <= 192,"Native recovery item page limit reached");
                             let id = process.send_request("thread/items/list", json!({
                                 "threadId":native,"turnId":physical,"limit":20,"sortDirection":"asc","cursor":cursor
                             })).await?;
@@ -1003,12 +1004,17 @@ impl CodexRunner {
                                 Err(error) if method_unavailable(&error) => return Ok(None),
                                 Err(error) => return Err(error),
                             };
-                            bytes += serde_json::to_vec(&page)?.len();
-                            anyhow::ensure!(bytes <= 8 * 1024 * 1024,"Selected native recovery items exceed byte limit");
+                            // Tool output may dominate an old turn. Keep a bounded
+                            // transport budget and count only retained conversational
+                            // items against the separate snapshot budget.
+                            received_bytes += serde_json::to_vec(&page)?.len();
+                            anyhow::ensure!(received_bytes <= 96 * 1024 * 1024,"Native recovery transport byte limit reached");
                             for entry in page["data"].as_array().context("Native recovery item page missing")? {
                                 anyhow::ensure!(entry["turnId"] == physical,"Native recovery item belongs to another turn");
                                 let item = entry["item"].as_object().context("Native recovery item malformed")?;
                                 if matches!(item.get("type").and_then(Value::as_str),Some("userMessage" | "agentMessage")) {
+                                    message_bytes += serde_json::to_vec(item)?.len();
+                                    anyhow::ensure!(message_bytes <= 8 * 1024 * 1024,"Selected native recovery messages exceed byte limit");
                                     items.push(entry["item"].clone());
                                 }
                             }
