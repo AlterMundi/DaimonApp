@@ -1325,6 +1325,17 @@ impl App {
         update: Option<i64>,
     ) -> Result<()> {
         match parsed {
+            ParsedInput::Forward(text)
+                if crate::interaction::arbiter::refused_control(&text)
+                    && goals::arbiter_goal_refused(&self.shared, session_key) =>
+            {
+                self.send_plain_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    goals::ARBITER_GOAL_REFUSAL,
+                )
+                .await?;
+            }
             ParsedInput::Forward(text) => {
                 let session = self.ensure_session(session_key, user.tg_user_id)?;
                 let request = TurnRequest {

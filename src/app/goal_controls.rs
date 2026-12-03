@@ -141,6 +141,11 @@ pub(super) async fn tool(
             }
             let target = targets[0];
             anyhow::ensure!(
+                !super::goals::arbiter_goal_refused(&app.shared, target)
+                    && !super::goals::arbiter_goal_refused(&app.shared, key),
+                super::goals::ARBITER_GOAL_REFUSAL
+            );
+            anyhow::ensure!(
                 super::goals::portable_goal_unavailable(&app.shared, target).is_none(),
                 "Goal controls are not connected for the selected harness"
             );

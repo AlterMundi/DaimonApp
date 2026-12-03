@@ -434,6 +434,68 @@ fn conversation_profile_does_not_spread_to_created_workers() {
     assert_eq!(actual.reasoning_effort, source.reasoning_effort);
 }
 
+#[tokio::test]
+async fn arbiter_topics_refuse_goal_and_loop_control_on_every_gateway_path() {
+    let (mut app, _db) = sample_app();
+    let interaction: crate::interaction::InteractionConfig =
+        serde_json::from_value(serde_json::json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Work"},{"topic_id":20,"name":"SabioGPT"}],
+            "arbiter_topics":[{"topic_id":20,"daily_requests_per_caller":2,
+                "weekly_requests_per_caller":6,"max_request_tokens":1500,"max_answer_tokens":2500}]
+        }))
+        .unwrap();
+    interaction.validate().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(interaction.clone());
+    let arbiter = SessionKey::new(100, Some(20));
+    let work = SessionKey::new(100, Some(7));
+    assert!(goals::arbiter_goal_refused(&app.shared, arbiter));
+    assert!(!goals::arbiter_goal_refused(&app.shared, work));
+    for action in ["status", "set", "pause", "clear"] {
+        let objective = (action == "set").then_some("keep going");
+        let native = goals::session_control(&app, arbiter, 100, action, objective)
+            .await
+            .unwrap_err();
+        assert!(
+            native.to_string().contains("consult-only arbiter"),
+            "{action}"
+        );
+        let gateway = goals::gateway_control(
+            &app,
+            &interaction,
+            arbiter,
+            100,
+            "parent",
+            action,
+            objective,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            gateway.to_string().contains("consult-only arbiter"),
+            "{action}"
+        );
+    }
+    // Nothing was retained for the refused topic.
+    assert!(
+        app.shared
+            .store
+            .gateway_goal(arbiter, 100)
+            .unwrap()
+            .is_none()
+    );
+    // The owner reads the bounded usage log through the local owner socket.
+    let log = stopping::command(&app, 100, "arbiter usage 5", None)
+        .await
+        .unwrap();
+    assert_eq!(log["consultations"], serde_json::json!([]));
+    assert!(
+        stopping::command(&app, 101, "arbiter usage", None)
+            .await
+            .is_err()
+    );
+}
+
 pub(super) fn sample_app() -> (App, NamedTempFile) {
     let db = NamedTempFile::new().unwrap();
     let config = sample_config(db.path().to_path_buf(), sample_workspace());

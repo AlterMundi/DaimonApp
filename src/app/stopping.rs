@@ -83,6 +83,15 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("hold ") {
         return super::session_requests::owner_hold(app, human, selected).await;
     }
+    if args == "arbiter usage" || args.starts_with("arbiter usage ") {
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Arbiter usage owner mismatch");
+        let limit = match args.strip_prefix("arbiter usage ") {
+            Some(raw) => raw.trim().parse::<usize>()?,
+            None => 50,
+        };
+        return app.shared.store.arbiter_usage_log(human, limit);
+    }
     if args == "coordination graph" || args.starts_with("coordination graph ") {
         let cfg = routing::profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");

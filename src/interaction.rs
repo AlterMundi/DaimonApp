@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::SessionKey;
 
+pub(crate) mod arbiter;
 pub(crate) mod session_hold;
 
 /// Keep one entry plus local destinations within the existing 128-session reader.
@@ -77,6 +78,9 @@ pub struct InteractionConfig {
     pub matrix_mailbox_observation: Option<bool>,
     #[serde(default = "default_active_workers")]
     pub max_active_workers: usize,
+    /// Consult-only arbiter topics with Gateway-enforced per-topic limits.
+    #[serde(default)]
+    pub arbiter_topics: Vec<arbiter::ArbiterTopic>,
 }
 
 /// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
@@ -533,6 +537,14 @@ impl InteractionConfig {
                 }),
             "Claude quota recovery requires explicitly selected owned Claude work topics"
         );
+        let mut arbiters = std::collections::HashSet::new();
+        for arbiter in &self.arbiter_topics {
+            arbiter.validate()?;
+            anyhow::ensure!(
+                arbiter.topic_id != self.topic_id && arbiters.insert(arbiter.topic_id),
+                "Arbiter topics must be distinct work topics, never the integrating entry"
+            );
+        }
         if self.observer_model.as_ref().is_some_and(|v| {
             v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control() || c.is_whitespace())
         }) || self.observer_reasoning_effort.as_deref().is_some_and(|v| {
@@ -851,6 +863,16 @@ impl InteractionConfig {
             Some(target) => matches!(target.harness, None | Some(Harness::Codex)),
             None => key == self.entry(),
         }
+    }
+
+    /// The consult-only policy of a topic in this chat, if it is an arbiter.
+    pub(crate) fn arbiter(&self, key: SessionKey) -> Option<&arbiter::ArbiterTopic> {
+        if key.chat_id != self.chat_id {
+            return None;
+        }
+        self.arbiter_topics
+            .iter()
+            .find(|topic| topic.topic_id == key.thread_id)
     }
 
     pub fn target(&self, topic: i64) -> Option<SessionKey> {
@@ -1388,6 +1410,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arbiter_topics_are_configured_per_topic_and_validated() {
+        let config = |arbiters: serde_json::Value| {
+            serde_json::from_value::<InteractionConfig>(serde_json::json!({
+                "human_id":100,"chat_id":-5,"topic_id":1,
+                "targets":[{"topic_id":20,"name":"SabioGPT"},{"topic_id":21,"name":"SabioClaude"}],
+                "arbiter_topics":arbiters
+            }))
+            .unwrap()
+        };
+        let limits = |topic: i64, daily: u32| {
+            serde_json::json!({"topic_id":topic,
+            "daily_requests_per_caller":daily,"weekly_requests_per_caller":10,
+            "max_request_tokens":1500,"max_answer_tokens":2500})
+        };
+        let selected = config(serde_json::json!([limits(20, 2), limits(21, 3)]));
+        selected.validate().unwrap();
+        assert_eq!(
+            selected
+                .arbiter(SessionKey::new(-5, Some(20)))
+                .map(|a| a.daily_requests_per_caller),
+            Some(2)
+        );
+        assert_eq!(
+            selected
+                .arbiter(SessionKey::new(-5, Some(21)))
+                .map(|a| a.daily_requests_per_caller),
+            Some(3)
+        );
+        assert!(selected.arbiter(SessionKey::new(-5, Some(7))).is_none());
+        assert!(selected.arbiter(SessionKey::new(-6, Some(20))).is_none());
+        assert!(
+            config(serde_json::json!([]))
+                .arbiter(SessionKey::new(-5, Some(20)))
+                .is_none()
+        );
+        for invalid in [
+            serde_json::json!([limits(20, 2), limits(20, 3)]),
+            serde_json::json!([limits(1, 2)]),
+            serde_json::json!([limits(20, 0)]),
+            serde_json::json!([limits(20, 11)]),
+        ] {
+            assert!(config(invalid).validate().is_err());
+        }
+    }
+
+    #[test]
     fn live_goal_controls_distinguish_commands_from_goal_conditions() {
         assert!(matches!(
             ClaudeGoalClear::from_command("/goal pause"),
@@ -1469,6 +1537,7 @@ mod tests {
             private_projection: None,
             alerts_repair: None,
             max_active_workers: 2,
+            arbiter_topics: vec![],
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,

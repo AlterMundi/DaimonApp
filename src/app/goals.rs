@@ -164,6 +164,18 @@ fn goal_hint(objective: &str) -> String {
     }
 }
 
+pub(super) const ARBITER_GOAL_REFUSAL: &str =
+    "Goal and loop control are refused on a consult-only arbiter topic.";
+
+/// Consult-only arbiter topics never take a goal or loop, from any surface.
+pub(super) fn arbiter_goal_refused(shared: &AppShared, key: SessionKey) -> bool {
+    shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| cfg.arbiter(key).is_some())
+}
+
 pub(super) fn portable_goal_unavailable(
     shared: &AppShared,
     key: SessionKey,
@@ -194,6 +206,11 @@ async fn command(app: &App, message: &Message, requester: i64, args: &str) -> Re
             .await;
     }
     let key = SessionKey::new(message.chat.id, message.message_thread_id);
+    if arbiter_goal_refused(&app.shared, key) {
+        return app
+            .send_plain_status(key.chat_id, message.message_thread_id, ARBITER_GOAL_REFUSAL)
+            .await;
+    }
     if portable_goal_unavailable(&app.shared, key).is_some() {
         return app
             .send_plain_status(
@@ -911,6 +928,10 @@ pub(super) async fn session_control(
     action: &str,
     objective: Option<&str>,
 ) -> Result<serde_json::Value> {
+    anyhow::ensure!(
+        !arbiter_goal_refused(&app.shared, key),
+        ARBITER_GOAL_REFUSAL
+    );
     if app.shared.store.stop_fenced(key)? {
         bail!("Coordinated Stop holds this topic; no goal change submitted");
     }
@@ -1054,6 +1075,7 @@ pub(super) async fn gateway_control(
     action: &str,
     objective: Option<&str>,
 ) -> Result<serde_json::Value> {
+    anyhow::ensure!(cfg.arbiter(key).is_none(), ARBITER_GOAL_REFUSAL);
     let store = &app.shared.store;
     let goal = match (action, objective) {
         ("status", None) => store.gateway_goal(key, human)?,

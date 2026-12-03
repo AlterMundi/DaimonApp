@@ -439,6 +439,17 @@ pub(super) async fn handle_portable_topic(
         );
         return Ok(());
     };
+    if !forwarded
+        && crate::interaction::arbiter::refused_control(text)
+        && super::goals::arbiter_goal_refused(&app.shared, key)
+    {
+        notice(
+            app.shared.clone(),
+            origin,
+            super::goals::ARBITER_GOAL_REFUSAL.into(),
+        );
+        return Ok(());
+    }
     let native_goal =
         engine == crate::interaction::ForegroundEngine::Claude && native_claude_goal(text);
     if !forwarded && !with_files && text.trim_start().starts_with('/') && !native_goal {
