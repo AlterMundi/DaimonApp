@@ -2339,6 +2339,8 @@ impl Store {
                           OR (exposed.status='failed' AND i.phase='uncertain'
                               AND (json_extract(i.doc,'$.native_claude_sdk_abort_observed.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn') IS NOT exposed.id)
+                              AND (json_extract(i.doc,'$.native_claude_goal_boundary.native') IS NOT exposed.native_thread_id
+                                   OR json_extract(i.doc,'$.native_claude_goal_boundary.turn') IS NOT exposed.id)
                               AND NOT EXISTS (
                                   SELECT 1 FROM interaction_instructions root
                                   WHERE root.session_id=i.session_id
@@ -3563,6 +3565,53 @@ impl Store {
             params![local, input.target_session, native],
             |r| r.get(0),
         )?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_unconfirmed_claude_goal(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        native: &str,
+        scope: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?
+                && crate::interaction::native_claude_goal(&input.text)
+                && !crate::interaction::native_claude_goal_control(&input.text),
+            "Topic is held or the retained input is not a new goal command"
+        );
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i
+             SET doc=json_set(doc,'$.native_claude_goal_boundary',
+                 json_object('native',?4,'turn',?3,'attempt',?5))
+             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND json_type(doc,'$.native_claude_goal_boundary') IS NULL
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                     AND t.resident_attempt=?5 AND t.execution_native_scope=?7
+                     AND t.execution_harness='claude' AND t.status='failed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL
+                     AND (t.native_thread_id<>?4 OR t.execution_native_scope IS NOT ?7))))",
+            params![input.id,input.target_session,local,native,attempt.to_string(),self.instance_id,scope],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Native goal attempt or selected topic changed"
+        );
+        tx.commit()?;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -6356,7 +6405,11 @@ mod tests {
                 "INSERT INTO interaction_instructions
                 (id,input_id,session_id,sequence,phase,doc,instance_id)
                 VALUES('steer','steer',?1,?2,'uncertain',?3,'test')",
-                params![session.id, following + 1, json!({"local_turn":cut}).to_string()],
+                params![
+                    session.id,
+                    following + 1,
+                    json!({"local_turn":cut}).to_string()
+                ],
             )
             .unwrap();
         }
