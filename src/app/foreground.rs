@@ -770,6 +770,16 @@ pub(in crate::app) async fn execute_worker(
                 attach_claude_context(&mut start, "interruption", interruption.clone())?;
             }
         }
+        // agy and Muse place these exact bytes at their system prompt rank and
+        // read back the digest; Claude carries it in its own fields above.
+        let portable_identity = standing_identity
+            .filter(|_| agy.is_some() || engine == ForegroundEngine::Muse)
+            .map(|identity| identity.sha256());
+        if let Some(identity) = standing_identity
+            && portable_identity.is_some()
+        {
+            start["standingIdentity"] = json!(identity.text);
+        }
         if let Some(topic) = &acp_topic {
             start["workspace"] = json!(topic.workspace);
             start["resumeNativeSessionId"] = json!(topic.native_session_id);
@@ -920,6 +930,11 @@ pub(in crate::app) async fn execute_worker(
                         && frame["workspace"].as_str() == Some(topic.workspace)
                         && frame["storeId"].as_str() == topic.store_id,
                     "ACP preparation changed the selected session, workspace or store"
+                );
+                anyhow::ensure!(
+                    agy.is_none()
+                        || frame["standingIdentitySha256"].as_str() == portable_identity.as_deref(),
+                    "Antigravity did not attest the selected standing identity"
                 );
                 prepared["adapter"] = json!(match engine {
                     ForegroundEngine::Muse => "msp",
@@ -1396,14 +1411,18 @@ pub(in crate::app) async fn execute_worker(
         anyhow::ensure!(
             frame["type"] == "outcome"
                 && (outcome["phase"] == "not_submitted"
-                    || submitted_worker_outcome_matches(
+                    || (submitted_worker_outcome_matches(
                         engine,
                         native_session.as_deref(),
                         muse_command.as_deref(),
                         interrupt_sent,
                         acp_topic.is_some(),
                         &outcome,
-                    )),
+                    ) && muse_identity_read_back(
+                        engine,
+                        portable_identity.as_deref(),
+                        &outcome
+                    ))),
             "Unconfirmed native worker outcome"
         );
         match &mut output {
@@ -1747,6 +1766,59 @@ fn claude_completed_reply_prefers_the_bounded_complete_text() {
     unrelated["completeText"] = json!(full);
     retain_complete_claude_reply(ForegroundEngine::Qwen, &mut unrelated);
     assert_eq!(unrelated, old);
+}
+
+/// A Muse reply counts only when the worker read the selected identity back
+/// from Muse's durable record of the run's system prompt append.
+fn muse_identity_read_back(
+    engine: ForegroundEngine,
+    expected: Option<&str>,
+    outcome: &Value,
+) -> bool {
+    engine != ForegroundEngine::Muse
+        || !matches!(
+            outcome["phase"].as_str(),
+            Some("completed" | "subscription_limited")
+        )
+        || outcome["standingIdentitySha256"].as_str() == expected
+}
+
+#[cfg(test)]
+#[test]
+fn muse_replies_require_the_selected_identity_readback() {
+    let digest = "a".repeat(64);
+    let read = json!({"phase": "completed", "standingIdentitySha256": digest});
+    let missing = json!({"phase": "completed"});
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Muse,
+        Some(&digest),
+        &read
+    ));
+    assert!(!muse_identity_read_back(
+        ForegroundEngine::Muse,
+        Some(&digest),
+        &missing
+    ));
+    assert!(!muse_identity_read_back(
+        ForegroundEngine::Muse,
+        None,
+        &read
+    ));
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Muse,
+        None,
+        &missing
+    ));
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Muse,
+        Some(&digest),
+        &json!({"phase": "uncertain"})
+    ));
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Claude,
+        Some(&digest),
+        &missing
+    ));
 }
 
 #[cfg(unix)]
@@ -3327,10 +3399,22 @@ pub(super) async fn run_routed_portable(
             None
         };
         let standing_identity = match &app.shared.config.identity_prompt {
-            Some(identity) if engine == ForegroundEngine::Claude => {
-                identity.for_claude(Some(session.id), &body)?
+            Some(identity) => {
+                use crate::identity_prompt::IdentityHarness;
+                let harness = match engine {
+                    ForegroundEngine::Claude => Some(IdentityHarness::Claude),
+                    ForegroundEngine::Antigravity if config.agy_cli => {
+                        Some(IdentityHarness::Antigravity)
+                    }
+                    ForegroundEngine::Muse => Some(IdentityHarness::Muse),
+                    _ => None,
+                };
+                match harness {
+                    Some(harness) => identity.for_harness(harness, Some(session.id), &body)?,
+                    None => None,
+                }
             }
-            _ => None,
+            None => None,
         };
         {
             let mut exposed = false;
