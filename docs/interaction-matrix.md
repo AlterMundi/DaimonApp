@@ -877,12 +877,50 @@ unchanged. Payload-to-speech formatting and suppression of authorization-control
 payloads remain with the Matrix producer's existing compact-text projection;
 this presentation change adds no parser, router, publication or provider call.
 
-## Passive mailbox observation
+## Mailbox distribution
 
-`interaction.matrix_mailbox_observation` opts the selected general conversation
-into reading its `matrix_inbox_channel` through the existing attention loop at
-most once per minute. It requires a reader that confirms the passive mailbox
-contract. The inbox rows, distribution jobs and new cursor commit together.
-Reading creates no provider attempt and does not acknowledge admission.
-Keep this option disabled until the distribution consumer and mailbox admission
-receipt are available on both sides.
+Each daimon's integrator reads its own `daimon@host` mailbox (AlterMundi/daimon-matrix#586).
+`interaction.matrix_mailbox_observation` controls it. It is on by default
+whenever an owner-selected `matrix_inbox_channel` is configured, as the messaging
+plan requires. `false` keeps the earlier behavior, where only a configured
+heartbeat contract reads the inbox. `true` without an inbox channel is a
+configuration error.
+
+- **Reading.** The receiver tick reads one page from the configured inbox through
+  the ordinary `messaging.inbox` operator call, at most once per minute. After a
+  full page it reads again on the next 30-second tick to work through a backlog. It runs
+  while the general conversation has a native session and is not stopped or held
+  for maintenance. It never starts a model turn, sends or replies. An empty page
+  changes nothing. The mailbox records its own `tomado` when it serves the page.
+- **Retention.** The retained originals, one distribution job per new mailbox
+  original and the advanced cursor commit in one SQLite transaction. The operator
+  marks a row as mail only when the authenticated row carries a valid
+  `daimon@host` sender address. Own copies and unreadable payloads get no job.
+  A job's id comes from (sender being, message id, effect, destination), so a
+  repeated page, a sender retry or a human-requested `inbox_next` read never
+  creates a second job. A crash before the commit means the same page is read
+  again. A crash after it leaves the cursor already advanced.
+- **Admission (`tomado`).** A separate model-free step takes each pending job into
+  its destination, the general conversation, as exactly one request. The request
+  is the retained attributed original `matrix-inbox:<id>`. Admission waits while
+  the conversation is stopped or held for maintenance. It moves a never-offered
+  original to the conversation's current native session after that session is
+  replaced. It runs on every tick, so jobs retained before a restart are taken
+  afterwards, and repeating it after a crash takes nothing twice.
+- **Attention.** Only taken mail is offered, and only through an existing
+  human-established heartbeat contract for that inbox. Such a contract no longer
+  reads (and takes) the mailbox a second time. It reuses what the observation
+  retained, and an unconfirmed observation is reported as an unavailable source.
+  Without a contract, mail stays visible in the conversation and no model sees it.
+- **Status and alerts.** `heartbeat status` returns `mailbox` with `state`
+  (`healthy`, `untaken`, `source_unavailable`, `observation_stopped` after
+  3 minutes without a read attempt, `awaiting_first_check`) and the pending,
+  untaken and taken counts. When `goal_recovery.alerts` is configured for the
+  same human, each mail that stays untaken for more than 5 minutes opens one
+  `mailbox_distribution` incident through the existing Alerts outbox. The
+  incident resolves when that mail is taken or its original is no longer retained.
+  Taken jobs are kept for 30 days to keep deduplicating. Pending jobs are never
+  pruned.
+
+Reply routing to the session that sent the original (`in_reply_to`) is not part
+of this step. Replies are taken into the general conversation like other mail.

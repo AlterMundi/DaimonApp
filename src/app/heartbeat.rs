@@ -96,7 +96,7 @@ pub(super) async fn execute(
     value["executions"] =
         serde_json::to_value(app.shared.store.heartbeat_executions(human, entry, false)?)?;
     value["cancellation_observations"] = serde_json::to_value(observations)?;
-    if cfg.matrix_mailbox_observation {
+    if cfg.mailbox_observation() {
         value["mailbox"] = app.shared.store.mailbox_observation_status(
             human,
             entry,
@@ -320,36 +320,59 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    if cfg.matrix_mailbox_observation && observe_mailbox(app, cfg).await.is_err() {
-        tracing::warn!("Mailbox observation remains unconfirmed");
-    }
+    let mailbox = if cfg.mailbox_observation() {
+        if observe_mailbox(app, cfg).await.is_err() {
+            tracing::warn!("Mailbox observation remains unconfirmed");
+        }
+        // Admission also takes jobs retained before a restart. It is local,
+        // model-free and keyed by the job id, so repeating it never duplicates.
+        if app
+            .shared
+            .store
+            .mailbox_admit(cfg.human_id, cfg.entry(), Utc::now().timestamp_millis())
+            .is_err()
+        {
+            tracing::warn!("Mailbox admission remains pending");
+        }
+        mailbox_source(cfg)
+    } else {
+        None
+    };
     let Some(session) = app.shared.store.get_session(cfg.entry())? else {
         return Ok(());
     };
     if session.codex_thread_id.is_none() {
         return Ok(());
     }
-    let Some(mut check): Option<crate::store::HeartbeatCheck> = app
+    let Some(check): Option<crate::store::HeartbeatCheck> = app
         .shared
         .store
         .heartbeat_begin_check(cfg.human_id, cfg.entry())?
     else {
         return Ok(());
     };
-    if cfg.matrix_mailbox_observation {
-        // The independent mailbox observation owns this cursor. Keep existing
-        // finite reports and replies without offering the same inbox twice.
-        check.matrix_inbox = None;
-    }
     let read = if let Some(source) = &check.matrix_inbox {
         if !app.shared.store.heartbeat_check_current(&check)? {
             return Ok(());
         }
-        Some(tokio::select! {
-            biased;
-            _=app.shared.shutdown.cancelled()=>return Ok(()),
-            result=super::matrix::read_inbox(app,cfg.human_id,cfg.entry(),source,false)=>result,
-        })
+        if mailbox
+            .as_ref()
+            .is_some_and(|owned| same_source(owned, source))
+        {
+            // The mailbox observation owns this cursor: reuse what it retained
+            // and admitted instead of reading (and taking) the mailbox twice.
+            Some(
+                app.shared
+                    .store
+                    .mailbox_retained_read(cfg.human_id, cfg.entry(), source),
+            )
+        } else {
+            Some(tokio::select! {
+                biased;
+                _=app.shared.shutdown.cancelled()=>return Ok(()),
+                result=super::matrix::read_inbox(app,cfg.human_id,cfg.entry(),source)=>result,
+            })
+        }
     } else {
         None
     };
@@ -430,20 +453,41 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     Ok(())
 }
 
-async fn observe_mailbox(app: &App, cfg: &crate::interaction::InteractionConfig) -> Result<()> {
-    use crate::{
-        interaction::MatrixDestination,
-        store::{HeartbeatInboxSource, MatrixAuthor},
-    };
+/// The configured owner inbox the mailbox observation reads.
+fn mailbox_source(
+    cfg: &crate::interaction::InteractionConfig,
+) -> Option<crate::store::HeartbeatInboxSource> {
     let (Some(channel_id), Some(transport)) = (&cfg.matrix_inbox_channel, &cfg.matrix_transport)
     else {
-        return Ok(());
+        return None;
     };
-    let MatrixDestination::Body {
+    let crate::interaction::MatrixDestination::Body {
         being_ref,
         embodiment_id,
     } = &transport.source
     else {
+        return None;
+    };
+    Some(crate::store::HeartbeatInboxSource {
+        channel_id: channel_id.clone(),
+        source: crate::store::MatrixAuthor {
+            being_ref: being_ref.clone(),
+            embodiment_id: embodiment_id.clone(),
+        },
+    })
+}
+
+fn same_source(
+    a: &crate::store::HeartbeatInboxSource,
+    b: &crate::store::HeartbeatInboxSource,
+) -> bool {
+    a.channel_id == b.channel_id && a.source == b.source
+}
+
+/// One model-free mailbox read per minute: retain originals, distribution
+/// jobs and the cursor together. It never starts a model turn or replies.
+async fn observe_mailbox(app: &App, cfg: &crate::interaction::InteractionConfig) -> Result<()> {
+    let Some(source) = mailbox_source(cfg) else {
         return Ok(());
     };
     let store = &app.shared.store;
@@ -455,17 +499,10 @@ async fn observe_mailbox(app: &App, cfg: &crate::interaction::InteractionConfig)
     else {
         return Ok(());
     };
-    let source = HeartbeatInboxSource {
-        channel_id: channel_id.clone(),
-        source: MatrixAuthor {
-            being_ref: being_ref.clone(),
-            embodiment_id: embodiment_id.clone(),
-        },
-    };
     let read = tokio::select! {
         biased;
         _ = app.shared.shutdown.cancelled() => return Ok(()),
-        result = super::matrix::read_inbox(app, cfg.human_id, cfg.entry(), &source, true) => result,
+        result = super::matrix::read_inbox(app, cfg.human_id, cfg.entry(), &source) => result,
     };
     store.mailbox_observation_finish(scan, read, Utc::now().timestamp_millis())
 }

@@ -3364,4 +3364,83 @@ mod inbox_tests {
             1
         );
     }
+
+    #[test]
+    fn mailbox_observation_feeds_the_existing_attention_without_reading_twice_or_empty_turns() {
+        let (_f, s, e, source) = setup();
+        let observe = |at: i64, items: Vec<Value>| {
+            let scan = s.mailbox_observation_begin(100, e, at).unwrap().unwrap();
+            let selected = selection(&s, e, &source);
+            let page = page(&selected, items);
+            s.mailbox_observation_finish(scan, Ok((selected, page)), at + 1)
+                .unwrap();
+        };
+        let check = || {
+            due(&s, e);
+            let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let read = s.mailbox_retained_read(100, e, &source);
+            s.heartbeat_finish_observation(&c, Some(read), true)
+                .unwrap()
+        };
+        let reserved = || {
+            s.heartbeat_control(100, e, H::Status).unwrap()["resources"]
+                ["reserved_provider_attempts"]
+                .clone()
+        };
+
+        // Before the first observation the heartbeat reports the source as
+        // unconfirmed and spends nothing.
+        assert!(check().is_none());
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["last_check"]["error"],
+            "matrix_inbox_unavailable"
+        );
+
+        // Empty mailbox reads: no source, no offer, no provider attempt.
+        observe(60_000, vec![]);
+        assert!(check().is_none());
+        assert_eq!(reserved(), 0);
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(status["producer"]["last_check"]["outcome"], "succeeded");
+        assert_eq!(status["producer"]["retained_returns"], 0);
+
+        // Retained mail waits for admission before it can be offered.
+        let mut mail = item(1);
+        mail["mailbox"] = json!(true);
+        let id = mail["message_id"].as_str().unwrap().to_owned();
+        observe(180_000, vec![mail]);
+        assert!(check().is_none());
+        assert_eq!(reserved(), 0);
+
+        assert_eq!(s.mailbox_admit(100, e, 180_010).unwrap().len(), 1);
+        let attention = check().expect("the taken mail is offered once");
+        assert!(attention.output.contains(&id));
+        assert_eq!(
+            s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["unoffered_inbox"],
+            false,
+            "A taken mail is never offered twice"
+        );
+
+        // An unconfirmed mailbox read is reported, never turned into work.
+        let scan = s
+            .mailbox_observation_begin(100, e, 240_000)
+            .unwrap()
+            .unwrap();
+        s.mailbox_observation_finish(scan, Err(anyhow::anyhow!("host unavailable")), 240_001)
+            .unwrap();
+        let before =
+            s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["retained_returns"].clone();
+        assert!(check().is_none());
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["last_check"]["error"],
+            "matrix_inbox_unavailable"
+        );
+        assert_eq!(
+            status["producer"]["last_check"]["matrix_inbox_failure"],
+            "adapter_unavailable"
+        );
+        assert_eq!(status["producer"]["retained_returns"], before);
+    }
 }

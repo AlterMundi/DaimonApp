@@ -125,14 +125,13 @@ impl Store {
                message_hash TEXT NOT NULL, effect TEXT NOT NULL, destination INTEGER NOT NULL,
                human_id INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'pending',
                created_at TEXT NOT NULL,
-               UNIQUE(sender,message_id,effect,destination),
-               FOREIGN KEY(destination,human_id,message_id)
-                 REFERENCES interaction_matrix_inbox(entry_session,human_id,message_id));
+               UNIQUE(sender,message_id,effect,destination));
              CREATE TABLE IF NOT EXISTS mailbox_observations(
-               session_id INTEGER PRIMARY KEY REFERENCES sessions(id),
+               session_id INTEGER PRIMARY KEY,
                attempted_ms INTEGER NOT NULL, succeeded_ms INTEGER, failure TEXT);"
         )?;
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        inbox::migrate_distribution_on(&mut conn)?;
         super::add_column_if_missing(&conn, "interaction_matrix_requests", "claude_input", "TEXT")?;
         super::add_column_if_missing(&conn, "interaction_matrix_inbox", "handling", "TEXT")?;
         super::add_column_if_missing(

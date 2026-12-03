@@ -442,10 +442,7 @@ def inbox(value, client, *, timeout=10, intake_window=True):
     preserves source identities; it is not an independent signature verifier,
     human original, receiving execution approval or evidence of a response.
     """
-    passive = "passive_mailbox" in value
-    closed(value, ("source", "channel_id", "after", "limit") + (("passive_mailbox",) if passive else ()))
-    if passive and value["passive_mailbox"] is not True:
-        raise MatrixExecutionError("Passive mailbox observation must be explicit")
+    closed(value, ("source", "channel_id", "after", "limit"))
     source = closed(value["source"], ("being_ref", "embodiment_id"))
     destination({"kind": "body", **source})
     after, limit, channel = value["after"], value["limit"], value["channel_id"]
@@ -490,7 +487,6 @@ def inbox(value, client, *, timeout=10, intake_window=True):
             "channel_id": channel,
             "after": native_after,
             "limit": limit,
-            **({"passive_mailbox": True} if passive else {}),
         },
     )
     page = response.get("result", {}) if response.get("ok") is True else {}
@@ -498,7 +494,6 @@ def inbox(value, client, *, timeout=10, intake_window=True):
         page.get("channel_id") != channel
         or not isinstance(page.get("items"), list)
         or len(page["items"]) > limit
-        or (passive and page.get("mailbox_read_only") is not True)
     ):
         raise MatrixExecutionError("Authenticated selected inbox page required")
     cursor, items = after, []
@@ -535,7 +530,8 @@ def inbox(value, client, *, timeout=10, intake_window=True):
                 "state": "available" if available else "unsupported_payload",
             }
         )
-        # Only the authenticated mailbox view carries the signed sender address.
+        # Only the authenticated mailbox view carries the signed sender address;
+        # Gateway distributes those rows as mail (one job per original).
         if isinstance(message.get("from"), str) and re.fullmatch(
             r"[a-z0-9][a-z0-9-]{0,62}@[a-z0-9][a-z0-9.-]{0,252}", message["from"]
         ):
@@ -1095,15 +1091,13 @@ def main(*, clock=time.time, monotonic=time.monotonic):
         client = configured_client(args.binding, value["source"], same_being=True)
         write_host_outcome(we_conversation(value, client, timeout=host_timeout(), respond=args.we_return))
         return
-    decoded = strict_json(raw)
     value = closed(
-        decoded,
+        strict_json(raw),
         ("source", "channel_id", "parent", "send_id", "text", "effect_not_after_ms")
         if args.respond or args.response_status
         else ("source",)
         if args.body_status
         else ("source", "channel_id", "after", "limit")
-        + (("passive_mailbox",) if isinstance(decoded, dict) and "passive_mailbox" in decoded else ())
         if args.inbox
         else ("status", "source", "after", "limit")
         if args.receive
