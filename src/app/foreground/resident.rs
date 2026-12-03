@@ -495,9 +495,16 @@ fn sdk_quota_terminal(input: &[Value], output: &[Value], native: &str, scope: &s
         .into_iter()
         .flatten()
         .collect();
+    // A broker write is not native acceptance. The reaped terminal is a
+    // writer boundary even when queued steers never reached the SDK. Preserve
+    // those inputs' existing dispositions; this proof grants only a resume.
+    let reported = terminal["outcome"]["steerSubmitted"]
+        .as_array()
+        .context("SDK quota outcome omitted its native steer ledger")?;
+    let mut written = submitted.iter();
     ensure!(
-        accepted == submitted
-            && terminal["outcome"]["steerSubmitted"] == json!(submitted)
+        accepted.iter().copied().eq(reported.iter())
+            && reported.iter().all(|id| written.any(|wire| *wire == id))
             && submitted.iter().all(|id| id.as_str().is_some_and(
                 |id| uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
             ))
@@ -506,7 +513,7 @@ fn sdk_quota_terminal(input: &[Value], output: &[Value], native: &str, scope: &s
                 .collect::<std::collections::HashSet<_>>()
                 .len()
                 == submitted.len(),
-        "SDK quota journal has an unresolved steer"
+        "SDK quota journal has an unresolved native steer",
     );
     Ok(())
 }
@@ -520,6 +527,7 @@ fn sdk_quota_boundary_requires_the_exact_terminal_and_all_steers() -> Result<()>
         json!({"type":"submission_decision","committed":true}),
         json!({"type":"controller_reply"}),
         json!({"type":"steer","id":steer}),
+        json!({"type":"steer","id":"3a29903d-f42c-4ac3-8be8-88f2c56caffa"}),
     ];
     let prepared =
         json!({"type":"prepare_submission","nativeSessionId":native,"sessionScope":"exact"});

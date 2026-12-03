@@ -1140,8 +1140,8 @@ message may use the pinned session after reconciliation.
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
 Gateway checks the released resident journal for the exact committed native
-session and scope, a terminal quota result, and acceptance of every written
-steer. This makes the session eligible to continue from a different original.
+session and scope, a terminal quota result, and acceptance of every steer the SDK reports it
+submitted. Broker writes outside that ledger retain their prior dispositions. This makes the session eligible to continue from a different original.
 The earlier work and reply remain uncertain. The command performs no native
 submission.
 
