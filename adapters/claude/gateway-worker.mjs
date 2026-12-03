@@ -998,9 +998,11 @@ async function main() {
         'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
         { operation: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()) },
         async ({ operation, arguments: args }) => {
-          if (!committed || stop.signal.aborted || Buffer.byteLength(JSON.stringify(args)) > 15600) {
-            return { isError: true, content: [{ type: 'text', text: 'Controller call is unavailable for this turn or arguments.' }] };
-          }
+          const unavailable = stop.signal.aborted ? 'This turn’s Gateway connection closed.'
+            : !committed ? 'This turn does not have a current Gateway submission binding.'
+            : Buffer.byteLength(JSON.stringify(args)) > 15600 ? 'The controller arguments exceed 15,600 bytes.'
+            : undefined;
+          if (unavailable) return { isError: true, content: [{ type: 'text', text: unavailable }] };
           const callId = ++nextCall;
           const response = new Promise(resolve => { pending.set(callId, resolve); });
           try {
