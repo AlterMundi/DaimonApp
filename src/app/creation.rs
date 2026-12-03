@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["antigravity","claude","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
+    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["codex","antigravity","claude","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +92,53 @@ pub(super) fn empty_workspace(
     let actual = App::validate_independent_topic_workspace(cwd).map_err(|_| unavailable())?;
     anyhow::ensure!(cwd == actual, unavailable());
     Ok(actual)
+}
+
+async fn validate_empty_codex(
+    shared: &AppShared,
+    cfg: &crate::interaction::InteractionConfig,
+    selection: &EmptyTopicProfile,
+) -> Result<()> {
+    let invalid_model = || {
+        PreflightRejection(
+            "empty_codex_model_unavailable",
+            "Select an exact model and effort offered by the signed-in Codex catalog, or omit both to use the configured defaults.",
+        )
+    };
+    let root = cfg
+        .topic_workspace_root
+        .as_deref()
+        .ok_or(PreflightRejection(
+            "empty_codex_requires_workspace_root",
+            "Configure the permanent topic workspace root before creating an empty Codex topic.",
+        ))?;
+    App::validate_independent_topic_workspace(root)?;
+    match (&selection.model, &selection.effort) {
+        (None, None) => Ok(()),
+        (Some(model), Some(effort)) if model.len() <= 128 && effort.len() <= 32 => {
+            let auth = shared
+                .codex
+                .auth_status()
+                .await
+                .map_err(|_| invalid_model())?;
+            anyhow::ensure!(auth.authenticated, invalid_model());
+            let models = shared
+                .codex
+                .read_models()
+                .await
+                .map_err(|_| invalid_model())?;
+            anyhow::ensure!(
+                models.iter().any(|candidate| candidate.id == *model
+                    && candidate
+                        .supported_reasoning_efforts
+                        .iter()
+                        .any(|supported| supported.effort == *effort)),
+                invalid_model()
+            );
+            Ok(())
+        }
+        _ => Err(invalid_model().into()),
+    }
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -339,7 +386,11 @@ async fn create_selected(
     }
     if let Some(selection) = &args.empty_profile {
         context["empty_profile"] = serde_json::to_value(selection)?;
-        context["empty_workspace"] = json!(empty_workspace(&cfg, selection)?);
+        if selection.harness == crate::execution::Harness::Codex {
+            validate_empty_codex(shared, &cfg, selection).await?;
+        } else {
+            context["empty_workspace"] = json!(empty_workspace(&cfg, selection)?);
+        }
     }
     if let Some(retained) =
         shared
@@ -450,6 +501,7 @@ async fn execute_claimed(
         serde_json::from_value(intent["context"]["empty_profile"].clone())?;
     let empty_cwd = empty
         .as_ref()
+        .filter(|selection| selection.harness.is_portable())
         .map(|selection| {
             let cwd = empty_workspace(&super::routing::profile(shared)?, selection)?;
             anyhow::ensure!(
@@ -461,6 +513,13 @@ async fn execute_claimed(
         .transpose()?;
     let root = retained_workspace("topic_workspace_root")?;
     let workspace = retained_workspace("independent_workspace")?;
+    let empty_codex = empty
+        .as_ref()
+        .is_some_and(|selection| selection.harness == crate::execution::Harness::Codex);
+    anyhow::ensure!(
+        !empty_codex || root.is_some(),
+        "Empty Codex topic requires a retained permanent workspace root"
+    );
     let topic = if operation["phase"] == "prepared" && !shared.config.telegram.enabled {
         let reserved = super::routing::profile(shared)?
             .targets
@@ -508,6 +567,20 @@ async fn execute_claimed(
     if let Some(workspace) = folder.clone().or(workspace) {
         app.apply_independent_topic_workspace(&mut template, workspace);
     }
+    if let Some(profile) = empty.as_ref().filter(|_| empty_codex) {
+        // This is a new, owner-selected template. It inherits no source model profile.
+        template.key = target;
+        template.model = profile
+            .model
+            .clone()
+            .or_else(|| shared.session_defaults.model.clone());
+        template.reasoning_effort = profile
+            .effort
+            .clone()
+            .or_else(|| shared.session_defaults.reasoning_effort.clone());
+        template.service_tier = None;
+        template.collaboration_mode = None;
+    }
     if let Some(cwd) = empty_cwd {
         app.apply_independent_topic_workspace(&mut template, cwd);
         template.session_prompt = None;
@@ -523,10 +596,14 @@ async fn execute_claimed(
         let binding = shared
             .store
             .interaction_empty_creation_finish(id, human, &empty)?;
+        let profile = super::routing::profile(shared)?;
+        let route = profile.portable_route(target);
         anyhow::ensure!(
-            super::routing::profile(shared)?
-                .portable_route(target)
-                .is_some_and(|(engine, _)| engine.harness() == empty.harness),
+            if empty_codex {
+                route.is_none()
+            } else {
+                route.is_some_and(|(engine, _)| engine.harness() == empty.harness)
+            },
             "Empty topic execution binding unavailable"
         );
         telegram_ingress::release_created_topic(app, target)?;

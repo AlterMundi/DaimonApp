@@ -214,6 +214,14 @@ pub struct AvailableModel {
     pub description: Option<String>,
     #[serde(default, rename = "isDefault")]
     pub is_default: bool,
+    #[serde(default, rename = "supportedReasoningEfforts")]
+    pub supported_reasoning_efforts: Vec<ModelReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ModelReasoningEffort {
+    #[serde(rename = "reasoningEffort")]
+    pub effort: String,
 }
 #[derive(Debug, Clone)]
 pub enum CodexEvent {

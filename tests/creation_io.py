@@ -295,13 +295,23 @@ def retired_before_send(binary):
     finally:j.close()
 
 
-def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False):
+def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False, codex_empty=False, codex_web=False):
     from warm_controller_io import Warm
 
     class RelayCreation(Warm):
         def __init__(self, binary):
             self.topic_calls = 0
             super().__init__(binary)
+
+        def handle_extra_rpc(self, message, send):
+            method = message.get('method')
+            if codex_empty and method == 'model/list':
+                send({'id': message['id'], 'result': {'data': [{
+                    'id': 'astra-fixture',
+                    'supportedReasoningEfforts': [{'reasoningEffort': 'high'}],
+                }]}})
+                return True
+            return super().handle_extra_rpc(message, send)
 
         def created_topic(self, payload):
             self.topic_calls += 1
@@ -311,6 +321,13 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False
     j = RelayCreation(binary)
     try:
         j.prepare(seed_entry=True)
+        if codex_empty:
+            j.stop()
+            workspace_root = j.root / 'conversation-folders'
+            workspace_root.mkdir(mode=0o700)
+            j.config.write_text(j.config.read_text().replace(
+                '[interaction]\n', '[interaction]\ntopic_workspace_root=' + json.dumps(str(workspace_root)) + '\n', 1))
+            j.start()
         j.allow_native_launch = True
         original_text = 'Please have General create the Independent Work topic for this request.'
         original = j.admit(original_text, topic=7)
@@ -350,7 +367,50 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False
         j.cli(entry, 'create', {**args, 'input_ref': unrelated}, ok=False)
         assert j.topic_calls == 0
         assert j.cli(entry, 'creation_status', refs)['phase'] == 'not_found'
-        if withdrawn:
+        if codex_empty:
+            selection = {'harness': 'codex', 'model': 'astra-fixture', 'effort': 'high'}
+            j.cli(entry, 'create', {**args, 'empty_profile': {**selection, 'effort': 'low'}}, ok=False)
+            assert j.topic_calls == 0
+            assert j.cli(entry, 'creation_status', refs)['phase'] == 'not_found'
+            outcome = j.cli(entry, 'create', {**args, 'empty_profile': selection})
+            assert outcome['kind'] == 'created_empty_destination'
+            assert outcome['binding']['native_session'] is None
+            assert outcome['binding']['harness'] == 'codex'
+            assert outcome['binding']['model'] == 'astra-fixture'
+            assert outcome['binding']['effort'] == 'high'
+            cwd, folder, model, effort, native = j.row(
+                'SELECT cwd,topic_folder,model,reasoning_effort,codex_thread_id FROM sessions WHERE thread_id=77')[0]
+            assert cwd == folder and pathlib.Path(cwd).parent == workspace_root
+            assert (model, effort, native) == ('astra-fixture', 'high', None)
+            assert j.row('SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=77') == [(0,)]
+            assert not j.instructions(77)
+            assert j.cli(entry, 'creation_status', refs)['phase'] == 'ready'
+            if codex_web:
+                j.stop()
+                text = j.config.read_text().replace('[telegram]\n', '[telegram]\nenabled=false\n')
+                j.config.write_text('\n'.join(line for line in text.splitlines()
+                                              if not line.startswith('bot_token_file=')))
+                j.start()
+                j.wait_control_socket(j.socket)
+                workspace = j.read('input', 'workspace')['result']
+                destination = next(row for row in workspace['items'] if row['audio_key'] == '100:77')
+                assert destination['runtime'] == {'harness': 'codex', 'model': 'astra-fixture',
+                                                  'effort': 'high', 'quota_source': 'codex'}
+                result = j.read('input', 'submit-human', json.dumps({
+                    'id': str(uuid.uuid4()), 'binding': workspace['binding'],
+                    'reply': destination['destination'], 'text': 'First human message from the web.',
+                }))['result']
+                assert result['routing']['target'] == {'chat_id': 100, 'thread_id': 77}
+            else:
+                j.admit('First human message to the new Codex conversation.', topic=77)
+            def launched():
+                return next((p for packets in j.packets.values() for p in packets
+                             if any('First human message' in part.get('text', '') for part in p['input'])), None)
+            j.wait(launched)
+            assert launched()['model'] == 'astra-fixture' and launched()['effort'] == 'high'
+            surface = 'Conversation with Telegram disabled' if codex_web else 'Telegram'
+            print(f'PASS empty Codex topic starts on first {surface} input with the selected model and effort')
+        elif withdrawn:
             import sqlite3
             from concurrent.futures import ThreadPoolExecutor
 
@@ -1447,6 +1507,8 @@ if __name__=='__main__':
     retired_before_send(binary)
     first_hop_creation(binary)
     first_hop_creation(binary, portable=True)
+    first_hop_creation(binary, codex_empty=True)
+    first_hop_creation(binary, codex_empty=True, codex_web=True)
     first_hop_creation(binary, unknown=True)
     first_hop_creation(binary, withdrawn=True)
     for harness in ("antigravity", "claude", "qwen", "minimax"):

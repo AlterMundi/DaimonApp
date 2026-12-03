@@ -24,7 +24,7 @@ pub(super) async fn process_turn(
         .shared
         .store
         .empty_topic_profile(queued.request.session_key, queued.request.from_user_id)?
-        .is_some();
+        .is_some_and(|profile| profile.harness.is_portable());
     let conversation = queued
         .conversation_input
         .as_deref()
