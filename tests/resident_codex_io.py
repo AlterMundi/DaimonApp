@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the external Codex App Server and exact owner attachment during Gateway restart."""
+"""Verify the external Codex App Server and automatic attachment during Gateway restart."""
 import json
 import os
 import shlex
@@ -31,7 +31,7 @@ class Responses(LocalCompletion):
             assert ORIGINAL in strings(request.get("input", []))
             self.server.attempts += 1
             self.server.entered.set()
-            assert self.server.release.wait(25), "Gateway did not return before fixture expiration"
+            assert self.server.release.wait(80), "Gateway did not return before fixture expiration"
             response_id = "resp_fixture"
             packets = [
                 {"type": "response.created", "response": {"id": response_id}},
@@ -159,12 +159,13 @@ supports_websockets=false
             journey.start()
             journey.wait_control_socket(journey.socket)
             assert journey.process.pid != predecessor and worker_pid() == native_pid
-            attached = journey.read("attach-active", "100", "7", native, physical)["result"]
-            assert attached["state"] == "attachment_queued"
+            # The legacy rollback can recover on its periodic observation pass.
+            # The candidate must attach before that pass and without an owner command.
+            deadline = 45 if replacement == rollback else 15
             journey.wait(lambda: journey.row(
                 "SELECT count(*) FROM turns t JOIN bot_state b ON b.key='collector_attachment:'||t.id "
                 "WHERE t.id>? AND json_extract(b.value,'$.native_turn')=?", (last_local, physical),
-            ) == [(1,)])
+            ) == [(1,)], seconds=deadline)
         provider.release.set()
         journey.wait(lambda: provider.failure or journey.has(ANSWER, 7), seconds=20)
         assert provider.failure is None, provider.failure

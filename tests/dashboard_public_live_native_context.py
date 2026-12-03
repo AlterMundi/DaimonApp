@@ -23,7 +23,7 @@ class PublicContext(unittest.IsolatedAsyncioTestCase):
     database=fixtures.Context.database
     owner=fixtures.Context.owner
 
-    def prepare(self):
+    def prepare(self,model='gpt-live-1'):
         self.provider.public_live_integrator_context=lambda frozen,budget: {
             'kind':'current_integrator_conversation','thread':frozen['native_thread'],
             'messages':[{'role':'user','text':'Latest integrator correction: Saturday.'}],
@@ -34,7 +34,7 @@ class PublicContext(unittest.IsolatedAsyncioTestCase):
         self.visits.prepare(self.dialogue,100,self.frozen,backend_mode='native')
         client=type('Client',(),{'create':lambda s,*a:LiveCall('live:synthetic','v=0 answer')})()
         self.visits.create(self.dialogue,100,self.frozen,'v=0 offer',
-            {'model':'gpt-live-1','instructions':'Synthetic','delegation':{'type':'client'}},client)
+            {'model':model,'instructions':'Synthetic','delegation':{'type':'client'}},client)
         self.adapter=PublicLiveContextHistory(self.history,self.visits,100,self.frozen)
         self.producer=NativeContext(self.adapter,self.provider,100,self.dialogue,self.binding,self.owner)
 
@@ -62,6 +62,32 @@ class PublicContext(unittest.IsolatedAsyncioTestCase):
         await self.producer._sync(record);self.assertEqual(len(self.provider.fresh),1)
         self.assertEqual(self.visits.read(self.dialogue,100,self.frozen)['native_context_cursor'],before)
         await self.producer.close()
+
+    async def transcript_model(self,model,legacy=False):
+        self.prepare(model)
+        value=self.visits._read(self.dialogue);self.assertEqual(value['model'],model)
+        if legacy:
+            # A record written before visits retained their model.
+            value.pop('model');self.visits._write(value)
+        self.event('Thursday')
+        await self.producer.open();record=self.producer.record
+        pending=self.adapter.context_pending(record)
+        await self.producer.close()
+        return [s['live_transcript']['model'] for s in pending]
+
+    async def test_transcript_context_names_the_current_visit_model(self):
+        self.assertEqual(await self.transcript_model('gpt-live-1.1'),['gpt-live-1.1'])
+
+    async def test_explicit_gpt_live_1_visit_keeps_its_model(self):
+        self.assertEqual(await self.transcript_model('gpt-live-1'),['gpt-live-1'])
+
+    async def test_visit_recorded_before_model_retention_stays_gpt_live_1(self):
+        self.assertEqual(await self.transcript_model('gpt-live-1',legacy=True),['gpt-live-1'])
+
+    async def test_unknown_recorded_visit_model_is_not_readable_as_attributed_context(self):
+        self.prepare('gpt-live-1.1')
+        value=self.visits._read(self.dialogue);value['model']='gpt-live-2';self.visits._write(value)
+        with self.assertRaises(ValueError):self.visits._read(self.dialogue)
 
     async def test_valid_large_provider_delta_reaches_native_context_without_closing_voice(self):
         self.prepare()

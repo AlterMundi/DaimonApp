@@ -153,7 +153,7 @@ pub(super) async fn run_selected(
             interruption: None,
             project_checkpoint: None,
             project_checkpoint_required: false,
-            require_recovery_context: false,
+            relocation: None,
             text: &text,
             attachments: &[],
             body,

@@ -10,12 +10,24 @@ import subprocess
 import sqlite3
 import sys
 import threading
+import time
 from routing_io import Routing
+
+
+def steer_text(params):
+    return '\n'.join(part.get('text','') for part in params['input'])
+
+
+def provenance_of(text):
+    return json.loads(next(line.removeprefix('Transport provenance: ')
+                           for line in text.splitlines() if line.startswith('Transport provenance: ')))
 
 
 class Sessions(Routing):
     def __init__(self,binary,*,control=False):
         self.outputs={};self.calls=0
+        # A selected native steer receipt can be withheld to keep it outstanding.
+        self.defer_steer=None;self.deferred_steer=None;self.steer_deferred=threading.Event()
         super().__init__(binary)
         self.audience_checks=control
         if not control:return
@@ -60,7 +72,18 @@ class Sessions(Routing):
     def handle_extra_rpc(self,m,send):
         if not m.get('method') and str(m.get('id','')).startswith('local-call-'):
             self.outputs[m['id']]=m['result'];return True
+        if (self.routed and self.defer_steer and m.get('method')=='turn/steer'
+                and self.defer_steer in steer_text(m['params'])):
+            self.defer_steer=None
+            self.packets.setdefault(m['params']['threadId'],[]).append(m['params'])
+            self.deferred_steer=(m,send);self.steer_deferred.set()
+            return True
         return super().handle_extra_rpc(m,send)
+
+    def steers(self,thread):
+        with self.lock:
+            return [steer_text(r['params']) for r in self.rpc
+                    if r.get('method')=='turn/steer' and r['params']['threadId']==thread]
 
     def tool(self,topic,operation,arguments):
         self.calls+=1;ident=f'local-call-{self.calls}'
@@ -152,6 +175,73 @@ def live_return(binary):
 
 
 
+def attributed_steers_yield_to_human(binary):
+    j=Sessions(binary,control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work and send Beta two scoped requests.',topic=1)
+        j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
+        j.admit('#Beta Run the long synthetic task.',topic=1)
+        j.wait(lambda:j.instructions(8) and j.instructions(8)[0][1]=='accepted')
+        thread='native-topic-8';turn=j.runs[thread];root=j.instructions(8)[0][0]
+        starts=len([r for r in j.rpc if r.get('method')=='turn/start' and r['params']['threadId']==thread])
+        parent=j.instructions(7)[0][0]
+        first_text='First attributed request for the running Beta turn.'
+        second_text='Second attributed request for the running Beta turn.'
+        human_text='Human correction arriving meanwhile.'
+        # Keep the first request's native receipt outstanding: the turn has
+        # not yet reached the point where it incorporates that input.
+        j.defer_steer=first_text
+        first={'parent_instruction':parent,'request_id':'first-steer','selector':'/self#Beta','text':first_text}
+        ok,a=j.tool(7,'session_request',first);assert ok and a['new_admission'],a
+        j.wait(j.steer_deferred.is_set)
+        ok,b=j.tool(7,'session_request',{**first,'request_id':'second-steer','text':second_text})
+        assert ok and b['new_admission'],b
+        assert b['instruction']['phase']=='queued',b
+        assert b['waiting_for']=='waiting for earlier input to reach the active turn',b
+        j.admit('#Beta '+human_text,topic=1)
+        j.wait(lambda:any(human_text in text for text in j.steers(thread)))
+        assert not any(second_text in text for text in j.steers(thread))
+        m,send=j.deferred_steer
+        send({'id':m['id'],'result':{'turnId':turn}})
+        j.wait(lambda:any(second_text in text for text in j.steers(thread)))
+        steers=j.steers(thread)
+        order=[next(i for i,text in enumerate(steers) if marker in text) for marker in (first_text,human_text,second_text)]
+        assert order==sorted(order) and len(steers)==3,steers
+        assert len([r for r in j.rpc if r.get('method')=='turn/start' and r['params']['threadId']==thread])==starts
+        assert j.runs[thread]==turn
+        first_source,human_source,second_source=(provenance_of(steers[i]) for i in order)
+        assert human_source['original_human_author']==100 and human_source.get('author') is None
+        for source in (first_source,second_source):
+            assert source['original_human_author'] is None and source['author']['kind']=='session_request'
+            assert source['author']['session']['thread_id']==7
+        assert first_source['author']['parent_instruction']==second_source['author']['parent_instruction']==parent
+        assert first_source['author']!=second_source['author']
+        rows={json.loads(doc)['text']:(ident,json.loads(doc)['requests']) for ident,phase,doc in j.instructions(8)}
+        assert all(phase=='accepted' for _,phase,_ in j.instructions(8))
+        # Each attributed request receives its own declared result inside the
+        # same running turn, and each returns to its caller separately.
+        for marker,answer in ((second_text,'Second scoped answer.'),(first_text,'First scoped answer.')):
+            ident,requests=next(value for text,value in rows.items() if marker in text)
+            claim={'requests':requests,'covered':[ident],'completed':requests}
+            j.broadcast(thread,'item/completed',{'turnId':turn,'item':{'id':'answer-'+ident,'type':'agentMessage',
+                'phase':'final_answer','text':answer+'\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
+        j.wait(lambda:j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='returned'")==[(2,)])
+        j.internal_delivery('First scoped answer.');j.internal_delivery('Second scoped answer.')
+        for answer in ('First scoped answer.','Second scoped answer.'):
+            j.wait(lambda:any(answer in text for text in j.steers('native-topic-7')))
+        human_id,human_requests=next(value for text,value in rows.items() if human_text in text)
+        requests=sorted(set(rows[next(t for t in rows if 'long synthetic task' in t)][1])|set(human_requests))
+        claim={'requests':requests,'covered':[root,human_id],'completed':requests}
+        j.broadcast(thread,'item/completed',{'turnId':turn,'item':{'id':'human-final','type':'agentMessage','phase':'final_answer',
+            'text':'Beta finished the long task with the correction.\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
+        j.broadcast(thread,'turn/completed',{'turn':{'id':turn,'status':'completed'}})
+        j.wait(lambda:j.has('Beta finished the long task with the correction.',1),seconds=25)
+        assert not j.has('First scoped answer.',1) and not j.has('Second scoped answer.',1)
+        print('PASS two attributed requests steer one running turn after a later human input, each with its own returned result')
+    finally:j.close()
+
+
 def scheduled_local_hold(binary, seconds):
     j = Sessions(binary, control=True)
     try:
@@ -192,6 +282,131 @@ def scheduled_local_hold(binary, seconds):
         print('PASS a held request survived Gateway restart, started at its retained time and returned once')
     finally:
         j.close()
+
+def expired_dependency_returns_to_caller_after_restart(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        initial_rpc_count = len(j.rpc)
+        j.admit('/self#Alpha Schedule a dependency that will expire.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        parent = j.instructions(7)[0][0]
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def send(key, start, expires):
+            success, result = j.tool(7, 'session_request', {
+                'parent_instruction': parent, 'request_id': key,
+                'selector': '/self#Beta', 'text': key,
+                'hold': {'start': start, 'expires_at': expires.isoformat()},
+            })
+            assert success and result['new_admission'], result
+            assert result['request']['hold']['phase'] == 'held'
+            return result['request']['id'], result['instruction']['id']
+
+        prerequisite, _ = send('expiry-prerequisite', {
+            'not_before': (now + datetime.timedelta(minutes=3)).isoformat(),
+        }, now + datetime.timedelta(minutes=4))
+        expires = now + datetime.timedelta(seconds=15)
+        expiring, target = send('expiry-dependent', {
+            'after_request': {'request_id': prerequisite},
+        }, expires)
+        j.defer(7)
+        j.idle()
+
+        def start_after(previous_pid):
+            j.start()
+            j.wait_control_socket(j.socket)
+            assert j.process.pid != previous_pid
+
+        def target_submissions():
+            return [call['method'] for call in j.rpc[initial_rpc_count:]
+                    if call.get('method') in ('turn/start', 'turn/steer')
+                    and call.get('params', {}).get('threadId') == 'native-topic-8']
+
+        def request():
+            return j.read('hold', 'show', expiring)['result']['request']
+
+        previous_pid = j.process.pid
+        j.stop()
+        retained = j.row('SELECT doc FROM interaction_session_requests WHERE id=?', (expiring,))
+        assert json.loads(retained[0][0])['hold']['phase'] == 'held'
+        time.sleep(max(0, (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()))
+        start_after(previous_pid)
+        j.wait(lambda: request()['hold']['phase'] == 'expired'
+               and bool(request()['return_instruction']), seconds=35)
+        returned = request()['return_instruction']
+        j.wait(lambda: j.row('SELECT phase FROM interaction_instructions WHERE id=?',
+                            (returned,)) == [('accepted',)], seconds=25)
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?',
+                     (target,)) == [('cancelled',)]
+        assert any(row[0] == returned for row in j.instructions(7))
+        success, result = j.tool(7, 'session_receive', {'request_id': expiring})
+        assert success and result['canonical_result']['status'] == 'hold_expired', result
+        assert result['canonical_result']['return_instruction'] == returned
+        assert not target_submissions(), target_submissions()
+        j.answer(7, 'Acknowledged the expired synthetic request.')
+        j.idle()
+        previous_pid = j.process.pid
+        j.stop()
+        start_after(previous_pid)
+        assert request()['return_instruction'] == returned
+        assert sum(row[0] == returned for row in j.instructions(7)) == 1
+        assert not target_submissions(), target_submissions()
+        print('PASS an expired dependency returns once to the original caller across restarts')
+    finally:
+        j.close()
+
+
+def current_human_original_cancels_exact_hold(binary):
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.allow_native_launch = True
+        j.admit('/self#Alpha Schedule a synthetic request to Beta.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        previous = j.instructions(7)[0][0]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ok, result = j.tool(7, 'session_request', {
+            'parent_instruction': previous,
+            'request_id': 'fixture-hold',
+            'selector': '/self#Beta',
+            'text': 'Synthetic request to hold.',
+            'hold': {'start': {'not_before': (now + datetime.timedelta(minutes=5)).isoformat()},
+                     'expires_at': (now + datetime.timedelta(minutes=10)).isoformat()},
+        })
+        assert ok and result['request']['hold']['phase'] == 'held', result
+        held = result['request']['id']
+        target = result['instruction']['id']
+        j.defer(7)
+        j.idle()
+        j.admit('Cancel my scheduled request to Beta.', topic=7)
+        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        packet = j.packets['native-topic-7'][-1]
+        context = ''.join(value['value'] for key, value in sorted(packet['additionalContext'].items())
+                          if key == 'telecodex.runtime' or key.startswith('telecodex.runtime.'))
+        assert held in context and 'session_request_cancel' in context
+        ok, inputs = j.tool(7, 'coordination_inputs', {})
+        current = j.instructions(7)[1][0]
+        assert ok and any(item['instruction'] == current and item['eligible_human_parent'] for item in inputs['inputs']), inputs
+        ok, refusal = j.tool(7, 'session_request_cancel',
+                             {'request_id': held, 'original_instruction': previous})
+        assert not ok and 'accepted in this native turn' in refusal, refusal
+        assert j.read('hold', 'show', held)['result']['request']['hold']['phase'] == 'held'
+        ok, settled = j.tool(7, 'session_request_cancel',
+                             {'request_id': held, 'original_instruction': current})
+        assert ok and settled['request']['hold']['phase'] == 'canceled', settled
+        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (target,)) == [('cancelled',)]
+        ok, returned = j.tool(7, 'session_receive', {'request_id': held})
+        assert ok and returned['canonical_result']['status'] == 'hold_canceled', returned
+        canonical = returned['canonical_result']
+        ok, repeated = j.tool(7, 'session_receive', {'request_id': held})
+        assert ok and repeated['canonical_result'] == canonical, repeated
+        assert repeated['new_return_instruction'] is None, repeated
+        assert 'native-topic-8' not in j.runs
+        print('PASS current human original carries the held request, stale original is refused, exact cancellation returns without target launch')
+    finally:
+        j.close()
+
 
 def dependent_hold_and_cancellation(binary):
     j = Sessions(binary, control=True)
@@ -646,8 +861,11 @@ def cancelled_caller(binary):
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     live_return(binary)
+    attributed_steers_yield_to_human(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
+    expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)
+    current_human_original_cancels_exact_hold(binary)
     general_continues_handoff(binary)
     private_draft_does_not_become_public(binary)
     direct_topic_request_and_return(binary)

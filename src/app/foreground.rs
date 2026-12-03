@@ -42,7 +42,8 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
-    pub require_recovery_context: bool,
+    /// A committed workspace migration the Claude worker must apply first.
+    pub relocation: Option<&'a crate::store::WorkspaceRelocation>,
     pub text: &'a str,
     pub attachments: &'a [crate::models::LocalAttachment],
     pub body: Value,
@@ -76,11 +77,141 @@ pub(in crate::app) struct WorkerSteering<'a> {
 
 const MAX_WORKER_STEERS: usize = 8;
 
+/// Labels the console steer decider may report. A decision is diagnostics:
+/// it goes to the Gateway log only, never to a reply, draft or user surface.
+const STEER_TOOL_REASONS: &[&str] = &[
+    "wait",
+    "observation",
+    "read",
+    "in_process_tool",
+    "may_have_effects",
+    "background_launch",
+    "unclassified",
+    "substitution",
+    "writes_file",
+    "parallel_tools",
+    "ambiguous_process",
+    "process_not_found",
+    "shared_process_group",
+];
+
+/// (tool use, tool, decision, reason) of one well-formed decider report.
+fn steer_tool_decision(frame: &Value) -> Option<(&str, &str, &str, &str)> {
+    fn label<'a>(frame: &'a Value, name: &str) -> Option<&'a str> {
+        frame[name]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_graphic()))
+    }
+    let decision = (
+        label(frame, "toolUseId")?,
+        label(frame, "tool")?,
+        label(frame, "decision")?,
+        label(frame, "reason")?,
+    );
+    let cut = matches!(decision.3, "wait" | "observation" | "read");
+    (frame.as_object().is_some_and(|object| object.len() == 8)
+        && STEER_TOOL_REASONS.contains(&decision.3)
+        && match decision.2 {
+            "cancelled" => cut,
+            "deferred" => !cut,
+            _ => false,
+        })
+    .then_some(decision)
+}
+
+fn log_steer_tool_decision(frame: &Value) {
+    match steer_tool_decision(frame) {
+        Some((tool_use, tool, decision, reason)) => tracing::info!(
+            target: "daimon_gateway::steer_decider",
+            tool_use,
+            tool,
+            decision,
+            reason,
+            "Native steer tool decision"
+        ),
+        None => tracing::warn!(
+            target: "daimon_gateway::steer_decider",
+            "Ignored a malformed native steer tool decision"
+        ),
+    }
+}
+
+/// (steer ID, reason label) of a well-formed console stop order.
+fn steer_stop(frame: &Value) -> Option<(&str, &str)> {
+    let id = frame["id"].as_str()?;
+    let reason = frame["reason"].as_str()?;
+    (frame.as_object().is_some_and(|object| object.len() == 6)
+        && super::steer_modes::STOP_REASONS.contains(&reason))
+    .then_some((id, reason))
+}
+
+fn log_stop_order(reason: &str) {
+    tracing::info!(
+        target: "daimon_gateway::steer_decider",
+        outcome = "interrupt",
+        reason,
+        "Paired stop order interrupts the running turn"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn steer_stops_carry_only_an_id_and_a_known_label() {
+    let frame = |reason: &str| json!({"schema":"s","inputId":"i","sessionId":"x","type":"steer_stop","id":"c","reason":reason});
+    assert_eq!(
+        steer_stop(&frame("stop_phrase")),
+        Some(("c", "stop_phrase"))
+    );
+    assert_eq!(
+        steer_stop(&frame("repeated_token")),
+        Some(("c", "repeated_token"))
+    );
+    assert!(steer_stop(&frame("pará")).is_none());
+    let mut text = frame("stop_phrase");
+    text["text"] = json!("pará");
+    assert!(steer_stop(&text).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn steer_tool_decisions_are_bounded_diagnostic_labels() {
+    let frame = |decision: &str, reason: &str| {
+        json!({"schema":"s","inputId":"i","sessionId":"x","type":"steer_tool_decision",
+            "toolUseId":"toolu_1","tool":"Bash","decision":decision,"reason":reason})
+    };
+    assert_eq!(
+        steer_tool_decision(&frame("cancelled", "wait")),
+        Some(("toolu_1", "Bash", "cancelled", "wait"))
+    );
+    assert!(steer_tool_decision(&frame("deferred", "writes_file")).is_some());
+    assert!(steer_tool_decision(&frame("deferred", "parallel_tools")).is_some());
+    // A write, an effectful command or an unknown label is never reported as cut.
+    assert!(steer_tool_decision(&frame("cancelled", "writes_file")).is_none());
+    assert!(steer_tool_decision(&frame("cancelled", "may_have_effects")).is_none());
+    assert!(steer_tool_decision(&frame("deferred", "wait")).is_none());
+    assert!(steer_tool_decision(&frame("interrupted", "wait")).is_none());
+    assert!(steer_tool_decision(&frame("deferred", "sleep 600 && git push")).is_none());
+    let mut extra = frame("cancelled", "wait");
+    extra["command"] = json!("sleep 600");
+    assert!(steer_tool_decision(&extra).is_none());
+    let mut long = frame("cancelled", "wait");
+    long["tool"] = json!("x".repeat(129));
+    assert!(steer_tool_decision(&long).is_none());
+}
+
 pub(super) struct WorkerProgress {
     drafts: tokio::sync::watch::Sender<String>,
     task: tokio::task::JoinHandle<()>,
     text: String,
+    /// Durable messages for completed iterations of a native goal.
+    checkpoints: Option<tokio::sync::mpsc::UnboundedSender<(u64, String)>>,
+    checkpoint_task: Option<tokio::task::JoinHandle<()>>,
 }
+
+const MAX_DRAFT_CHARS: usize = 640;
+const MAX_GOAL_CHECKPOINTS: usize = 64;
+const MAX_GOAL_CHECKPOINT_CHARS: usize = 3000;
 
 impl WorkerProgress {
     fn telegram(shared: &Arc<AppShared>, key: crate::models::SessionKey, local_turn: i64) -> Self {
@@ -88,6 +219,34 @@ impl WorkerProgress {
         let telegram = super::presentation::turn_telegram(shared, Some(local_turn));
         let debounce = std::time::Duration::from_millis(shared.config.edit_debounce_ms)
             .max(crate::telegram::outbound_interval_for_chat(key.chat_id));
+        let (checkpoints, mut pending) = tokio::sync::mpsc::unbounded_channel::<(u64, String)>();
+        let checkpoint_telegram = telegram.clone();
+        let checkpoint_task = tokio::spawn(async move {
+            let thread = Some(key.thread_id).filter(|thread| *thread != 0);
+            let mut sent = 0;
+            while let Some((iteration, text)) = pending.recv().await {
+                if sent == MAX_GOAL_CHECKPOINTS {
+                    break;
+                }
+                sent += 1;
+                let body = format!(
+                    "<i>Goal · iteration {iteration}</i>\n\n{}",
+                    crate::render::render_markdown_to_html(&text)
+                );
+                // A checkpoint is progress. Its failure never replaces or
+                // delays the canonical final reply.
+                if let Err(error) = checkpoint_telegram
+                    .send_message(crate::telegram::SendMessage::html(
+                        key.chat_id,
+                        thread,
+                        body,
+                    ))
+                    .await
+                {
+                    tracing::warn!(local_turn, %error, "Telegram did not accept the goal checkpoint");
+                }
+            }
+        });
         let task = tokio::spawn(async move {
             let mut delivered = false;
             while updates.changed().await.is_ok() {
@@ -128,13 +287,36 @@ impl WorkerProgress {
             drafts,
             task,
             text: String::new(),
+            checkpoints: Some(checkpoints),
+            checkpoint_task: Some(checkpoint_task),
         }
     }
 
-    fn receive(&mut self, progress: &Value) {
+    fn working(&self) {
+        if self.text.is_empty() && self.drafts.borrow().is_empty() {
+            self.drafts.send_replace("Working…".to_owned());
+        }
+    }
+
+    fn receive(&mut self, progress: &Value, publish: bool) {
+        if progress["kind"] == "checkpoint" {
+            if let (Some(iteration), Some(text), Some(checkpoints)) = (
+                progress["iteration"].as_u64(),
+                progress["text"].as_str(),
+                self.checkpoints.as_ref(),
+            ) {
+                let text: String = text.chars().take(MAX_GOAL_CHECKPOINT_CHARS).collect();
+                if publish && !text.trim().is_empty() {
+                    // The next iteration starts a fresh live preview.
+                    self.text.clear();
+                    let _ = checkpoints.send((iteration, text));
+                }
+            }
+            return;
+        }
         if matches!(progress["kind"].as_str(), Some("tool" | "subagent")) {
-            if self.text.is_empty() && self.drafts.borrow().is_empty() {
-                self.drafts.send_replace("Working…".to_owned());
+            if publish {
+                self.working();
             }
             return;
         }
@@ -143,12 +325,33 @@ impl WorkerProgress {
         }
         if let Some(delta) = progress["text"].as_str().filter(|text| text.len() <= 2048) {
             // Bound the escaped Telegram payload and keep only one latest
-            // snapshot for a slow transport.
-            let remaining = 640_usize.saturating_sub(self.text.chars().count());
-            self.text.extend(delta.chars().take(remaining));
-            if remaining != 0 {
-                self.drafts.send_replace(self.text.clone());
+            // snapshot for a slow transport. A long reply rolls: the preview
+            // shows its latest text instead of freezing at the first bytes.
+            self.text.push_str(delta);
+            let count = self.text.chars().count();
+            if count > MAX_DRAFT_CHARS {
+                let tail: String = self
+                    .text
+                    .chars()
+                    .skip(count - (MAX_DRAFT_CHARS - 1))
+                    .collect();
+                self.text = format!("…{tail}");
             }
+            if publish {
+                self.publish_text();
+            }
+        }
+    }
+
+    fn publish_text(&self) {
+        if !self.text.is_empty() {
+            self.drafts.send_if_modified(|published| {
+                if published == &self.text {
+                    return false;
+                }
+                published.clone_from(&self.text);
+                true
+            });
         }
     }
 }
@@ -156,7 +359,86 @@ impl WorkerProgress {
 impl Drop for WorkerProgress {
     fn drop(&mut self) {
         self.task.abort();
+        // Let queued checkpoints finish; closing the channel ends the task.
+        self.checkpoints.take();
+        self.checkpoint_task.take();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_long_draft_rolls_to_its_latest_text() {
+    let (drafts, mut updates) = tokio::sync::watch::channel(String::new());
+    let mut progress = WorkerProgress {
+        drafts,
+        task: tokio::spawn(std::future::pending()),
+        text: String::new(),
+        checkpoints: None,
+        checkpoint_task: None,
+    };
+    progress.receive(&json!({"kind":"draft","text":"a".repeat(600)}), true);
+    progress.receive(&json!({"kind":"draft","text":"b".repeat(100)}), true);
+    let shown = updates.borrow_and_update().clone();
+    assert_eq!(shown.chars().count(), MAX_DRAFT_CHARS);
+    assert!(shown.starts_with('…'));
+    assert!(shown.ends_with(&"b".repeat(100)));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_goal_checkpoints_are_bounded_and_only_sent_when_published() {
+    let (drafts, _updates) = tokio::sync::watch::channel(String::new());
+    let (checkpoints, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let mut progress = WorkerProgress {
+        drafts,
+        task: tokio::spawn(std::future::pending()),
+        text: "Live preview".to_owned(),
+        checkpoints: Some(checkpoints),
+        checkpoint_task: None,
+    };
+    progress.receive(
+        &json!({"kind":"checkpoint","iteration":1,"text":"Replayed"}),
+        false,
+    );
+    progress.receive(
+        &json!({"kind":"checkpoint","iteration":2,"text":"  "}),
+        true,
+    );
+    progress.receive(&json!({"kind":"checkpoint","text":"No iteration"}), true);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(progress.text, "Live preview");
+    progress.receive(
+        &json!({"kind":"checkpoint","iteration":3,"text":"x".repeat(5000)}),
+        true,
+    );
+    let (iteration, text) = sent.try_recv().unwrap();
+    assert_eq!(iteration, 3);
+    assert_eq!(text.chars().count(), MAX_GOAL_CHECKPOINT_CHARS);
+    assert!(progress.text.is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_progress_reconstructs_one_preview_before_receiving_new_text() {
+    let (drafts, mut updates) = tokio::sync::watch::channel(String::new());
+    let mut progress = WorkerProgress {
+        drafts,
+        task: tokio::spawn(std::future::pending()),
+        text: String::new(),
+        checkpoints: None,
+        checkpoint_task: None,
+    };
+    progress.working();
+    assert_eq!(&*updates.borrow_and_update(), "Working…");
+    progress.receive(&json!({"kind":"draft","text":"First"}), false);
+    progress.receive(&json!({"kind":"draft","text":" sentence."}), false);
+    assert!(!updates.has_changed().unwrap());
+    progress.publish_text();
+    assert_eq!(&*updates.borrow_and_update(), "First sentence.");
+    progress.publish_text();
+    assert!(!updates.has_changed().unwrap());
+    progress.receive(&json!({"kind":"draft","text":" Second."}), true);
+    assert_eq!(&*updates.borrow_and_update(), "First sentence. Second.");
 }
 
 pub(in crate::app) struct WorkerController<'a> {
@@ -332,7 +614,7 @@ pub(in crate::app) async fn execute_worker(
         interruption,
         project_checkpoint,
         project_checkpoint_required,
-        require_recovery_context,
+        relocation,
         text,
         attachments,
         body,
@@ -436,6 +718,17 @@ pub(in crate::app) async fn execute_worker(
                 );
                 start["workspace"] = json!(path);
             }
+            if let Some(relocation) = relocation {
+                // Only the selected workspace can receive the relocated native session.
+                anyhow::ensure!(
+                    workspace.is_some(),
+                    "Claude relocation requires the selected workspace"
+                );
+                start["relocation"] = json!({
+                    "sessionId": relocation.session_id,
+                    "from": relocation.from.to_str().context("Previous Claude workspace is not UTF-8")?,
+                });
+            }
             if let Some(topic) = topic_id {
                 start["topicId"] = json!(topic.to_string());
             }
@@ -476,13 +769,16 @@ pub(in crate::app) async fn execute_worker(
             if let Some(interruption) = interruption {
                 attach_claude_context(&mut start, "interruption", interruption.clone())?;
             }
-            anyhow::ensure!(
-                !require_recovery_context
-                    || start.get("historySeed").is_some()
-                    || start.get("interruption").is_some()
-                    || start.get("projectCheckpoint").is_some(),
-                crate::store::ClaudeContextUnavailable
-            );
+        }
+        // agy and Muse place these exact bytes at their system prompt rank and
+        // read back the digest; Claude carries it in its own fields above.
+        let portable_identity = standing_identity
+            .filter(|_| agy.is_some() || engine == ForegroundEngine::Muse)
+            .map(|identity| identity.sha256());
+        if let Some(identity) = standing_identity
+            && portable_identity.is_some()
+        {
+            start["standingIdentity"] = json!(identity.text);
         }
         if let Some(topic) = &acp_topic {
             start["workspace"] = json!(topic.workspace);
@@ -533,6 +829,11 @@ pub(in crate::app) async fn execute_worker(
         let mut frame = receive(&mut output, schema, id, session).await?;
         let mut native_session = None;
         let mut negotiated_steering = false;
+        let mut negotiated_modes: Option<super::steer_modes::SteerModes> = None;
+        let mut live_correction_replies = false;
+        let mut live_goal_clear = None;
+        let mut pending_goal_clear = None;
+        let mut goal_clear_writes = 0;
         let mut observe_acceptance = false;
         let mut negotiated_progress = false;
         let mut muse_command = None;
@@ -630,6 +931,11 @@ pub(in crate::app) async fn execute_worker(
                         && frame["storeId"].as_str() == topic.store_id,
                     "ACP preparation changed the selected session, workspace or store"
                 );
+                anyhow::ensure!(
+                    agy.is_none()
+                        || frame["standingIdentitySha256"].as_str() == portable_identity.as_deref(),
+                    "Antigravity did not attest the selected standing identity"
+                );
                 prepared["adapter"] = json!(match engine {
                     ForegroundEngine::Muse => "msp",
                     ForegroundEngine::Antigravity => "agy",
@@ -686,6 +992,19 @@ pub(in crate::app) async fn execute_worker(
             if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
+                live_correction_replies =
+                    engine == ForegroundEngine::Claude && frame["liveCorrectionReplies"] == true;
+                if live_correction_replies {
+                    decision["liveCorrectionReplies"] = json!(true);
+                }
+                if engine == ForegroundEngine::Claude
+                    && native_goal_command
+                    && frame["liveGoalClear"] == true
+                    && let Some(condition) = crate::interaction::claude_live_goal_condition(text)
+                {
+                    decision["liveGoalClear"] = json!(true);
+                    live_goal_clear = Some(condition);
+                }
             }
             if committed
                 && frame["targetedInterrupt"] == true
@@ -696,6 +1015,16 @@ pub(in crate::app) async fn execute_worker(
                 negotiated_interrupt.store(true, Ordering::Relaxed);
                 decision["targetedInterrupt"] = json!(true);
             }
+            if negotiated_steering
+                && engine == ForegroundEngine::Claude
+                && let Some(modes) = super::steer_modes::SteerModes::from_frame(&frame)
+            {
+                negotiated_modes = Some(modes);
+                decision["steerToolCancel"] = json!(true);
+                if !frame["steerModes"].is_null() {
+                    decision["steerModes"] = modes.wire();
+                }
+            }
             send(&mut input, decision).await?;
             frame = Value::Null;
         }
@@ -705,6 +1034,7 @@ pub(in crate::app) async fn execute_worker(
         let interrupt_command =
             json!({"schema":schema,"type":"interrupt","inputId":id,"sessionId":session});
         let mut steer_results = Vec::new();
+        let mut accepted_steers = std::collections::HashSet::new();
         loop {
             if frame.is_null() {
                 let next = receive(&mut output, schema, id, session);
@@ -732,9 +1062,42 @@ pub(in crate::app) async fn execute_worker(
                                 steer_ready = false;
                                 continue;
                             };
-                            if let Some(wire) = steering.as_deref_mut().expect("selected steer adapter").prepare(request).await {
-                                send(&mut input, json!({"schema":schema,"type":"steer",
-                                    "inputId":id, "sessionId":session, "id":wire.0, "text":wire.1})).await?;
+                            let adapter = steering.as_deref_mut().expect("selected steer adapter");
+                            if let Some(condition) = live_goal_clear.as_deref().filter(|_|
+                                crate::interaction::ClaudeGoalClear::from_command(&request.text).is_some())
+                            {
+                                if pending_goal_clear.is_some() || goal_clear_writes >= MAX_WORKER_STEERS {
+                                    let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                                        "Another goal control is already being verified".into())));
+                                    continue;
+                                }
+                                match adapter.authorize(&request).await {
+                                    Ok(operation) => {
+                                        send(&mut input, json!({"schema":schema,"type":"goal_clear",
+                                            "inputId":id,"sessionId":session,"operationId":operation,
+                                            "nativeSessionId":native_session,"condition":condition})).await?;
+                                        goal_clear_writes += 1;
+                                        pending_goal_clear = Some((operation, request.response));
+                                    }
+                                    Err(error) => {
+                                        let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(error.to_string())));
+                                    }
+                                }
+                            } else if engine == ForegroundEngine::Claude
+                                && crate::interaction::ClaudeGoalClear::from_command(&request.text).is_some()
+                            {
+                                let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                                    "This turn cannot accept another goal control".into())));
+                            } else if let Some(wire) = adapter.prepare(request).await {
+                                let mut steer = json!({"schema":schema,"type":"steer",
+                                    "inputId":id, "sessionId":session, "id":wire.0, "text":wire.1});
+                                if let Some(kind) = negotiated_modes
+                                    .and_then(|modes| adapter.priority_kind(&wire.0, modes))
+                                {
+                                    steer["priority"] = json!("human");
+                                    steer["kind"] = json!(kind);
+                                }
+                                send(&mut input, steer).await?;
                             }
                         }
                     }
@@ -742,7 +1105,7 @@ pub(in crate::app) async fn execute_worker(
             }
             if frame["type"] == "native_progress" && negotiated_progress {
                 if let Some(progress) = progress.as_mut() {
-                    progress.receive(&frame["progress"]);
+                    progress.receive(&frame["progress"], true);
                 }
                 frame = Value::Null;
                 continue;
@@ -762,6 +1125,9 @@ pub(in crate::app) async fn execute_worker(
                     frame["nativeSessionId"].as_str() == Some(native),
                     "Native input receipt differs from the committed turn"
                 );
+                if let Some(progress) = progress.as_ref() {
+                    progress.working();
+                }
                 #[cfg(target_os = "linux")]
                 let resident_position = match &output {
                     Output::Resident(output) => Some((session, output.cursor())),
@@ -784,6 +1150,8 @@ pub(in crate::app) async fn execute_worker(
                     resident_position,
                 )? {
                     super::topic_publications::wake(receipt.shared.clone(), receipt.input.target);
+                    // A visible handoff also tells its caller topic that work started.
+                    let _ = super::topic_publications::recover_handoffs(receipt.shared.clone());
                 }
                 observe_acceptance = false;
                 frame = Value::Null;
@@ -801,12 +1169,53 @@ pub(in crate::app) async fn execute_worker(
                     .as_deref()
                     .context("Unexpected native steering readiness")?;
                 steer_ready = true;
+                *adapter
+                    .active
+                    .steer_modes
+                    .lock()
+                    .expect("steer mode mutex poisoned") = negotiated_modes;
+                *adapter
+                    .active
+                    .claude_goal_clear
+                    .lock()
+                    .expect("goal control mutex poisoned") = live_goal_clear.clone();
                 super::routing::started(
                     adapter.app,
                     adapter.root.target,
                     id,
                     adapter.active.clone(),
                 )?;
+                frame = Value::Null;
+                continue;
+            }
+            if frame["type"] == "goal_control_result" {
+                let (operation, response) = pending_goal_clear
+                    .take()
+                    .context("No submitted Claude goal control")?;
+                let condition = live_goal_clear
+                    .as_deref()
+                    .context("Claude live goal control was not negotiated")?;
+                let adapter = steering
+                    .as_deref()
+                    .context("No owning Claude goal collector")?;
+                let result = settle_claude_goal_control(
+                    adapter.app,
+                    adapter.root,
+                    adapter.active.turn_id,
+                    &operation,
+                    condition,
+                    &frame,
+                )?;
+                if frame["phase"] != "known_unsent" {
+                    live_goal_clear = None;
+                    adapter
+                        .active
+                        .claude_goal_clear
+                        .lock()
+                        .expect("goal control mutex poisoned")
+                        .take();
+                }
+                let _ = response.send(result);
                 frame = Value::Null;
                 continue;
             }
@@ -845,7 +1254,31 @@ pub(in crate::app) async fn execute_worker(
                         .map(|config| config.entry()),
                     false,
                 )?;
+                // Held attributed inputs may enter after this native boundary.
+                super::routing::steers_settled(
+                    adapter.app,
+                    adapter.root.target,
+                    &adapter.active,
+                    &selected,
+                );
+                accepted_steers.extend(selected.into_iter().map(str::to_owned));
                 super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
+                frame = Value::Null;
+                continue;
+            }
+            if frame["type"] == "steer_reply" {
+                anyhow::ensure!(live_correction_replies, "Unexpected live correction reply");
+                let adapter = steering
+                    .as_deref()
+                    .filter(|_| steer_ready)
+                    .context("Unexpected live correction reply")?;
+                publish_live_claude_correction(
+                    adapter.app,
+                    adapter.root,
+                    adapter.active.turn_id,
+                    &frame,
+                    &accepted_steers,
+                )?;
                 frame = Value::Null;
                 continue;
             }
@@ -856,6 +1289,34 @@ pub(in crate::app) async fn execute_worker(
                     && (frame["text"].is_null() || frame["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)),
                     "Invalid native steering result");
                 steer_results.push(json!({"ids":frame["ids"].take(),"text":frame["text"].take()}));
+                frame = Value::Null;
+                continue;
+            }
+            if frame["type"] == "steer_tool_decision" {
+                anyhow::ensure!(
+                    negotiated_modes.is_some() && steer_ready,
+                    "Unexpected native steer tool decision"
+                );
+                log_steer_tool_decision(&frame);
+                frame = Value::Null;
+                continue;
+            }
+            if frame["type"] == "steer_stop" {
+                let (stop, reason) = steer_stop(&frame)
+                    .filter(|_| negotiated_modes.is_some() && steer_ready)
+                    .context("Unexpected native stop order")?;
+                anyhow::ensure!(
+                    !accepted_steers.contains(stop)
+                        && steering
+                            .as_deref_mut()
+                            .is_some_and(|adapter| adapter.withdraw_stop(stop)),
+                    "The native worker withheld an unknown or accepted correction"
+                );
+                log_stop_order(reason);
+                if negotiated_interrupt.load(Ordering::Relaxed) && !interrupt_sent {
+                    send(&mut input, interrupt_command.clone()).await?;
+                    interrupt_sent = true;
+                }
                 frame = Value::Null;
                 continue;
             }
@@ -950,14 +1411,18 @@ pub(in crate::app) async fn execute_worker(
         anyhow::ensure!(
             frame["type"] == "outcome"
                 && (outcome["phase"] == "not_submitted"
-                    || submitted_worker_outcome_matches(
+                    || (submitted_worker_outcome_matches(
                         engine,
                         native_session.as_deref(),
                         muse_command.as_deref(),
                         interrupt_sent,
                         acp_topic.is_some(),
                         &outcome,
-                    )),
+                    ) && muse_identity_read_back(
+                        engine,
+                        portable_identity.as_deref(),
+                        &outcome
+                    ))),
             "Unconfirmed native worker outcome"
         );
         match &mut output {
@@ -992,7 +1457,7 @@ pub(in crate::app) async fn execute_worker(
             let adapter = steering
                 .as_deref_mut()
                 .context("Missing native steering adapter")?;
-            adapter.validate_outcome(&outcome, &steer_results)?;
+            adapter.validate_outcome(&outcome, &steer_results, &accepted_steers)?;
             outcome["steerResults"] = json!(steer_results);
         }
         if outcome["reason"] == "claude_resume_session_missing"
@@ -1046,44 +1511,155 @@ pub(in crate::app) async fn execute_worker(
     result
 }
 
+fn supports_attributed_steering(engine: ForegroundEngine, author: Option<&Value>) -> bool {
+    matches!(
+        engine,
+        ForegroundEngine::Claude | ForegroundEngine::Qwen | ForegroundEngine::MiniMax
+    ) && author.is_some_and(|value| {
+        matches!(
+            value["kind"].as_str(),
+            Some("session_request" | "session_result")
+        )
+    })
+}
+
+fn settle_claude_goal_control(
+    app: &super::App,
+    root: &crate::interaction::Instruction,
+    local: i64,
+    operation: &str,
+    condition: &str,
+    frame: &Value,
+) -> Result<crate::codex::CodexSteerResponse> {
+    use crate::codex::CodexSteerError;
+
+    anyhow::ensure!(
+        frame["operationId"] == operation
+            && frame.as_object().is_some_and(
+                |fields| fields.len() == if frame["phase"] == "applied" { 7 } else { 6 }
+            ),
+        "Invalid Claude goal control receipt"
+    );
+    Ok(match frame["phase"].as_str() {
+        Some("applied") => {
+            let receipt = frame["nativeReceiptId"]
+                .as_str()
+                .context("Claude omitted the clear receipt")?;
+            let deliveries = app.shared.store.settle_live_claude_goal_clear(
+                root,
+                local,
+                uuid::Uuid::parse_str(operation)?,
+                uuid::Uuid::parse_str(receipt)?,
+                condition,
+                app.shared
+                    .config
+                    .interaction
+                    .as_ref()
+                    .map(|config| config.entry()),
+            )?;
+            super::routing::publish_results(app, root.human_id, deliveries);
+            super::topic_publications::wake(app.shared.clone(), root.target);
+            Ok(Some(format!("gateway:claude:{}", root.id)))
+        }
+        Some("known_unsent") => Err(CodexSteerError::Rejected(
+            "Claude did not submit the goal control".into(),
+        )),
+        Some("uncertain") => Err(CodexSteerError::Undetermined(
+            "Claude did not confirm the goal control".into(),
+        )),
+        _ => anyhow::bail!("Invalid Claude goal control receipt"),
+    })
+}
+
 impl WorkerSteering<'_> {
+    async fn authorize(&self, request: &crate::codex::CodexSteerRequest) -> Result<String> {
+        let id = request
+            .client_message_id
+            .as_deref()
+            .context("Steer ID missing")?;
+        anyhow::ensure!(
+            self.sent.len() < MAX_WORKER_STEERS
+                && !self.sent.iter().any(|(sent, _)| sent == id)
+                && request.images.is_empty()
+                && request.goal.is_none()
+                && request.observation.is_none()
+                && request.tool_output.is_none()
+                && !request.text.trim().is_empty()
+                && request.text.len() <= 16 * 1024,
+            "Native steering requires a bounded ordinary input"
+        );
+        if let Some(check) = &request.admission_check {
+            check.check().await?;
+        }
+        let request_goal_clear = (self.active.harness == Harness::Claude)
+            .then(|| crate::interaction::ClaudeGoalClear::from_command(&request.text))
+            .flatten();
+        anyhow::ensure!(
+            self.app.shared.store.routed_worker_steer_allowed(
+                self.root,
+                self.active.turn_id,
+                id,
+                self.workspace,
+                request_goal_clear.is_some(),
+            )?,
+            "Native steering admission changed"
+        );
+        if let Some(action) = request_goal_clear {
+            let original = self
+                .app
+                .shared
+                .store
+                .interaction_instruction(id, self.root.human_id)?
+                .context("Claude goal control has no retained original")?;
+            anyhow::ensure!(
+                crate::interaction::ClaudeGoalClear::from_command(&original.text) == Some(action),
+                "Claude goal control differs from the retained original"
+            );
+        }
+        Ok(id.to_owned())
+    }
+
+    /// The steer kind of a paired human's direct original whose mode is
+    /// not "off"; the console may then deliver it early or stop the turn.
+    fn priority_kind(
+        &self,
+        id: &str,
+        modes: super::steer_modes::SteerModes,
+    ) -> Option<&'static str> {
+        let store = &self.app.shared.store;
+        if !store
+            .interaction_paired_original(id, self.root.human_id)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let voice = store
+            .interaction_source(id, self.root.human_id)
+            .ok()?
+            .transcription
+            .is_some();
+        modes.kind(voice)
+    }
+
+    /// A paired stop order the console withheld from the native turn. It is
+    /// returned to the queue, so the message itself starts the next turn.
+    fn withdraw_stop(&mut self, id: &str) -> bool {
+        let Some(index) = self.sent.iter().position(|(sent, _)| sent == id) else {
+            return false;
+        };
+        let (_, response) = self.sent.remove(index);
+        let _ = response.send(Err(crate::codex::CodexSteerError::Rejected(
+            "A stop order interrupts the turn and starts the next one".into(),
+        )));
+        true
+    }
+
     async fn prepare(
         &mut self,
         request: crate::codex::CodexSteerRequest,
     ) -> Option<(String, String)> {
         use crate::codex::CodexSteerError;
-        let allowed = async {
-            let id = request
-                .client_message_id
-                .as_deref()
-                .context("Steer ID missing")?;
-            anyhow::ensure!(
-                self.sent.len() < MAX_WORKER_STEERS
-                    && !self.sent.iter().any(|(sent, _)| sent == id)
-                    && request.images.is_empty()
-                    && request.goal.is_none()
-                    && request.observation.is_none()
-                    && request.tool_output.is_none()
-                    && !request.text.trim().is_empty()
-                    && request.text.len() <= 16 * 1024,
-                "Native steering requires a bounded ordinary input"
-            );
-            if let Some(check) = &request.admission_check {
-                check.check().await?;
-            }
-            anyhow::ensure!(
-                self.app.shared.store.routed_worker_steer_allowed(
-                    self.root,
-                    self.active.turn_id,
-                    id,
-                    self.workspace
-                )?,
-                "Native steering admission changed"
-            );
-            Ok::<_, anyhow::Error>(id.to_owned())
-        }
-        .await;
-        match allowed {
+        match self.authorize(&request).await {
             Ok(id) => {
                 self.sent.push((id.clone(), request.response));
                 Some((id, request.text))
@@ -1097,13 +1673,19 @@ impl WorkerSteering<'_> {
         }
     }
 
-    fn validate_outcome(&self, outcome: &Value, results: &[Value]) -> Result<()> {
+    fn validate_outcome(
+        &self,
+        outcome: &Value,
+        results: &[Value],
+        accepted: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         validate_steer_outcome(
             self.active.harness,
             self.sent.len(),
             |id| self.sent.iter().any(|(sent, _)| sent == id),
             outcome,
             results,
+            accepted,
         )
     }
 
@@ -1144,6 +1726,101 @@ impl WorkerSteering<'_> {
     }
 }
 
+fn retain_complete_claude_reply(engine: ForegroundEngine, outcome: &mut Value) {
+    // The legacy reply is valid on its own and remains useful to older receivers.
+    // The bounded extension is only meaningful on authenticated Claude completion.
+    let Some(object) = outcome.as_object_mut() else {
+        return;
+    };
+    let complete = object.remove("completeText");
+    if engine == ForegroundEngine::Claude
+        && object.get("phase").and_then(Value::as_str) == Some("completed")
+        && let Some(Value::String(text)) = complete
+        && text.len() <= 256 * 1024
+        && !text.trim().is_empty()
+        && object
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|preview| text.len() > preview.len())
+    {
+        object.insert("text".into(), Value::String(text));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn claude_completed_reply_prefers_the_bounded_complete_text() {
+    let full = "🧪ñ".repeat(12000);
+    let old = json!({"phase": "completed", "text": "Partial answer."});
+    let mut outcome = old.clone();
+    outcome["completeText"] = json!(full);
+    retain_complete_claude_reply(ForegroundEngine::Claude, &mut outcome);
+    assert_eq!(outcome, json!({"phase": "completed", "text": full}));
+
+    let mut oversized = old.clone();
+    oversized["completeText"] = json!("x".repeat(256 * 1024 + 1));
+    retain_complete_claude_reply(ForegroundEngine::Claude, &mut oversized);
+    assert_eq!(oversized, old);
+
+    let mut unrelated = old.clone();
+    unrelated["completeText"] = json!(full);
+    retain_complete_claude_reply(ForegroundEngine::Qwen, &mut unrelated);
+    assert_eq!(unrelated, old);
+}
+
+/// A Muse reply counts only when the worker read the selected identity back
+/// from Muse's durable record of the run's system prompt append.
+fn muse_identity_read_back(
+    engine: ForegroundEngine,
+    expected: Option<&str>,
+    outcome: &Value,
+) -> bool {
+    engine != ForegroundEngine::Muse
+        || !matches!(
+            outcome["phase"].as_str(),
+            Some("completed" | "subscription_limited")
+        )
+        || outcome["standingIdentitySha256"].as_str() == expected
+}
+
+#[cfg(test)]
+#[test]
+fn muse_replies_require_the_selected_identity_readback() {
+    let digest = "a".repeat(64);
+    let read = json!({"phase": "completed", "standingIdentitySha256": digest});
+    let missing = json!({"phase": "completed"});
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Muse,
+        Some(&digest),
+        &read
+    ));
+    assert!(!muse_identity_read_back(
+        ForegroundEngine::Muse,
+        Some(&digest),
+        &missing
+    ));
+    assert!(!muse_identity_read_back(
+        ForegroundEngine::Muse,
+        None,
+        &read
+    ));
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Muse,
+        None,
+        &missing
+    ));
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Muse,
+        Some(&digest),
+        &json!({"phase": "uncertain"})
+    ));
+    assert!(muse_identity_read_back(
+        ForegroundEngine::Claude,
+        Some(&digest),
+        &missing
+    ));
+}
+
 #[cfg(unix)]
 fn submitted_worker_outcome_matches(
     engine: ForegroundEngine,
@@ -1178,6 +1855,11 @@ fn submitted_worker_outcome_matches(
                         outcome["workObserved"].is_boolean()
                             && outcome["terminalObserved"].is_boolean()
                     }
+                    ForegroundEngine::Qwen => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true)
+                    }
                     ForegroundEngine::Muse => {
                         outcome["terminalObserved"] == true
                             && !outcome["nativeTurn"]
@@ -1204,12 +1886,46 @@ fn submitted_worker_outcome_matches(
     }
 }
 
+fn publish_live_claude_correction(
+    app: &super::App,
+    root: &crate::interaction::Instruction,
+    local: i64,
+    frame: &Value,
+    accepted: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let id = frame["id"]
+        .as_str()
+        .filter(|id| accepted.contains(*id))
+        .context("Live answer lacks an accepted correction")?;
+    let reply = frame["replyId"]
+        .as_str()
+        .context("Live answer lacks its native reply ID")?;
+    let text = frame["text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.len() <= 65536)
+        .context("Live correction answer has invalid text")?;
+    anyhow::ensure!(
+        frame.as_object().is_some_and(|object| object.len() == 7),
+        "Invalid live correction reply"
+    );
+    let deliveries = app.shared.store.record_live_claude_correction(
+        root,
+        local,
+        uuid::Uuid::parse_str(id)?,
+        uuid::Uuid::parse_str(reply)?,
+        text,
+    )?;
+    super::routing::publish_results(app, root.human_id, deliveries);
+    Ok(())
+}
+
 fn validate_steer_outcome(
     harness: Harness,
     sent_count: usize,
     sent: impl Fn(&str) -> bool,
     outcome: &Value,
     results: &[Value],
+    accepted: &std::collections::HashSet<String>,
 ) -> Result<()> {
     if outcome.get("cancelled").is_none()
         && outcome["phase"] != "interrupted"
@@ -1242,7 +1958,11 @@ fn validate_steer_outcome(
             .collect::<std::collections::HashSet<_>>();
         anyhow::ensure!(
             cancelled.len() == cancelled_ids.len()
-                && cancelled_ids == submitted_ids
+                && cancelled_ids.is_subset(&submitted_ids)
+                && cancelled_ids.iter().all(|id| !accepted.contains(*id))
+                && submitted_ids
+                    .difference(&cancelled_ids)
+                    .all(|id| accepted.contains(*id))
                 && results.is_empty(),
             "Claude interrupt receipt differs from the submitted corrections"
         );
@@ -1265,6 +1985,48 @@ fn validate_steer_outcome(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn claude_confirmed_interrupt_keeps_an_already_accepted_correction() {
+    let outcome = json!({"phase":"interrupted","cancelled":[],"steerSubmitted":["accepted"]});
+    let known = ["accepted".to_owned()].into_iter().collect();
+    assert!(
+        validate_steer_outcome(
+            Harness::Claude,
+            1,
+            |id| id == "accepted",
+            &outcome,
+            &[],
+            &known
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_steer_outcome(
+            Harness::Claude,
+            1,
+            |id| id == "accepted",
+            &outcome,
+            &[],
+            &Default::default()
+        )
+        .is_err()
+    );
+    let falsely_cancelled =
+        json!({"phase":"interrupted","cancelled":["accepted"],"steerSubmitted":["accepted"]});
+    assert!(
+        validate_steer_outcome(
+            Harness::Claude,
+            1,
+            |id| id == "accepted",
+            &falsely_cancelled,
+            &[],
+            &known
+        )
+        .is_err()
+    );
 }
 
 #[cfg(not(unix))]
@@ -1323,6 +2085,19 @@ pub(super) async fn run_portable_turn(
     let outcome = async {
         let (_, body) = observed?;
         let resume = store.prior_portable_session(input, local, &body)?;
+        if store
+            .topic_native_predecessor(local)?
+            .is_some_and(|previous| {
+                resume
+                    .as_ref()
+                    .is_none_or(|candidate| candidate.session_id != previous)
+            })
+        {
+            return Ok(
+                json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            );
+        }
+
         let standing_identity = match &app.shared.config.identity_prompt {
             Some(identity) => match store.get_session(request.session_key)? {
                 Some(session) => identity.for_claude(Some(session.id), &body)?,
@@ -1330,12 +2105,15 @@ pub(super) async fn run_portable_turn(
             },
             None => None,
         };
-        let portable_selection = super::model_selection::turn_selection(
-            &app.shared,
-            request.session_key,
-            engine,
-            config,
-        )?;
+        let (portable_selection, activation) =
+            super::model_selection::turn_selection(&app.shared, engine, config, input.session)?;
+        let model_activation = activation.as_ref().map(|snapshot| {
+            (
+                snapshot,
+                !(input.paired_actor
+                    && crate::interaction::native_claude_goal_control(&input.text)),
+            )
+        });
         let native_goal_command =
             input.paired_actor && crate::interaction::native_claude_goal(&input.text);
         let runtime_context = if input.paired_actor && !native_goal_command {
@@ -1371,7 +2149,7 @@ pub(super) async fn run_portable_turn(
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
-                require_recovery_context: false,
+                relocation: None,
                 text: prompt.as_deref().unwrap_or(&input.text),
                 attachments: &[],
                 body: body.clone(),
@@ -1394,14 +2172,16 @@ pub(super) async fn run_portable_turn(
                 if cancel.is_cancelled() {
                     return Ok(false);
                 }
-                store.expose_portable_turn(input, local, &body, &prepared)
+                store.expose_portable_turn(input, local, &body, &prepared, model_activation)
             },
         )
         .await
     }
     .await
     .ok();
-    let deliveries = store.finish_portable_turn(input, local, &outcome.unwrap_or(Value::Null))?;
+    let outcome = outcome.unwrap_or(Value::Null);
+    log_topic_continuation_failure(local, engine, &outcome);
+    let deliveries = store.finish_portable_turn(input, local, &outcome)?;
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
 }
@@ -1438,6 +2218,214 @@ fn claude_missing_session_requires_attested_unsent_evidence() {
         .unwrap()
         .remove("resumeUnavailableBody");
     assert_eq!(missing_resume_scope(&uncertain), None);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn recover_unreleased_claude_console(
+    app: &super::App,
+    human: i64,
+    id: &str,
+) -> Result<Value> {
+    let store = &app.shared.store;
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Console recovery requires its owner");
+    let input = store
+        .interaction_instruction(id, human)?
+        .context("Retained input missing")?;
+    let local = input.local_turn.context("Retained turn missing")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Retained session missing")?;
+    let (engine, worker) = super::routing::portable_topic(&app.shared, input.target)
+        .context("Console topic route changed")?;
+    anyhow::ensure!(
+        engine == ForegroundEngine::Claude
+            && input
+                .target_execution
+                .as_ref()
+                .and_then(|execution| execution.body.as_ref())
+                == Some(&worker.transport.source),
+        "Console topic or body binding changed"
+    );
+    let (attempt, _) = store.claude_console_recovery_binding(&input, local)?;
+    resident::verify_unreleased_console_original(
+        worker
+            .resident_worker
+            .as_ref()
+            .context("Resident console is unavailable")?,
+        attempt,
+        id,
+        native,
+    )?;
+    store.reconcile_unreleased_claude_console(&input, local, attempt)?;
+    let (recovered, phase) = super::routing::recover_retained_telegram(app, human, id).await?;
+    Ok(json!({"recovered":recovered,"phase":phase,"previous_attempt":attempt}))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn recover_claude_console(
+    app: &super::App,
+    human: i64,
+    id: &str,
+    receipt_flag: &str,
+) -> Result<Value> {
+    use crate::{interaction::MatrixDestination, store::MatrixAuthor};
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let store = &app.shared.store;
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Console recovery requires its owner");
+    let input = store
+        .interaction_instruction(id, human)?
+        .context("Retained input missing")?;
+    let local = input.local_turn.context("Retained console turn missing")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Retained console session missing")?;
+    let session = store
+        .get_session(input.target)?
+        .context("Console topic missing")?;
+    let (engine, worker) = super::routing::portable_topic(&app.shared, input.target)
+        .context("Console topic route changed")?;
+    anyhow::ensure!(
+        engine == ForegroundEngine::Claude
+            && session.id == input.target_session
+            && input
+                .target_execution
+                .as_ref()
+                .and_then(|binding| binding.body.as_ref())
+                == Some(&worker.transport.source),
+        "Console topic or body binding changed"
+    );
+    let (attempt, body) = store.claude_console_recovery_binding(&input, local)?;
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &worker.transport.source
+    else {
+        anyhow::bail!("Console recovery requires a signed body");
+    };
+    let (_, observed_body) = super::matrix::authenticate_foreground_body(
+        &worker.transport,
+        &MatrixAuthor {
+            being_ref: being_ref.clone(),
+            embodiment_id: embodiment_id.clone(),
+        },
+    )
+    .await?;
+    anyhow::ensure!(body == observed_body, "Console body changed");
+    let resident = worker
+        .resident_worker
+        .as_ref()
+        .context("Resident console is unavailable")?;
+    if receipt_flag == "--console-interrupt-receipt" {
+        let accepted = resident::verify_interrupted_console(resident, attempt, id, native)?;
+        store.reconcile_interrupted_claude_console(&input, local, attempt, native, &accepted)?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"cancelled",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
+    let sdk_quota = receipt_flag == "--sdk-quota-receipt";
+    let sdk_receipt = sdk_quota || receipt_flag == "--sdk-topic-receipt";
+    let correction = receipt_flag == "--console-correction-receipt";
+    let unanswered = receipt_flag == "--console-unanswered-receipt";
+    let root = if unanswered || correction {
+        let root = store
+            .bot_state_value(&format!("execution_root:{local}"))?
+            .context("Retained native root missing")?;
+        let root: String = serde_json::from_str(&root)?;
+        if correction {
+            resident::verify_late_command_correction(resident, attempt, &root, id, native)?;
+        } else {
+            resident::verify_unanswered_console_correction(resident, attempt, &root, id, native)?;
+        }
+        Some(root)
+    } else if sdk_receipt {
+        None
+    } else {
+        resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        None
+    };
+
+    let position = worker
+        .worker_command
+        .iter()
+        .position(|arg| arg == "--profile")
+        .context("No selected Claude worker profile")?;
+    anyhow::ensure!(position > 0, "No selected Claude launcher");
+    let profile = worker
+        .worker_command
+        .get(position + 1)
+        .context("Claude worker profile missing")?;
+    let mut child = tokio::process::Command::new(&worker.worker_command[0])
+        .args(&worker.worker_command[1..position])
+        .args([
+            if sdk_receipt {
+                "--sdk-topic-receipt"
+            } else {
+                receipt_flag
+            },
+            profile,
+        ])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("Console receipt pipe missing")?;
+    let mut request = serde_json::to_vec(&json!({"topicId":session.id.to_string(),
+        "inputId":id,"sessionId":native,"workspace":session.cwd}))?;
+    request.push(b'\n');
+    stdin.write_all(&request).await?;
+    drop(stdin);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+        .await??;
+    anyhow::ensure!(
+        output.status.success(),
+        "No matching native receipt from this console"
+    );
+    if sdk_receipt {
+        anyhow::ensure!(
+            serde_json::from_slice::<Value>(&output.stdout)?
+                == json!({"topicId":session.id.to_string(),
+                "inputId":id,"sessionId":native,"workspace":session.cwd,"mode":"sdk"}),
+            "Selected topic is not on the ordinary Claude worker"
+        );
+        let scope = store.claude_sdk_abort_scope(&input, local, native)?;
+        if sdk_quota {
+            resident::verify_claude_sdk_quota_terminal(resident, attempt, id, native, &scope)?;
+        } else {
+            resident::verify_retired_claude_sdk(resident, attempt, id, native, &scope)?;
+        }
+        store.reconcile_retired_claude_sdk(&input, local, attempt, native, &scope, sdk_quota)?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
+    if unanswered && let Some(root) = root.as_ref() {
+        let receipt: crate::store::ConsoleUnansweredReceipt =
+            serde_json::from_slice(&output.stdout)?;
+        store.reconcile_unanswered_console_correction(&input, root, local, attempt, &receipt)?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"accepted",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
+    let receipt: crate::store::ConsoleTerminalReceipt = serde_json::from_slice(&output.stdout)?;
+    let deliveries = if let Some(root) = root {
+        store.recover_late_claude_correction(&input, &root, local, attempt, &receipt)?
+    } else {
+        store.recover_claude_console_terminal(&input, local, attempt, &receipt, cfg.entry())?
+    };
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    super::routing::publish_results(app, human, deliveries);
+    Ok(json!({"instruction":id,"local_turn":local,"phase":"accepted","native_session":native}))
 }
 
 #[cfg(target_os = "linux")]
@@ -1496,9 +2484,12 @@ pub(super) async fn recover_resident_turn(
         mut replied_call,
         controller,
         mut steer_ids,
+        mut goal_clear_ids,
+        live_goal_clear,
         mut interrupt_sent,
         targeted_interrupt,
         steering,
+        steer_modes,
         progress_after,
         workspace,
     } = resident::reattach_committed(
@@ -1510,7 +2501,7 @@ pub(super) async fn recover_resident_turn(
     )
     .await?;
     anyhow::ensure!(
-        store.adopt_resident_recovery(&selected, &steer_ids)?,
+        store.adopt_resident_recovery(&selected, &steer_ids, &goal_clear_ids)?,
         "Resident owner, target or retained cursor changed"
     );
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1519,13 +2510,7 @@ pub(super) async fn recover_resident_turn(
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
-    let attributed_root = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-        && author.as_ref().is_some_and(|value| {
-            matches!(
-                value["kind"].as_str(),
-                Some("session_request" | "session_result")
-            )
-        });
+    let attributed_root = supports_attributed_steering(engine, author.as_ref());
     let quota_resume = engine == ForegroundEngine::Claude
         && author
             .as_ref()
@@ -1551,15 +2536,32 @@ pub(super) async fn recover_resident_turn(
                     harness: engine.harness(),
                     turn_id: local,
                     attributed_root,
+                    claude_goal_clear: Default::default(),
                     physical_turn: Default::default(),
                     sender,
                     attachments: Default::default(),
                     controller_hint: None,
+                    steer_gate: Default::default(),
+                    steer_modes: Default::default(),
                 },
                 receiver,
                 sent: Vec::new(),
             }
         });
+    let mut goal_condition = if live_goal_clear {
+        Some(
+            input
+                .active_claude_goal_condition()
+                .context("Resident Claude goal condition is missing")?,
+        )
+    } else {
+        None
+    };
+    let mut unsettled_goal_clears = goal_clear_ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let mut pending_goal_response = None;
     let mut steer_ready = false;
     let mut progress = (engine == ForegroundEngine::Claude
         && human_authored
@@ -1571,6 +2573,7 @@ pub(super) async fn recover_resident_turn(
         .then(|| WorkerProgress::telegram(&app.shared, input.target, local));
     let muse_command = input.native_muse_command_id.map(|id| id.to_string());
     let mut steer_results = Vec::new();
+    let mut accepted_steers = std::collections::HashSet::new();
     let mut outcome = loop {
         let observed = tokio::select! {
             biased;
@@ -1589,7 +2592,39 @@ pub(super) async fn recover_resident_turn(
                 }
             } => {
                 if let Some(request) = queued {
-                    if request.client_message_id.as_deref().is_some_and(|id| steer_ids.iter().any(|prior| prior == id)) {
+                    let adapter = recovered_steering.as_mut()
+                        .context("Recovered steering became unavailable")?;
+                    if engine == ForegroundEngine::Claude
+                        && crate::interaction::ClaudeGoalClear::from_command(&request.text).is_some()
+                    {
+                        let eligible = goal_condition.as_deref().filter(|_| {
+                            unsettled_goal_clears.is_empty()
+                                && goal_clear_ids.len() < MAX_WORKER_STEERS
+                        });
+                        let Some(condition) = eligible else {
+                            let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
+                                "This turn cannot accept another goal control".into())));
+                            continue;
+                        };
+                        if request.client_message_id.as_ref().is_some_and(|id| goal_clear_ids.contains(id)) {
+                            let _ = request.response.send(Err(crate::codex::CodexSteerError::Undetermined(
+                                "This goal control already has a retained native write".into())));
+                            continue;
+                        }
+                        match adapter.authorize(&request).await {
+                            Ok(operation) => {
+                                wire_input.send(json!({"schema":schema,"type":"goal_clear",
+                                    "inputId":input.id,"sessionId":selected.attempt,
+                                    "operationId":operation,"nativeSessionId":native,"condition":condition})).await?;
+                                unsettled_goal_clears.insert(operation.clone());
+                                goal_clear_ids.push(operation.clone());
+                                pending_goal_response = Some((operation, request.response));
+                            }
+                            Err(error) => {
+                                let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(error.to_string())));
+                            }
+                        }
+                    } else if request.client_message_id.as_deref().is_some_and(|id| steer_ids.iter().any(|prior| prior == id)) {
                         let _ = request.response.send(Err(crate::codex::CodexSteerError::Undetermined(
                             "This correction already has a retained native write".into(),
                         )));
@@ -1597,10 +2632,16 @@ pub(super) async fn recover_resident_turn(
                         let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
                             "This turn cannot accept more corrections".into(),
                         )));
-                    } else if let Some((id, text)) = recovered_steering.as_mut()
-                        .context("Recovered steering became unavailable")?.prepare(request).await {
-                        wire_input.send(json!({"schema":schema,"type":"steer","inputId":input.id,
-                            "sessionId":selected.attempt,"id":id,"text":text})).await?;
+                    } else if let Some((id, text)) = adapter.prepare(request).await {
+                        let mut steer = json!({"schema":schema,"type":"steer","inputId":input.id,
+                            "sessionId":selected.attempt,"id":id,"text":text});
+                        if let Some(kind) =
+                            steer_modes.and_then(|modes| adapter.priority_kind(&id, modes))
+                        {
+                            steer["priority"] = json!("human");
+                            steer["kind"] = json!(kind);
+                        }
+                        wire_input.send(steer).await?;
                         steer_ids.push(id);
                     }
                 } else {
@@ -1639,20 +2680,30 @@ pub(super) async fn recover_resident_turn(
                     Some((&selected.attempt, output.cursor())),
                 )? {
                     super::topic_publications::wake(app.shared.clone(), input.target);
+                    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
                 }
             }
-            Some("native_progress") if output.cursor() > progress_after => {
+            Some("native_progress") => {
                 if let Some(progress) = progress.as_mut() {
-                    progress.receive(&frame["progress"]);
+                    progress.receive(&frame["progress"], output.cursor() > progress_after);
                 }
             }
-            Some("native_progress") => {}
             Some("steer_ready") if steering => {
                 anyhow::ensure!(
                     !steer_ready && frame.as_object().is_some_and(|object| object.len() == 4),
                     "Recovered steering readiness changed"
                 );
                 if let Some(adapter) = &recovered_steering {
+                    *adapter
+                        .active
+                        .steer_modes
+                        .lock()
+                        .expect("steer mode mutex poisoned") = steer_modes;
+                    *adapter
+                        .active
+                        .claude_goal_clear
+                        .lock()
+                        .expect("goal control mutex poisoned") = goal_condition.clone();
                     super::routing::started(app, input.target, &input.id, adapter.active.clone())?;
                     steer_ready = true;
                 }
@@ -1678,7 +2729,80 @@ pub(super) async fn recover_resident_turn(
                     accepted.push(id);
                 }
                 store.acknowledge_claude_steer(input, local, &accepted, Some(cfg.entry()), true)?;
+                if let Some(adapter) = &recovered_steering {
+                    super::routing::steers_settled(app, input.target, &adapter.active, &accepted);
+                }
+                accepted_steers.extend(accepted.into_iter().map(str::to_owned));
                 super::topic_publications::wake(app.shared.clone(), input.target);
+            }
+            Some("steer_reply") if steering && engine == ForegroundEngine::Claude => {
+                publish_live_claude_correction(app, input, local, &frame, &accepted_steers)?;
+            }
+            Some("goal_control_result")
+                if live_goal_clear && engine == ForegroundEngine::Claude =>
+            {
+                let operation = frame["operationId"]
+                    .as_str()
+                    .filter(|id| unsettled_goal_clears.remove(*id))
+                    .context("Resident Claude goal receipt has no unsettled write")?;
+                let condition = input
+                    .active_claude_goal_condition()
+                    .context("Resident Claude goal condition is missing")?;
+                let result =
+                    settle_claude_goal_control(app, input, local, operation, &condition, &frame)?;
+                if frame["phase"] != "known_unsent" {
+                    goal_condition = None;
+                    if let Some(adapter) = &recovered_steering {
+                        adapter
+                            .active
+                            .claude_goal_clear
+                            .lock()
+                            .expect("goal control mutex poisoned")
+                            .take();
+                    }
+                }
+                if pending_goal_response
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == operation)
+                {
+                    let (_, response) = pending_goal_response
+                        .take()
+                        .expect("matched goal operation");
+                    let _ = response.send(result);
+                } else if let Err(error) = result {
+                    let phase = if matches!(error, crate::codex::CodexSteerError::Rejected(_)) {
+                        crate::interaction::TransportPhase::Rejected
+                    } else {
+                        crate::interaction::TransportPhase::Uncertain
+                    };
+                    store.interaction_transport(operation, input.human_id, local, phase, None)?;
+                }
+            }
+            Some("steer_tool_decision") if steer_modes.is_some() => {
+                log_steer_tool_decision(&frame);
+            }
+            Some("steer_stop") if steer_modes.is_some() && steer_ready => {
+                let (stop, reason) =
+                    steer_stop(&frame).context("Recovered native stop order is invalid")?;
+                anyhow::ensure!(
+                    !accepted_steers.contains(stop)
+                        && steer_ids.iter().any(|id| id == stop)
+                        && recovered_steering
+                            .as_mut()
+                            .is_some_and(|adapter| adapter.withdraw_stop(stop)),
+                    "Recovered stop order names an unknown or accepted correction"
+                );
+                steer_ids.retain(|id| id != stop);
+                log_stop_order(reason);
+                if targeted_interrupt && !interrupt_sent {
+                    wire_input
+                        .send(
+                            json!({"schema":schema,"type":"interrupt","inputId":input.id,
+                        "sessionId":selected.attempt}),
+                        )
+                        .await?;
+                    interrupt_sent = true;
+                }
             }
             Some("steer_result") if steering => {
                 anyhow::ensure!(steer_results.len() < MAX_WORKER_STEERS
@@ -1779,6 +2903,7 @@ pub(super) async fn recover_resident_turn(
                     |id| steer_ids.iter().any(|sent| sent == id),
                     &outcome,
                     &steer_results,
+                    &accepted_steers,
                 )?;
                 if steering {
                     outcome["steerResults"] = json!(steer_results);
@@ -1786,6 +2911,15 @@ pub(super) async fn recover_resident_turn(
                 break outcome;
             }
             _ => anyhow::bail!("Resident callback or steer needs further reconciliation"),
+        }
+        if output.cursor() == progress_after
+            && let Some(progress) = progress.as_ref()
+        {
+            if progress.text.is_empty() {
+                progress.working();
+            } else {
+                progress.publish_text();
+            }
         }
     };
     outcome["residentAttempt"] = json!(selected.attempt);
@@ -1805,6 +2939,9 @@ pub(super) async fn recover_resident_turn(
     } else {
         None
     };
+    if human_authored {
+        retain_complete_claude_reply(engine, &mut outcome);
+    }
     let deliveries = store.finish_routed_portable(
         input,
         local,
@@ -1812,6 +2949,8 @@ pub(super) async fn recover_resident_turn(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    // A visible handoff may have settled with a non-success state.
+    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
         tracing::warn!("Generated file recovery remains pending");
     }
@@ -1827,6 +2966,7 @@ pub(super) async fn recover_resident_turn(
     )?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
+    super::goals::continue_gateway_goal(app, input, &outcome);
     drop(wire_input);
     drop(output); // Release the collector lease before retiring the committed broker.
     if resident::release_settled(config, &input.id, &outcome)
@@ -1845,11 +2985,19 @@ fn routed_artifact_job(
 ) -> Option<Value> {
     match super::artifact_outputs::job_at_completion(workspace) {
         Ok(Some(mut job)) => {
-            job["publish_files"] = json!(super::topic_publications::enabled(
-                &app.shared,
-                input.target,
-                input.human_id,
-            ));
+            // A new output directory does not grant an attributed turn the
+            // Telegram audience of a direct paired-human turn.
+            job["publish_files"] = json!(
+                app.shared
+                    .store
+                    .interaction_author(&input.id, input.human_id)
+                    .is_ok_and(|a| a.is_none())
+                    && super::topic_publications::enabled(
+                        &app.shared,
+                        input.target,
+                        input.human_id
+                    )
+            );
             Some(job)
         }
         Ok(None) => None,
@@ -1907,20 +3055,48 @@ pub(super) async fn run_routed_portable(
             ForegroundEngine::Claude | ForegroundEngine::Qwen | ForegroundEngine::MiniMax
         )
     {
+        let configured = super::creation::empty_workspace(&cfg, profile)?;
+        let permanent = if engine == ForegroundEngine::Claude {
+            store.topic_folder(input.target, input.human_id)?
+        } else {
+            None
+        };
         anyhow::ensure!(
-            super::creation::empty_workspace(&cfg, profile)? == session.cwd,
+            configured == session.cwd || permanent.as_ref() == Some(&session.cwd),
             "Selected topic worker workspace changed"
         );
     }
-    let (local, routed_host_access) = store.begin_routed_portable(input, request)?;
     let author = store.interaction_author(&input.id, input.human_id)?;
+    let acknowledgement_work_pin =
+        store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
+    let handoff_acknowledgement = acknowledgement_work_pin.is_none()
+        && cfg.requires_handoff_acknowledgement(input.target)
+        && author
+            .as_ref()
+            .is_some_and(super::routing::handoff_acknowledgement_author);
+    let acknowledgement_id = handoff_acknowledgement.then(|| {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("handoff-acknowledgement:{}", input.id).as_bytes(),
+        )
+        .to_string()
+    });
+    let begun = if handoff_acknowledgement {
+        store.begin_routed_portable_mode(input, request, true)?
+    } else {
+        store.begin_routed_portable(input, request)?
+    };
+    let Some((local, routed_host_access)) = begun else {
+        return Ok(());
+    };
     let human_authored = author.is_none();
-    let direct_original =
-        human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input);
-    let transcribed_original = store
-        .interaction_source(&input.id, input.human_id)?
-        .transcription
-        .is_some();
+    let original_source = store.interaction_source(&input.id, input.human_id)?;
+    let forwarded = store.routed_telegram_forward(&original_source)?.is_some();
+    let direct_original = human_authored
+        && !forwarded
+        && input.origin.message_id.is_some()
+        && !super::routing::relayed(input);
+    let transcribed_original = original_source.transcription.is_some();
     let quota_profile = (engine == ForegroundEngine::Claude
         && direct_original
         && cfg
@@ -1953,15 +3129,21 @@ pub(super) async fn run_routed_portable(
         || author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
-                Some("session_request" | "session_result" | "quota_recovery")
+                Some("session_request" | "session_result" | "quota_recovery" | "goal_continuation")
             )
         });
-    let output_workspace = (engine == ForegroundEngine::Claude
+    let claude_topic = (engine == ForegroundEngine::Claude
+        && config
+            .worker_command
+            .iter()
+            .any(|arg| arg == "--topic-models-v1"))
+    .then_some(session.id);
+    let output_workspace = (claude_topic.is_some()
         && routed_host_access
-        && human_authored
-        && !crate::interaction::native_claude_goal(&input.text)
-        && cfg.artifact_store.is_some())
-    .then(|| super::turns::prepare_turn_workspace(&session, local))
+        && paired_work
+        && !handoff_acknowledgement
+        && !crate::interaction::native_claude_goal(&input.text))
+    .then(|| super::turns::prepare_topic_turn_workspace(&session, local))
     .and_then(|result| match result {
         Ok(workspace) => Some(workspace),
         Err(error) => {
@@ -1969,26 +3151,26 @@ pub(super) async fn run_routed_portable(
             None
         }
     });
-    let output_anchor = output_workspace.as_ref().and_then(|workspace| {
-        match super::artifact_outputs::routed_output_anchor(workspace) {
-            Ok(anchor) => anchor,
-            Err(error) => {
-                tracing::warn!(%error, "Generated file workspace could not be retained");
-                None
-            }
-        }
-    });
-    let acp_steering = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
-    let attributed_steer_root = acp_steering
-        && author.as_ref().is_some_and(|a| {
-            matches!(
-                a["kind"].as_str(),
-                Some("session_request" | "session_result")
-            )
-        });
-    let mut steering = (routed_host_access
-        && ((engine == ForegroundEngine::Claude && (human_authored || quota_context.is_some()))
-            || (acp_steering && (human_authored || attributed_steer_root))))
+    let output_anchor = output_workspace
+        .as_ref()
+        .filter(|_| cfg.artifact_store.is_some())
+        .and_then(
+            |workspace| match super::artifact_outputs::routed_output_anchor(workspace) {
+                Ok(anchor) => anchor,
+                Err(error) => {
+                    tracing::warn!(%error, "Generated file workspace could not be retained");
+                    None
+                }
+            },
+        );
+    let attributed_steer_root = supports_attributed_steering(engine, author.as_ref());
+    let mut steering = (!handoff_acknowledgement
+        && routed_host_access
+        && (attributed_steer_root
+            || (engine == ForegroundEngine::Claude
+                && (human_authored || quota_context.is_some()))
+            || (matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+                && human_authored)))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
@@ -2003,10 +3185,13 @@ pub(super) async fn run_routed_portable(
                     },
                     turn_id: local,
                     attributed_root: attributed_steer_root,
+                    claude_goal_clear: Default::default(),
                     physical_turn: Default::default(),
                     sender,
                     attachments: Default::default(),
                     controller_hint: None,
+                    steer_gate: Default::default(),
+                    steer_modes: Default::default(),
                 },
                 receiver,
                 sent: Vec::new(),
@@ -2030,9 +3215,18 @@ pub(super) async fn run_routed_portable(
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Routed worker cancelled")),
             result = super::matrix::authenticate_foreground_body(&config.transport,&source) => result,
         }?;
+        // Only the dedicated, paired controller operation can produce a
+        // session-authored native goal command.
+        let session_goal = engine == ForegroundEngine::Claude
+            && routed_host_access
+            && !transcribed_original
+            && request.attachments.is_empty()
+            && author.as_ref().is_some_and(|a| a["kind"] == "session_request" && a["claude_goal"] == true)
+            && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && human_authored
+            && !forwarded
             && !transcribed_original
             && request.attachments.is_empty()
             && crate::interaction::native_claude_goal(&input.text);
@@ -2042,15 +3236,17 @@ pub(super) async fn run_routed_portable(
         anyhow::ensure!(
             !crate::interaction::native_claude_goal(&request.prompt)
                 || direct_original
-                || conversation_goal,
+                || conversation_goal
+                || session_goal,
             "Direct Conversation goal no longer matches its retained selection"
         );
-        let native_goal_command = owned_goal && (direct_original || conversation_goal);
+        let native_goal_command =
+            (owned_goal && (direct_original || conversation_goal)) || session_goal;
         // A new status or clear command can address a goal that is still
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
         let explicit_quota_scope = quota_pin.and_then(|quota| quota["pinned_native_scope"].as_str());
-        let resume = if let Some(scope) = explicit_quota_scope {
+        let mut resume = if let Some(scope) = explicit_quota_scope {
             let quota = quota_pin.context("Missing quota continuation")?;
             anyhow::ensure!(engine == ForegroundEngine::Claude && crate::store::valid_claude_scope(scope),
                 "Invalid pinned Claude scope");
@@ -2064,6 +3260,28 @@ pub(super) async fn run_routed_portable(
         } else {
             Vec::new()
         };
+        let predecessor = store.topic_native_predecessor(local)?;
+        if engine == ForegroundEngine::Claude && let Some(previous) = predecessor.as_ref() {
+            resume.retain(|prior| &prior.session_id == previous);
+            if resume.is_empty() {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+        }
+        if engine == ForegroundEngine::Claude
+            && let Some((pinned, scope)) = &acknowledgement_work_pin
+        {
+            resume.retain(|prior| &prior.session_id == pinned && &prior.scope == scope);
+            if resume.is_empty() {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+        }
+        if let Some(pinned) = &input.recovered_claude_session {
+            resume.retain(|prior| &prior.session_id == pinned);
+            anyhow::ensure!(
+                engine == ForegroundEngine::Claude && !resume.is_empty(),
+                "The recovered Telegram original no longer has its selected Claude session"
+            );
+        }
         if let Some(quota)=quota_pin {
             let pinned=quota["pinned_native_session"].as_str();
             anyhow::ensure!(
@@ -2087,6 +3305,12 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
+        if acp_workspace.is_some()
+            && let Some((pinned, _)) = &acknowledgement_work_pin
+            && acp_resume.as_deref() != Some(pinned)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
         if config.agy_cli
             && let Some(workspace) = acp_workspace
             && let Some(author) = author.as_ref().filter(|a| a["kind"] == "session_result")
@@ -2110,6 +3334,31 @@ pub(super) async fn run_routed_portable(
         } else {
             None
         };
+        if bounded_acp
+            && let Some((pinned, _)) = &acknowledgement_work_pin
+            && bounded_acp_resume.as_deref() != Some(pinned)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
+        if engine != ForegroundEngine::Claude
+            && let Some(previous) = predecessor.as_deref()
+            && acp_resume.as_deref().or(bounded_acp_resume.as_deref()) != Some(previous)
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
+        let goal_resume = if native_goal_command && crate::interaction::claude_goal_resume(&input.text) {
+            let selected = resume.first()
+                .map(|candidate| store.routed_claude_goal_resume(input, local, candidate))
+                .transpose()?.flatten();
+            let Some(selected) = selected else {
+                return Ok(json!({"phase":"not_submitted","reason":"claude_goal_control_unavailable"}));
+            };
+            resume.retain(|candidate| candidate.session_id == selected.native && candidate.scope == selected.scope);
+            Some(selected)
+        } else {
+            None
+        };
+        let goal_resume_command = goal_resume.as_ref().map(|selected| format!("/goal {}", selected.condition));
         let human_original = direct_original || conversation_goal;
         let hold_prompt = if human_authored && !native_goal_command {
             super::session_requests::hold_runtime_context(store,input.human_id,input.target)?
@@ -2150,15 +3399,27 @@ pub(super) async fn run_routed_portable(
             None
         };
         let standing_identity = match &app.shared.config.identity_prompt {
-            Some(identity) if engine == ForegroundEngine::Claude => {
-                identity.for_claude(Some(session.id), &body)?
+            Some(identity) => {
+                use crate::identity_prompt::IdentityHarness;
+                let harness = match engine {
+                    ForegroundEngine::Claude => Some(IdentityHarness::Claude),
+                    ForegroundEngine::Antigravity if config.agy_cli => {
+                        Some(IdentityHarness::Antigravity)
+                    }
+                    ForegroundEngine::Muse => Some(IdentityHarness::Muse),
+                    _ => None,
+                };
+                match harness {
+                    Some(harness) => identity.for_harness(harness, Some(session.id), &body)?,
+                    None => None,
+                }
             }
-            _ => None,
+            None => None,
         };
-        let mut missing_resume: Option<(String, Value)> = None;
-        loop {
+        {
             let mut exposed = false;
             let mut quote_unavailable = false;
+            let mut session_changed = false;
             let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
@@ -2167,17 +3428,33 @@ pub(super) async fn run_routed_portable(
                     local_turn: local,
                     routed: true,
                 });
-            let turn_selection =
-                super::model_selection::turn_selection(&app.shared, input.target, engine, config)?;
+            let (turn_selection, activation) = super::model_selection::turn_selection(
+                &app.shared, engine, config, session.id)?;
+            // A committed workspace migration resumes the same native session
+            // from the new directory; the worker relocates its transcript first.
+            let relocation = if engine == ForegroundEngine::Claude && routed_host_access {
+                store.claude_workspace_relocation(input.target, session.id, &session.cwd)?
+            } else {
+                None
+            };
+            let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
+            let packet = hold_prompt.as_deref().unwrap_or(&request.prompt);
+            let staged_packet = if handoff_acknowledgement {
+                Some(super::handoff_acknowledgement::acknowledgement_prompt(packet))
+            } else if acknowledgement_work_pin.is_some() {
+                Some(super::handoff_acknowledgement::work_prompt(packet))
+            } else {
+                None
+            };
             let result = execute_worker(
                 &config.worker_command,
                 engine,
                 WorkerTurn {
-                    id: &input.id,
+                    id: acknowledgement_id.as_deref().unwrap_or(&input.id),
                     session: &attempt,
-                    resume: if missing_resume.is_some() { &[] } else { &resume },
+                    resume: &resume,
                     acp_topic: acp_workspace.map(|workspace| AcpTopicTurn {
                         workspace,
                         native_session_id: acp_resume.as_deref(),
@@ -2190,9 +3467,9 @@ pub(super) async fn run_routed_portable(
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
                     standing_identity: standing_identity.as_ref(),
-                    topic_id: (engine == ForegroundEngine::Claude && routed_host_access
-                        && config.worker_command.iter().any(|arg| arg == "--topic-models-v1"))
-                        .then_some(session.id),
+                    // Every Claude turn names its topic, so a worker can keep one
+                    // native session per topic (for example the persistent console).
+                    topic_id: claude_topic,
                     selection: turn_selection.as_ref(),
                     workspace: ((engine == ForegroundEngine::Claude && routed_host_access)
                         || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
@@ -2203,22 +3480,28 @@ pub(super) async fn run_routed_portable(
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
-                    require_recovery_context: missing_resume.is_some(),
-                    text: hold_prompt.as_deref().unwrap_or(&request.prompt),
+                    relocation: relocation.as_ref(),
+                    text: if let Some(command) = goal_resume_command.as_deref() {
+                        command
+                    } else if session_goal {
+                        input.text.trim_end()
+                    } else {
+                        staged_packet.as_deref().unwrap_or(packet)
+                    },
                     attachments: &request.attachments,
                     body: body.clone(),
                     cancel: &cancel,
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    resident: config.resident_worker.as_ref(),
+                    resident: config.resident_worker.as_ref().filter(|_| !handoff_acknowledgement),
                     progress: (engine == ForegroundEngine::Claude
-                        && direct_original && routed_host_access && !native_goal_command
+                        && direct_original && routed_host_access
                         && input.target.chat_id > 0
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                    acceptance: (!handoff_acknowledgement && (engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
@@ -2226,14 +3509,20 @@ pub(super) async fn run_routed_portable(
                     }),
                 },
                 |prepared| {
+                    if predecessor.as_deref().is_some_and(|native| {
+                        prepared["native_session_id"].as_str() != Some(native)
+                    }) {
+                        session_changed = true;
+                        return Ok(false);
+                    }
                     if cancel.is_cancelled()
+                        || input.recovered_claude_session.as_ref().is_some_and(|pinned| {
+                            prepared["native_session_id"].as_str() != Some(pinned.as_str())
+                        })
                         || quota_pin.is_some_and(|quota| {
                             prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
                             || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
-                        })
-                        || missing_resume.as_ref().is_some_and(|(scope, _)| {
-                            prepared["native_session_scope"].as_str() != Some(scope.as_str())
                         })
                         || (goal_control && !resume.is_empty() && !resume.iter().any(|prior| {
                             prepared["native_session_id"].as_str() == Some(prior.session_id.as_str())
@@ -2253,8 +3542,11 @@ pub(super) async fn run_routed_portable(
                         return Ok(false);
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
+                        handoff_acknowledgement,
+                        claude_goal_resume: goal_resume.as_ref(),
                         output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
+                        model_activation,
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
                     };
@@ -2279,40 +3571,26 @@ pub(super) async fn run_routed_portable(
                     "residentSchema":outcome["residentSchema"],
                 }));
             }
+            if session_changed {
+                return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+            if result.as_ref().is_err_and(|error| error.is::<crate::store::ClaudeGoalResumeUnavailable>()) {
+                return Ok(json!({"phase":"not_submitted","reason":"claude_goal_control_unavailable"}));
+            }
             if !exposed && !cancel.is_cancelled()
                 && (quote_unavailable || result.as_ref().is_err_and(|error| {
                     error.is::<crate::store::ClaudeContextUnavailable>()
                 }))
             {
-                let mut outcome = missing_resume
-                    .map(|(_, original)| original)
-                    .unwrap_or_else(|| json!({"phase":"not_submitted"}));
+                return Ok(json!({"phase":"not_submitted","contextUnavailable":true}));
+            }
+            let mut outcome = result.inspect_err(|error| {
+                tracing::warn!(local_turn=local, harness=engine.harness().name(), cause=%error, "Portable native turn failed");
+            })?;
+            if !cancel.is_cancelled() && missing_resume_scope(&outcome).is_some() {
                 outcome["contextUnavailable"] = json!(true);
-                break Ok(outcome);
             }
-            if let Some((_, missing)) = missing_resume {
-                // Keep the missing-session evidence when the replacement never
-                // reached exposure. Once exposed, only its outcome may settle it.
-                break if exposed { result } else { Ok(missing) };
-            }
-            let Ok(mut outcome) = result else {
-                break result;
-            };
-            let usable_project = verified_checkpoint.as_ref().filter(|startup| startup.is_selected())
-                .map_or(project_checkpoint.is_some(), crate::store::ProjectStartup::is_verified);
-            let Some(scope) = missing_resume_scope(&outcome) else {
-                break Ok(outcome);
-            };
-            if quota_pin.is_some() {
-                break Ok(outcome);
-            }
-            if history_seed.is_none() && interruption.is_none() && !usable_project {
-                if !cancel.is_cancelled() {
-                    outcome["contextUnavailable"] = json!(true);
-                }
-                break Ok(outcome);
-            }
-            missing_resume = Some((scope.to_owned(), outcome));
+            Ok(outcome)
         }
     }.await.unwrap_or(Value::Null);
     if let Some(obj) = outcome.as_object_mut() {
@@ -2336,6 +3614,28 @@ pub(super) async fn run_routed_portable(
             obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
         }
     }
+    if handoff_acknowledgement {
+        let wait_for_telegram = app.shared.config.telegram.enabled
+            && author
+                .as_ref()
+                .and_then(|value| value["human_parent"]["channel"].as_str())
+                .is_some_and(|channel| channel.starts_with("telegram:"));
+        if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
+            let publication = outcome["sessionId"]
+                .as_str()
+                .zip(outcome["text"].as_str())
+                .and_then(|(native, text)| {
+                    super::handoff_acknowledgement::completed_acknowledgement(native, text)
+                });
+            if let Some(publication) = publication {
+                outcome["text"] = publication["text"].clone();
+            } else {
+                outcome["phase"] = json!("uncertain");
+            }
+        }
+        store.finish_routed_handoff_acknowledgement(input, local, &outcome, wait_for_telegram)?;
+        return super::topic_publications::recover_handoffs(app.shared.clone());
+    }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
         if outcome["phase"] == "completed" {
@@ -2345,6 +3645,10 @@ pub(super) async fn run_routed_portable(
             let _ = std::fs::remove_dir(&workspace.root);
         }
     }
+    log_topic_continuation_failure(local, engine, &outcome);
+    if human_authored {
+        retain_complete_claude_reply(engine, &mut outcome);
+    }
     let deliveries = store.finish_routed_portable(
         input,
         local,
@@ -2352,6 +3656,8 @@ pub(super) async fn run_routed_portable(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    // A visible handoff may have settled with a non-success state.
+    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
         tracing::warn!("Generated file recovery remains pending");
     }
@@ -2361,6 +3667,7 @@ pub(super) async fn run_routed_portable(
     notice_routed_outcome(app, input, local, human_authored, direct_original)?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
+    super::goals::continue_gateway_goal(app, input, &outcome);
     // Keep the independent broker available through canonical settlement.
     // If Gateway vanishes before that transaction, its successor still has
     // the original socket and durable terminal frames to reconcile.
@@ -2378,6 +3685,21 @@ pub(super) async fn run_routed_portable(
     Ok(())
 }
 
+fn log_topic_continuation_failure(local_turn: i64, engine: ForegroundEngine, outcome: &Value) {
+    if outcome["phase"] == "not_submitted"
+        && let Some(reason) = outcome["reason"]
+            .as_str()
+            .filter(|reason| super::routing::is_native_session_unavailable(reason))
+    {
+        tracing::warn!(
+            local_turn,
+            harness = engine.harness().name(),
+            reason,
+            "Topic session could not be resumed; input was not submitted"
+        );
+    }
+}
+
 fn notice_routed_outcome(
     app: &super::App,
     input: &crate::interaction::Instruction,
@@ -2390,6 +3712,19 @@ fn notice_routed_outcome(
         && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
     {
         if human_authored
+            && instruction.local_turn == Some(local)
+            && let Some(reason) = store
+                .retained_portable_preparation_failure(&input.id, input.human_id)?
+                .as_deref()
+                .filter(|reason| super::routing::is_native_session_unavailable(reason))
+        {
+            super::routing::notice_native_session_unavailable(
+                app.shared.clone(),
+                &instruction,
+                local,
+                reason,
+            );
+        } else if human_authored
             && instruction.context_unavailable
             && instruction.phase == crate::interaction::TransportPhase::RetainedUnsent
         {
@@ -2437,7 +3772,7 @@ fn notice_routed_outcome(
 
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn claude_start_carries_only_the_declared_session_selection() {
+async fn claude_start_forwards_topic_model_and_effort() {
     let root = tempfile::tempdir().unwrap();
     let worker = root.path().join("worker.py");
     let captured = root.path().join("start.json");
@@ -2448,6 +3783,7 @@ import json, sys
 first = json.loads(sys.stdin.readline())
 open(sys.argv[1], "w").write(json.dumps(first))
 ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+assert "handoffAcknowledgement" not in first
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
 "#,
     )
@@ -2465,6 +3801,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
     ] {
         let cancel = tokio_util::sync::CancellationToken::new();
         let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut committed = false;
         let outcome = execute_worker(
             &command,
             ForegroundEngine::Claude,
@@ -2489,8 +3826,8 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
-                require_recovery_context: false,
-                text: "Synthetic prompt",
+                relocation: None,
+                text: "Ordinary input",
                 attachments: &[],
                 body: json!({}),
                 cancel: &cancel,
@@ -2501,12 +3838,111 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 progress: None,
                 resident: None,
             },
-            |_| Ok(false),
+            |_| {
+                committed = true;
+                Ok(true)
+            },
         )
-        .await
-        .unwrap();
-        assert_eq!(outcome["phase"], "not_submitted");
+        .await;
+        assert!(!committed);
+        assert_eq!(outcome.unwrap()["phase"], "not_submitted");
         let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
         assert_eq!(start.get("selection"), selection.as_ref());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn claude_start_names_the_exact_workspace_relocation() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = root.path().join("worker.py");
+    let captured = root.path().join("start.json");
+    std::fs::write(
+        &worker,
+        r#"
+import json, sys
+first = json.loads(sys.stdin.readline())
+open(sys.argv[1], "w").write(json.dumps(first))
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
+"#,
+    )
+    .unwrap();
+    let command = vec![
+        "/usr/bin/python3".to_owned(),
+        worker.display().to_string(),
+        captured.display().to_string(),
+    ];
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    let native = uuid::Uuid::new_v4().to_string();
+    let resume = [crate::store::ClaudeContinuation {
+        session_id: native.clone(),
+        scope: "a".repeat(64),
+        quota_boundary: false,
+    }];
+    let relocation = crate::store::WorkspaceRelocation {
+        migration_id: uuid::Uuid::new_v4().to_string(),
+        session_id: native.clone(),
+        from: root.path().join("shared checkout"),
+    };
+    let new = root.path().join("Design--1-2");
+    for workspace in [Some(new.as_path()), None] {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let outcome = execute_worker(
+            &command,
+            ForegroundEngine::Claude,
+            WorkerTurn {
+                id: &id,
+                session: &session,
+                resume: &resume,
+                acp_topic: None,
+                bounded_acp_resume: None,
+                human_original: false,
+                native_goal_command: false,
+                routed_human: true,
+                routed_host_access: true,
+                session_instructions: None,
+                standing_identity: None,
+                workspace,
+                topic_id: None,
+                selection: None,
+                selected_profile: None,
+                output_directory: None,
+                history_seed: None,
+                interruption: None,
+                project_checkpoint: None,
+                project_checkpoint_required: false,
+                relocation: Some(&relocation),
+                text: "Ordinary input",
+                attachments: &[],
+                body: json!({}),
+                cancel: &cancel,
+                shutdown: &shutdown,
+                controller: None,
+                steering: None,
+                acceptance: None,
+                progress: None,
+                resident: None,
+            },
+            |_| Ok(true),
+        )
+        .await;
+        if workspace.is_none() {
+            assert!(
+                outcome.is_err(),
+                "a relocation needs its selected workspace"
+            );
+            continue;
+        }
+        assert_eq!(outcome.unwrap()["phase"], "not_submitted");
+        let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
+        assert_eq!(start["workspace"], json!(new));
+        assert_eq!(start["resume"]["sessionId"], json!(native));
+        assert_eq!(
+            start["relocation"],
+            json!({"sessionId": native, "from": root.path().join("shared checkout")})
+        );
     }
 }

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { frames, writeFrame } from '../worker-pipes.mjs';
 import { runAntigravityTurn } from './antigravity-turn.mjs';
 
 const binary = process.env.AGY_TEST_AUTHENTICATED_BINARY;
@@ -122,4 +125,112 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       ? { phase: 'completed', sessionId, text: long ? 'Done'.repeat(5000) : 'Done' }
       : { phase: 'uncertain', reason: 'native_tool_declined_without_reply', sessionId });
   }
+});
+
+
+test('agy opens and reloads the session with the standing identity at the system prompt rank', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-standing-identity-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const server = join(cwd, 'agent.cjs');
+  const receipts = join(cwd, 'requests.jsonl');
+  const sessionId = randomUUID();
+  // Recorded shape of agy 1.5.22: initialize advertises the append slot under
+  // agentCapabilities._meta; session/new and session/load accept it in _meta.
+  await writeFile(server, String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const sessionId = ${JSON.stringify(sessionId)};
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+const options = [
+  { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+  { id: 'thought', category: 'thought_level', currentValue: 'medium' },
+];
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify({ method, params }) + '\n');
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { loadSession: true,
+        ...(process.env.FIXTURE_APPEND === 'advertised' ? { _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } } : {}) } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId, configOptions: options } });
+  } else if (method === 'session/load') {
+    send({ id, result: { configOptions: options } });
+  }
+});
+`, { mode: 0o700 });
+  const identity = 'Fixture standing identity.\nSecond line.\n';
+  const run = (env, nativeSessionId) => runAntigravityTurn({
+    binary: server, cwd, model: 'gemini-4-neon', effort: 'medium', nativeSessionId,
+    env: { ...process.env, ...env }, text: 'Synthetic original kept unsent.',
+    systemPromptAppend: identity, beforeSubmit: async () => false, signal: AbortSignal.timeout(5000),
+  });
+  const requests = async () => (await readFile(receipts, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(await run({ FIXTURE_APPEND: 'advertised' }),
+    { phase: 'not_submitted', reason: 'gateway_submission_not_recorded' });
+  assert.deepEqual(await run({ FIXTURE_APPEND: 'advertised' }, sessionId),
+    { phase: 'not_submitted', reason: 'gateway_submission_not_recorded' });
+  const opened = (await requests()).filter(row => row.method === 'session/new' || row.method === 'session/load');
+  assert.deepEqual(opened.map(row => [row.method, row.params._meta]), [
+    ['session/new', { antigravity: { systemPrompt: { append: identity } } }],
+    ['session/load', { antigravity: { systemPrompt: { append: identity } } }],
+  ]);
+  await rm(receipts);
+  const unsupported = await run({ FIXTURE_APPEND: 'absent' });
+  assert.equal(unsupported.phase, 'not_submitted');
+  assert.deepEqual((await requests()).map(row => row.method), ['initialize']);
+  await assert.rejects(runAntigravityTurn({ binary: server, cwd, model: 'gemini-4-neon', effort: 'medium',
+    env: process.env, text: 'x', systemPromptAppend: 'bad\0', beforeSubmit: async () => false }), TypeError);
+});
+
+// Real agy against a loopback Gemini endpoint. No account and no provider
+// traffic leave the host. Reads back the provider-facing system instruction.
+test('real agy places the standing identity at the end of its system instruction', {
+  skip: !process.env.AGY_TEST_BINARY, timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-identity-readback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'workspace');
+  await mkdir(cwd);
+  const seen = [];
+  const provider = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString() || '{}') });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: ' + JSON.stringify({ candidates: [{ index: 0, finishReason: 'STOP',
+      content: { role: 'model', parts: [{ text: 'fixture reply' }] } }],
+    usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } }) + '\r\n\r\n');
+  });
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+  t.after(() => provider.close());
+  const env = { HOME: root, PATH: '/usr/bin:/bin', GEMINI_API_KEY: 'fixture-only',
+    GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:' + provider.address().port };
+  // Select the fixture API-key lane once; agy retains that choice in HOME.
+  const auth = spawn(process.env.AGY_TEST_BINARY, ['acp', '--sandbox', '--disable-telemetry'],
+    { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const replies = frames(auth.stdout);
+  for (const [id, method, params] of [[1, 'initialize', { protocolVersion: 1, clientCapabilities: {} }],
+    [2, 'authenticate', { methodId: 'gemini-api-key' }]]) {
+    await writeFrame(auth.stdin, { jsonrpc: '2.0', id, method, params });
+    assert.ok('result' in (await replies.next()).value);
+  }
+  auth.kill();
+  const identity = 'Fixture standing identity ' + randomBytes(4).toString('hex') + '.';
+  const options = { binary: process.env.AGY_TEST_BINARY, cwd, env, model: 'gemini-3.1-pro', effort: 'low',
+    systemPromptAppend: identity, beforeSubmit: async () => true, signal: AbortSignal.timeout(60_000),
+    text: 'Reply with the fixture.' };
+  const system = () => seen.filter(row => Array.isArray(row.body.tools))
+    .map(row => row.body.systemInstruction.parts.map(part => part.text).join(''));
+  const first = await runAntigravityTurn(options);
+  assert.equal(first.phase, 'completed', first.reason);
+  const resumed = await runAntigravityTurn({ ...options, nativeSessionId: first.sessionId });
+  assert.equal(resumed.phase, 'completed', resumed.reason);
+  const observed = system();
+  assert.equal(observed.length, 2);
+  for (const text of observed) {
+    assert.ok(text.endsWith(identity), 'identity closes the system instruction');
+    assert.equal(text.split(identity).length, 2, 'an unchanged identity is not repeated on load');
+  }
+  console.log(JSON.stringify({ readbackSha256: createHash('sha256').update(identity).digest('hex') }));
 });

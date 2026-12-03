@@ -17,6 +17,88 @@ const answer = 'QWEN-ACP-PORTABILITY-OK';
 const guidance = 'Apply the receiving body guidance. The next block is the current original.';
 const settings = fileURLToPath(new URL('./qwen-pilot-settings.json', import.meta.url));
 
+test('Qwen handoff acknowledgements read without writing and work resumes the same session', {
+  skip: !binary, timeout: 45_000,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'qwen-handoff-'));
+  const cwd = join(home, 'workspace');
+  const fixtureFile = join(cwd, 'receipt.txt');
+  const writes = join(cwd, 'unwanted.txt');
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'GET') {
+      response.end(JSON.stringify({ object: 'list', data: [{ id: 'fixture', object: 'model' }] }));
+      return;
+    }
+    const payload = JSON.parse(Buffer.concat(chunks));
+    const completion = { id: 'fixture', created: 1, model: 'fixture' };
+    if (!payload.stream) {
+      response.end(JSON.stringify({ ...completion, object: 'chat.completion', choices: [
+        { index: 0, message: { role: 'assistant', content: 'Fixture' }, finish_reason: 'stop' },
+      ] }));
+      return;
+    }
+    requests.push(payload);
+    const last = payload.messages.at(-1);
+    const tool = last.role !== 'tool' && (JSON.stringify(last).includes('Read the fixture')
+      ? ['read_file', { file_path: fixtureFile }]
+      : JSON.stringify(last).includes('Try a write')
+        ? ['write_file', { file_path: writes, content: 'This must never be created.' }]
+        : undefined);
+    const delta = tool ? { role: 'assistant', tool_calls: [{
+      id: 'call_fixture', index: 0, type: 'function',
+      function: { name: tool[0], arguments: JSON.stringify(tool[1]) },
+    }] } : { role: 'assistant', content: 'Fixture' };
+    response.setHeader('content-type', 'text/event-stream');
+    for (const [body, finish] of [[delta, null], [{}, tool ? 'tool_calls' : 'stop']]) {
+      response.write(`data: ${JSON.stringify({ ...completion, object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta: body, finish_reason: finish }] })}\n\n`);
+    }
+    response.end('data: [DONE]\n\n');
+  });
+  try {
+    await mkdir(cwd);
+    await writeFile(fixtureFile, 'Exact receipt for the acknowledgement.');
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const core = {
+      binary, cwd, mcpServers: [], model: 'fixture', beforeSubmit: () => true,
+      env: { HOME: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LANG: 'C.UTF-8',
+        OPENAI_API_KEY: 'fixture-only', OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`,
+        OPENAI_MODEL: 'fixture', QWEN_CODE_SYSTEM_SETTINGS_PATH: settings,
+        QWEN_CODE_SYSTEM_DEFAULTS_PATH: settings },
+    };
+    const acknowledged = await runQwenTurn({ ...core, acknowledgement: true,
+      text: 'Read the fixture before explaining the work.', freshSessionId: randomUUID() });
+    assert.equal(acknowledged.phase, 'completed', JSON.stringify(acknowledged));
+    assert.equal(requests.length, 2);
+    assert.ok(JSON.stringify(requests[1].messages.at(-1)).includes('Exact receipt for the acknowledgement.'));
+    const initial = requests.length;
+    await runQwenTurn({ ...core, acknowledgement: true,
+      text: 'Try a write with a tool absent from the catalog.', freshSessionId: randomUUID() });
+    assert.ok(requests.length > initial);
+    await assert.rejects(access(writes), { code: 'ENOENT' });
+    for (const request of requests) {
+      const tools = request.tools.map(tool => tool.function.name);
+      assert.ok(tools.includes('read_file'));
+      assert.ok(tools.every(name => ['read_file', 'grep_search', 'glob', 'list_directory'].includes(name)),
+        JSON.stringify(tools));
+    }
+    const work = await runQwenTurn({ ...core, nativeSessionId: acknowledged.sessionId,
+      text: 'Continue the original work.', unrestricted: true });
+    assert.equal(work.phase, 'completed', JSON.stringify(work));
+    assert.equal(work.sessionId, acknowledged.sessionId);
+    assert.ok(requests.at(-1).tools.some(tool => tool.function.name === 'run_shell_command'));
+    assert.match(JSON.stringify(requests.at(-1).messages), /Read the fixture before explaining the work/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('Qwen preserves native context across processes and honors the journal', {
   skip: !binary, timeout: 60_000,
 }, async () => {
@@ -248,6 +330,13 @@ require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started');
       body, providerKeyFile, bodyGuidanceFile,
       matrixStatusCommand: [process.execPath, observer, status] }), { mode: 0o600 });
     const worker = fileURLToPath(new URL('./qwen-gateway-worker.mjs', import.meta.url));
+    async function preflight() {
+      const child = spawn(process.execPath, [worker, '--check-profile', profile], {
+        env: {}, stdio: 'ignore',
+      });
+      const [code] = await once(child, 'close');
+      return code;
+    }
     async function run() {
       const child = spawn(process.execPath, [worker, '--profile', profile], {
         env: {}, stdio: ['pipe', 'ignore', 'ignore'],
@@ -262,16 +351,80 @@ require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started');
     await writeFile(override, JSON.stringify({ modelProviders: { openai: [{
       id: 'fixture', baseUrl: 'http://127.0.0.1:1/v1',
     }] } }));
+    assert.notEqual(await preflight(), 0);
     await run();
     await assert.rejects(access(marker), { code: 'ENOENT' });
     await rm(override);
     await writeFile(status, JSON.stringify({ ...observation, manifest_hash: 'different' }));
+    assert.notEqual(await preflight(), 0);
     await run();
     await assert.rejects(access(marker), { code: 'ENOENT' });
     await writeFile(status, JSON.stringify(observation));
+    assert.equal(await preflight(), 0);
+    await assert.rejects(access(marker), { code: 'ENOENT' });
     await run();
     await access(marker);
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('Qwen retains only its structured terminal subscription quota evidence', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'qwen-quota-'));
+  const fixture = join(cwd, 'qwen-acp.mjs');
+  try {
+    await writeFile(fixture, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const emit = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }));
+const variant = process.env.FIXTURE_VARIANT;
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    emit({ id, result: { protocolVersion: 1, agentInfo: {
+      name: 'qwen-code', version: variant === 'different-version' ? '0.0.1' : '0.28.7',
+    } } });
+  } else if (method === 'session/new') {
+    emit({ id, result: { sessionId: 'qwen-quota-native' } });
+  } else if (method === 'session/prompt') {
+    if (variant === 'worked') {
+      emit({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Observed work' },
+      } } });
+    }
+    if (variant === 'completed') {
+      emit({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '402 quota exhausted' },
+      } } });
+      emit({ id, result: { stopReason: 'end_turn' } });
+      continue;
+    }
+    emit({ id: variant === 'different-command' ? id + 1 : id, error: {
+      code: -32603, message: 'Internal error', data: {
+        details: '402 insufficient_quota, resets at 2030-01-01',
+        ...(variant === 'untyped' ? {} : { subscriptionQuota: {
+          type: 'subscription_quota', resetAt: variant === 'invalid-reset' ? 'unknown' : 1893456000,
+        } }),
+      },
+    } });
+  }
+}
+`, { mode: 0o700 });
+    const run = variant => runQwenTurn({
+      binary: fixture, cwd, env: { FIXTURE_VARIANT: variant }, mcpServers: [], text: 'Selected original',
+      beforeSubmit: () => true, signal: AbortSignal.timeout(3000),
+    });
+    const limited = {
+      phase: 'subscription_limited', sessionId: 'qwen-quota-native', terminalObserved: true,
+      limit: { window: 'provider_tier', resets_at: 1893456000 },
+    };
+    assert.deepEqual(await run('typed'), limited);
+    assert.deepEqual(await run('worked'), { ...limited, workObserved: true });
+    assert.deepEqual(await run('invalid-reset'), { ...limited, limit: { window: 'provider_tier' } });
+    for (const variant of ['untyped', 'different-version', 'different-command']) {
+      assert.equal((await run(variant)).phase, 'uncertain', variant);
+    }
+    assert.equal((await run('completed')).phase, 'completed');
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
   }
 });

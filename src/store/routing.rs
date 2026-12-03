@@ -3,6 +3,21 @@ use super::*;
 use crate::interaction::{Delivery, Instruction, ReturnRoute, worker_result};
 use std::collections::HashSet;
 
+/// Joins for a paired original's source, Telegram update and Conversation input.
+const PAIRED_ORIGINAL_SOURCES: &str =
+    "JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+    LEFT JOIN interaction_session_authors a ON a.input_id=s.id
+    LEFT JOIN incoming_updates tg ON tg.update_id=s.update_id AND s.channel LIKE 'telegram:%'
+    LEFT JOIN conversation_inputs web ON web.id=s.event_id AND s.channel='conversation'
+       AND web.human_id=s.human_id AND web.session_id=i.session_id AND web.retired=0";
+/// A direct paired-human original: no attributed author, no Tribu source.
+const PAIRED_ORIGINAL: &str =
+    "a.input_id IS NULL AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
+    AND ((json_extract(web.doc,'$.paired_actor')=1)
+         OR (json_extract(tg.payload_json,'$.message.from.id')=s.human_id
+             AND (json_extract(tg.payload_json,'$.direct_human_text')=1
+               OR json_extract(tg.payload_json,'$.direct_human_attachment')=1)))";
+
 pub(super) fn delivery_freshness(conn: &Connection, delivery: &Delivery) -> Result<(bool, bool)> {
     let local = conn.query_row(
         "SELECT r.local_turn FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
@@ -166,9 +181,31 @@ pub(super) fn result_on(
         Some(author) if author["kind"] == "quota_recovery" => {
             super::routed_portable::quota_continuation_allowed_on(tx, &root, &author)?
         }
+        // Gateway goal rounds answer in their own topic, like the human's work.
+        Some(author) if author["kind"] == "goal_continuation" => {
+            super::gateway_goals::continuation_allowed_on(tx, &root, &author)?
+        }
         _ => false,
     };
     let (body, claim) = worker_result(text);
+    let live_correction = item.starts_with("claude-correction:");
+    let claim = if live_correction {
+        let attributed_request = super::session_requests::author_on(tx, &root.input_id)?
+            .is_some_and(|author| {
+                author["kind"] == "session_request" && author["claude_goal"] != true
+            });
+        claim.filter(|selected| {
+            attributed_request
+                && selected.requests == root.requests
+                && selected
+                    .covered
+                    .iter()
+                    .chain(&selected.deferred)
+                    .all(|id| id == &root.id)
+        })
+    } else {
+        claim
+    };
     if capture {
         super::interaction::record_native_message_on(
             tx,
@@ -221,14 +258,32 @@ pub(super) fn result_on(
             // after later instructions arrive. All reservations commit together.
             return Ok(vec![]);
         }
-    let mut query=tx.prepare("SELECT i.doc,s.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted' AND json_extract(i.doc,'$.local_turn')=?3 AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4) AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence DESC")?;
+    let claude_anchor = turn.starts_with("gateway:claude:");
+    let mut query = tx.prepare(
+        "SELECT i.doc,s.doc FROM interaction_instructions i
+         JOIN interaction_sources s ON s.id=i.input_id
+         WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted'
+           AND json_extract(i.doc,'$.local_turn')=?3
+           AND (?4 IS NULL OR json_extract(i.doc,'$.native_turn')=?4)
+           AND (NOT ?5 OR i.id=?6)
+           AND (NOT ?7 OR i.id=?6 OR NOT EXISTS (
+                SELECT 1 FROM interaction_results live
+                WHERE live.local_turn=?3 AND live.native_thread=?8 AND live.native_turn=?4
+                  AND live.item_id LIKE ('claude-correction:'||i.id||':%')))
+           AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)
+         ORDER BY i.sequence DESC",
+    )?;
     let inputs = query
         .query_map(
             params![
                 root.target_session,
                 human,
                 local_turn,
-                turn.starts_with("gateway:claude:").then_some(turn)
+                claude_anchor.then_some(turn),
+                live_correction,
+                root_id,
+                claude_anchor && item == "final",
+                thread
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?
@@ -293,7 +348,8 @@ pub(super) fn result_on(
         };
         let original:String=tx.query_row("SELECT s.doc FROM interaction_requests r JOIN interaction_sources s ON s.id=r.input_id WHERE r.id=?1 AND r.human_id=?2",params![request,human],|r|r.get(0))?;
         let original: crate::interaction::SourceInput = serde_json::from_str(&original)?;
-        let origin = if source.channel == original.channel
+        let origin = if !live_correction
+            && source.channel == original.channel
             && source.origin.chat_id == original.origin.chat_id
             && source.origin.thread_id == original.origin.thread_id
         {
@@ -537,6 +593,7 @@ impl Store {
     pub(super) fn init_routing(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch("CREATE TABLE IF NOT EXISTS interaction_results(id TEXT PRIMARY KEY,local_turn INTEGER NOT NULL,native_thread TEXT NOT NULL,native_turn TEXT NOT NULL,item_id TEXT NOT NULL,body TEXT NOT NULL,claim TEXT,UNIQUE(native_thread,native_turn,item_id));
+             CREATE INDEX IF NOT EXISTS interaction_results_by_local_history ON interaction_results(local_turn,native_thread);
           CREATE TABLE IF NOT EXISTS interaction_deliveries(id TEXT PRIMARY KEY,result_id TEXT NOT NULL REFERENCES interaction_results(id),request_id TEXT NOT NULL REFERENCES interaction_requests(id),human_id INTEGER NOT NULL,phase TEXT NOT NULL,doc TEXT NOT NULL,message_id INTEGER,instance_id TEXT NOT NULL,UNIQUE(result_id,request_id));
           CREATE TABLE IF NOT EXISTS interaction_delivery_parts(delivery_id TEXT NOT NULL REFERENCES interaction_deliveries(id),part INTEGER NOT NULL,text TEXT NOT NULL,message_id INTEGER,PRIMARY KEY(delivery_id,part));
           CREATE TABLE IF NOT EXISTS interaction_message_bindings(chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,message_id INTEGER NOT NULL,human_id INTEGER NOT NULL,session_id INTEGER NOT NULL,requests TEXT NOT NULL,PRIMARY KEY(chat_id,thread_id,message_id));
@@ -1035,6 +1092,82 @@ impl Store {
         Ok(true)
     }
 
+    /// Like `interaction_unfinished`, but only while the input is still bound
+    /// to `local`. A rejected steer requeued concurrently has no turn and must
+    /// stay queued for the next turn.
+    pub fn interaction_unfinished_for_turn(&self, id: &str, human: i64, local: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND input_id IN (SELECT id FROM interaction_sources WHERE human_id=?2) AND phase IN ('queued','submitting','steering') AND json_extract(doc,'$.local_turn')=?3",params![id,human,local])?;
+        Ok(())
+    }
+
+    /// Whether one instruction is a direct original of the paired human from
+    /// Telegram or Conversation: the highest steer priority below an explicit
+    /// interruption. Attributed requests, returns and Tribu sources are not.
+    pub(crate) fn interaction_paired_original(
+        &self,
+        instruction: &str,
+        human: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN {PAIRED_ORIGINAL} THEN 1 ELSE 0 END
+                     FROM interaction_instructions i {PAIRED_ORIGINAL_SOURCES} WHERE i.id=?1"
+                ),
+                params![instruction, human],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Rank pending paired originals before attributed work at the next
+    /// available writer boundary. Within a rank retain the queue's order.
+    pub(crate) fn interaction_priority_order(
+        &self,
+        pending: &[String],
+        human: i64,
+    ) -> Result<Vec<String>> {
+        if pending.len() < 2 {
+            return Ok(pending.to_vec());
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT pending.value
+             FROM json_each(?1) pending
+             JOIN interaction_instructions i ON i.id=pending.value AND i.phase='queued'
+             {PAIRED_ORIGINAL_SOURCES}
+             ORDER BY CASE WHEN {PAIRED_ORIGINAL} THEN 0 ELSE 1 END, pending.key"
+        ))?;
+        Ok(stmt
+            .query_map(params![serde_json::to_string(pending)?, human], |row| {
+                row.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queued originals older than `age_secs` in topics with no running turn
+    /// and not busy, oldest first per topic: (instruction id, human).
+    pub fn interaction_stalled_queued(&self, age_secs: i64) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT i.id, s.human_id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id
+             JOIN sessions t ON t.id=i.session_id
+             WHERE i.phase='queued' AND t.busy=0
+             AND julianday('now') - julianday(s.created_at) > ?1/86400.0
+             AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.session_id=i.session_id AND r.status='running')
+             AND NOT EXISTS (SELECT 1 FROM interaction_instructions o WHERE o.session_id=i.session_id
+                 AND o.phase='queued' AND o.sequence < i.sequence)
+             LIMIT 64",
+        )?;
+        Ok(stmt
+            .query_map(params![age_secs], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn interaction_unfinished(&self, id: &str, human: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute("UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND input_id IN (SELECT id FROM interaction_sources WHERE human_id=?2) AND phase IN ('queued','submitting','steering')",params![id,human])?;
@@ -1099,6 +1232,55 @@ mod tests {
         .unwrap()
         .0
     }
+    #[test]
+    fn paired_surface_originals_precede_attributed_inputs_in_the_pending_queue() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let target = target(&store, 7);
+        let peer = admit(&store, &target, 11, R::New);
+        let telegram = admit(&store, &target, 12, R::New);
+        let web = admit(&store, &target, 13, R::New);
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE interaction_sources SET channel='telegram:9' WHERE id=?1",
+            [&telegram.input_id],
+        )?;
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(12,?1,'handled',?2,?3)",
+            params![
+                serde_json::json!({"message":{"from":{"id":100}},"direct_human_text":true})
+                    .to_string(),
+                store.instance_id,
+                now_string()
+            ],
+        )?;
+        conn.execute(
+            "UPDATE interaction_sources SET channel='conversation' WHERE id=?1",
+            [&web.input_id],
+        )?;
+        conn.execute(
+            "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+             VALUES('13',100,?1,'native-7','queued',?2,?3,?4)",
+            params![target.id, serde_json::json!({"paired_actor":true}).to_string(), store.instance_id, now_string()],
+        )?;
+        drop(conn);
+        assert_eq!(
+            store.interaction_priority_order(
+                &[peer.id.clone(), web.id.clone(), telegram.id.clone()],
+                100
+            )?,
+            vec![web.id.clone(), telegram.id.clone(), peer.id.clone()],
+        );
+        assert!(store.interaction_paired_original(&web.id, 100)?);
+        assert!(store.interaction_paired_original(&telegram.id, 100)?);
+        assert!(!store.interaction_paired_original(&peer.id, 100)?);
+        assert!(!store.interaction_paired_original(&web.id, 101)?);
+        assert!(!store.interaction_paired_original("missing", 100)?);
+        Ok(())
+    }
+
     #[test]
     fn a_routed_original_keeps_its_admitted_target_execution() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -1640,6 +1822,36 @@ mod tests {
                     )
                     .unwrap()
             };
+            if claimed {
+                let item = format!("claude-correction:{}:{}", direct.id, uuid::Uuid::new_v4());
+                let live = || {
+                    store
+                        .interaction_record_result(
+                            &direct.id, 100, local, native, &anchor, &item, &text, true,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(
+                    store.turn_status(local).unwrap().as_deref(),
+                    Some("running")
+                );
+                let live_answers = live();
+                let [answer] = live_answers.as_slice() else {
+                    panic!("Expected one answer to the accepted human correction");
+                };
+                assert_eq!(
+                    (answer.origin.clone(), answer.body.as_str()),
+                    (source.origin.clone(), "Direct answer")
+                );
+                assert_eq!(answer.requests(), std::slice::from_ref(&direct.id));
+                assert_eq!(answer.internal, Some(false));
+                assert!(!answer.completed);
+                assert!(live().is_empty());
+                assert_eq!(
+                    store.turn_status(local).unwrap().as_deref(),
+                    Some("running")
+                );
+            }
             let deliveries = observe();
             if private || !matching {
                 assert!(deliveries.is_empty());
@@ -1672,6 +1884,42 @@ mod tests {
             }
             assert!(observe().is_empty());
         }
+    }
+
+    #[test]
+    fn claude_goal_completion_returns_to_the_root_after_a_live_correction_reply() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let topic = target(&store, 7);
+        let root = admit(&store, &topic, 1, R::New);
+        let correction = admit(&store, &topic, 2, R::New);
+        let local = accept(&store, &topic, &root);
+        let native = topic.codex_thread_id.as_deref().unwrap();
+        let anchor = format!("gateway:claude:{}", root.id);
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn',?2) WHERE id=?1",
+            params![root.id, anchor],
+        ).unwrap();
+        store
+            .interaction_transport(&correction.id, 100, local, P::Submitting, None)
+            .unwrap();
+        store
+            .interaction_transport(&correction.id, 100, local, P::Accepted, Some(&anchor))
+            .unwrap();
+
+        let item = format!("claude-correction:{}:{}", correction.id, Uuid::new_v4());
+        let report = |id, key, text| {
+            store
+                .interaction_record_result(id, 100, local, native, &anchor, key, text, true)
+                .unwrap()
+        };
+        let answer = report(&correction.id, &item, "Still working.");
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].requests(), std::slice::from_ref(&correction.id));
+        assert!(report(&correction.id, &item, "Still working.").is_empty());
+        let final_reply = report(&root.id, "final", "Goal complete.");
+        assert_eq!(final_reply.len(), 1);
+        assert_eq!(final_reply[0].requests(), std::slice::from_ref(&root.id));
     }
 
     #[test]

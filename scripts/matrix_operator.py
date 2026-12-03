@@ -530,6 +530,12 @@ def inbox(value, client, *, timeout=10, intake_window=True):
                 "state": "available" if available else "unsupported_payload",
             }
         )
+        # Only the authenticated mailbox view carries the signed sender address;
+        # Gateway distributes those rows as mail (one job per original).
+        if isinstance(message.get("from"), str) and re.fullmatch(
+            r"[a-z0-9][a-z0-9-]{0,62}@[a-z0-9][a-z0-9.-]{0,252}", message["from"]
+        ):
+            items[-1]["mailbox"] = True
         cursor = sequence
     result = {
         "schema": "daimon.matrix-inbox-page/v1",

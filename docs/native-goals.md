@@ -1,5 +1,15 @@
 # Native goals in Telegram
 
+Every portable session has the scoped `goal` controller operation (Nicolás,
+2026-11-30: topics manipulate goals without limitations). It sets, inspects,
+pauses, resumes or clears the goal of its own topic or of any owned Claude or
+Codex topic, using an input of the current turn as parent, also from a paired
+result turn. Claude targets receive the native `/goal` command as a fresh turn
+after the current one, optionally held or visible in the target topic. Claude
+has no native pause, so Gateway keeps the last condition it set: pause clears
+it and resume sets it again. Codex targets update the native thread goal like
+the topic's own `/goal`. Admission is separate from the native goal result.
+
 `/goal` inspects the selected session's native objective, status, usage and token
 budget without starting model work. Execution activity and goal state are
 independent: a session can be working while its previous goal is complete.
@@ -59,3 +69,16 @@ clients. See [the implementation checkpoint and client contract](goal-service.md
 The first slice retains attributable native failure evidence only; it does not
 yet enable delegated execution or automatic recovery, and does not resume any
 existing goal or replace the currently implemented confirmation policy.
+
+## Gateway-run goals for other harnesses
+
+Qwen, MiniMax, Muse, Antigravity and other portable harnesses have no native
+goal loop. For their topics the same `goal` operation stores a Gateway goal
+(`gateway_goals`): set starts one attributed continuation at once when the topic
+is idle, and after every completed turn Gateway admits the next round in the
+same topic (`local-goal-continuation`, author `goal_continuation`) until the
+session calls `goal` with `complete`, someone pauses or clears it, or a Stop or
+maintenance hold applies. Rounds answer visibly in their topic. A failed turn
+does not continue by itself; resume restarts the rounds. Continuations are new
+attributed work and never replay an earlier input. The shared recovery loop
+dispatches them, outside any worker's own turn.

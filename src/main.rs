@@ -22,7 +22,7 @@ mod user_input;
 mod visual;
 mod voice;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::time::{Duration, sleep};
 use tracing_subscriber::EnvFilter;
 
@@ -58,9 +58,14 @@ async fn main() -> Result<()> {
     };
     if gateway && first == Some("--identity-prompt") {
         anyhow::ensure!(
-            args.len() == 4,
-            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix"
+            args.len() == 4 || args.len() == 5,
+            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix [claude|antigravity|muse]"
         );
+        let harness = match args.get(4) {
+            Some(name) => identity_prompt::IdentityHarness::parse(name)
+                .context("Unknown standing identity harness")?,
+            None => identity_prompt::IdentityHarness::Claude,
+        };
         let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
         let topic = if args[3] == "matrix" {
             None
@@ -70,7 +75,7 @@ async fn main() -> Result<()> {
         let preview = config
             .identity_prompt
             .as_ref()
-            .map(|identity| identity.preview_claude(topic))
+            .map(|identity| identity.preview(harness, topic))
             .transpose()?
             .flatten();
         println!("{}", serde_json::to_string_pretty(&preview)?);
@@ -241,7 +246,7 @@ fn owner_control_command(args: &[String]) -> Option<String> {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
         | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" | "hold" => Some(args[3..].join(" ")),
+        | "coordination" | "hold" | "rollout" | "arbiter" => Some(args[3..].join(" ")),
         _ => None,
     }
 }
@@ -275,5 +280,13 @@ mod control_cli_tests {
             Some("status id")
         );
         assert!(owner_control_command(&args(&["unknown", "id"])).is_none());
+        assert_eq!(
+            owner_control_command(&args(&["rollout", "cancel", "operation-id"])).as_deref(),
+            Some("rollout cancel operation-id")
+        );
+        assert_eq!(
+            owner_control_command(&args(&["arbiter", "usage", "20"])).as_deref(),
+            Some("arbiter usage 20")
+        );
     }
 }

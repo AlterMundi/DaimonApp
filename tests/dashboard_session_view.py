@@ -202,6 +202,7 @@ class PortableHistory(unittest.TestCase):
                     update_id, origin_chat, origin_thread, origin_message, created_at);
                 CREATE TABLE interaction_session_authors(input_id);
                 CREATE TABLE interaction_results(id,local_turn,native_thread,native_turn,item_id,body);
+                CREATE TABLE interaction_native_messages(native_thread,native_turn,item_id,observed_at);
                 CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body);
                 CREATE TABLE turns(id, session_id, from_user_id, execution_harness,
                   execution_generation, status, assistant_text, started_at, completed_at, native_thread_id);
@@ -232,6 +233,19 @@ class PortableHistory(unittest.TestCase):
                              ['Human 1','First','Human 5','Last'])
             self.assertEqual([item['text'] for item in page['pending_items']], ['Human 7'])
             self.assertEqual(page['pending_items'][0]['input_id'],'input7')
+            db.executescript("""
+                CREATE TABLE fixture_handoff_acknowledgements(id,generation,body,completed_at,session_id,human_id,clarification_pending);
+                CREATE VIEW visible_handoff_acknowledgements AS SELECT * FROM fixture_handoff_acknowledgements;
+                INSERT INTO fixture_handoff_acknowledgements VALUES
+                  (5,'generation','Acknowledged in the app','when',20,10,1),
+                  (6,'generation','Private acknowledgement','when',21,10,1),
+                  (7,'generation','Other owner','when',20,11,0);
+            """)
+            acknowledged = read_portable(db,20,10,'claude')['handoff_acknowledgements']
+            self.assertEqual([(item['text'],item['role'],item['kind']) for item in acknowledged],
+                             [('Acknowledged in the app','assistant','message')])
+            self.assertNotIn('pending',acknowledged[0])
+
             # This revision is Gateway's digest of the selected conversation binding.
             binding = hashlib.sha256(b'[10,{"chat_id":100,"thread_id":7},20,"generation"]').hexdigest()
             for sequence, phase, target, origin, internal in (

@@ -35,6 +35,31 @@ pub(super) fn empty_topic_profile_on(
         .transpose()
 }
 
+fn topic_selector(config: &InteractionConfig, topic: i64, title: Option<String>) -> String {
+    title
+        .filter(|name| selectable_title(config, name))
+        .unwrap_or_else(|| format!("t{topic}"))
+}
+
+/// A title can select its topic when it is one token that cannot impersonate a
+/// stable tID selector, the owner-only entry alias or a Matrix target.
+fn selectable_title(config: &InteractionConfig, name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.eq_ignore_ascii_case("general")
+        && !name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
+        })
+        && name
+            .strip_prefix('t')
+            .or_else(|| name.strip_prefix('T'))
+            .is_none_or(|value| value.parse::<i64>().is_err())
+        && !config
+            .matrix_targets
+            .iter()
+            .any(|target| target.name.eq_ignore_ascii_case(name))
+}
+
 pub(super) fn creation_scope_for_update(
     conn: &Connection,
     update: &crate::telegram::Update,
@@ -150,31 +175,38 @@ impl Store {
                 if cfg.targets.iter().any(|t| t.topic_id == topic_id) {
                     continue;
                 }
-                let fallback = format!("t{topic_id}");
-                let name = title
-                    .filter(|name| {
-                        !name.is_empty()
-                            && name.len() <= 128
-                            && !name.chars().any(|c| {
-                                c.is_whitespace()
-                                    || c.is_control()
-                                    || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
-                            })
-                            && name
-                                .strip_prefix('t')
-                                .or_else(|| name.strip_prefix('T'))
-                                .is_none_or(|v| v.parse::<i64>().is_err())
-                            && !cfg
-                                .matrix_targets
-                                .iter()
-                                .any(|t| t.name.eq_ignore_ascii_case(name))
-                    })
-                    .unwrap_or(fallback);
+                let name = topic_selector(&cfg, topic_id, title);
                 cfg.targets.push(Target {
                     topic_id,
                     name,
                     harness: None,
                 });
+            }
+        }
+        // A saved owner title that can select its topic supersedes a configured
+        // selector or a creation label without changing the target ID, worker,
+        // or native binding. Any other title, such as one with several words,
+        // stays presentation only and the existing selector keeps resolving.
+        let mut explicit_titles = conn.prepare_cached(
+            "SELECT s.thread_id, b.value FROM sessions s
+             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+             JOIN bot_state b ON b.key='session_title_owner:'||s.chat_id||':'||s.thread_id
+             WHERE s.chat_id=?1 AND s.creator_user_id=?2",
+        )?;
+        let renamed = explicit_titles.query_map(params![base.chat_id, base.human_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in renamed {
+            let (topic_id, title) = row?;
+            if !selectable_title(&cfg, &title) {
+                continue;
+            }
+            if let Some(target) = cfg
+                .targets
+                .iter_mut()
+                .find(|target| target.topic_id == topic_id)
+            {
+                target.name = title;
             }
         }
         cfg.validate()?;
@@ -922,14 +954,17 @@ impl Store {
         let session: i64 = tx.query_row(
             "SELECT s.id FROM sessions s
             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
-            AND s.codex_thread_id IS NULL AND s.force_fresh_thread=1 AND s.cwd=?4
+            AND s.codex_thread_id IS NULL AND s.force_fresh_thread=1
+            -- A new Claude topic with a permanent folder starts in that folder.
+            AND (s.cwd=?4 OR (?5 AND s.topic_folder_owner=?3 AND s.cwd=s.topic_folder))
             AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id)
             AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id)",
             params![
                 entry.chat_id,
                 topic,
                 human,
-                d["context"]["empty_workspace"].as_str()
+                d["context"]["empty_workspace"].as_str(),
+                selected.harness == crate::execution::Harness::Claude
             ],
             |row| row.get(0),
         )?;
@@ -1738,6 +1773,7 @@ mod tests {
             private_projection: None,
             alerts_repair: None,
             max_active_workers: 2,
+            arbiter_topics: vec![],
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,
@@ -1748,6 +1784,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,
@@ -1755,6 +1792,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: None,
             matrix_publication: None,
             targets: vec![Target {
                 name: "Explicit".into(),
@@ -1784,7 +1822,7 @@ mod tests {
         let labels = store.interaction_target_labels(&discovered).unwrap();
         assert_eq!(
             labels[4],
-            json!({"name":"t8","display_name":"Two Words","stable_selector":"t8"})
+            json!({"name":"t8","display_name":"Two Words","stable_selector":"t8","visible_handoff":true})
         );
         store
             .observe_topic(
@@ -1799,6 +1837,40 @@ mod tests {
         assert_eq!(labels[4]["display_name"], "Actual Topic Name");
         assert_eq!(labels[4]["stable_selector"], "t8");
         assert!(discovered.resolve("t999").is_empty());
+
+        let configured = SessionKey::new(100, Some(10));
+        store
+            .set_explicit_session_title(configured, "Refactor")
+            .unwrap();
+        let renamed = store.interaction_profile(&cfg).unwrap();
+        assert_eq!(renamed.resolve("Refactor"), vec![configured]);
+        assert_eq!(renamed.resolve("t10"), vec![configured]);
+        assert!(renamed.resolve("Explicit").is_empty());
+        assert_eq!(
+            store
+                .get_session(configured)
+                .unwrap()
+                .unwrap()
+                .codex_thread_id
+                .as_deref(),
+            Some("native-10")
+        );
+
+        // An explicit rename does not let a topic select another topic's ID
+        // or turn the owner-only entry alias into a work destination. Such a
+        // title, like one with several words, keeps the configured selector.
+        for title in ["Two Words", "t3", "general"] {
+            store.set_explicit_session_title(configured, title).unwrap();
+            let renamed = store.interaction_profile(&cfg).unwrap();
+            assert_eq!(renamed.targets[0].name, "Explicit");
+            assert_eq!(renamed.resolve("Explicit"), vec![configured]);
+            assert_eq!(renamed.resolve("t10"), vec![configured]);
+            assert!(renamed.resolve("Refactor").is_empty());
+        }
+        assert_eq!(
+            store.interaction_profile(&cfg).unwrap().resolve("t3"),
+            vec![SessionKey::new(100, Some(3))]
+        );
         store
             .conn
             .lock()
@@ -2334,6 +2406,7 @@ mod tests {
             private_projection: None,
             alerts_repair: None,
             max_active_workers: 2,
+            arbiter_topics: vec![],
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,
@@ -2344,6 +2417,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,
@@ -2351,6 +2425,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: None,
             matrix_publication: None,
             targets: vec![Target {
                 name: "Alpha".into(),

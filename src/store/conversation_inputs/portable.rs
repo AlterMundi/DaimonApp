@@ -322,19 +322,21 @@ impl Store {
     ) -> Result<Option<ClaudeContinuation>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let target = input.portable.as_ref().context("Portable target missing")?;
+        let cutoff = crate::store::claude_renewal_cutoff_on(&conn, local)?;
         let prior: Option<PreviousExecution>=conn.query_row(
             "SELECT p.rowid,t.status,t.native_thread_id,t.execution_native_scope,t.execution_body FROM turns t
              JOIN conversation_inputs p ON p.local_turn=t.id
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
-             WHERE t.id<current.id AND t.from_user_id=?2 AND t.execution_harness=?3
-               AND t.execution_generation=current.execution_generation AND
-                  (t.native_thread_id IS NOT NULL OR t.execution_native_scope='resume_unavailable')
+             WHERE t.id<current.id AND t.id>?4 AND t.from_user_id=?2 AND t.execution_harness=?3
+               AND t.execution_generation=current.execution_generation AND t.native_thread_id IS NOT NULL
                AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
-             ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name()],
+             ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name(),cutoff],
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
                 scope:r.get(3)?,body:r.get(4)?})).optional()?;
         let after = prior.as_ref().map_or(0, |prior| prior.input_row);
-        if let Some(signed) = signed_predecessor(&conn, input, target, body, after)? {
+        if cutoff == 0
+            && let Some(signed) = signed_predecessor(&conn, input, target, body, after)?
+        {
             return Ok(signed);
         }
         if let Some(PreviousExecution {
@@ -363,6 +365,7 @@ impl Store {
         local: i64,
         body: &Value,
         prepared: &Value,
+        activation: Option<(&crate::store::model_activation::ModelLaunch, bool)>,
     ) -> Result<bool> {
         let session = prepared["native_session_id"]
             .as_str()
@@ -381,11 +384,27 @@ impl Store {
         {
             return Ok(false);
         }
+        if crate::store::topic_native_predecessor_on(&tx, local)?
+            .is_some_and(|previous| previous != session)
+        {
+            return Ok(false);
+        }
         let changed=tx.execute("UPDATE turns SET native_thread_id=?1,execution_native_scope=?2,execution_body=?3
             WHERE id=?4 AND status='running' AND native_thread_id IS NULL
              AND execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)",
             params![session,scope,body.to_string(),local])?;
         if changed != 1 {
+            return Ok(false);
+        }
+        if let Some((expected, charge)) = activation
+            && !super::super::model_activation::reserve_on(
+                &tx,
+                current.session,
+                local,
+                expected,
+                charge,
+            )?
+        {
             return Ok(false);
         }
         tx.execute(
@@ -429,6 +448,9 @@ impl Store {
             ("queued", None) => ("failed", "claude_rejected"),
             _ => bail!("Portable turn is already settled or unexposed"),
         };
+        if current.phase == "sending" && (refused || outcome["phase"] == "not_submitted") {
+            super::super::model_activation::refund_on(&tx, local)?;
+        }
         let visible = reply.map(crate::interaction::visible_answer);
         if current.phase == "sending" {
             super::super::retain_claude_session_usage_on(&tx, local, outcome)?;

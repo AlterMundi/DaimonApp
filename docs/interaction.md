@@ -95,14 +95,75 @@ Use absolute paths for the launcher, selector and interpreter. Prepare a complet
 package in a sibling version directory of the selector. Package the selected
 entry with its shared relative modules. For an in-tree adapter, archive the
 `adapters/` tree from its exact Git revision. Keep the release directory
-immutable while selected or in use. Pin both the command and any matching
-preflight to the same selector, interpreter, entry and profile. Before replacing
-the selector, invoke that preflight against the candidate through a temporary
-sibling selector. Then replace the live selector symlink by atomic rename in
-its parent directory. Future worker processes use the new package.
+immutable while selected or in use. Pin the worker and preflight commands
+to the same selector, interpreter, entry and profile. Activate the candidate
+with the same launcher's selection command:
+
+```text
+PYTHON SELECTED_WORKER --activate SELECTOR CURRENT_RELEASE NEW_RELEASE INTERPRETER RELATIVE_ENTRY [PREFLIGHT_ARGS...]
+```
+
+Use sibling directory names for the releases. This command runs the candidate
+preflight while holding the selection lock and atomically replaces the symlink
+if the preflight passes and the expected selection still matches. Future worker
+processes use the new package.
 An existing worker has already resolved its entry to the previous package and
 keeps that version, including its relative imports and files. Roll back by
 reselecting the previous package. Retain it until its last worker exits.
+
+Use this path for Claude console collector fixes and other adapter-only
+changes. Check the serving Gateway PID and the old worker's pinned package
+across selection, then verify a new worker resolves to the selected package.
+A selector change leaves existing attempts on their original workers. Recover
+an already accepted attempt through its retained receipt and native session.
+Reserve Gateway binary replacement for changes to the Gateway itself.
+
+If a retired Claude console collector lost its final outcome, the local
+owner can run `input recover-claude-console INSTRUCTION` for the exact
+uncertain original. Gateway verifies the retired broker's journal, signed
+body, logical generation, original marker and the native reply's linked
+terminal records. It adopts only a committed original with no brokered
+corrections and stores the result through ordinary publication and return
+writers. Recovery does not start Claude or resubmit the original. A repeat
+reads the same settlement. Recover subsequent definitively unsent Telegram
+originals with `input recover-retained-telegram INSTRUCTION`; that operation
+pins the just-reconciled native session and respects the ingress epoch.
+
+If a retired Claude console completed an earlier reply but left its last
+accepted correction unanswered, the local owner can run
+`input reconcile-claude-console INSTRUCTION` for that exact correction. Gateway
+requires matching broker and native transcript receipts on the current logical
+generation and an idle receiver without a newer bound turn. It records the reply
+as unconfirmed and releases only that attempt's resume fence. Neither the
+original nor the correction is submitted again. The next admitted input can
+resume the same Claude session with its retained transcript.
+
+If a Claude console worker exited after preparation and its broker never
+recorded any release decision, the local owner can use
+`input recover-unreleased-claude-console INSTRUCTION` for the exact direct
+Telegram original. Gateway requires a terminal, matching broker journal with
+no second input and no native acceptance receipt. It keeps that failed attempt
+and uses the ordinary same-session recovery writer to submit the original once.
+
+When a retired Claude console command closed while its only correction was
+still being incorporated, the local owner can use
+`input recover-claude-console-correction INSTRUCTION`. The broker must
+identify the exact correction and the native transcript must link its user
+record to the final answer and Stop receipt. The original command reply
+remains retained. Gateway settles and publishes the correction's actual
+answer through its ordinary result writer and clears the matching fence.
+
+For a Gateway binary replacement, the owner socket can arm
+`rollout begin UUID` before checking active resident workers.
+`rollout status UUID` reports how many routed portable turns still lack their
+resident binding. `ready` is the preflight check for a continuity-preserving replacement. The fence
+retains new portable originals before native preparation and keeps SQLite
+available to existing workers and the old collector. The successor requeues
+the confirmed unsent originals under their retained binding and epoch,
+including portable session handoffs already queued before replacement.
+Steering and the receipt paths of existing turns stay available.
+If the replacement is abandoned, `rollout cancel UUID` releases the matching
+fence. A fence applies only to its writer and expires after three minutes.
 
 This first configuration change uses the existing Gateway release procedure.
 The launcher is an adapter-package selector. Replacing the Gateway executable
@@ -370,6 +431,49 @@ Interaction and TeleDaimon are alternative ingress surfaces. Explicit Matrix
 messaging retains its own signed identity and receipts. A direct human turn
 carries the authenticated human actor to the selected adapter.
 
+#### Continuity when the selected harness changes
+
+The logical topic remains the owner of its workspace, repository bindings,
+project checkpoint, canonical conversation, and pending work. Each execution
+resolves the signed embodiment of the same being and that harness's native
+session, provider credentials and local execution state. A native session ID
+belongs to its harness. Returning to a harness should resume its retained
+session when the binding is still valid.
+
+The receiving contract for the first turn after a harness change is a separate
+Gateway-authored continuity block before the exact current original. It tells
+the receiver which harness previously served the topic, which harness is
+receiving it, and whether it opened or resumed a native session. The receiver
+uses that block and the topic's normal workspace and project context to
+recover continuity before acting on the original.
+
+When a previously used harness returns, resume its retained native session
+and send the same block on the first turn back. Include the elapsed time
+since that session's last verified topic activity, when known, and identify
+the interval covered by the Observer update. The receiver already has its
+older native history. It uses the new summary to learn what happened while
+the other harnesses served the topic. An ordinary follow-up in the same
+active harness does not repeat the handoff.
+
+Refresh the topic's Observer summary with the retained delta from the same
+owned conversation before handing it over. Pass the resulting committed
+summary, its source revision and any exact supporting exchanges the receiver
+needs. The summary must cover decisions, corrections, unfinished work and
+uncertain effects in the observed history. Improve the Observer's source
+coverage or summary when it cannot provide enough context to continue. Use
+this same synthesis for the entry contract. Native compaction remains local
+to the harness. If Observer has a source gap, identify the missing coverage
+and retain the original; a summary cannot authorize replay or carry forward
+privileges from an earlier session.
+
+The common handoff is a target contract. Today the portable startup path
+explicitly attaches a history seed and project context to qualifying Claude
+turns. Observer's semantic refresh still reads the Codex native thread.
+To serve this contract, let Observer reconcile canonical topic history and
+native evidence across harnesses while retaining the source harness and
+cursor for each entry. A retained Observer card alone does not establish that
+the new harness received the current conversation.
+
 | Area | Remaining Codex assumption | Shared contract |
 | --- | --- | --- |
 | Dispatch and routing | The current Codex native slot is stored on the session. Direct Claude admission has a specific route and the delegated-target writer expects a Codex thread. | Resolve a logical destination, pin its harness and generation before exposing the original, then use the selected adapter through the existing Gateway journal and worker. |
@@ -469,9 +573,10 @@ selected native session through the existing turn journal. A condition uses
 Claude's native goal loop and `/goal clear` clears that session's goal.
 Gateway recognizes Claude's clear aliases without regard to letter case, so
 they can still address the selected writer after a previous uncertain result.
-The adapter refuses `/goal pause` and `/goal resume` in any letter case,
-since Claude Code would treat these as new conditions.
-Forwarded messages and session-authored context cannot invoke native commands.
+The Gateway handles paired `/goal pause` and `/goal resume` through its
+[Claude goal control path](goal-service.md#live-claude-console-control).
+A forwarded payload carries no authority for native commands. Only a paired
+direct input or the scoped goal operation can select a native goal command.
 The worker first checks that its selected SDK session advertises the command.
 Gateway does not publish a Codex goal snapshot or apply an old Codex intent for a topic
 currently assigned to Claude. The shared goal controller still needs a
@@ -783,17 +888,83 @@ different destination. Only deliberate top-level selectors route: quoted code,
 quoted hashtags and incidental mentions remain ordinary content. An explicit
 selector overrides inherited reply focus.
 
+### Change the backend of an existing topic
+
+Use the paired human's request and the topic's stable selector to resolve its
+owned logical session. A backend change selects where future turns run.
+The topic, saved instructions, workspace, native histories, goal state and
+accounting remain associated with their existing records. Each harness keeps
+its own native history. Pass relevant work across harnesses through the
+existing project checkpoint or attributed topic history.
+
+1. Read the current effective harness, selected worker and account, workspace,
+   target activity and native goal state. Wait for the target's active turn to
+   finish. Inspect queued or unresolved originals against their existing
+   execution bindings before proceeding. Keep uncertain receipts for
+   reconciliation.
+2. Use the receiving Gateway's scoped topic selection control if it advertises
+   one. In a configuration-managed deployment, edit the existing target's
+   `harness` in the profile selected by the running service. If the topic is
+   currently discovered, add exactly one target for that same topic ID. For
+   example, with an existing direct Claude worker configured:
+
+   ```toml
+   [[interaction.targets]]
+   name = "Research"
+   topic_id = 8
+   harness = "claude"
+   ```
+
+   Keep the current selector for an already configured target. For a new
+   configuration entry, use an eligible unique routing alias and keep the
+   Telegram title. Preserve the target's current workspace, account and other
+   settings unless the request changes them. Apply the profile through the
+   receiving service's maintained selection procedure. If selection requires a
+   listener replacement, follow [collector verification](interaction-fleet-updates.md#collector-verification-after-a-listener-replacement)
+   and keep the exact identities of unrelated in-flight turns.
+3. Read back the effective harness and selected worker for the same topic.
+   Verify the prior native history and any existing goal/accounting snapshot
+   against their original bindings. Report the next-turn selection from that
+   readback. Verify actual execution separately using the first ordinary
+   message on the new backend. The switch itself sends zero prompts.
+4. To reverse the change, restore that topic's previous selection through the
+   same writer and verify it again. Leave input, native and delivery journals
+   in place. On an ambiguous apply result, inspect the effective binding and
+   retained receipt before taking another action.
+
+### Direct portable Telegram ingress
+
 For an existing work topic, set `harness = "claude"` on its target and enable
 the configured direct Claude worker. The topic keeps its logical session and
 retained Codex history. New messages use Claude's native session and the
-topic's saved session instructions. Both TeleDaimon and Gateway must carry the authored-text observation
-from the Bot API poll. Only direct text from the configured paired human
-starts a portable turn through that topic. Forwarded text and attachments stay
-in the ingress journal without opening a model turn. An older adapter cannot
-assert authored text. Use `/interaction retry <instruction>` as the paired
+topic's saved session instructions. TeleDaimon supplies the direct-author
+and forwarding observations from the Bot API poll. In an owned portable topic,
+a manual forward from the paired human retains the exact text or caption and
+the original sender metadata. Gateway submits those as quoted context.
+Supported files use that connector's existing attachment limits. A forward
+cannot authorize a native command, a controller operation or routing into a
+different topic. Older adapters cannot supply discarded provenance. Use `/interaction retry <instruction>` as the paired
 human to recover an exact known-unsent instruction. The general Codex
 `/retry <turn>` does not replay portable work. Existing Stop controls and
 `/interrupt` remain scoped to their selected operations.
+
+For a specific legacy text forward that the old adapter journaled without
+admitting, the paired owner can select `input recover-legacy-forward JSON`
+on the local owner socket. Supply `chat_id`, `thread_id`, `message_id`,
+`update_id` and the expected Claude `native_session`. Gateway requires the
+exact same topic and latest confirmed session, and refuses evidence of a
+prior dispatch. The native packet labels authorship unverified. A repeated
+selection returns the existing instruction without resending it.
+
+For a failed local Codex collection boundary whose exact native turn completed,
+the local owner socket accepts `input retain-codex-final JSON` with
+`local_turn`, `native_thread` and `native_turn`. Gateway reads the final from
+Codex and retains it in canonical history under the existing owner and
+generation. A later physical turn of the same local collection requires an
+exact stored native input receipt. Any inputs with that exact receipt are
+marked settled after Codex confirms completion. Duplicate observations reuse
+the same item. This operation preserves the local collection outcome and
+reserves no Telegram delivery.
 
 ## Durable request state
 
@@ -917,6 +1088,152 @@ transport state and instruction IDs. `/interaction cancel ID` withdraws only
 known-unsent input; `/interaction retry ID` selects retained known-unsent input
 for recovery. Other native controls remain available in their own conversation.
 These operations do not initiate coordinated global Stop.
+
+A topic keeps its native session when the next message arrives. The Gateway checks
+the session before sending input. If the selected session cannot be resumed, the
+original stays saved. An explicit `/new` rotates the topic generation and lets
+the next original establish a fresh native session. Gateway keeps the history it already retained for the
+topic. Send a short handoff to give the fresh session the context it needs.
+The original with the resume failure is never sent to the replacement
+automatically. The Gateway logs the failed continuation reason and local turn.
+Codex also supports an
+explicit project-successor reservation for a missing rollout. A quota cut or an
+unconfirmed outcome does not authorize a new session.
+
+For an idle owned Claude work topic, the local owner may explicitly replace
+its native session without rotating the logical conversation generation or
+withdrawing pending session requests. First retain a held handoff to the
+topic under the exact accepted human authorization. Use
+`--control CONFIG topics renew-claude '{"topic":THREAD,"predecessor":"UUID","original":"UUID","handoff":"UUID"}'`
+with that handoff and the current Claude session. The command retains the
+previous session and its receipts. It starts no inference. Release the
+selected handoff with `hold release UUID` and verify the new Claude session
+in the worker receipt. Do not resubmit old inputs.
+
+For a stalled direct Telegram input in an idle Claude topic, the local owner can
+select its exact journal instruction with
+`--control CONFIG input recover-retained-telegram INSTRUCTION`. Select the oldest
+eligible original. The operation accepts queued and retained-unsent inputs when the
+current topic generation has a completed, accepted Claude session or one with
+a confirmed interruption and an accepted input. It retains the
+original, wakes the existing topic worker, and requires that exact native session
+at submission. Inputs with native acceptance or uncertain exposure cannot be
+recovered this way. Check native acceptance before selecting the next original.
+Queue admission and Telegram delivery have separate receipts.
+
+A legacy Code Mode attempt can retain an uncertain reply after the console
+has confirmed a targeted interruption. The local owner can run
+`--control CONFIG input reconcile-claude-console-interrupt INSTRUCTION` for the
+root original. Gateway requires the released resident journal to match the
+same native session, its committed input, the interruption, and acceptance of
+every submitted correction. This records the interruption and leaves the reply
+unconfirmed. The next eligible original can continue in the same session.
+
+For the ordinary Claude SDK, a retired worker can leave an accepted original
+without a terminal reply. Use `input reconcile-claude-sdk-abort INSTRUCTION`
+only when the resident journal proves an explicit worker abort after acceptance
+of the one committed original, with no additional submissions. Gateway checks
+the current ordinary worker, signed body, native scope and generation. The
+original and its outcome remain uncertain. Only a different, definitely unsent
+message may use the pinned session after reconciliation.
+
+When an ordinary SDK worker exited normally at a provider quota limit after
+some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
+Gateway checks the released resident journal for the exact committed native
+session and scope, a terminal quota result, and acceptance of every written
+steer. This makes the session eligible to continue from a different original.
+The earlier work and reply remain uncertain. The command performs no native
+submission.
+
+When a routed turn opens live steering or releases its writer, queued
+paired originals from Telegram and Conversation are considered before
+attributed session requests and returns. Each priority keeps its existing
+queue order. An already submitted native operation keeps its own receipt
+and may still need to reach a native tool boundary before accepting a steer.
+Inside the running turn, an attributed steer also waits for earlier steers
+of that turn, as described under session requests.
+
+Aggressive steering lets such a paired original reach the running turn sooner
+in the resident Claude console. The owner console profile selects a mode per
+input kind: `"aggressiveSteer"` for typed text (`"off" | "auto" | "on"`;
+`true` means `"on"`) and `"aggressiveSteerVoice"` for voice transcriptions
+(`"off" | "auto" | "on" | "reactive"`; `true` means `"reactive"`). A missing
+key or `false` is `"off"`, which behaves exactly as before. Otherwise the
+console offers `steerToolCancel` with `steerModes`, Gateway echoes them, and
+marks a direct paired original (never an attributed request, return or Tribu
+source) with `"priority":"human"` and its `"kind"` (`text` or `voice`). A
+direct Telegram voice original then also steers the running turn, with its
+machine-transcription attribution, instead of waiting for the next turn.
+
+The console classifies each marked message as `stop`, `urgent` or `normal`
+without a model and without logic tied to a language
+(`adapters/claude/steer_intent.py`). Every language lives in the data file
+`adapters/claude/steer_lexicon.json` (stop, voice_stop, urgent, negation,
+question and filler phrases; es, en, pt, fr, de, it, ru, ja and zh today), so a
+language or phrase is added without code changes. Matching is case- and
+accent-insensitive on whole words, or on substrings in scripts written without
+spaces.
+
+- A stop order is a short message whose core, after fillers and a separated
+  vocative such as the being's name, is exactly one stop phrase. Questions
+  never are, and negated or prepositional uses ("no pares", "para mañana",
+  "don't stop") are not the core phrase, so they stay normal.
+- Voice in `"reactive"` also accepts the voice_stop phrases (such as "esperá",
+  "wait", "待って") and a short utterance made only of one repeated token
+  ("para, para", "wait wait", "停停停") in any language.
+- `!!` or a leading `!`, a high uppercase ratio among cased letters (scripts
+  without case skip it), a repeated short token, or an urgent phrase anywhere
+  raise urgency only.
+
+Outcomes:
+
+- `stop`: the console withholds the message and reports `steer_stop`. Gateway
+  returns it to the queue and sends the existing explicit turn interruption,
+  so the message itself starts the next turn.
+- `urgent`: delivered early by cutting one safe tool call (below).
+- `normal`: delivered early in `"on"` and `"reactive"`, and at the next safe
+  point in `"auto"`.
+
+An explicit interruption still takes precedence. Tone never changes the
+safety decider, which then looks at the one running native tool call.
+Only a foreground `Bash` command it recognizes as a wait,
+an observation or a read with no file output (for example `sleep`, polling
+loops of `test`/`sleep`, `gh run watch`, `tail -f`, `rg`, `git log`) is cut:
+the worker sends SIGTERM (then SIGKILL after three seconds) to that call's own
+process group, identified by its exact command among the native process's
+children. Claude receives that call's failed result and absorbs the queued
+correction in the same turn. Writes, redirections to files, git/gh mutations,
+deploys, migrations, builds, command substitution, unknown commands, background
+launches, in-process tools (`Read`, `Poll`, `Edit`, `REPL`, MCP, subagents)
+and parallel tool calls are never cut; the correction waits for the next tool
+boundary as before. At most one call is cut per waiting correction.
+
+Each decision is diagnostics only. The worker appends the intent decision
+`{steerId, kind, outcome, reason}` and each tool decision
+`{toolUseId, tool, decision, reason}` to `steer-decisions.jsonl` in its console
+state (rotated at 256 KiB) and reports the tool labels to Gateway as a
+`steer_tool_decision` frame and stop labels with `steer_stop`, which Gateway logs under the
+`daimon_gateway::steer_decider` target. Command and message text are never reported, and no
+reply, draft or user surface shows the decision. The console reports
+`steerSubmitted` (and, when interrupted, `cancelled`) for every correction it
+wrote, so a withheld stop order or an unwritten correction returns to the queue.
+
+A voice stop interrupts the native turn only. Spoken playback runs on the
+human's device and is not reachable from Gateway; stopping it on a voice stop
+is follow-up work in the device clients. Playback interruption alone never
+interrupts the native turn.
+
+During a native Claude Code Mode goal, a correction can receive its own
+reply before the goal finishes. Gateway accepts the reply only for the exact
+incorporated human original. The console requires a native answer explicitly
+marked as a reply to that correction, plus either Claude's receipt that the same
+goal continued or a successfully run follow-up tool from the same native
+response. The transport marker is removed from the reply. Gateway retains it and
+reserves it once through the usual Conversation and Telegram delivery paths.
+The goal's eventual final reply goes to its own original, independently of
+corrections that already received answers. A progress preview does not establish
+a reply. The correction response does not complete the goal or earlier
+attributed work.
 
 The existing owner executions share writer coordination so actual integrator work can reach a busy native session. Ordinary starts through goal, merge and Nexus controls do not consume the integrator capacity quota. A routed
 instruction joins that actual local execution; it does not wait behind an
@@ -1347,10 +1664,11 @@ only receiver metadata: it does not enumerate unrelated native histories, synthe
 summaries or start work. The resulting registry is shared by observer inventory,
 explicit selectors and dispatch; ownership is checked again by those operations.
 
-Configured and created destinations retain their assigned names. Discovered
-single-token titles are presentation labels; duplicate labels require `#tID`.
-Other titles use `#tID` directly, including titles that could impersonate a stable
-selector or collide with a Matrix target. Discovery does not change client grant
+An explicit owner rename updates the routing selector of an existing
+destination, including a target declared in configuration. This carries over
+the same stable topic ID, worker and native binding. Single-token titles can
+select a topic by name. Use `#tID` for duplicate names, multiword titles and
+titles reserved by another route. Discovery does not change client grant
 scope or expiry. Changing the receiving configuration changes its binding bytes;
 existing companion credentials require the supported explicit owner
 reauthorization before they can use that binding. The shared limit is 127 local targets plus the entry,
@@ -1394,19 +1712,35 @@ receipts. A previous binary can read the additive database schema but cannot
 recover those receipts.
 
 Existing topics, deliberate native forks and explicitly imported projects keep
-their workspaces. Use the topic workspace control such as Telegram `/cd` to
-select a project checkout when needed. The earlier
+their workspaces. Select the existing project checkout from the topic controller
+when a project already has a working tree. The earlier
 `interaction.independent_topic_workspace` remains a shared fallback for profiles
 with no per-topic root and for retained intents that already selected it.
 
-To attach a permanent folder to an existing owned topic, use the local owner
-socket. Read `topics workspace status TOPIC`, then pass its exact session ID to
-`topics workspace adopt TOPIC SESSION_ID`. Adoption reuses the recorded folder
-on retry while preserving the current working directory and native history.
-This folder-only operation can run during an active turn. Stop, maintenance
-and unfinished creation holds still apply.
-Verify the returned folder and directory before separately selecting a new
-execution directory with the ordinary workspace control.
+From the topic's active controller, call `topic_workspace` with
+`{"action":"status"}` to inspect its permanent folder and execution directory,
+or `{"action":"adopt"}` to allocate its permanent folder. This uses the owned
+topic and the configured workspace root on any conversation surface, including
+DaimonApp. Adoption reuses the recorded folder on retry and preserves the
+current execution directory and native history. Stop, maintenance and unfinished
+creation holds apply. The local operator can use `topics workspace status TOPIC`
+and `topics workspace adopt TOPIC SESSION_ID` through the same writer.
+Use `topic_workspace` with `{"action":"set_cwd","path":"/absolute/project"}`
+to select an existing checkout for subsequent turns without moving any files,
+rotating native history or changing the directory of an active turn. The
+equivalent local control is `topics workspace set-cwd TOPIC SESSION_ID PATH`.
+A worker profile that requires a fixed directory rejects a different checkout.
+The controller advertises the actions available for the current turn and
+profile. A Claude attributed return can read its own workspace status.
+An explicitly selected empty Claude topic starts in its new permanent folder
+when a root is configured. Existing topics keep their current binding until
+relocation is qualified. Use
+`topics workspace plan TOPIC SESSION_ID [CANONICAL_REPO]` to read the binding
+and selected Git commit before preparing a migration. The local operator then
+uses `topics workspace prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO]`,
+`commit TOPIC SESSION_ID MIGRATION_ID` and, before new input, `abort` with
+the same arguments. See
+[Preparing topic workspace migration](topic-workspace-migration.md).
 
 During an active paired-human turn in a Claude work topic, discover
 `topic_history` through the local Gateway controller. It searches earlier
@@ -1547,6 +1881,12 @@ Worker `capabilities` pairs each target's display title with its stable
 selector. Use the selector in the tool call, including for titles with spaces.
 For ordinary coordination, including sending an existing report to another
 topic for its work, omit `report_to_topic`. This works across harnesses.
+A request is visible by default when it comes from a paired human original,
+both topics belong to that human and the destination supports visible
+handoffs (Codex-served topics and portable adapters with selected reports;
+the target's `visible_handoff`). See [visible handoff notices](#visible-handoff-notices).
+Set `report_to_topic: false` to keep such a request private. Other
+destinations stay private when the flag is omitted.
 If Gateway returns `topic_report_destination_unsupported` with
 `admitted: false` for an intended internal handoff, correct the call in the
 same turn with the original request ID and omit that flag.
@@ -1556,7 +1896,32 @@ returns only the recent count and a latest ID. Use `list: true` for the
 latest sixteen dependencies. `session_receive` returns the selected record
 and canonical evidence, with the recent list available via
 `include_requests: true`. `session_request` acknowledges the admission
-without echoing the submitted text. A handoff
+without echoing the submitted text. If it is waiting behind an active turn,
+`waiting_for` describes the observed reason. A visible caller notice can
+include that reason before the notice is sent.
+
+A request from one owned topic to another enters the target's running turn as
+an attributed steer instead of waiting for that turn to end. This applies to
+Codex turns and to Claude workers that negotiated native steering, for both
+local requests and their canonical results, when the target topic does not
+require a preliminary acknowledgement. Its packet keeps the requesting
+session, parent instruction and local request ID. Each request keeps its own
+result: a declared answer covers only the request IDs it names, and a Claude
+live answer is tied to the one accepted request ID and native reply receipt.
+A Claude request incorporated into the turn's final answer is answered by that
+final result. Attachments, holds, Qwen and MiniMax turns, and work that
+requires its own acknowledgement keep their existing admission paths.
+
+Attributed steers have lower priority than the paired human. Within one
+running turn, a session-authored input is submitted only after every earlier
+steer of that turn has a native outcome; a Claude steer settles when the
+native turn reports incorporating it. Until then the request stays queued and
+`waiting_for` reports that it waits for earlier input. Human inputs are never
+held, so a human input that arrives meanwhile reaches the turn before the held
+request. If the turn ends first, held requests start the next turn in the same
+priority order.
+
+A handoff
 retained before its first local turn after a writer rollover is no longer in
 the active queue. Under the existing owner authority, recover its frozen request
 with `daimon-gateway --control CONFIG input handoff-recover LOCAL_REQUEST_ID`.
@@ -1593,6 +1958,10 @@ a provider that omits usage. A verified Claude rejection before work can be
 held until the retained profile reports capacity after its recorded reset.
 Ambiguous submissions and interrupted or partially executed work require
 inspection. They are ineligible for automatic retry.
+
+Consult-only arbiter topics (for example SabioGPT and SabioClaude) add
+Gateway-enforced reason/evidence, quota, token, single-answer and visibility
+rules to this path; see [arbiter-topics.md](arbiter-topics.md).
 
 Use `session_holds` for active holds linked to the current topic and
 `session_requests` or `coordination_graph` for the retained outcome. An owner
@@ -1680,6 +2049,27 @@ signals into the same receipts and enforces its own packet limits. An adapter
 without early incorporation evidence can publish after a canonical result
 settles if it supports selected reports. The current portable adapter
 qualification for selected reports is Claude.
+For topics selected in `handoff_acknowledgement_topics`, Gateway starts with
+an ordinary turn in the receiving native session. The prompt asks for a brief
+understanding of the handoff and intended approach, with any material concerns.
+It asks the model to read context as needed and leave changes for the work
+turn. The harness uses the topic's ordinary permissions. Gateway publishes the
+final acknowledgement as an ordinary message in the receiving topic and also
+in the caller's topic when the handoff selected visible reporting.
+
+After publication, Gateway automatically admits the original once in the same
+native session. Questions in the text do not require human confirmation. The
+work prompt asks the session to investigate, use existing authorized
+coordination channels when needed, and advance independent parts. If an
+essential prerequisite is still missing, the worker reports the specific
+impediment. The work pin verifies the exact native session and topic
+generation. An unconfirmed acknowledgement does not release the original.
+
+`tests/handoff_acknowledgement_io.py` exercises both surfaces with simulated
+native peers. Run `python3 -B tests/gateway_native_handoff_io.py GATEWAY_BINARY
+CODEX_BINARY` for the native App Server journey with a loopback provider and
+Telegram disabled. Use `--sandbox danger-full-access` for that owner policy.
+
 Connectors that can prove early native incorporation may negotiate an
 `input_accepted` receipt. Gateway retains the exact evidence on the admitted
 instruction and queues the attributed handoff for the selected destination
@@ -1703,6 +2093,42 @@ freezes its own destinations, and an attributed request can still use the
 active direct receipt.
 Telegram revalidates corrections and authorization before each attempted part.
 An uncertain send is left in its original queue record.
+
+### Visible handoff notices
+
+Every visible handoff is announced through the existing `topic_publications`
+queue. The default applies when `report_to_topic` is omitted, the caller's
+parent is a paired human original (an authenticated Conversation original
+or an exact Telegram receipt, never a Tribu or session-authored source), the
+request is not an onward helper chain, caller and destination are owned by
+the paired human in the same chat, and the destination supports visible
+handoffs: Codex-served topics, or a portable adapter with selected reports
+(Claude, Antigravity, Qwen, MiniMax; not Muse). Otherwise the request stays
+private. An explicit `true` keeps its existing refusal when these conditions
+fail; an explicit `false` is a private opt-out. Reusing a request ID without
+the flag keeps its retained choice.
+
+| When | Caller topic | Codex destination topic | Portable destination topic |
+| --- | --- | --- | --- |
+| Admission (same transaction) | `→ Request to #dest · queued` (or held) and the request text | `← Request from #caller · queued` and the text | Existing `portable_handoff_input` / `portable_report_request` |
+| Native acceptance | `▶ #dest started the request · running` (portable: only with early incorporation evidence) | `▶ Working on the request from #caller · running` | Existing early handoff projection |
+| Completed canonical return | `← Result from #dest` and the canonical result | `→ Result for #caller` and the canonical result | Existing `portable_report` |
+| Rejected, uncertain, canceled, failed after acceptance, hold canceled or expired | `✕ Request to #dest · <state>` | `✕ Request from #caller · <state>` | `✕ Request from #caller · <state>` |
+
+Notices use kinds `handoff_request`, `handoff_running`, `handoff_result`
+and `handoff_outcome`. Portable destinations never receive the first three,
+so their existing report is not duplicated. Outcome notices carry only the
+state, never helper text or drafts. Before each claim and each attempted
+part, the store rechecks the retained request, `report_to_topic`, both topic
+owners, the admission generation, withdrawal and, for results, the completed
+return. An outcome is also rechecked as still terminal: a requeued, re-held or
+later accepted input retires it, and a published result supersedes it. A
+failed check retires the notice. The destination's native progress, drafts and
+internal return keep their private audience. The notices are not subject to
+the `telegram_projection` presentation selection, but still require Telegram
+to be enabled. Bodies are plain text rendered through the existing escaped
+Markdown projection. Progress-only returns publish no result notice.
+
 
 A local dependency is a single level: another session's request or result cannot
 serve as a human parent. An accepted original human instruction can authorize at
@@ -1926,6 +2352,16 @@ See [retained generated files](retained-artifacts.md) for the explicitly configu
 immutable artifact store, logical audiences, device file entitlement and recovery.
 File preparation runs independently of native conversation progress.
 
+### Codex live turn completion
+
+The shared Codex collector waits for its exact physical turn terminal even if
+Core reports the thread idle first. The normal successful finish closes the
+collection checkpoint when the matching native final is already retained.
+Publication retains its own receipts. A missing terminal or final, an
+unconfirmed submission, and a yield to an active goal leave the corresponding
+observation available for recovery. Existing historical observations keep
+their original receipts and may still require exact native reconciliation.
+
 ### Long observer source turns
 
 The native source reader keeps a 48,000-byte history window. Individual turns
@@ -1938,7 +2374,7 @@ fit whole. Source-read failures emit fixed diagnostic categories, without privat
 conversation text. `tests/observer_io.py` exercises a long active turn and unchanged
 reinspection without new source work or repeated synthesis.
 
-### Owner-selected standing identity for Claude
+### Owner-selected standing identity for Claude, Antigravity and Muse
 
 Gateway can read one UTF-8 standing identity file from the receiving being's
 identity checkout and compose it into the Claude Code system preset. Select this
@@ -1949,6 +2385,7 @@ in the local Gateway profile:
 being_ref = "dm:being:v1:example"
 file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
 claude_topics = [123] # Gateway session record IDs
+claude_all_topics = false # true opts in all owned Claude topics, including future ones
 claude_identity_first_topics = [123] # optional subset, custom SDK prompt
 claude_matrix = false
 ```
@@ -1968,9 +2405,62 @@ custom SDK system prompt. The standing identity opens the Gateway-supplied
 text, followed by Gateway's Claude operating guidance. The installed SDK still
 prepends its own short platform banner on the provider request. Remove the
 session ID from this subset to restore preset plus append, or remove it from
-both lists to withdraw the standing file entirely. The Matrix route remains
+both lists to withdraw the standing file when all-topic selection is disabled. The Matrix route remains
 preset plus append. Changing this selection does not change the native session
 scope or tool inventory.
+
+Antigravity (agy ACP) and Muse topics select the same file with their own
+lists, each at the highest instruction rank its client protocol exposes:
+
+```toml
+[identity_prompt]
+antigravity_topics = [123] # or antigravity_all_topics = true
+muse_topics = [124]        # or muse_all_topics = true
+```
+
+agy receives the bytes in `session/new` and `session/load` as
+`_meta.antigravity.systemPrompt.append`, which agy advertises in `initialize`
+and appends to the end of its system instruction. The worker refuses to open a
+session when that capability is absent, and attests the SHA-256 of the bytes it
+placed in `prepare_submission`; Gateway requires that digest before it commits
+the original. agy keeps the append with the native conversation: identical text
+is not repeated on load, and a changed revision is added after the earlier one.
+Start a new native session to drop an earlier revision.
+
+Muse receives the bytes as `muse serve -c run.system_prompt_append=...`, an
+append to the provider's base (system) instructions. Muse records the effective
+value in a durable `runtime.session.metadata` record before each run. The worker
+reads that record for the run back from the session log and reports its digest;
+Gateway accepts a completed or subscription-limited Muse reply only with the
+selected digest, otherwise the result stays uncertain. Muse keeps the last append
+on the session when a later host omits it, so withdrawing the selection does not
+clear an existing session. Providers without base instructions, such as Muse's
+echo provider, refuse the run instead of running it without the identity.
+
+Read back each harness with `daimon-gateway --identity-prompt CONFIG SESSION_ID
+claude|antigravity|muse`. To check that the served text equals the identity
+repository's main, run
+`scripts/standing_identity_parity.py --gateway GATEWAY --config CONFIG --topic
+SESSION_ID --repo IDENTITY_CHECKOUT --ref origin/main --path IDENTITY_FILE`. It
+reports only digests, positions and the commit, and exits 1 when a harness is
+unselected or differs. CI runs it against the built executable with a fixture
+repository (`tests/standing_identity_parity_io.py`).
+
+Real-binary readback without accounts or provider traffic:
+
+```sh
+AGY_TEST_BINARY=/absolute/agy node --test adapters/acp/antigravity-turn.test.mjs
+MUSE_TEST_BINARY=/absolute/muse-bin node --test adapters/muse/turn.test.mjs
+```
+
+The agy case uses a loopback Gemini endpoint and checks that the provider-facing
+system instruction ends with the identity on fresh and loaded sessions. The Muse
+case uses the echo provider and reads the durable record.
+
+A paired Qwen profile can select an owner-controlled `standingIdentityFile`
+for its native ACP system identity slot. Supply the harness identity sentence
+and the standing identity in that one file. Qwen continues to compose its native
+operating rules and tools around this slot.
 
 Before advancing a selected Claude Code version, run the loopback probes with
 the selected SDK and executable. They use a synthetic provider and no account:
@@ -2625,3 +3115,13 @@ Source bodies, claims, delivery membership and original admissions remain
 immutable; reading or linking does not replay, publish, advance or retire work.
 
 The owner-local equivalent is `daimon-gateway --control CONFIG workflow result ID STEP REVISION OFFSET`; it uses the configured integrating entry and the same scoped reader, without a model lease or source mutation.
+
+
+### Reading a paired topic's history
+
+From a paired human's current Claude turn, call `topic_history` with a short
+`query` and, to inspect a different owned Claude topic, its exact `selector`
+such as `t123`. Omitting the selector searches the current topic. Gateway checks
+the target's ownership and currently selected local body and returns up to
+three attributed completed exchanges from its current conversation generation.
+The read never dispatches work or changes the selected conversation.

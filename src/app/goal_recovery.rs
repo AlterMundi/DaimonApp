@@ -55,6 +55,9 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Local holds remain pending");
         }
+        if super::goals::dispatch_gateway_goals(&app).await.is_err() {
+            tracing::warn!("Gateway goal continuations remain pending");
+        }
         if claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }
@@ -63,9 +66,15 @@ pub(super) async fn run(app: App) {
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
         }
-        if codex_enabled
+        let mailbox_alerts = app
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| cfg.mailbox_observation());
+        if (codex_enabled || mailbox_alerts)
             && let Some(settings) = &settings.alerts
-            && publish_alerts(&app, settings).await.is_err()
+            && publish_alerts(&app, settings, codex_enabled).await.is_err()
         {
             tracing::warn!(
                 "Goal recovery Alerts acceptance unavailable; immutable projection retained"
@@ -74,10 +83,28 @@ pub(super) async fn run(app: App) {
     }
 }
 
-async fn publish_alerts(app: &App, settings: &crate::config::GoalRecoveryAlerts) -> Result<()> {
+async fn publish_alerts(
+    app: &App,
+    settings: &crate::config::GoalRecoveryAlerts,
+    goals: bool,
+) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    app.shared.store.goal_recovery_alerts_prepare(settings)?;
+    if goals {
+        app.shared.store.goal_recovery_alerts_prepare(settings)?;
+    }
+    // Mail that stays untaken shares the same Alerts adapter and outbox.
+    if let Some(cfg) = app.shared.config.interaction.as_ref()
+        && cfg.mailbox_observation()
+        && cfg.human_id == settings.human_id
+    {
+        app.shared.store.mailbox_alerts_prepare(
+            settings,
+            cfg.human_id,
+            cfg.entry(),
+            Utc::now().timestamp_millis(),
+        )?;
+    }
     for payload in app.shared.store.goal_recovery_alerts_due(settings)? {
         if app.shared.shutdown.is_cancelled() {
             return Ok(());

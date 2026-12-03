@@ -48,6 +48,10 @@ The existing authenticated presentation result includes one compact
 `historical_failure_evidence` in `goal_inspect`, schema
 `telecodex.goal-failure-evidence/v1`: at most sixteen observations, an explicit
 `more` flag, bounded goal/error previews and full evidence retained privately.
+A terminal Codex `usageLimitExceeded` is reported as `subscription_quota`
+in historical evidence. This classification leaves automatic recovery eligibility
+unchanged. The native reset arrives in a separate account-scoped notification,
+so historical turn evidence carries no reset synthesized from that notification.
 Aggregate presentation never multiplies full objectives/provider details across
 targets. A separate `recovery` projection distinguishes retained authority,
 configured settings and current scheduler phase; historical failure evidence
@@ -500,3 +504,39 @@ A live quota continuation can read its topic's retained requests and canonical
 results once the pinned Claude session is bound. Those reads use the current
 owner, generation and active continuation claim. Reading a result in this turn
 does not start a helper, dispatch a return or establish new delegation authority.
+
+## Live Claude console control
+
+A paired human can send `/goal pause` or `/goal clear` to the topic that
+owns a running Claude console goal. This path requires the active worker
+to negotiate `liveGoalClear`. Gateway correlates the retained original,
+turn binding, native session and selected condition before sending the
+control. A fresh native clear sentinel confirms the outcome. Gateway
+retains the paused condition on the original's receipt and publishes the
+confirmation while the current response can still finish.
+
+The scoped `goal` operation can also admit pause or clear from a
+paired-authorized portable execution, including a request to its own topic.
+Admission returns immediately. The writer publishes the verified control
+receipt as an attributed result for the requesting session, with the
+request's original visibility.
+
+The signed foreground qualification can exercise this path against an
+actual disposable Code Mode console. Select
+`FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION=clear` with the existing
+`CLAUDE_TEST_LIVE_CONSOLE_WORKER` and `CLAUDE_TEST_LIVE_CONSOLE_PROFILE`
+bindings. Run once with `FOREGROUND_TEST_TELEGRAM_TOPIC=1` and once with
+Telegram disabled. The fixture requires the selected session's native mode,
+one visible pause receipt while Claude is still working, and eventual
+settlement of that same turn.
+
+A reattached collector reads the resident worker's recorded negotiation and
+written controls before admitting another one. An unconfirmed write remains
+retained without another submission.
+
+On a routed topic, an explicit paired `/goal resume` uses the confirmed pause
+in the same native session, scope and conversation generation. Gateway keeps the
+original command and rechecks the pause receipt before exposing the retained
+condition to Claude. A later goal mutation, including one whose effect is
+uncertain, makes the earlier pause ineligible. This restores the condition by
+setting it again through Claude's native command. Claude owns the run's counters.

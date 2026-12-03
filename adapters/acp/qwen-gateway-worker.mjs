@@ -1,4 +1,5 @@
-import { lstat, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -34,12 +35,13 @@ async function requireCleanProviderSettings(cwd, home) {
   }));
 }
 
-async function run(path) {
+async function ownerProfile(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
+  const identity = Object.hasOwn(profile, 'standingIdentityFile') ? ['standingIdentityFile'] : [];
   if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'model', 'providerKeyFile',
-    'bodyGuidanceFile', 'matrixStatusCommand'])
+    'bodyGuidanceFile', 'matrixStatusCommand', ...identity])
       || ![profile.binary, profile.cwd, profile.stateRoot, profile.providerKeyFile,
-        profile.bodyGuidanceFile].every(value => typeof value === 'string' && isAbsolute(value))
+        profile.bodyGuidanceFile, ...identity.map(key => profile[key])].every(value => typeof value === 'string' && isAbsolute(value))
       || !validObservationCommand(profile.matrixStatusCommand)
       || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(profile.model)
       || !closed(profile.body, BODY)
@@ -50,41 +52,62 @@ async function run(path) {
   if (!state.isDirectory() || state.uid !== process.getuid() || (state.mode & 0o077)) {
     throw new Error('Private Qwen state directory required');
   }
+  return profile;
+}
 
+async function prepareProfile(profile, signal) {
+  await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
+  if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
+  const document = await readBodyGuidance(profile.bodyGuidanceFile);
+  if (profile.standingIdentityFile) await readBodyGuidance(profile.standingIdentityFile);
+  await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
+  const credential = (await privateBytes(profile.providerKeyFile, 4096)).toString('utf8').trim();
+  if (!/^[!-~]+$/.test(credential)) throw new Error('Invalid Qwen subscription credential');
+  return { document, credential };
+}
+
+async function run(profile) {
   await runBoundedWorker(SCHEMA, profile, 'interaction_controller (matrix MCP Server)', async (input, native) => {
     const { signal } = native;
-    await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
-    if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
-    const document = await readBodyGuidance(profile.bodyGuidanceFile);
-    await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
-    const credential = (await privateBytes(profile.providerKeyFile, 4096)).toString('utf8').trim();
-    if (!/^[!-~]+$/.test(credential)) throw new Error('Invalid Qwen subscription credential');
+    const { document, credential } = await prepareProfile(profile, signal);
     const env = {
       HOME: profile.stateRoot,
       XDG_CONFIG_HOME: join(profile.stateRoot, 'config'),
       XDG_CACHE_HOME: join(profile.stateRoot, 'cache'),
       PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
       LANG: 'C.UTF-8',
+      ...(profile.standingIdentityFile ? { QWEN_SYSTEM_IDENTITY_MD: profile.standingIdentityFile } : {}),
       QWEN_CODE_SYSTEM_SETTINGS_PATH: SETTINGS,
       QWEN_CODE_SYSTEM_DEFAULTS_PATH: SETTINGS,
       OPENAI_API_KEY: credential,
       OPENAI_BASE_URL: TOKEN_PLAN,
       OPENAI_MODEL: profile.model,
     };
+    const acknowledgement = input.handoffAcknowledgement === true;
     return runQwenTurn({
       binary: profile.binary, cwd: profile.cwd, env, ...native,
       nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
-      model: profile.model, text: input.text, unrestricted: true,
-      instructions: '[Receiving body instructions from your signed Gateway profile]\n'
-        + document + '\nThe following content block is the current original.',
+      model: profile.model, text: input.text, unrestricted: !acknowledgement, acknowledgement,
+      instructions: acknowledgement
+        ? 'Read-only Gateway acknowledgement. Say what you understood and how you would proceed. Do not perform the work. Return only JSON with message and question. Set question to null unless an answer is required before starting.'
+        : '[Receiving body instructions from your signed Gateway profile]\n'
+          + document + '\nThe following content block is the current original.',
     });
-  }, { nativeSteering: true });
+  }, { nativeSteering: true, handoffAcknowledgements: true });
 }
 
 try {
-  const [flag, profile, ...extra] = process.argv.slice(2);
-  if (flag !== '--profile' || !profile || extra.length) throw new Error('Qwen owner profile required');
-  await run(profile);
+  const [flag, path, ...extra] = process.argv.slice(2);
+  if (!['--profile', '--check-profile'].includes(flag) || !path || extra.length) {
+    throw new Error('Qwen owner profile required');
+  }
+  const profile = await ownerProfile(path);
+  if (flag === '--check-profile') {
+    await access(profile.binary, constants.X_OK);
+    await prepareProfile(profile, AbortSignal.timeout(8000));
+  } else {
+    await run(profile);
+  }
 } catch {
   process.exitCode = 1;
 }

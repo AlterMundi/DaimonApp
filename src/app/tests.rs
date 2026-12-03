@@ -210,6 +210,43 @@ fn artifact_snapshot_retains_actual_bytes_with_partial_failure_and_no_path_autho
 
 #[cfg(unix)]
 #[test]
+fn claude_topics_with_the_same_workspace_have_distinct_output_namespaces() {
+    let (app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let mut defaults = sample_defaults();
+    defaults.cwd = root.path().to_path_buf();
+    let topic = |thread| {
+        app.shared
+            .store
+            .ensure_session(SessionKey::new(100, Some(thread)), 100, &defaults)
+            .unwrap()
+    };
+    let first = topic(7);
+    let second = topic(8);
+    let first_output = turns::prepare_topic_turn_workspace(&first, 5).unwrap();
+    let second_output = turns::prepare_topic_turn_workspace(&second, 6).unwrap();
+    assert_eq!(
+        first_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(first.id.to_string())
+    );
+    assert_eq!(
+        second_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(second.id.to_string())
+    );
+    let legacy = turns::prepare_turn_workspace(&first, 7).unwrap();
+    assert_eq!(
+        fs::read_dir(legacy.root.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert!(first_output.out_dir.is_dir() && second_output.out_dir.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
 fn artifact_snapshot_rejects_replaced_output_directory() {
     use serde_json::json;
     use std::os::unix::fs::symlink;
@@ -397,7 +434,69 @@ fn conversation_profile_does_not_spread_to_created_workers() {
     assert_eq!(actual.reasoning_effort, source.reasoning_effort);
 }
 
-fn sample_app() -> (App, NamedTempFile) {
+#[tokio::test]
+async fn arbiter_topics_refuse_goal_and_loop_control_on_every_gateway_path() {
+    let (mut app, _db) = sample_app();
+    let interaction: crate::interaction::InteractionConfig =
+        serde_json::from_value(serde_json::json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Work"},{"topic_id":20,"name":"SabioGPT"}],
+            "arbiter_topics":[{"topic_id":20,"daily_requests_per_caller":2,
+                "weekly_requests_per_caller":6,"max_request_tokens":1500,"max_answer_tokens":2500}]
+        }))
+        .unwrap();
+    interaction.validate().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(interaction.clone());
+    let arbiter = SessionKey::new(100, Some(20));
+    let work = SessionKey::new(100, Some(7));
+    assert!(goals::arbiter_goal_refused(&app.shared, arbiter));
+    assert!(!goals::arbiter_goal_refused(&app.shared, work));
+    for action in ["status", "set", "pause", "clear"] {
+        let objective = (action == "set").then_some("keep going");
+        let native = goals::session_control(&app, arbiter, 100, action, objective)
+            .await
+            .unwrap_err();
+        assert!(
+            native.to_string().contains("consult-only arbiter"),
+            "{action}"
+        );
+        let gateway = goals::gateway_control(
+            &app,
+            &interaction,
+            arbiter,
+            100,
+            "parent",
+            action,
+            objective,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            gateway.to_string().contains("consult-only arbiter"),
+            "{action}"
+        );
+    }
+    // Nothing was retained for the refused topic.
+    assert!(
+        app.shared
+            .store
+            .gateway_goal(arbiter, 100)
+            .unwrap()
+            .is_none()
+    );
+    // The owner reads the bounded usage log through the local owner socket.
+    let log = stopping::command(&app, 100, "arbiter usage 5", None)
+        .await
+        .unwrap();
+    assert_eq!(log["consultations"], serde_json::json!([]));
+    assert!(
+        stopping::command(&app, 101, "arbiter usage", None)
+            .await
+            .is_err()
+    );
+}
+
+pub(super) fn sample_app() -> (App, NamedTempFile) {
     let db = NamedTempFile::new().unwrap();
     let config = sample_config(db.path().to_path_buf(), sample_workspace());
     let store = Store::open(db.path(), &[100], &sample_defaults()).unwrap();
@@ -406,6 +505,7 @@ fn sample_app() -> (App, NamedTempFile) {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
         store,
@@ -1184,6 +1284,202 @@ async fn topic_dispatch_releases_a_retained_original_once_in_the_committed_works
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+async fn topic_workspace_migration_prepares_idempotently_and_keeps_the_native_session() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let previous = tempfile::tempdir().unwrap();
+    let canonical = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    let key = SessionKey::new(100, Some(13));
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_cwd(key, previous.path()).unwrap();
+    store
+        .set_session_codex_thread(key, "older-native-thread")
+        .unwrap();
+    store
+        .set_explicit_session_title(key, "Char Design")
+        .unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    git(canonical.path(), &["init", "-q"]);
+    std::fs::write(canonical.path().join("README"), "canonical\n").unwrap();
+    git(canonical.path(), &["add", "README"]);
+    git(canonical.path(), &["commit", "-qm", "Canonical fixture"]);
+    let pinned = git(canonical.path(), &["rev-parse", "HEAD"]);
+    let origin = canonical.path().canonicalize().unwrap();
+    let id = "018f0c7e-0000-7000-8000-0000000000aa";
+    let prepare = format!("prepare 13 {} {id} {}", stored.id, origin.display());
+
+    // Preparation creates the folder, checkout and continuity file only.
+    let first = creation::workspace_owner_command(&app, 100, &prepare).unwrap();
+    assert_eq!(first["state"], "prepared");
+    assert_eq!(first["continuity_created"], true);
+    assert_eq!(first["native_session"], "older-native-thread");
+    assert_eq!(first["repository"]["commit"], pinned);
+    let folder = store.topic_folder(key, 100).unwrap().unwrap();
+    let checkout = folder.join(
+        origin
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_start_matches('.'),
+    );
+    assert_eq!(first["target_cwd"], serde_json::json!(checkout));
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), pinned);
+    assert_eq!(
+        git(&checkout, &["config", "--get", "remote.origin.url"]),
+        origin.to_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("README")).unwrap(),
+        "canonical\n"
+    );
+    let continuity = folder.join("CONTINUITY.md");
+    assert!(
+        std::fs::read_to_string(&continuity)
+            .unwrap()
+            .contains(&pinned)
+    );
+    let current = store.get_session(key).unwrap().unwrap();
+    assert_eq!(current.cwd, previous.path());
+    assert_eq!(
+        current.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
+    assert!(git(canonical.path(), &["status", "--porcelain"]).is_empty());
+
+    // A retry with the same ID reuses everything, keeps the pinned commit and
+    // preserves an authored continuity file.
+    std::fs::write(&continuity, "Authored continuity.").unwrap();
+    std::fs::write(canonical.path().join("README"), "advanced\n").unwrap();
+    git(canonical.path(), &["commit", "-qam", "Advance canonical"]);
+    let mut retried = creation::workspace_owner_command(&app, 100, &prepare).unwrap();
+    assert_eq!(retried["continuity_created"], false);
+    retried["continuity_created"] = serde_json::json!(true);
+    assert_eq!(retried, first);
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), pinned);
+    assert_eq!(
+        std::fs::read_to_string(&continuity).unwrap(),
+        "Authored continuity."
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder)
+            .unwrap()
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".migration-"))
+            .count(),
+        0
+    );
+
+    // Other owners, other IDs and changed selections are refused.
+    assert!(creation::workspace_owner_command(&app, 101, &prepare).is_err());
+    let other_repo = tempfile::tempdir().unwrap();
+    git(other_repo.path(), &["init", "-q"]);
+    git(
+        other_repo.path(),
+        &["commit", "--allow-empty", "-qm", "Other fixture"],
+    );
+    let other = format!(
+        "prepare 13 {} 018f0c7e-0000-7000-8000-0000000000bb {}",
+        stored.id,
+        other_repo.path().display()
+    );
+    let entries = || std::fs::read_dir(&folder).unwrap().count();
+    let staged = entries();
+    assert!(creation::workspace_owner_command(&app, 100, &other).is_err());
+    let changed = format!(
+        "prepare 13 {} {id} {}",
+        stored.id,
+        other_repo.path().display()
+    );
+    assert!(creation::workspace_owner_command(&app, 100, &changed).is_err());
+    assert_eq!(entries(), staged, "a refused selection stages nothing");
+    let projectless = format!("prepare 13 {} {id}", stored.id);
+    assert!(creation::workspace_owner_command(&app, 100, &projectless).is_err());
+    assert!(
+        creation::workspace_owner_command(
+            &app,
+            100,
+            &format!("prepare 13 {} not-a-uuid", stored.id)
+        )
+        .is_err()
+    );
+
+    // A dirty or active checkout is preserved and blocks the switch.
+    let commit = format!("commit 13 {} {id}", stored.id);
+    std::fs::write(checkout.join("scratch"), "local").unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &commit).is_err());
+    std::fs::remove_file(checkout.join("scratch")).unwrap();
+    store.set_session_busy(key, true).unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &commit).is_err());
+    store.set_session_busy(key, false).unwrap();
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+
+    let committed = creation::workspace_owner_command(&app, 100, &commit).unwrap();
+    assert_eq!(committed["state"], "committed");
+    let current = store.get_session(key).unwrap().unwrap();
+    assert_eq!(current.cwd, checkout);
+    assert_eq!(
+        current.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &commit).unwrap(),
+        committed
+    );
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &prepare).unwrap(),
+        committed
+    );
+
+    // Before any input in the new directory the owner can restore the old one.
+    let abort = format!("abort 13 {} {id}", stored.id);
+    let reverted = creation::workspace_owner_command(&app, 100, &abort).unwrap();
+    assert_eq!(reverted["state"], "reverted");
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+    assert!(
+        checkout.join("README").exists(),
+        "staging is preserved, never deleted"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
 async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     let (mut app, _db) = sample_app();
     let root = tempfile::tempdir().unwrap();
@@ -1207,6 +1503,58 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
         .unwrap();
     let before = store.conversation_request_binding(100, key).unwrap();
     let selected = format!("adopt 13 {}", stored.id);
+    let plan = format!("plan 13 {}", stored.id);
+    let preview = creation::workspace_owner_command(&app, 100, &plan).unwrap();
+    assert_eq!(preview["changes_applied"], false);
+    assert_eq!(preview["native_relocation"], "requires_exact_resume_proof");
+    assert_eq!(
+        preview["execution"]["native_session"],
+        "older-native-thread"
+    );
+    assert_eq!(preview["writer_held"], false);
+    assert_eq!(
+        preview["workspace"]["working_directory"],
+        serde_json::json!(checkout.path())
+    );
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &plan).unwrap(),
+        preview
+    );
+    let canonical = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(canonical.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Canonical fixture",
+    ]);
+    let repo_plan = format!("{plan} {}", canonical.path().display());
+    let selected_repo = creation::workspace_owner_command(&app, 100, &repo_plan).unwrap();
+    assert_eq!(
+        selected_repo["repository"]["origin"],
+        serde_json::json!(canonical.path().canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_repo["repository"]["commit"],
+        run_git(&["rev-parse", "HEAD"])
+    );
+    assert!(run_git(&["status", "--porcelain"]).is_empty());
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert!(creation::workspace_owner_command(&app, 101, &plan).is_err());
     assert!(creation::workspace_owner_command(&app, 101, &selected).is_err());
     assert!(creation::workspace_owner_command(&app, 100, "adopt 13 1000").is_err());
     assert!(
@@ -1218,8 +1566,15 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     let turn = store
         .record_turn_started(stored.id, &sample_turn_request(key))
         .unwrap();
+    let project = checkout.path().join("Project Checkout");
+    std::fs::create_dir(&project).unwrap();
+    let set_cwd = format!("set-cwd 13 {} {}", stored.id, project.display());
+    let stale_cwd = format!("set-cwd 13 1000 {}", project.display());
+    assert!(creation::workspace_owner_command(&app, 101, &set_cwd).is_err());
+    assert!(creation::workspace_owner_command(&app, 100, &stale_cwd).is_err());
     let hold = "native_writer_hold:100:13";
     store.save_bot_state(hold, "fixture-hold").unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &set_cwd).is_err());
     assert!(creation::workspace_owner_command(&app, 100, &selected).is_err());
     assert!(store.topic_folder(key, 100).unwrap().is_none());
     store.take_bot_state(hold).unwrap();
@@ -1253,6 +1608,26 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     assert_eq!(
         creation::workspace_owner_command(&app, 100, &selected).unwrap(),
         adopted
+    );
+
+    let selected_cwd = creation::workspace_owner_command(&app, 100, &set_cwd).unwrap();
+    assert_eq!(
+        selected_cwd["working_directory"],
+        serde_json::json!(project.canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_cwd["conversation_folder"],
+        adopted["conversation_folder"]
+    );
+    assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
+    assert_eq!(
+        store
+            .get_session(key)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("older-native-thread")
     );
 
     let interrupted = SessionKey::new(100, Some(14));
@@ -1326,10 +1701,13 @@ async fn sends_plain_text_to_the_active_turn() {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
                 attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -1375,10 +1753,13 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
                 attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -1411,10 +1792,13 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
                 attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -2732,6 +3116,7 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
         assistant_text: "answer".to_string(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     let failure_messages = Arc::new(StdMutex::new(Vec::<String>::new()));
     let failure_messages_sink = failure_messages.clone();
@@ -2817,6 +3202,7 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
         store,
@@ -2952,6 +3338,7 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
         store,

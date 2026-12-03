@@ -178,9 +178,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    # The complete suite reported every lifecycle case successful just before
-    # the 30-minute job cutoff; allow bounded process cleanup and final reporting.
-    timeout-minutes: 35
+    # The final lifecycle group can reach the 35-minute job cutoff after
+    # compilation and the preceding integration suites.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
@@ -204,8 +204,12 @@ jobs:
         run: |
           node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
+          python3 -B adapters/claude/code-mode-worker-test.py
+          python3 -B adapters/claude/steer_intent_test.py
       - run: cargo test --locked --no-default-features
       - run: cargo build --locked --release --no-default-features
+      - name: Qualify served standing identity parity with main
+        run: python3 -B tests/standing_identity_parity_io.py target/release/telecodex
       # Build retention is separate from subsequent journey qualification.
       - name: Record built receiving executable
         run: |
@@ -332,6 +336,9 @@ jobs:
       - run: python3 -B tests/heartbeat_io.py target/release/telecodex --inbox
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
+      - run: python3 -B tests/heartbeat_io.py target/release/telecodex --mailbox
+        env:
+          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
       - run: python3 -B tests/heartbeat_io.py target/release/telecodex --terminal-recovery
       - run: python3 -B tests/fixture_native_idle_io.py target/release/telecodex
       - run: python3 -B tests/request_turn_lifetime_io.py target/release/telecodex
@@ -358,7 +365,7 @@ jobs:
           # Bound the existing isolated fixture concurrency at four; retain every
           # case, log and nonzero exit result.
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
+              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_acknowledgement_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
               for job in concurrent.futures.as_completed(jobs):
                   suite, result = job.result()
                   print(f'{suite}: exit {result.returncode}', flush=True)
@@ -377,7 +384,8 @@ jobs:
           # Every suite owns its temporary native/HTTP peers, sockets and store.
           # Keep all existing gates and logs; at most four synthetic fixture processes.
           # Native/model work and physical devices are never shared by these suites.
-          suites = ('pending_io.py', 'merge_io.py', 'stopping_io.py', 'attachment_io.py', 'voice_io.py', 'goals_io.py', 'nexus_io.py', 'nexus_context_io.py', 'icons_io.py', 'stickers_io.py', 'reactions_io.py', 'fork_io.py', 'tribu_io.py', 'tribu_interaction_io.py', 'topic_projection_io.py', 'native_delivery_recovery_io.py')
+          # Start the longer native recovery suite with the first group.
+          suites = ('native_delivery_recovery_io.py', 'pending_io.py', 'merge_io.py', 'stopping_io.py', 'attachment_io.py', 'voice_io.py', 'goals_io.py', 'nexus_io.py', 'nexus_context_io.py', 'icons_io.py', 'stickers_io.py', 'reactions_io.py', 'fork_io.py', 'tribu_io.py', 'tribu_interaction_io.py', 'topic_projection_io.py')
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
               jobs = [pool.submit(qualify, suite) for suite in suites]
               for job in concurrent.futures.as_completed(jobs):

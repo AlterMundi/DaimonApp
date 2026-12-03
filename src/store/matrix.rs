@@ -119,9 +119,19 @@ impl Store {
                entry_session INTEGER NOT NULL,human_id INTEGER NOT NULL,message_id TEXT NOT NULL,
                binding TEXT NOT NULL,epoch TEXT NOT NULL,native TEXT NOT NULL,channel TEXT NOT NULL,
                owner TEXT NOT NULL,doc TEXT NOT NULL,created_at TEXT NOT NULL,
-               PRIMARY KEY(entry_session,human_id,message_id));"
+               PRIMARY KEY(entry_session,human_id,message_id));
+             CREATE TABLE IF NOT EXISTS distribution_jobs(
+               id TEXT PRIMARY KEY, sender TEXT NOT NULL, message_id TEXT NOT NULL,
+               message_hash TEXT NOT NULL, effect TEXT NOT NULL, destination INTEGER NOT NULL,
+               human_id INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'pending',
+               created_at TEXT NOT NULL,
+               UNIQUE(sender,message_id,effect,destination));
+             CREATE TABLE IF NOT EXISTS mailbox_observations(
+               session_id INTEGER PRIMARY KEY,
+               attempted_ms INTEGER NOT NULL, succeeded_ms INTEGER, failure TEXT);"
         )?;
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        inbox::migrate_distribution_on(&mut conn)?;
         super::add_column_if_missing(&conn, "interaction_matrix_requests", "claude_input", "TEXT")?;
         super::add_column_if_missing(&conn, "interaction_matrix_inbox", "handling", "TEXT")?;
         super::add_column_if_missing(

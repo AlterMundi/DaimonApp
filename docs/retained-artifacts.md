@@ -23,6 +23,13 @@ host's established data filesystem. The output anchor is captured before native
 execution and checked again when copying, including after restart. Each new
 response freezes its bounded filename/metadata selection: files added later
 cannot be attributed to an earlier response, and changed files are refused.
+Gateway gives Claude work turns an explicit output directory in the current
+input. Claude topics using the same working directory get distinct
+`.telecodex/topic-turns/<session-id>/` namespaces. Earlier paths and
+directories found by scanning the workspace do not designate current output.
+The dedicated namespace prevents accidental cross-topic discovery by looking
+for the latest turn in a shared directory. It does not change host-user
+filesystem permissions.
 Unchanged already retained files keep their original attribution and are not
 published again with every goal continuation. At most ten
 top-level regular files are considered per execution, with configured byte limits.
@@ -77,8 +84,8 @@ canonical artifact/destination identity owns one publication, including after
 restart; a lost acknowledgment remains uncertain and is not retried automatically.
 The primary web return and later native inputs remain independent of this upload.
 Text and files retain separate per-topic leases in that same queue, so slow
-uploads do not hold later text. A short plain caption identifies the file and
-its original canonical answer. Two upload buffers are allowed at once,
+uploads do not hold later text. The Telegram caption identifies the file.
+The complete canonical answer is sent separately. Two upload buffers are allowed at once,
 independently of native worker slots.
 
 A direct turn using these explicit features defers its source-file upload to that

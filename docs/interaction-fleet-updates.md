@@ -237,12 +237,20 @@ input can also own the same physical turn through an ordinary worker rather
 than an explicit attachment. Preserve that input and its publication authority;
 do not create another attachment or repeat the input to repair the verifier.
 
-For the selected physical turn, verify either a fresh current collector receipt,
-or a current running worker with an accepted source correlated to that exact
-native turn after the replacement. A running local row or an owner-command ACK
-alone is insufficient. If the native turn has finished, observe its retained
-terminal/result path instead. Keep the failed operator receipt and record the
-separate verification outcome; never rerun its completed selection phases.
+For the selected physical turn, verify a fresh collector observation or a
+running worker with an accepted source correlated to that exact native turn
+after replacement. An existing collection can span several native turns. Its
+original `first_turn` and local row ID may predate selection, while its current
+anchor names the physical turn being verified. Use that anchor with fresh
+reconciliation or retained output for the same turn. A running local row or an
+owner-command ACK alone is insufficient.
+
+If the native turn has finished, check the retained terminal result and the
+delivery receipt for the selected surface separately. If the turn is active and
+unowned, use exact `attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN` only
+when no previous attachment has an unresolved effect. Keep the failed operator
+receipt and record the later verification separately. Continue inspecting those
+exact identities after an ambiguous acknowledgment.
 
 ## Matrix profile changes and same-scope web companions
 
@@ -490,10 +498,14 @@ The current maintained OpenAI consumers have distinct contracts: Conversation
 reading uses the explicit Realtime2.1/mini binding; file ASR uses its selected
 `gpt-transcribe` binding; live transcription uses `gpt-live-transcribe`. The Live
 session builder and its creation-request validator, context composition, saved
-voice catalogue and Live speech renderer coherently select `gpt-live-1`.
+voice catalogue and Live speech renderer coherently select one configured model:
+`gpt-live-1.1` by default (`openai_live.model`), with deprecated `gpt-live-1`
+only by explicit configuration before its 2027-06-01 shutdown. Recorded
+`gpt-live-1` visits, transcript context and saved voices remain valid history.
 `session_options.model` is not a supported override. A proposed next Live version
 requires all those consumers to be qualified together; do not relax one literal
-or silently replace it with Realtime. Keep image/other vendor consumers in the
+or silently replace it with Realtime. See
+[model selection](interaction-public-gpt-live.md#model-selection). Keep image/other vendor consumers in the
 owning Cluster inventory rather than inventing an App image pipeline. A404 from
 the selected account/project for a candidate remains unavailable even when a
 public catalogue describes it. No candidate activation follows from this guide.

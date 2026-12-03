@@ -15,7 +15,7 @@ import uuid
 from .codex_voice_history import history_lock
 from .openai_live import LiveCall, LiveUnavailable, creation_request, fork_request, _text
 from .private_state import private_directory
-from scripts.speech_render import atomic, private_bytes, sync_directory, RenderError
+from scripts.speech_render import atomic, private_bytes, sync_directory, RenderError, LIVE_MODELS
 
 
 class LiveCreations:
@@ -66,6 +66,8 @@ class LiveCreations:
         if (not isinstance(owner, dict)
                 or self._owner(owner.get('human'), owner.get('frozen')) != owner):
             raise ValueError('Public Live creation owner is unavailable')
+        if 'model' in value and value['model'] not in LIVE_MODELS:
+            raise ValueError('Public Live creation model is unavailable')
         if value['state'] in ('created', 'closed'):
             call = value.get('call')
             if (not isinstance(call, dict) or not _text(call.get('session_id'), 1024)
@@ -825,7 +827,7 @@ class LiveCreations:
                     self._matches(value, owner, digest)
                     return self._result(value)
                 self.check_capture(value)
-                value.update(request_sha256=digest, state='creating',configuration_sha256=configuration,store_requested=spec.get('store') is True)
+                value.update(request_sha256=digest, state='creating',configuration_sha256=configuration,store_requested=spec.get('store') is True,model=spec['model'])
             else:
                 records, other_bytes = self._records()
                 active = self._active(records)
@@ -838,7 +840,9 @@ class LiveCreations:
                     raise LiveUnavailable('creation_storage_full')
                 value = {'schema': 'daimon.live-creation/v1', 'id': ident, 'owner': owner,
                     'request_sha256': digest, 'created_at': time.time(), 'state': 'creating',
-                    'configuration_sha256':configuration,'store_requested':spec.get('store') is True}
+                    'configuration_sha256':configuration,'store_requested':spec.get('store') is True,
+                    # Records written before this field were all gpt-live-1.
+                    'model':spec['model']}
             self._write(value)
         # No filesystem lock spans network I/O. The durable intent owns this
         # call across process loss; another writer cannot create or replace it.

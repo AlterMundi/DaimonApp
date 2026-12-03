@@ -35,6 +35,8 @@ mod forum;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
+#[cfg(unix)]
+mod handoff_acknowledgement;
 mod heartbeat;
 mod icons;
 mod interactions;
@@ -71,6 +73,7 @@ mod rename;
 mod routing;
 mod scoped_maintenance;
 mod session_requests;
+mod steer_modes;
 mod stopping;
 mod support;
 mod telegram_ingress;
@@ -79,6 +82,7 @@ mod tribu;
 mod turns;
 mod voice;
 mod workflows;
+mod workspace_migration;
 
 use crate::{
     codex::{
@@ -126,6 +130,7 @@ struct AppShared {
     heartbeat_loop_started_at: std::sync::atomic::AtomicI64,
     heartbeat_owner_held: std::sync::atomic::AtomicBool,
     goal_recovery_wakeup: tokio::sync::Notify,
+    handoff_ready: tokio::sync::Notify,
     config: Config,
     store: Store,
     telegram: TelegramClient,
@@ -212,10 +217,15 @@ struct ActiveTurnSteerHandle {
     harness: crate::execution::Harness,
     turn_id: i64,
     attributed_root: bool,
+    claude_goal_clear: Arc<StdMutex<Option<String>>>,
     physical_turn: Arc<StdMutex<Option<String>>>,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
     attachments: Arc<SteeredFiles>,
     controller_hint: Option<String>,
+    /// Shared by every clone of this turn's handle.
+    steer_gate: Arc<StdMutex<routing::SteerGate>>,
+    /// Aggressive steering modes the worker negotiated for this turn.
+    steer_modes: Arc<StdMutex<Option<steer_modes::SteerModes>>>,
 }
 
 impl ActiveTurnSteerHandle {
@@ -507,6 +517,7 @@ impl App {
                 heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
                 heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
                 goal_recovery_wakeup: tokio::sync::Notify::new(),
+                handoff_ready: tokio::sync::Notify::new(),
                 config,
                 store,
                 telegram,
@@ -602,6 +613,7 @@ impl App {
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
+        backend::recover_rollout_originals(self).await;
         stopping::start_control_socket(
             self.clone(),
             #[cfg(unix)]
@@ -631,6 +643,11 @@ impl App {
         });
         let heartbeat_app = self.clone();
         let heartbeat_loop = tokio::spawn(async move {
+            // Reattach retained Codex output as soon as the new Gateway owns
+            // the store. The periodic maintenance loop remains its fallback.
+            if native_recovery::startup(&heartbeat_app).await.is_err() {
+                tracing::warn!("Startup native output recovery remains pending");
+            }
             heartbeat_app.run_instance_heartbeat_loop().await;
         });
         *self
@@ -660,6 +677,7 @@ impl App {
             self,
             &self.shared.shutdown,
             Duration::from_secs((Self::BACKGROUND_MAINTENANCE_INTERVAL_SECONDS / 2).max(1)),
+            &self.shared.handoff_ready,
         )
         .await;
     }
@@ -756,6 +774,7 @@ impl App {
         }
         let direct_human_text = update.direct_human_text;
         let direct_human_attachment = update.direct_human_attachment;
+        let forwarded = update.forwarded_origin.is_some();
         let Some(message) = update.message else {
             return Ok(());
         };
@@ -842,8 +861,22 @@ impl App {
         if voice::handle(self, &message, from.id, direct_human_attachment).await? {
             return Ok(());
         }
+        if direct_human_text
+            && !message.has_own_attachment()
+            && routing::handle_telegram_handoff_reply(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                update.update_id,
+                text,
+            )?
+        {
+            return Ok(());
+        }
         if let Some((engine, profile)) = routing::portable_topic(&self.shared, topic_key) {
-            if !message.has_own_attachment()
+            if !forwarded
+                && !message.has_own_attachment()
                 && is_foreign_bot_command(text, self.shared.bot_username().as_deref())
             {
                 return Ok(());
@@ -939,6 +972,7 @@ impl App {
                 from.id,
                 topic_key,
                 (direct_human_text, direct_human_attachment),
+                forwarded,
                 engine,
                 profile,
             )
@@ -1295,6 +1329,17 @@ impl App {
         update: Option<i64>,
     ) -> Result<()> {
         match parsed {
+            ParsedInput::Forward(text)
+                if crate::interaction::arbiter::refused_control(&text)
+                    && goals::arbiter_goal_refused(&self.shared, session_key) =>
+            {
+                self.send_plain_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    goals::ARBITER_GOAL_REFUSAL,
+                )
+                .await?;
+            }
             ParsedInput::Forward(text) => {
                 let session = self.ensure_session(session_key, user.tg_user_id)?;
                 let request = TurnRequest {
@@ -3417,7 +3462,12 @@ impl App {
                             })
                         })
                 {
-                    continue; // A pending copy may already have joined a native turn.
+                    // A pending copy may already have joined a native turn. If
+                    // instead it left a reservation with no turn, release it.
+                    if let Some(id) = turn.interaction.as_deref() {
+                        routing::release_unstarted(&app, key, id, turn.request.from_user_id, &tx);
+                    }
+                    continue;
                 }
                 // A routed capacity wait must not occupy the native writer's
                 // input queue. A later ordinary input can start that writer;

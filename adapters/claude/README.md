@@ -81,6 +81,86 @@ outside the native stream can return to Gateway's queue. A write or execution wi
 an unconfirmed outcome retains the original without replay. This path never
 requests an immediate interrupt.
 
+### Code Mode terminal adapter candidate
+
+`code-mode-worker.py` speaks the Claude Gateway JSONL worker protocol for
+one paired-human or authorized attributed turn on an explicitly selected topic.
+Its private profile
+fixes the topic, workspace, selected subscription and signed body. An optional
+`configurationDirectory` selects the same Claude configuration for auth status,
+the PTY and native transcripts. Run `--check-profile PROFILE` to verify the
+direct subscription without submitting a prompt. In the Gateway command,
+append `--topic-models-v1` to include the owned topic identifier and optionally
+`--session-selection-v1` to accept the selected model and effort. Complete native onboarding
+and approve the exact dedicated workspace in Claude before selecting the worker.
+It waits for the native Code Mode readiness indicator, obtains Gateway's
+submission decision, and attributes the terminal response through the exact
+native user record and its descendants. Terminal screen contents are used
+only for readiness. The native JSONL supplies the actual answer and provider
+usage. A lost terminal or an unconfirmed answer after submission stays
+uncertain.
+
+The isolated test uses a synthetic terminal and covers fresh submission,
+journal refusal and resume, including an unrelated terminal record. When
+Gateway requests acceptance evidence, the worker emits one receipt only
+after an assistant request appears below the exact retained native original.
+Run the test
+with `python3 -B adapters/claude/code-mode-worker-test.py`. The candidate
+requires a terminal-native resume scope and refuses to take over a live SDK
+session. Retained startup context, attachment references and the turn output
+directory accompany the paired-human original. The standing identity uses the
+selected system prompt option. The native terminal loads a strict MCP config
+with the per-turn Gateway controller and the selected read-only DMK binding,
+when provided. No Gateway access token is passed to Claude. The worker accepts
+an exact Gateway interrupt after negotiation. Messages arriving during a turn
+use the existing topic queue until native steering is separately qualified.
+
+The synthetic PTY qualifies the same original through the native JSONL, exact
+resume, refusal and the controller relay. Qualify real inference and the
+receiving file and MCP behavior before pointing a dedicated topic at the worker.
+Keep the SDK route selected for all other topics.
+
+### Workspace relocation
+
+After an owner commits a topic workspace migration, Gateway sends
+`relocation: {sessionId, from}` with the new `workspace`. The SDK, console and
+Code Mode workers move that exact transcript with `transcript-relocation.mjs`
+or `relocate_transcript` and resume the same native session from the new
+directory. See [Preparing topic workspace migration](../../docs/topic-workspace-migration.md).
+
+### Claude as the integrating conversation
+
+Qualify Code Mode in a separate topic before changing the integrating
+conversation's connector. The Agent SDK integrating route currently exposes
+`capabilities`, `inputs`, `candidates`, `target_inputs`, `dispatch`,
+`conversation` and `conversation_part`. The last two read the attributed
+shared conversation feed. They do not independently qualify inspection of a
+selected worker's native history. Corrections use the original input and the
+receiving worker's steer or known-unsent queue contract.
+
+Compare the installed Code Mode connector against the existing integrating
+controller before selection. Use one synthetic paired original, one Codex
+worker, and one selected non-Codex worker. Keep native authentication,
+destination generation and visible receipts in the test. Cover:
+
+- General and selected-topic conversation search, quoted source readback,
+  complete canonical results, work history, and denied cross-owner reads.
+- Durable dispatch, topic creation, exact amendments, in-turn steer on
+  each capable worker, result delivery during and after a turn, and explicit
+  queued behavior on workers without steer.
+- Goal inspection and conditional create, edit, pause, resume and clear on
+  owned targets, with exact native revision, existing delegation, accounting,
+  and unsupported states. Include a Claude-owned and a Codex-owned goal.
+- Native questions and attributed answers, attachments and output artifacts,
+  pending routes, scoped interruption, and owner-selected Matrix and workflow
+  operations used by the current integrating conversation.
+- Lost acknowledgement, Gateway restart, provider quota refusal and recovery
+  on the same native session without duplicate work or duplicate output.
+
+Report capabilities separately for the integrating connector and the
+receiving adapter. Keep the existing general conversation on its selected
+route until the isolated pilot demonstrates the controls it actually uses.
+
 ### Gateway worker
 
 Launch `gateway-worker.mjs --profile <owner profile>` once for a selected
@@ -128,6 +208,15 @@ forking a new session. The layout includes names, resolved paths, and all other
 frontmatter, including native tool and context settings. A different layout
 does not inherit this compatibility. The worker still checks the complete
 inventory digest at the submission boundary.
+
+Use `--skill-resume-anchor PROFILE --layout-members` to obtain a reviewed
+baseline that also accepts additive installs from the same selected skill root.
+Set `skillContinuity.layoutMembers` to the returned map alongside its
+`layoutRevision`. Each baseline name, resolved path and layout must still
+match. Removal, path changes or frontmatter changes of baseline skills keep
+their ordinary scope check. This does not change account, workspace,
+permission or body checks. Keep the existing continuity anchor when adopting
+a reviewed compatible layout for a topic with native history.
 
 When adopting the feature for a retained native session, set
 `skillContinuity.previousRevision` to the exact verified inventory value that
@@ -191,6 +280,13 @@ The adapter supports native goal inspection, setting a condition and clearing
 it. It declines Gateway's `/goal pause` and `/goal resume` before native
 submission until those controls have a compatible implementation. A plain
 argument to Claude's native `/goal` command may replace the goal condition.
+A native goal keeps one turn open across its iterations. When Claude reports
+an iteration whose condition is not yet met (`active_goal`), the adapter sends
+that iteration's last root reply as a `checkpoint` progress frame. Gateway posts
+it in the Telegram topic as an ordinary message labeled with the iteration,
+at most 64 per turn and 3000 characters each. Checkpoints are progress only:
+the canonical final reply is unchanged, and a resident turn recovered after a
+Gateway replacement does not repost checkpoints it already emitted.
 Deploy and roll back the Gateway binary
 and Claude adapter together, since older workers reject the added start field.
 
@@ -268,7 +364,20 @@ uses `permissionMode: 'bypassPermissions'` with
 `allowDangerouslySkipPermissions: true` and Bash sandboxing disabled. The
 paired subscription uses the full native Claude Code tool preset unless
 `hostTools` explicitly selects a subset. The separate API-key worker keeps its
-existing subprocess credential protections and restricted catalog. Startup remains bounded. After the Gateway records submission,
+existing subprocess credential protections and restricted catalog.
+
+The preliminary acknowledgement for a cross-topic handoff has its own
+read-only tool catalog. It does not change the topic's configured permissions.
+The acknowledgement currently qualifies only through the SDK worker with
+explicit test topics in `interaction.handoff_acknowledgement_topics`. Keep this
+list empty on serving profiles until both conversation surfaces and the receiving
+worker are qualified. Gateway writes the preliminary answer to the receiving conversation journal and
+copies it to the origin when requested. DaimonApp can read the committed message
+with Telegram disabled. A Telegram-origin request on an enabled bot waits for
+the selected Telegram receipts. Unconfirmed sends remain in the journal for
+inspection.
+
+Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
 returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers
@@ -670,3 +779,47 @@ accepts only models in that list. The completed outcome carries
 Gateway records per turn and shows in `/status` beside the next turn's
 model and effort. A worker without the argument never receives a
 selection, and `/model` then says the topic keeps its configured model.
+
+
+### Temporary Fable selection
+
+In a Claude topic that supports per-turn model selection, use
+`/model fable <turns>` to select the account's reported Fable model for a finite
+number of native turns. The topic's ordinary model and effort preferences
+remain in place underneath it. Model-free goal commands and same-turn steers
+do not use an additional turn. Gateway reserves one count at native submission,
+returns it for a definitive refusal before work, and keeps the count spent
+when submission could have occurred. A restart keeps the counter.
+
+After the last turn the ordinary profile applies automatically to the next
+turn. Use `/model return` to return sooner, or `/model keep` to cancel automatic
+return during that activation and save Fable as the standing model. An explicit
+ordinary model selection supersedes the activation. An explicit effort change
+keeps its effect after the return. These controls do not change the account or
+request a new native session. Existing profile selections are not migrated.
+
+
+### Aggressive steering in the console
+
+The resident console profile (`console-worker.py`) accepts
+`"aggressiveSteer": "off" | "auto" | "on"` for typed text and
+`"aggressiveSteerVoice": "off" | "auto" | "on" | "reactive"` for voice. A paired
+human's correction is classified as stop, urgent or normal without a model, by
+generic rules over the multilingual data file `steer_lexicon.json`. A stop becomes the explicit turn
+interruption and starts the next turn. An urgent correction, and in `"on"` or
+`"reactive"` any correction, may cut one running foreground Bash call that the
+decider recognizes as a wait, an observation or a read without file output, so
+it joins the same native turn. Writes and anything unrecognized keep running.
+Decisions go only to the console's `steer-decisions.jsonl` and the Gateway log.
+Both settings are off unless set. See the
+[Gateway interaction contract](../../docs/interaction.md).
+
+
+### Handoff acknowledgement
+
+Selected topics use the ordinary worker protocol for the acknowledgement and
+work. A Code Mode topic uses its selected interactive console for both turns.
+Gateway supplies the acknowledgement prompt, publishes its final text, then
+admits the work once with the same native session and scope. A question in the
+acknowledgement does not hold work for human input. See the
+[Gateway interaction contract](../../docs/interaction.md).

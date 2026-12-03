@@ -220,8 +220,17 @@ def unhinted_question_selection(binary):
         ask(8,'canonical-selection-later',[{**question('first','Which identical scope should Beta use?'),'header':'Scope'},{**question('second','Which identical scope should Beta use?'),'header':'Scope'}])
         pending_later="SELECT id FROM human_interactions WHERE state='pending' AND json_extract(payload_json,'$.source.itemId')='canonical-selection-later'"
         j.wait(lambda:len(j.row(pending_later))==1)
-        later=b.get('/api/interaction/requests/'+j.row(pending_later)[0][0])
-        assert later['kind']=='question'and later['label']=='#Beta'and later['actionable']
+        later_path='/api/interaction/requests/'+j.row(pending_later)[0][0]
+        ready=[]
+        def question_is_actionable():
+            detail=b.get(later_path)
+            if detail['actionable']:
+                ready.append(detail)
+            return bool(ready)
+        # The retained row can appear before the native responder is registered.
+        j.wait(question_is_actionable)
+        later=ready[0]
+        assert later['kind']=='question'and later['label']=='#Beta'
         (j.root/'release-asr').touch();recording.join(timeout=15)
         assert not recording.is_alive()and not voice_errors,voice_errors
         spoken=voice_result[0][0];j.wait(lambda:b.status(spoken)['phase']=='accepted')

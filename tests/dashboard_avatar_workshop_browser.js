@@ -596,6 +596,32 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
   await childStudio.getByLabel('Contá cómo querés que suene').fill('Alegre, con pausas suaves.');
   assert.equal(await childStudio.locator('.voice-studio-presets [aria-pressed="true"]').count(),0,'Custom delivery clears preset selection');
   assert.deepEqual(childErrors,[]);await child.close();
+  // A revision saved for gpt-live-1 keeps its record and stays usable with the
+  // configured gpt-live-1.1 voice; an unknown model stays unavailable.
+  const legacy=await newPage({viewport:{width:1200,height:900},reducedMotion:'reduce'}),legacyErrors=[],legacyUses=[];
+  legacy.setDefaultTimeout(5000);legacy.on('pageerror',error=>legacyErrors.push(error.message));
+  const legacyID='00000000-0000-4000-8000-0000000000aa',unknownID='00000000-0000-4000-8000-0000000000bb';let legacyCatalogue;
+  await legacy.route('**/api/interaction/avatars/voice',async route=>{
+   if(route.request().method()==='POST'){legacyUses.push(route.request().postDataJSON());await route.fulfill({status:409,json:{detail:'Synthetic refusal'}});return;}
+   const response=await route.fetch(),value=await response.json();value.audition_available=true;legacyCatalogue=value;
+   const old={...value.profiles[0],model:'gpt-live-1'};
+   value.versions=[...value.versions,{id:legacyID,parentId:null,createdAt:1,profile:old,delivery:'',sha256:'a'.repeat(64),name:'Earlier Live voice'},
+    {id:unknownID,parentId:null,createdAt:2,profile:{...old,model:'gpt-live-2'},delivery:'',sha256:'b'.repeat(64),name:'Unknown model voice'}];
+   await route.fulfill({response,json:value});});
+  await legacy.goto(process.argv[2]+'/?workshop=voice');
+  const legacyStudio=legacy.getByRole('region',{name:'Voice workshop'});
+  await legacyStudio.getByLabel('My saved voices').locator('option[value="'+legacyID+'"]').waitFor({state:'attached'});
+  assert.equal(legacyCatalogue.profiles[0].model,'gpt-live-1.1','Receiving configuration defaults to gpt-live-1.1');
+  assert.deepEqual(legacyCatalogue.compatible_models,['gpt-live-1.1','gpt-live-1']);
+  await legacyStudio.getByLabel('My saved voices').selectOption(legacyID);
+  assert.equal(await legacyStudio.getByRole('button',{name:'Use this voice'}).isEnabled(),true,'A gpt-live-1 revision remains selectable');
+  assert.equal(await legacyStudio.locator('.voice-studio-voices button[data-voice="'+legacyCatalogue.profiles[0].voice+'"]').getAttribute('aria-pressed'),'true');
+  await legacyStudio.getByRole('button',{name:'Use this voice'}).click();
+  for(let i=0;i<100&&!legacyUses.length;i++)await legacy.waitForTimeout(20);
+  assert.deepEqual(legacyUses.map(v=>[v.action,v.id]),[['use',legacyID]],'Use names the unchanged saved revision');
+  await legacyStudio.getByLabel('My saved voices').selectOption(unknownID);
+  assert.equal(await legacyStudio.getByRole('button',{name:'Use this voice'}).isDisabled(),true,'An unknown model is not silently substituted');
+  assert.deepEqual(legacyErrors,[]);await legacy.close();
   if(process.env.SCHOOL_SOURCE)await missionJourney();
   await page.goto(origin);await page.locator('.avatar-surface[data-avatar-state="custom"]').waitFor();
   // Actual header stacking and compact cosmetic controls, independent of account API.

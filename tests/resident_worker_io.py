@@ -29,6 +29,11 @@ print(json.dumps({**identity, "type": "input_accepted", "pid": os.getpid()}), fl
 steer = json.loads(sys.stdin.readline())
 assert steer["type"] == "steer" and steer["id"] == "same-correction"
 print(json.dumps({**identity, "type": "steer_accepted", "id": steer["id"]}), flush=True)
+goal = json.loads(sys.stdin.readline())
+assert goal["type"] == "goal_clear" and goal["operationId"] == "same-control"
+assert goal["condition"] == "The condition stays in the worker input."
+print(json.dumps({**identity, "type": "goal_control_result", "operationId": goal["operationId"],
+                  "phase": "applied", "nativeReceiptId": "same-receipt"}), flush=True)
 resume = json.loads(sys.stdin.readline())
 assert resume["type"] == "fixture_continue"
 print(json.dumps({**identity, "type": "outcome", "text": "one final", "pid": os.getpid()}), flush=True)
@@ -81,6 +86,8 @@ def collector(state, evidence):
             first.write_text(json.dumps({"cursor": accepted["cursor"], "pid": pid}))
             # The operator restarts this collector before it consumes the reply.
             send(correction)
+            send(frame("goal_clear", 3, operationId="same-control",
+                       condition="The condition stays in the worker input."))
             signal.pause()
             raise AssertionError("the original collector was not restarted")
 
@@ -94,15 +101,21 @@ def collector(state, evidence):
         assert request({"operation": "input_receipt", "after": 1}) == {
             "seq": 2, "status": "written", "receipt": {"type": "steer", "id": "same-correction"},
         }
-        assert request({"operation": "input_receipt", "after": 2}) == {"pending": True}
-        assert request({"operation": "input_status", "seq": 3}) == {"status": "absent"}
+        assert request({"operation": "input_receipt", "after": 2}) == {
+            "seq": 3, "status": "written", "receipt": {"type": "goal_clear", "operationId": "same-control"},
+        }
+        assert request({"operation": "input_receipt", "after": 3}) == {"pending": True}
+        assert request({"operation": "input_status", "seq": 4}) == {"status": "absent"}
         assert request(frame("steer", 2, id="different")) == {"error": "invalid_operation"}
         steer = next_event(cursor)
         assert steer["frame"] == {**BINDING, "type": "steer_accepted", "id": "same-correction"}
+        clear = next_event(steer["cursor"])
+        assert clear["frame"] == {**BINDING, "type": "goal_control_result", "operationId": "same-control",
+                                  "phase": "applied", "nativeReceiptId": "same-receipt"}
         (evidence / "reattached").write_text(str(attach_ns))
         wait_for((evidence / "continue").exists)
-        assert request(frame("fixture_continue", 3)) == {"status": "written"}
-        final = next_event(steer["cursor"])
+        assert request(frame("fixture_continue", 4)) == {"status": "written"}
+        final = next_event(clear["cursor"])
         assert final["frame"] == {**BINDING, "type": "outcome", "text": "one final",
                                   "pid": resumed["pid"]}
         assert next_event(final["cursor"]) == {"terminal": {"status": "exited", "code": 0}}
@@ -149,7 +162,7 @@ class ResidentWorkerTest(unittest.TestCase):
                 with sqlite3.connect((state / "journal.sqlite").as_uri() + "?mode=ro", uri=True) as db:
                     return db.execute(sql).fetchall()
 
-            wait_for(lambda: journal("SELECT seq FROM input WHERE seq=2 AND status='written'"))
+            wait_for(lambda: journal("SELECT seq FROM input WHERE seq=3 AND status='written'"))
             self.assertNotEqual(service_value(broker, "ControlGroup"), service_value(client, "ControlGroup"))
             self.assertEqual(service_value(broker, "MainPID"), resident_pid)
             replacing = time.perf_counter_ns()
@@ -160,10 +173,10 @@ class ResidentWorkerTest(unittest.TestCase):
             self.assertEqual(service_value(broker, "MainPID"), resident_pid)
             (root / "continue").touch()
             wait_for((root / "final.json").exists)
-            self.assertEqual(json.loads((root / "final.json").read_text())["cursor"], 3)
+            self.assertEqual(json.loads((root / "final.json").read_text())["cursor"], 4)
             self.assertEqual(journal("SELECT seq,status FROM input ORDER BY seq"),
-                             [(1, "written"), (2, "written"), (3, "written")])
-            self.assertEqual(len(journal("SELECT seq FROM output")), 3)
+                             [(1, "written"), (2, "written"), (3, "written"), (4, "written")])
+            self.assertEqual(len(journal("SELECT seq FROM output")), 4)
             self.assertEqual(journal("SELECT status,code FROM terminal"), [("exited", 0)])
             if os.environ.get("RESIDENT_WORKER_TEST_TIMINGS") == "1":
                 print(json.dumps({"synthetic_process_start_ms": cold_ns / 1e6,

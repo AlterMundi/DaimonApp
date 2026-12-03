@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::SessionKey;
 
+pub(crate) mod arbiter;
 pub(crate) mod session_hold;
 
 /// Keep one entry plus local destinations within the existing 128-session reader.
@@ -56,6 +57,9 @@ pub struct InteractionConfig {
     /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
     #[serde(default)]
     pub claude_quota_resume_topics: Vec<i64>,
+    /// Owned topics that require a read-only acknowledgement before handoff work.
+    #[serde(default)]
+    pub handoff_acknowledgement_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -67,8 +71,16 @@ pub struct InteractionConfig {
     pub matrix_publication: Option<crate::store::PublicationConfig>,
     /// One owner-selected incoming channel; no automatic reader is enabled.
     pub matrix_inbox_channel: Option<String>,
+    /// Model-free mailbox reading and distribution, at most once per minute.
+    /// Omitted means on whenever an owner-selected inbox is configured, as the
+    /// messaging plan requires; `false` keeps the previous heartbeat-only read.
+    #[serde(default)]
+    pub matrix_mailbox_observation: Option<bool>,
     #[serde(default = "default_active_workers")]
     pub max_active_workers: usize,
+    /// Consult-only arbiter topics with Gateway-enforced per-topic limits.
+    #[serde(default)]
+    pub arbiter_topics: Vec<arbiter::ArbiterTopic>,
 }
 
 /// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
@@ -220,6 +232,14 @@ pub struct ForegroundConfig {
     pub interaction_origin: Option<MatrixTransportConfig>,
 }
 
+impl ForegroundConfig {
+    pub(crate) fn supports_attributed_handoffs(&self, engine: ForegroundEngine) -> bool {
+        engine.attributed_handoff_text_limit(self.agy_cli).is_some()
+            && (engine != ForegroundEngine::Goose
+                || (cfg!(target_os = "linux") && self.goose_topic_store_id.is_some()))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidentWorkerConfig {
@@ -276,8 +296,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Muse | Self::Qwen | Self::MiniMax => Some(8192),
-            Self::Goose | Self::Antigravity => None,
+            Self::Muse | Self::Goose | Self::Qwen | Self::MiniMax => Some(8192),
+            Self::Antigravity => None,
         }
     }
 }
@@ -297,6 +317,8 @@ pub struct NativeHostRestrictions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_limits: Option<NativeProcessLimits>,
     pub permissions: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_hooks: bool,
     pub tools: Vec<NativeHostTool>,
     pub environment: std::collections::HashMap<String, String>,
     pub code_mode_limits: NativeCodeModeLimits,
@@ -449,6 +471,14 @@ impl InteractionConfig {
         SessionKey::new(self.chat_id, Some(self.topic_id))
     }
 
+    /// The selected integrator reads its mailbox without a model; see
+    /// docs/interaction-matrix.md#mailbox-distribution.
+    pub fn mailbox_observation(&self) -> bool {
+        self.matrix_mailbox_observation
+            .unwrap_or(self.matrix_inbox_channel.is_some())
+            && self.matrix_inbox_channel.is_some()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(a) = &self.artifact_store
             && (!a.directory.is_absolute()
@@ -507,6 +537,14 @@ impl InteractionConfig {
                 }),
             "Claude quota recovery requires explicitly selected owned Claude work topics"
         );
+        let mut arbiters = std::collections::HashSet::new();
+        for arbiter in &self.arbiter_topics {
+            arbiter.validate()?;
+            anyhow::ensure!(
+                arbiter.topic_id != self.topic_id && arbiters.insert(arbiter.topic_id),
+                "Arbiter topics must be distinct work topics, never the integrating entry"
+            );
+        }
         if self.observer_model.as_ref().is_some_and(|v| {
             v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control() || c.is_whitespace())
         }) || self.observer_reasoning_effort.as_deref().is_some_and(|v| {
@@ -688,6 +726,9 @@ impl InteractionConfig {
                 bail!("Select one bounded owner inbox channel with its existing host transport");
             }
         }
+        if self.matrix_mailbox_observation == Some(true) && self.matrix_inbox_channel.is_none() {
+            bail!("Continuous mailbox observation requires an owner-selected inbox");
+        }
         for target in &self.targets {
             if target
                 .harness
@@ -783,13 +824,55 @@ impl InteractionConfig {
         Some((engine, config))
     }
 
+    pub(crate) fn requires_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        key.chat_id == self.chat_id && self.handoff_acknowledgement_topics.contains(&key.thread_id)
+    }
+
+    pub(crate) fn supports_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        if key.chat_id != self.chat_id {
+            return false;
+        }
+        self.portable_route(key).map_or_else(
+            || cfg!(unix) && self.codex_visible_handoff(key),
+            |(engine, worker)| worker.supports_attributed_handoffs(engine),
+        )
+    }
+
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
-        self.portable_route(key).is_some_and(|(engine, config)| {
-            engine != ForegroundEngine::Muse
-                && engine
-                    .attributed_handoff_text_limit(config.agy_cli)
-                    .is_some()
-        })
+        self.codex_visible_handoff(key)
+            || self.portable_route(key).is_some_and(|(engine, config)| {
+                (engine != ForegroundEngine::Muse || self.requires_handoff_acknowledgement(key))
+                    && config.supports_attributed_handoffs(engine)
+            })
+    }
+
+    /// A Codex-served destination in this chat reports a visible handoff
+    /// through Gateway topic notices instead of a portable adapter report.
+    /// Its native progress stays private; the notices carry the request,
+    /// its state and the canonical completed result.
+    pub(crate) fn codex_visible_handoff(&self, key: SessionKey) -> bool {
+        use crate::execution::Harness;
+        if key.chat_id != self.chat_id {
+            return false;
+        }
+        match self
+            .targets
+            .iter()
+            .find(|target| target.topic_id == key.thread_id)
+        {
+            Some(target) => matches!(target.harness, None | Some(Harness::Codex)),
+            None => key == self.entry(),
+        }
+    }
+
+    /// The consult-only policy of a topic in this chat, if it is an arbiter.
+    pub(crate) fn arbiter(&self, key: SessionKey) -> Option<&arbiter::ArbiterTopic> {
+        if key.chat_id != self.chat_id {
+            return None;
+        }
+        self.arbiter_topics
+            .iter()
+            .find(|topic| topic.topic_id == key.thread_id)
     }
 
     pub fn target(&self, topic: i64) -> Option<SessionKey> {
@@ -835,6 +918,60 @@ pub(crate) fn native_claude_goal_control(text: &str) -> bool {
                 .iter()
                 .any(|alias| command.eq_ignore_ascii_case(alias))
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeGoalClear {
+    Clear,
+    Pause,
+}
+
+impl ClaudeGoalClear {
+    pub(crate) fn from_command(text: &str) -> Option<Self> {
+        let argument = text.trim_end().strip_prefix("/goal ")?.trim();
+        if argument.eq_ignore_ascii_case("pause") {
+            Some(Self::Pause)
+        } else if native_claude_goal_control(text) {
+            Some(Self::Clear)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn claude_goal_resume(text: &str) -> bool {
+    text.trim_end()
+        .strip_prefix("/goal ")
+        .is_some_and(|argument| argument.trim().eq_ignore_ascii_case("resume"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClaudeGoalResume {
+    pub pause: String,
+    pub receipt: String,
+    pub condition: String,
+    pub native: String,
+    pub scope: String,
+}
+
+pub(crate) fn claude_live_goal_condition(text: &str) -> Option<String> {
+    if native_claude_goal_control(text) || ClaudeGoalClear::from_command(text).is_some() {
+        return None;
+    }
+    let argument = text.trim_end().strip_prefix("/goal ")?;
+    let condition = argument
+        .split([
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}',
+            '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!condition.is_empty()
+        && !condition.eq_ignore_ascii_case("resume")
+        && condition.chars().count() <= 4000)
+        .then_some(condition)
 }
 
 /// A selector is deliberate only at the beginning of the human's message.
@@ -1112,6 +1249,10 @@ pub struct Instruction {
     pub context_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_control_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_goal_control: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_goal_resume: Option<ClaudeGoalResume>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_tool_declined: bool,
     /// Captured for this dispatch attempt; async continuations must not adopt a
@@ -1125,10 +1266,22 @@ pub struct Instruction {
     pub native_input_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) native_muse_command_id: Option<uuid::Uuid>,
+    /// Owner recovery must resume this Claude session before exposing the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovered_claude_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
+}
+
+impl Instruction {
+    pub(crate) fn active_claude_goal_condition(&self) -> Option<String> {
+        self.claude_goal_resume
+            .as_ref()
+            .map(|resume| resume.condition.clone())
+            .or_else(|| claude_live_goal_condition(&self.text))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1257,6 +1410,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arbiter_topics_are_configured_per_topic_and_validated() {
+        let config = |arbiters: serde_json::Value| {
+            serde_json::from_value::<InteractionConfig>(serde_json::json!({
+                "human_id":100,"chat_id":-5,"topic_id":1,
+                "targets":[{"topic_id":20,"name":"SabioGPT"},{"topic_id":21,"name":"SabioClaude"}],
+                "arbiter_topics":arbiters
+            }))
+            .unwrap()
+        };
+        let limits = |topic: i64, daily: u32| {
+            serde_json::json!({"topic_id":topic,
+            "daily_requests_per_caller":daily,"weekly_requests_per_caller":10,
+            "max_request_tokens":1500,"max_answer_tokens":2500})
+        };
+        let selected = config(serde_json::json!([limits(20, 2), limits(21, 3)]));
+        selected.validate().unwrap();
+        assert_eq!(
+            selected
+                .arbiter(SessionKey::new(-5, Some(20)))
+                .map(|a| a.daily_requests_per_caller),
+            Some(2)
+        );
+        assert_eq!(
+            selected
+                .arbiter(SessionKey::new(-5, Some(21)))
+                .map(|a| a.daily_requests_per_caller),
+            Some(3)
+        );
+        assert!(selected.arbiter(SessionKey::new(-5, Some(7))).is_none());
+        assert!(selected.arbiter(SessionKey::new(-6, Some(20))).is_none());
+        assert!(
+            config(serde_json::json!([]))
+                .arbiter(SessionKey::new(-5, Some(20)))
+                .is_none()
+        );
+        for invalid in [
+            serde_json::json!([limits(20, 2), limits(20, 3)]),
+            serde_json::json!([limits(1, 2)]),
+            serde_json::json!([limits(20, 0)]),
+            serde_json::json!([limits(20, 11)]),
+        ] {
+            assert!(config(invalid).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn live_goal_controls_distinguish_commands_from_goal_conditions() {
+        assert!(matches!(
+            ClaudeGoalClear::from_command("/goal pause"),
+            Some(ClaudeGoalClear::Pause)
+        ));
+        assert!(matches!(
+            ClaudeGoalClear::from_command("/goal CANCEL"),
+            Some(ClaudeGoalClear::Clear)
+        ));
+        assert!(ClaudeGoalClear::from_command("/goal pause after review").is_none());
+        assert!(ClaudeGoalClear::from_command("/goal").is_none());
+        assert!(claude_live_goal_condition("/goal resume").is_none());
+        assert_eq!(
+            claude_live_goal_condition("/goal First line\r\n second line").as_deref(),
+            Some("First line second line")
+        );
+    }
+
+    #[test]
     fn native_claude_goal_inspection_and_clear_use_the_selected_session() {
         for text in [
             "/goal",
@@ -1319,6 +1537,7 @@ mod tests {
             private_projection: None,
             alerts_repair: None,
             max_active_workers: 2,
+            arbiter_topics: vec![],
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,
@@ -1329,6 +1548,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,
@@ -1336,6 +1556,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: None,
             matrix_publication: None,
             targets: vec![
                 Target {
@@ -1398,6 +1619,24 @@ mod tests {
             native_host_restrictions: None,
         });
         incoming.validate().unwrap();
+        assert!(
+            incoming.mailbox_observation(),
+            "An owner-selected inbox reads its mailbox by default"
+        );
+        incoming.matrix_mailbox_observation = Some(false);
+        assert!(!incoming.mailbox_observation());
+        incoming.validate().unwrap();
+        incoming.matrix_mailbox_observation = Some(true);
+        incoming.validate().unwrap();
+        let mut unselected = cfg.clone();
+        assert!(!unselected.mailbox_observation());
+        unselected.matrix_mailbox_observation = Some(true);
+        assert!(
+            unselected.validate().is_err(),
+            "Explicit mailbox reading requires an owner-selected inbox"
+        );
+        assert!(!unselected.mailbox_observation());
+        incoming.matrix_mailbox_observation = None;
         incoming.matrix_inbox_channel = None;
         assert!(incoming.validate().is_err());
         incoming.matrix_inbox_channel = Some("not a channel".into());

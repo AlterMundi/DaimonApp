@@ -433,7 +433,7 @@ class ClaudeProvider(BaseHTTPRequestHandler):
                     reason = "tool_use"
                 else:
                     block = {"type": "text", "text": ""}
-                    delta = {"type": "text_delta", "text": ANSWER}
+                    delta = {"type": "text_delta", "text": getattr(self.server, "long_output", ANSWER)}
                     reason = "end_turn"
                     if recover_dependency:
                         self.server.returned_dependency = recover_dependency

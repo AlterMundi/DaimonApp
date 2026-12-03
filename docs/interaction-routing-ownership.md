@@ -174,3 +174,14 @@ An offer is not a hearing receipt, workflow completion or permission to start an
 unplanned action. Outside the selected finite foreground session, retain the
 existing visible pending/result surfaces without installing autonomous peer
 attention or treating a return-only wakeup as a new publication grant.
+
+## Follow-ups that name their task by reference
+
+When a human follow-up refers to earlier routed work, select the exact
+existing request in `dispatch` with relation `amends` or `context`. Use
+the selected reply or the actual surrounding conversation to decide which
+request it belongs to. If two concurrent requests remain plausible, ask
+which one the human means. Keep the original human text intact. Gateway
+includes the selected request's root as attributed evidence for the receiving
+topic, alongside the unmodified follow-up. An antecedent is context and
+does not instruct a worker to repeat its effects.

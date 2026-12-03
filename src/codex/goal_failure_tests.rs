@@ -30,6 +30,7 @@ async fn terminal_error_preserves_native_identity_and_structured_cause() {
         assistant_text: String::new(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     let mut active = Some("failed-turn".into());
     let mut failure = None;
@@ -74,6 +75,7 @@ async fn completion_with_error_shaped_data_is_not_a_terminal_failure() {
         assistant_text: String::new(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     let mut active = Some("done".into());
     let mut failure = None;

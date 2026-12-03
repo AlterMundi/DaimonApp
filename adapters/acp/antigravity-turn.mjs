@@ -1,5 +1,13 @@
 import { runAcpTurn, validateSessionId } from './turn.mjs';
 
+const MAX_SYSTEM_APPEND_BYTES = 8 * 1024;
+
+/** Validate the standing identity text placed at the native system prompt rank. */
+export function validSystemPromptAppend(value) {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')
+    && Buffer.byteLength(value) <= MAX_SYSTEM_APPEND_BYTES;
+}
+
 function readSelection(state, category) {
   const options = state?.configOptions?.filter(option => option.category === category);
   if (options?.length !== 1 || typeof options[0].id !== 'string') {
@@ -11,7 +19,15 @@ function readSelection(state, category) {
 /** Use the paired agy account for one journaled native turn. */
 export async function runAntigravityTurn({
   binary, cwd, env, model, effort, mcpServers = [], nativeSessionId, text, beforeSubmit, signal, interruptSignal, allowedTools = [], instructions, images, onInputAccepted, onToolPermission, allowLongTurn, nativeTools = "sandboxed",
+  systemPromptAppend,
 }) {
+  if (systemPromptAppend !== undefined && !validSystemPromptAppend(systemPromptAppend)) {
+    throw new TypeError('Invalid Antigravity system prompt append');
+  }
+  // agy keeps the append with its native conversation: identical text is not
+  // repeated on load, and a changed text is added after the earlier revision.
+  const meta = systemPromptAppend === undefined ? {}
+    : { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } };
   if (typeof model !== 'string' || !model || typeof effort !== 'string' || !effort) {
     throw new TypeError('Select the Antigravity model and reasoning effort');
   }
@@ -40,17 +56,21 @@ export async function runAntigravityTurn({
       if (initialized.agentInfo?.name !== 'Antigravity ACP Server') {
         throw new Error('Antigravity ACP identity unconfirmed');
       }
+      if (systemPromptAppend !== undefined
+          && initialized.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true) {
+        throw new Error('Antigravity system prompt append unavailable');
+      }
       let state;
       let sessionId;
       if (nativeSessionId === undefined) {
-        state = await request('session/new', { cwd, mcpServers });
+        state = await request('session/new', { cwd, mcpServers, ...meta });
         sessionId = validateSessionId(state?.sessionId);
       } else {
         sessionId = validateSessionId(nativeSessionId);
         if (initialized.agentCapabilities?.loadSession !== true) {
           throw new Error('Antigravity session load unavailable');
         }
-        state = await request('session/load', { cwd, mcpServers, sessionId }, update => {
+        state = await request('session/load', { cwd, mcpServers, sessionId, ...meta }, update => {
           if (update?.sessionId !== sessionId) {
             throw new Error('Antigravity history came from another session');
           }

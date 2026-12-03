@@ -2,11 +2,32 @@
 use super::*;
 use crate::{
     execution::Harness,
-    interaction::{Delivery, Instruction, SourceInput, TransportPhase as Phase},
+    interaction::{ClaudeGoalResume, Delivery, Instruction, SourceInput, TransportPhase as Phase},
 };
 use anyhow::bail;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+/// Terminal evidence obtained from the owner-selected Claude console reader.
+/// Worker outcome frames cannot supply this recovery authority.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConsoleTerminalReceipt {
+    pub input_id: Uuid,
+    pub session_id: Uuid,
+    pub root_id: Uuid,
+    pub answer_id: Uuid,
+    pub terminal_id: Uuid,
+    pub text: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConsoleUnansweredReceipt {
+    pub input_id: Uuid,
+    pub session_id: Uuid,
+    pub root_id: Uuid,
+}
 
 #[derive(Debug)]
 pub(crate) struct ClaudeContextUnavailable;
@@ -19,12 +40,23 @@ impl std::fmt::Display for ClaudeContextUnavailable {
 
 impl std::error::Error for ClaudeContextUnavailable {}
 
+#[derive(Debug)]
+pub(crate) struct ClaudeGoalResumeUnavailable;
+
+impl std::fmt::Display for ClaudeGoalResumeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The confirmed Claude pause no longer matches the selected session")
+    }
+}
+
+impl std::error::Error for ClaudeGoalResumeUnavailable {}
+
 pub(super) fn telegram_original_epoch(
     conn: &Connection,
     source: &SourceInput,
     target: SessionKey,
 ) -> Result<Option<String>> {
-    telegram_original_epoch_on(conn, source, target, None)
+    telegram_original_epoch_on(conn, source, target, None, true)
 }
 
 pub(super) fn telegram_original_epoch_for_parent(
@@ -41,7 +73,7 @@ pub(super) fn telegram_original_epoch_for_parent(
     } else {
         None
     };
-    telegram_original_epoch_on(conn, source, parent.target, accepted_parent)
+    telegram_original_epoch_on(conn, source, parent.target, accepted_parent, false)
 }
 
 const MAX_TELEGRAM_ALBUM_MEMBERS: usize = crate::files::MAX_TELEGRAM_ALBUM_FILES;
@@ -684,11 +716,32 @@ fn telegram_album_matches_on(
     Ok(album_text(captions.iter().map(String::as_str)) == source.text)
 }
 
+fn telegram_forward_on(conn: &Connection, source: &SourceInput) -> Result<Option<Value>> {
+    let Some(update) = source
+        .update_id
+        .filter(|_| source.channel.starts_with("telegram:"))
+    else {
+        return Ok(None);
+    };
+    let retained: Option<String> = conn
+        .query_row(
+            "SELECT coalesce(forwarded_origin_json,legacy_forward_context_json) FROM incoming_updates
+         WHERE update_id=?1 AND (forwarded_origin_json IS NOT NULL OR legacy_forward_context_json IS NOT NULL)",
+            [update],
+            |row| row.get(0),
+        )
+        .optional()?;
+    retained
+        .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .transpose()
+}
+
 fn telegram_original_epoch_on(
     conn: &Connection,
     source: &SourceInput,
     target: SessionKey,
     accepted_parent: Option<(i64, &str, &str)>,
+    allow_forwarded: bool,
 ) -> Result<Option<String>> {
     let Some(update) = source.update_id else {
         return Ok(None);
@@ -718,6 +771,9 @@ fn telegram_original_epoch_on(
         return Ok(None);
     };
     let original = crate::telegram::Update::from_journal(&raw, group)?;
+    let forwarded = allow_forwarded
+        && source.origin.thread_id == target.thread_id
+        && telegram_forward_on(conn, source)?.is_some();
     let matching_voice = if let Some(proof) = &source.transcription {
         source.origin.thread_id == target.thread_id
             && source.telegram_files.is_empty()
@@ -750,11 +806,11 @@ fn telegram_original_epoch_on(
                 && if source.transcription.is_some() {
                     matching_voice
                 } else if source.telegram_files.is_empty() {
-                    original.direct_human_text
-                        && message.text.as_deref() == Some(source.text.as_str())
-                        && message.is_text_only()
+                    message.text.as_deref() == Some(source.text.as_str())
+                        && ((forwarded && !message.has_own_attachment())
+                            || (original.direct_human_text && message.is_text_only()))
                 } else {
-                    original.direct_human_attachment
+                    (original.direct_human_attachment || forwarded)
                         && source.origin.thread_id == target.thread_id
                         && message.has_own_attachment()
                 }
@@ -804,7 +860,7 @@ fn telegram_original_epoch_on(
     Ok((!accepted.is_empty()).then_some(epoch))
 }
 
-fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
     let source = super::routing::source_on(conn, &input.id, input.human_id)?;
     let allowed = if source.channel == "conversation" {
         source.tribu_source.is_none()
@@ -814,6 +870,11 @@ fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bo
         let author = super::session_requests::author_on(conn, &input.input_id)?;
         match author {
             Some(author) => quota_continuation_allowed_on(conn, input, &author)?,
+            None => false,
+        }
+    } else if source.channel == super::gateway_goals::GOAL_CHANNEL {
+        match super::session_requests::author_on(conn, &input.input_id)? {
+            Some(author) => super::gateway_goals::continuation_allowed_on(conn, input, &author)?,
             None => false,
         }
     } else if matches!(
@@ -836,11 +897,43 @@ fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bo
     if !allowed {
         return Ok(false);
     }
+    receiving_binding_current_on(conn, input, writer)
+}
+
+pub(super) fn handoff_current_on(
+    conn: &Connection,
+    input: &Instruction,
+    writer: &str,
+) -> Result<bool> {
+    if input
+        .target_execution
+        .as_ref()
+        .is_none_or(|binding| binding.harness != Harness::Codex)
+    {
+        return current_on(conn, input, writer);
+    }
+    Ok(
+        super::routing::source_on(conn, &input.id, input.human_id)?.channel == "local-session"
+            && super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)?
+            && paired_host_access_on(conn, input)?
+            && writer_binding_current_on(conn, input, writer)?,
+    )
+}
+
+fn receiving_binding_current_on(
+    conn: &Connection,
+    input: &Instruction,
+    writer: &str,
+) -> Result<bool> {
     Ok(input
         .target_execution
         .as_ref()
         .is_some_and(|binding| binding.harness.is_portable())
-        && super::interaction::target_execution_allowed_on(conn, input)?
+        && writer_binding_current_on(conn, input, writer)?)
+}
+
+fn writer_binding_current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+    Ok(super::interaction::target_execution_allowed_on(conn, input)?
         && input.admission_epoch.as_deref()
             == Some(super::stopping::admission_epoch_on(conn, input.target)?.as_str())
         && !super::stopping::fenced_on(conn, input.target)?
@@ -864,6 +957,24 @@ fn paired_host_access_on(conn: &Connection, input: &Instruction) -> Result<bool>
         "local-session" => super::session_requests::paired_request_parent_on(conn, input),
         "local-session-result" => super::session_requests::paired_result_parent_on(conn, input),
         _ => Ok(true),
+    }
+}
+
+fn authored_claude_goal_clear_on(conn: &Connection, input: &Instruction) -> Result<bool> {
+    Ok(
+        crate::interaction::ClaudeGoalClear::from_command(&input.text).is_some()
+            && super::session_requests::author_on(conn, &input.input_id)?.is_some_and(|author| {
+                author["kind"] == "session_request" && author["claude_goal"] == true
+            })
+            && super::session_requests::paired_request_parent_on(conn, input)?,
+    )
+}
+
+fn live_claude_goal_clear_allowed_on(conn: &Connection, input: &Instruction) -> Result<bool> {
+    if super::session_requests::author_on(conn, &input.input_id)?.is_none() {
+        paired_host_access_on(conn, input)
+    } else {
+        authored_claude_goal_clear_on(conn, input)
     }
 }
 
@@ -1321,6 +1432,17 @@ fn owned_history_seed_on(
     include_only_claude: bool,
     search: Option<&str>,
 ) -> Result<Option<Value>> {
+    owned_history_in_scope_on(conn, local, None, body, include_only_claude, search)
+}
+
+fn owned_history_in_scope_on(
+    conn: &Connection,
+    local: i64,
+    selected: Option<(i64, i64)>,
+    body: &Value,
+    include_only_claude: bool,
+    search: Option<&str>,
+) -> Result<Option<Value>> {
     let references: std::collections::HashSet<_> = search
         .into_iter()
         .flat_map(numbered_history_references)
@@ -1335,22 +1457,29 @@ fn owned_history_seed_on(
         .flat_map(history_terms)
         .collect();
     let mut query = conn.prepare(
-        "WITH search_window AS (
-            SELECT p.id FROM turns current
+        "WITH anchor AS (
+            SELECT current.session_id,current.from_user_id,current.execution_generation,current.id AS before_turn
+              FROM turns current WHERE (?5 IS NULL) AND current.id=?1 AND current.status='running'
+            UNION ALL
+            SELECT s.id,s.creator_user_id,g.generation,NULL
+              FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
+              WHERE s.id=?5 AND s.creator_user_id=?6
+         ), search_window AS (
+            SELECT p.id FROM anchor current
             JOIN turns p ON p.session_id=current.session_id AND p.from_user_id=current.from_user_id
-            WHERE ?4 IS NOT NULL AND current.id=?1 AND p.id<current.id AND p.status='completed'
+            WHERE ?4 IS NOT NULL AND (current.before_turn IS NULL OR p.id<current.before_turn) AND p.status='completed'
               AND p.execution_generation=current.execution_generation
             ORDER BY p.id DESC LIMIT 192
-         ), owned AS (
+         ), owned AS MATERIALIZED (
             SELECT p.id,p.session_id,p.from_user_id,p.native_thread_id,p.execution_harness,
                    owner.chat_id,owner.thread_id,p.prompt
-            FROM turns current
+            FROM anchor current
             JOIN conversation_entry_generations g ON g.session_id=current.session_id
             JOIN sessions owner ON owner.id=current.session_id AND owner.creator_user_id=current.from_user_id
             JOIN users human ON human.tg_user_id=owner.creator_user_id AND human.allowed=1
             JOIN turns p ON p.session_id=current.session_id AND p.from_user_id=current.from_user_id
-            WHERE current.id=?1 AND current.status='running' AND current.execution_generation=g.generation
-              AND p.id<current.id AND p.status='completed' AND p.execution_generation=g.generation
+            WHERE current.execution_generation=g.generation
+              AND (current.before_turn IS NULL OR p.id<current.before_turn) AND p.status='completed' AND p.execution_generation=g.generation
               AND (?4 IS NULL OR p.id IN (SELECT id FROM search_window))
               AND ((p.execution_harness='claude'
                     AND json_extract(p.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
@@ -1439,6 +1568,8 @@ fn owned_history_seed_on(
         body.to_string(),
         include_only_claude,
         search,
+        selected.map(|(topic, _)| topic),
+        selected.map(|(_, human)| human),
     ])?;
     let mut candidates = Vec::new();
     while let Some(row) = rows.next()? {
@@ -1758,11 +1889,15 @@ impl Store {
         &self,
         selected: &ResidentRecovery,
         steers: &[String],
+        goal_clears: &[String],
     ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let input = &selected.instruction;
-        if !current_on(&tx, input, &self.instance_id)? {
+        // The broker has already proven its committed input. New submission
+        // authorization is not needed to collect that existing attempt. New
+        // controller operations and result routing retain their own checks.
+        if !receiving_binding_current_on(&tx, input, &self.instance_id)? {
             return Ok(false);
         }
         let adopted = tx.execute(
@@ -1782,11 +1917,17 @@ impl Store {
             ],
         )?;
         if adopted == 1 {
-            for id in steers {
+            for (id, goal_control) in steers
+                .iter()
+                .map(|id| (id, false))
+                .chain(goal_clears.iter().map(|id| (id, true)))
+            {
                 let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
                     .context("Resident correction is not retained")?;
                 anyhow::ensure!(
-                    matches!(steer.phase, Phase::Steering | Phase::Accepted)
+                    (matches!(steer.phase, Phase::Steering | Phase::Accepted)
+                        || (goal_control
+                            && matches!(steer.phase, Phase::Uncertain | Phase::Rejected)))
                         && steer.local_turn == input.local_turn
                         && steer.target_execution == input.target_execution
                         && steer.native_thread == input.native_thread
@@ -1804,9 +1945,82 @@ impl Store {
     }
 }
 
+fn claude_goal_resume_on(
+    conn: &Connection,
+    input: &Instruction,
+    local: i64,
+    native: &str,
+    scope: &str,
+) -> Result<Option<ClaudeGoalResume>> {
+    let source = super::routing::source_on(conn, &input.id, input.human_id)?;
+    let Some(resume_order) = super::dialogue::original_order_on(conn, &source)? else {
+        return Ok(None);
+    };
+    let mut prior = conn.prepare(
+        "SELECT i.doc,s.doc,i.phase FROM turns current
+         JOIN turns p ON p.session_id=current.session_id
+            AND p.execution_generation=current.execution_generation
+            AND p.execution_harness='claude' AND p.native_thread_id=?2
+            AND p.execution_native_scope=?3 AND p.id<current.id AND p.id>?4
+         JOIN interaction_instructions i ON i.session_id=p.session_id
+            AND json_extract(i.doc,'$.local_turn')=p.id
+         JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?5
+         WHERE current.id=?1 AND i.phase IN ('accepted','steering','submitting','uncertain','cancelled')
+           AND substr(json_extract(i.doc,'$.text'),1,6)='/goal '
+         ORDER BY p.id DESC,i.sequence DESC",
+    )?;
+    let mut rows = prior.query(params![
+        local,
+        native,
+        scope,
+        super::claude_renewal_cutoff_on(conn, local)?,
+        input.human_id
+    ])?;
+    while let Some(row) = rows.next()? {
+        let previous: Instruction = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if previous.text.trim_end() == "/goal"
+            || !crate::interaction::native_claude_goal(&previous.text)
+        {
+            continue;
+        }
+        let retained = previous.claude_goal_control.as_ref();
+        let (Some(receipt), Some(condition)) = (
+            retained.and_then(|evidence| evidence["receipt"].as_str()),
+            retained.and_then(|evidence| evidence["condition"].as_str()),
+        ) else {
+            // A later goal mutation could already have changed native state.
+            return Ok(None);
+        };
+        let origin: SourceInput = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if row.get::<_, String>(2)? != "accepted"
+            || !retained.is_some_and(|evidence| evidence["state"] == "paused")
+            || previous.native_thread.as_deref() != Some(native)
+            || super::dialogue::original_order_on(conn, &origin)?
+                .is_none_or(|pause_order| pause_order >= resume_order)
+            || Uuid::parse_str(receipt).is_err()
+            || crate::interaction::claude_live_goal_condition(&format!("/goal {condition}"))
+                .as_deref()
+                != Some(condition)
+        {
+            return Ok(None);
+        }
+        return Ok(Some(ClaudeGoalResume {
+            pause: previous.id,
+            receipt: receipt.to_owned(),
+            condition: condition.to_owned(),
+            native: native.to_owned(),
+            scope: scope.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
 #[derive(Default)]
 pub(crate) struct RoutedStartupEvidence<'a> {
+    pub handoff_acknowledgement: bool,
+    pub claude_goal_resume: Option<&'a ClaudeGoalResume>,
     pub history: Option<&'a Value>,
+    pub model_activation: Option<(&'a super::model_activation::ModelLaunch, bool)>,
     pub interruption: Option<&'a Value>,
     pub output_anchor: Option<&'a RoutedOutputAnchor>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
@@ -1895,7 +2109,16 @@ impl Store {
         &self,
         input: &Instruction,
         request: &TurnRequest,
-    ) -> Result<(i64, bool)> {
+    ) -> Result<Option<(i64, bool)>> {
+        self.begin_routed_portable_mode(input, request, false)
+    }
+
+    pub(crate) fn begin_routed_portable_mode(
+        &self,
+        input: &Instruction,
+        request: &TurnRequest,
+        handoff_acknowledgement: bool,
+    ) -> Result<Option<(i64, bool)>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
@@ -1905,9 +2128,29 @@ impl Store {
                 && current.local_turn.is_none()
                 && current.target == request.session_key
                 && current.human_id == request.from_user_id
-                && current_on(&tx, &current, &self.instance_id)?,
+                && if handoff_acknowledgement {
+                    handoff_current_on(&tx, &current, &self.instance_id)?
+                } else {
+                    current_on(&tx, &current, &self.instance_id)?
+                },
             "Routed input retired before native preparation"
         );
+        let acknowledged = super::session_requests::acknowledgements::exists_on(&tx, &current.id)?;
+        if acknowledged
+            && (handoff_acknowledgement
+                || super::session_requests::acknowledgements::work_pin_on(
+                    &tx,
+                    &current.id,
+                    current.human_id,
+                )?
+                .is_none())
+        {
+            return Ok(None);
+        }
+        if super::portable_rollout::defer_on(&tx, &self.instance_id, &current)? {
+            tx.commit()?;
+            return Ok(None);
+        }
         let paired = paired_host_access_on(&tx, &current)?;
         let local =
             super::record_turn_started_on(&tx, current.target_session, request, Some(&current.id))?;
@@ -1932,8 +2175,21 @@ impl Store {
             "UPDATE sessions SET busy=1 WHERE id=?1",
             [current.target_session],
         )?;
+        if handoff_acknowledgement {
+            anyhow::ensure!(
+                paired
+                    && super::session_requests::acknowledgements::prepare_on(
+                        &tx,
+                        &current,
+                        local,
+                        &self.instance_id,
+                    )?,
+                "Could not reserve one read-only handoff acknowledgement"
+            );
+        }
+        super::portable_rollout::claimed_on(&tx, &current.id)?;
         tx.commit()?;
-        Ok((local, paired))
+        Ok(Some((local, paired)))
     }
 
     pub(crate) fn routed_acp_session(
@@ -1984,6 +2240,56 @@ impl Store {
         ).optional()?)
     }
 
+    /// Move only the selected Claude execution to a fresh native session.
+    /// The logical generation and its pending requests remain owned by this topic.
+    pub(crate) fn renew_claude_native(
+        &self,
+        key: SessionKey,
+        human: i64,
+        predecessor: Uuid,
+        original: Uuid,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, key)? && !super::maintenance_writer_held_on(&tx, key)?,
+            "Topic is held"
+        );
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO claude_native_renewals(session_id,generation,predecessor_turn,original)
+             SELECT s.id,g.generation,t.id,?5 FROM sessions s
+             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+             JOIN conversation_entry_generations g ON g.session_id=s.id
+             JOIN turns t ON t.id=(SELECT max(p.id) FROM turns p WHERE p.session_id=s.id
+               AND p.execution_generation=g.generation AND p.execution_harness='claude'
+               AND p.native_thread_id IS NOT NULL)
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
+               AND t.native_thread_id=?4 AND t.status='completed'
+               AND NOT EXISTS(SELECT 1 FROM turns running WHERE running.session_id=s.id AND running.status='running')
+               AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
+                 AND i.phase IN ('queued','submitting','steering'))",
+            params![key.chat_id,key.thread_id,human,predecessor.to_string(),original.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn routed_claude_goal_resume(
+        &self,
+        input: &Instruction,
+        local: i64,
+        continuation: &ClaudeContinuation,
+    ) -> Result<Option<ClaudeGoalResume>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        claude_goal_resume_on(
+            &conn,
+            input,
+            local,
+            &continuation.session_id,
+            &continuation.scope,
+        )
+    }
+
     pub(crate) fn routed_claude_continuations(
         &self,
         local: i64,
@@ -1998,8 +2304,10 @@ impl Store {
             "WITH prior AS (
                 SELECT p.id,p.status,p.native_thread_id,p.execution_native_scope AS scope
                 FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
-                WHERE p.id<t.id AND p.execution_harness='claude'
+                WHERE p.id<t.id AND p.id>?4 AND p.execution_harness='claude'
                   AND p.execution_generation=t.execution_generation
+                  AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
+                        AND value=json_quote(p.resident_attempt))
                   AND (p.execution_native_scope='resume_unavailable'
                        OR (p.native_thread_id IS NOT NULL
                            AND json_extract(p.execution_body,'$.beingRef')=json_extract(?2,'$.beingRef')
@@ -2029,6 +2337,8 @@ impl Store {
                    WHERE exposed.native_thread_id=ranked.native_thread_id AND exposed.scope=ranked.scope
                      AND (json_extract(i.doc,'$.native_claude_resume_fenced')=1
                           OR (exposed.status='failed' AND i.phase='uncertain'
+                              AND (json_extract(i.doc,'$.native_claude_sdk_abort_observed.native') IS NOT exposed.native_thread_id
+                                   OR json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn') IS NOT exposed.id)
                               AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)
                               AND NOT EXISTS (
@@ -2058,6 +2368,11 @@ impl Store {
                       AND ((i.phase='cancelled'
                             AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
                             AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id)
+                        OR (i.phase='uncertain'
+                            AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=ranked.native_thread_id
+                            AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=ranked.id)
+                        OR (i.phase='retained_unsent'
+                            AND json_extract(i.doc,'$.preparation_failure')='claude_resume_session_missing')
                         OR (i.phase IN ('rejected','uncertain')
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
@@ -2066,7 +2381,12 @@ impl Store {
              ORDER BY id DESC LIMIT 8",
         )?;
         let rows = entries.query_map(
-            params![local, serde_json::to_string(body)?, goal_control],
+            params![
+                local,
+                serde_json::to_string(body)?,
+                goal_control,
+                super::claude_renewal_cutoff_on(&conn, local)?
+            ],
             |row| {
                 Ok(ClaudeContinuation {
                     session_id: row.get(0)?,
@@ -2257,6 +2577,7 @@ impl Store {
         human: i64,
         request: &crate::execution::ToolInvocation,
         search: &str,
+        target: Option<(SessionKey, &crate::interaction::MatrixDestination)>,
     ) -> Result<Value> {
         let search = search.trim();
         anyhow::ensure!(
@@ -2287,22 +2608,42 @@ impl Store {
             [request.local_turn],
             |r| r.get(0),
         )?;
-        let body = serde_json::from_str(&body)?;
-        let found = owned_history_seed_on(&conn, request.local_turn, &body, false, Some(search))?
-            .context("Owned history unavailable")?;
+        let body: Value = serde_json::from_str(&body)?;
+        let (scope, body) = if let Some((target, selected_body)) = target {
+            let crate::interaction::MatrixDestination::Body {
+                being_ref,
+                embodiment_id,
+            } = selected_body
+            else {
+                anyhow::bail!("Topic history requires a selected local body");
+            };
+            anyhow::ensure!(
+                target.chat_id == caller.chat_id
+                    && body.get("beingRef").and_then(Value::as_str) == Some(being_ref.as_str()),
+                "Topic history requires the same owned local being"
+            );
+            let id = super::execution::binding_on(&conn, target, human)?
+                .context("Selected topic is unavailable")?
+                .execution
+                .conversation_id;
+            (
+                Some((id, human)),
+                json!({"beingRef": being_ref, "embodimentId": embodiment_id}),
+            )
+        } else {
+            (None, body)
+        };
+        let read = |query| {
+            owned_history_in_scope_on(&conn, request.local_turn, scope, &body, false, Some(query))?
+                .context("Owned history unavailable")
+        };
+        let found = read(search)?;
         if found["exchanges"].as_array().is_some_and(Vec::is_empty)
             && let mut references = numbered_history_references(search)
             && let Some(reference) = references.next().filter(|value| *value != search)
             && references.all(|other| other.eq_ignore_ascii_case(reference))
         {
-            return owned_history_seed_on(
-                &conn,
-                request.local_turn,
-                &body,
-                false,
-                Some(reference),
-            )?
-            .context("Owned history unavailable");
+            return read(reference);
         }
         Ok(found)
     }
@@ -2430,6 +2771,11 @@ impl Store {
         {
             return Ok(false);
         }
+        if crate::store::topic_native_predecessor_on(&tx, local)?
+            .is_some_and(|previous| previous != native)
+        {
+            return Ok(false);
+        }
         if paired_host_access
             && super::routing::source_on(&tx, &current.id, current.human_id)?
                 .channel
@@ -2437,6 +2783,22 @@ impl Store {
             && !paired_host_access_on(&tx, &current)?
         {
             return Ok(false);
+        }
+        if let Some(resume) = evidence.claude_goal_resume
+            && (harness != Harness::Claude
+                || !paired_host_access
+                || !crate::interaction::claude_goal_resume(&current.text)
+                || claude_goal_resume_on(
+                    &tx,
+                    &current,
+                    local,
+                    native,
+                    scope.as_deref().unwrap_or_default(),
+                )?
+                .as_ref()
+                    != Some(resume))
+        {
+            return Err(ClaudeGoalResumeUnavailable.into());
         }
         if matches!(
             harness,
@@ -2525,6 +2887,42 @@ impl Store {
         if changed != 1 {
             return Ok(false);
         }
+        if let Some((expected, charge)) = evidence.model_activation
+            && !super::model_activation::reserve_on(
+                &tx,
+                current.target_session,
+                local,
+                expected,
+                charge,
+            )?
+        {
+            return Ok(false);
+        }
+        if evidence.handoff_acknowledgement {
+            if !super::session_requests::acknowledgements::submit_on(
+                &tx,
+                &input.id,
+                local,
+                &self.instance_id,
+                native,
+            )? {
+                return Ok(false);
+            }
+            tx.commit()?;
+            return Ok(true);
+        }
+        if super::session_requests::acknowledgements::exists_on(&tx, &input.id)? {
+            let pin = super::session_requests::acknowledgements::work_pin_on(
+                &tx,
+                &input.id,
+                input.human_id,
+            )?;
+            if !pin.is_some_and(|(session, pinned_scope)| {
+                session == native && scope.as_deref() == Some(pinned_scope.as_str())
+            }) {
+                return Ok(false);
+            }
+        }
         super::interaction::transport_on(
             &tx,
             &input.id,
@@ -2533,6 +2931,15 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+
+        if let Some(resume) = evidence.claude_goal_resume {
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.claude_goal_resume',json(?2))
+                 WHERE id=?1",
+                params![input.id, serde_json::to_string(resume)?],
+            )?;
+        }
+
         if harness == Harness::Muse {
             let command_id = prepared["native_command_id"]
                 .as_str()
@@ -2570,12 +2977,22 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn routed_telegram_forward(&self, source: &SourceInput) -> Result<Option<Value>> {
+        telegram_forward_on(&self.conn.lock().expect("store mutex poisoned"), source)
+    }
+
+    pub(crate) fn routed_live_claude_goal_request(&self, input: &Instruction) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        authored_claude_goal_clear_on(&conn, input)
+    }
+
     pub(crate) fn routed_worker_steer_allowed(
         &self,
         root: &Instruction,
         local: i64,
         id: &str,
         workspace: &std::path::Path,
+        goal_control: bool,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let Some(active) = super::interaction::instruction_on(&conn, &root.id, root.human_id)?
@@ -2601,8 +3018,28 @@ impl Store {
             && next.target_execution == active.target_execution
             && active.native_thread.is_some()
             && active.native_thread == next.native_thread
-            && super::session_requests::author_on(&conn, &next.input_id)?.is_none()
-            && paired_host_access_on(&conn, &next)?
+            && (if goal_control {
+                crate::interaction::ClaudeGoalClear::from_command(&next.text).is_some()
+                    && live_claude_goal_clear_allowed_on(&conn, &next)?
+            } else {
+                match super::session_requests::author_on(&conn, &next.input_id)? {
+                    None => paired_host_access_on(&conn, &next)?,
+                    Some(author)
+                        if active
+                            .target_execution
+                            .as_ref()
+                            .is_some_and(|binding| binding.harness == Harness::Claude)
+                            && matches!(
+                                author["kind"].as_str(),
+                                Some("session_request" | "session_result")
+                            )
+                            && author["claude_goal"] != true =>
+                    {
+                        paired_host_access_on(&conn, &next)?
+                    }
+                    Some(_) => false,
+                }
+            })
             && current_on(&conn, &active, &self.instance_id)?
             && current_on(&conn, &next, &self.instance_id)?)
     }
@@ -2671,6 +3108,171 @@ impl Store {
         Ok(())
     }
 
+    /// A finished reply while a native goal is continuing is a result of
+    /// one incorporated human correction. The physical turn stays open.
+    pub(crate) fn record_live_claude_correction(
+        &self,
+        root: &Instruction,
+        local: i64,
+        correction_id: Uuid,
+        reply_id: Uuid,
+        text: &str,
+    ) -> Result<Vec<Delivery>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = super::interaction::instruction_on(&tx, &root.id, root.human_id)?
+            .context("Live Claude reply has no retained root")?;
+        let correction_id = correction_id.to_string();
+        let next = super::interaction::instruction_on(&tx, &correction_id, root.human_id)?
+            .context("Live Claude reply has no retained correction")?;
+        let anchor = format!("gateway:claude:{}", root.id);
+        let native = active
+            .native_thread
+            .as_deref()
+            .context("No Claude native session")?;
+        if active.phase != Phase::Submitting
+            || active.local_turn != Some(local)
+            || !current_on(&tx, &active, &self.instance_id)?
+            || super::stopping::fenced_on(&tx, active.target)?
+            || next.id == active.id
+            || next.phase != Phase::Accepted
+            || next.local_turn != Some(local)
+            || next.native_thread.as_deref() != Some(native)
+            || next.native_turn.as_deref() != Some(anchor.as_str())
+            || next.target_execution != active.target_execution
+            || !paired_host_access_on(&tx, &next)?
+            || !current_on(&tx, &next, &self.instance_id)?
+            || super::session_requests::author_on(&tx, &next.input_id)?.is_some_and(|author| {
+                author["kind"] != "session_request" || author["claude_goal"] == true
+            })
+        {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("claude-correction:{correction_id}:");
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results WHERE local_turn=?1
+                AND native_thread=?2 AND native_turn=?3 AND item_id LIKE (?4||'%'))",
+            params![local, native, anchor, prefix],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(Vec::new());
+        }
+        let result = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &correction_id,
+            root.human_id,
+            local,
+            native,
+            &anchor,
+            &format!("{prefix}{reply_id}"),
+            text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn settle_live_claude_goal_clear(
+        &self,
+        root: &Instruction,
+        local: i64,
+        operation: Uuid,
+        receipt: Uuid,
+        condition: &str,
+        projection_entry: Option<SessionKey>,
+    ) -> Result<Vec<Delivery>> {
+        use crate::interaction::ClaudeGoalClear;
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = super::interaction::instruction_on(&tx, &root.id, root.human_id)?
+            .context("Live Claude goal control has no retained root")?;
+        let operation = operation.to_string();
+        let next = super::interaction::instruction_on(&tx, &operation, root.human_id)?
+            .context("Live Claude goal control has no retained original")?;
+        let action = ClaudeGoalClear::from_command(&next.text)
+            .context("Retained original is not a Claude goal clear or pause")?;
+        let native = active
+            .native_thread
+            .as_deref()
+            .context("No Claude native session")?;
+        let anchor = format!("gateway:claude:{}", active.id);
+        let receipt = receipt.to_string();
+        if next.phase == Phase::Accepted
+            && next.local_turn == Some(local)
+            && next.native_thread.as_deref() == Some(native)
+            && tx.query_row(
+                "SELECT coalesce(json_extract(doc,'$.claude_goal_control.receipt')=?2,0)
+                 FROM interaction_instructions WHERE id=?1",
+                params![operation, receipt],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            active.phase == Phase::Submitting
+                && active.local_turn == Some(local)
+                && active
+                    .target_execution
+                    .as_ref()
+                    .is_some_and(|b| b.harness == Harness::Claude)
+                && matches!(next.phase, Phase::Steering | Phase::Uncertain)
+                && next.local_turn == Some(local)
+                && next.native_thread.as_deref() == Some(native)
+                && next.target_execution == active.target_execution
+                && active.active_claude_goal_condition().as_deref() == Some(condition)
+                && live_claude_goal_clear_allowed_on(&tx, &next)?
+                && current_on(&tx, &active, &self.instance_id)?
+                && current_on(&tx, &next, &self.instance_id)?,
+            "Live Claude goal receipt does not match its admitted execution"
+        );
+        let paused = action == ClaudeGoalClear::Pause;
+        let doc = json!({
+            "receipt": receipt,
+            "state": if paused { "paused" } else { "cleared" },
+            "condition": if paused { Some(condition) } else { None },
+        });
+        tx.execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.claude_goal_control',json(?2),
+                '$.native_input_accepted',json('true'))
+             WHERE id=?1",
+            params![operation, doc.to_string()],
+        )?;
+        let admitted = super::interaction::transport_on(
+            &tx,
+            &operation,
+            root.human_id,
+            local,
+            Phase::Accepted,
+            Some(&anchor),
+        )?;
+        if let Some(entry) = projection_entry {
+            super::topic_publications::accepted_portable_original_on(&tx, &admitted, local, entry)?;
+        }
+        let result = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &operation,
+            root.human_id,
+            local,
+            native,
+            &anchor,
+            &format!("claude-correction:{operation}:{receipt}"),
+            if paused {
+                "Goal paused."
+            } else {
+                "Goal cleared."
+            },
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Record incorporation separately from result settlement. Preparation and
     /// transport commitment alone supply no native acceptance evidence.
     pub(crate) fn record_routed_input_acceptance(
@@ -2713,12 +3315,140 @@ impl Store {
         }
         if changed == 1 {
             super::topic_publications::accepted_handoff_projection_on(&tx, input, local)?;
+            super::topic_publications::handoff_running_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {
                 super::topic_publications::accepted_portable_original_on(&tx, input, local, entry)?;
             }
         }
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn expose_codex_handoff_acknowledgement(
+        &self,
+        input: &Instruction,
+        local: i64,
+        native: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Handoff instruction disappeared")?;
+        anyhow::ensure!(
+            current.phase == Phase::Queued
+                && current.local_turn == Some(local)
+                && current
+                    .target_execution
+                    .as_ref()
+                    .is_some_and(|binding| binding.harness == Harness::Codex)
+                && handoff_current_on(&tx, &current, &self.instance_id)?,
+            "Codex acknowledgement admission changed"
+        );
+        anyhow::ensure!(tx.execute(
+            "UPDATE turns SET execution_native_scope='codex' WHERE id=?1 AND native_thread_id=?2
+             AND execution_harness='codex' AND status='running'
+             AND EXISTS (SELECT 1 FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
+                WHERE s.id=turns.session_id AND s.codex_thread_id=?2 AND s.force_fresh_thread=0
+                  AND g.generation=turns.execution_generation)",
+            params![local,native],
+        )? == 1, "Codex acknowledgement binding changed");
+        anyhow::ensure!(
+            super::session_requests::acknowledgements::submit_on(
+                &tx,
+                &current.id,
+                local,
+                &self.instance_id,
+                native,
+            )?,
+            "Codex acknowledgement preparation changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_routed_handoff_acknowledgement(
+        &self,
+        input: &Instruction,
+        local: i64,
+        outcome: &Value,
+        wait_for_telegram: bool,
+    ) -> Result<()> {
+        use super::session_requests::acknowledgements;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Handoff instruction disappeared")?;
+        anyhow::ensure!(
+            current.phase == Phase::Queued && current.local_turn == Some(local),
+            "Handoff acknowledgement no longer owns its preparation"
+        );
+        let answered = if outcome["phase"] == "completed"
+            && handoff_current_on(&tx, &current, &self.instance_id)?
+        {
+            // Publish only the prose; a work declaration belongs to the work turn.
+            let message = crate::interaction::visible_answer(
+                outcome["text"]
+                    .as_str()
+                    .context("Missing acknowledgement text")?,
+            )
+            .trim();
+            let native = outcome["sessionId"]
+                .as_str()
+                .context("Missing acknowledgement session")?;
+            acknowledgements::answer_on(
+                &tx,
+                &input.id,
+                local,
+                &self.instance_id,
+                native,
+                message,
+                None,
+            )?
+        } else {
+            false
+        };
+        if outcome["phase"] == "not_submitted" {
+            super::model_activation::refund_on(&tx, local)?;
+        }
+        if !answered {
+            anyhow::ensure!(
+                acknowledgements::finish_attempt_on(&tx, &input.id, local, &self.instance_id)?,
+                "Handoff acknowledgement attempt no longer owns its outcome"
+            );
+        }
+        // This is the acknowledgement's local turn. The work original was
+        // never submitted and stays held for a publication-backed release.
+        super::interaction::transport_on(
+            &tx,
+            &input.id,
+            input.human_id,
+            local,
+            Phase::RetainedUnsent,
+            None,
+        )?;
+        tx.execute(
+            "UPDATE turns SET status=?2,assistant_text=?3,completed_at=?4 WHERE id=?1 AND status='running'",
+            params![local, if answered { "completed" } else { "failed" },
+                outcome["text"].as_str().filter(|_| answered), now_string()],
+        )?;
+        if answered {
+            super::retain_claude_session_usage_on(&tx, local, outcome)?;
+            super::retain_native_model_on(&tx, local, outcome)?;
+            super::topic_publications::handoff_acknowledgement_on(
+                &tx,
+                input,
+                local,
+                wait_for_telegram,
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS(
+                SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
+            [input.target_session],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn finish_routed_portable(
@@ -2729,6 +3459,382 @@ impl Store {
         projection_entry: Option<SessionKey>,
         artifact_job: Option<&Value>,
     ) -> Result<Vec<Delivery>> {
+        self.finish_routed_portable_inner(
+            input,
+            local,
+            outcome,
+            projection_entry,
+            artifact_job,
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claude_console_recovery_binding(
+        &self,
+        input: &Instruction,
+        local: i64,
+    ) -> Result<(Uuid, Value)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (attempt, body): (String, String) = conn.query_row(
+            "SELECT resident_attempt,execution_body FROM turns
+             WHERE id=?1 AND from_user_id=?2 AND session_id=?3 AND execution_harness='claude'",
+            params![local, input.human_id, input.target_session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((Uuid::parse_str(&attempt)?, serde_json::from_str(&body)?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_claude_console_terminal(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleTerminalReceipt,
+        projection_entry: SessionKey,
+    ) -> Result<Vec<Delivery>> {
+        self.finish_routed_portable_inner(
+            input,
+            local,
+            &json!({"phase":"completed","sessionId":receipt.session_id,"text":receipt.text}),
+            Some(projection_entry),
+            None,
+            Some((attempt, receipt)),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_unreleased_claude_console(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            "Topic is held"
+        );
+        let source = super::routing::source_on(&tx, &input.id, input.human_id)?;
+        let update = source
+            .update_id
+            .context("Expected a direct Telegram original")?;
+        anyhow::ensure!(
+            source.origin.chat_id == input.target.chat_id
+                && source.origin.thread_id == input.target.thread_id
+                && source.channel.starts_with("telegram:"),
+            "Expected the owning Telegram original"
+        );
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i SET phase='retained_unsent',
+               doc=json_set(doc,'$.phase','retained_unsent','$.console_unreleased_attempt',?4)
+             WHERE i.id=?1 AND i.phase='uncertain'
+               AND json_extract(doc,'$.local_turn')=?2
+               AND coalesce(json_extract(doc,'$.native_input_accepted'),0)=0
+               AND json_extract(doc,'$.native_turn') IS NULL
+               AND NOT EXISTS(SELECT 1 FROM native_input_receipts WHERE update_id=?5)
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?2 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+                 JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 WHERE t.id=?2 AND t.session_id=i.session_id AND s.creator_user_id=?3 AND s.busy=0
+                   AND t.resident_attempt=?4 AND t.status='failed' AND t.execution_harness='claude'
+                   AND t.native_thread_id=json_extract(i.doc,'$.native_thread')
+                   AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.session_id=s.id
+                     AND (newer.status='running' OR (newer.id>t.id AND newer.native_thread_id IS NOT NULL))))",
+            params![input.id,local,input.human_id,attempt.to_string(),update,self.instance_id],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Unreleased Claude attempt or selected topic changed"
+        );
+        tx.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+            params![
+                format!("claude_console_unreleased:{local}"),
+                attempt.to_string()
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claude_sdk_abort_scope(
+        &self,
+        input: &Instruction,
+        local: i64,
+        native: &str,
+    ) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT execution_native_scope FROM turns WHERE id=?1 AND session_id=?2
+               AND native_thread_id=?3 AND execution_harness='claude' AND status='failed'",
+            params![local, input.target_session, native],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_retired_claude_sdk(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        native: &str,
+        scope: &str,
+        quota: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            "Topic is held"
+        );
+        let marker = if quota {
+            "$.native_claude_quota_resume_observed"
+        } else {
+            "$.native_claude_sdk_abort_observed"
+        };
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i
+             SET doc=json_set(doc,?8,json_object('native',?4,'turn',?3,'attempt',?5))
+             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND ((?9 AND json_type(doc,'$.subscription_limit')='object')
+                 OR (NOT ?9 AND json_extract(doc,'$.native_input_accepted')=1))
+               AND json_type(doc,?8) IS NULL
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                       AND t.resident_attempt=?5 AND t.execution_native_scope=?7 AND t.execution_harness='claude'
+                       AND t.status='failed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope,marker,quota],
+        )?;
+        anyhow::ensure!(changed == 1, "SDK turn or selected topic changed");
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_interrupted_claude_console(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        native: &str,
+        accepted: &[Uuid],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !accepted.is_empty()
+                && !super::stopping::fenced_on(&tx, input.target)?
+                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            "Topic is held or has no accepted corrections"
+        );
+        for id in accepted {
+            let correction =
+                super::interaction::instruction_on(&tx, &id.to_string(), input.human_id)?
+                    .context("Missing retained correction")?;
+            anyhow::ensure!(
+                correction.id != input.id
+                    && correction.phase == Phase::Accepted
+                    && correction.target_session == input.target_session
+                    && correction.local_turn == Some(local)
+                    && correction.native_thread.as_deref() == Some(native),
+                "An accepted correction changed"
+            );
+        }
+        let audit = json!({"attempt":attempt,"acceptedCorrections":accepted,"reply":"unconfirmed"});
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i SET phase='cancelled',
+                doc=json_set(doc,'$.phase','cancelled','$.native_interrupt_confirmed',json('true'),
+                             '$.console_interrupt_reconciliation',json(?7))
+             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND json_extract(doc,'$.native_input_accepted')=1
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                       AND t.resident_attempt=?5 AND t.execution_harness='claude'
+                       AND t.status='failed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![input.id, input.target_session, local, native, attempt.to_string(),
+                self.instance_id, audit.to_string()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Interrupted console attempt or selected topic changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_unanswered_console_correction(
+        &self,
+        correction: &Instruction,
+        root: &str,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleUnansweredReceipt,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &correction.id, correction.human_id)?
+            .context("Retained correction missing")?;
+        let native = receipt.session_id.to_string();
+        anyhow::ensure!(
+            current.local_turn == Some(local)
+                && current.phase == Phase::Accepted
+                && current.native_thread.as_deref() == Some(native.as_str())
+                && current.id == receipt.input_id.to_string()
+                && current.id != root
+                && super::session_requests::current_bound_turn_on(&tx, &current)?
+                && !super::stopping::fenced_on(&tx, current.target)?
+                && !super::maintenance_writer_held_on(&tx, current.target)?,
+            "Retained correction or topic maintenance changed"
+        );
+        let audit = json!({"correction":current.id,"nativeSession":native,
+            "nativeUserMessage":receipt.root_id,"attempt":attempt,"reply":"unconfirmed"});
+        let changed = tx.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(json_remove(doc,'$.native_claude_resume_fenced'),
+                 '$.native_claude_resume_reconciliation',json(?7))
+             WHERE id=?1 AND phase='accepted' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
+               AND json_extract(doc,'$.native_claude_resume_fenced')=1
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                   JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                   JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                   JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.native_thread_id=?4
+                       AND t.resident_attempt=?5 AND t.execution_harness='claude'
+                       AND t.status='completed' AND s.busy=0)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![root, current.target_session, local, native, attempt.to_string(), self.instance_id, audit.to_string()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Console continuity fence no longer matches the retired attempt"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_late_claude_correction(
+        &self,
+        input: &Instruction,
+        root: &str,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleTerminalReceipt,
+    ) -> Result<Vec<Delivery>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Retained correction missing")?;
+        let native = receipt.session_id.to_string();
+        let source = super::routing::source_on(&tx, &current.id, current.human_id)?;
+        anyhow::ensure!(
+            current.id == receipt.input_id.to_string()
+                && current.id != root
+                && current.local_turn == Some(local)
+                && current.native_thread.as_deref() == Some(native.as_str())
+                && current.phase == Phase::Uncertain
+                && current.native_turn.is_none()
+                && source.update_id.is_some()
+                && source.channel.starts_with("telegram:")
+                && source.origin.chat_id == current.target.chat_id
+                && source.origin.thread_id == current.target.thread_id
+                && !receipt.text.trim().is_empty()
+                && receipt.text.len() <= 65000
+                && receipt.root_id != receipt.answer_id
+                && receipt.answer_id != receipt.terminal_id
+                && !super::stopping::fenced_on(&tx, current.target)?
+                && !super::maintenance_writer_held_on(&tx, current.target)?,
+            "Retained correction or selected topic changed"
+        );
+        let audit = json!({"correction":current.id,"nativeSession":native,"attempt":attempt,
+            "nativeUserMessage":receipt.root_id,"nativeAnswer":receipt.answer_id,"terminal":receipt.terminal_id});
+        let changed = tx.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(json_remove(doc,'$.native_claude_resume_fenced'),
+                 '$.native_claude_resume_reconciliation',json(?8))
+             WHERE id=?1 AND phase='accepted' AND session_id=?2
+                 AND json_extract(doc,'$.native_claude_resume_fenced')=1
+                 AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+                 AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+                 AND EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+                    JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                    JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                    WHERE t.id=?3 AND s.id=?2 AND s.creator_user_id=?7 AND s.busy=0
+                        AND t.native_thread_id=?4 AND t.resident_attempt=?5 AND t.status='completed'
+                        AND t.execution_harness='claude')
+                 AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.session_id=?2 AND newer.id>?3
+                    AND (newer.status='running' OR (newer.native_thread_id IS NOT NULL
+                        AND newer.native_thread_id<>?4)))",
+            params![root,current.target_session,local,native,attempt.to_string(),self.instance_id,current.human_id,audit.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "Retired command fence changed");
+        // Keep the command's original reply. Only the late correction owns this final.
+        let anchor = format!("gateway:claude:{}", current.id);
+        super::interaction::transport_on(
+            &tx,
+            &current.id,
+            current.human_id,
+            local,
+            Phase::Accepted,
+            Some(&anchor),
+        )?;
+        let deliveries = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &current.id,
+            current.human_id,
+            local,
+            &native,
+            &anchor,
+            &receipt.answer_id.to_string(),
+            &receipt.text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(deliveries)
+    }
+
+    fn finish_routed_portable_inner(
+        &self,
+        input: &Instruction,
+        local: i64,
+        outcome: &Value,
+        projection_entry: Option<SessionKey>,
+        artifact_job: Option<&Value>,
+        recovery: Option<(Uuid, &ConsoleTerminalReceipt)>,
+    ) -> Result<Vec<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
@@ -2737,6 +3843,55 @@ impl Store {
             current.local_turn == Some(local),
             "Retained routed attempt changed"
         );
+        if let Some((attempt, receipt)) = recovery {
+            let native = receipt.session_id.to_string();
+            anyhow::ensure!(
+                receipt.input_id.to_string() == current.id
+                    && current.native_thread.as_deref() == Some(native.as_str())
+                    && !receipt.text.trim().is_empty()
+                    && receipt.text.len() <= 65000
+                    && receipt.root_id != receipt.answer_id
+                    && receipt.answer_id != receipt.terminal_id
+                    && current
+                        .target_execution
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness == Harness::Claude),
+                "Claude terminal receipt changed its original or native session"
+            );
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                 JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                 JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 WHERE t.id=?1 AND t.from_user_id=?2 AND t.resident_attempt=?3 AND t.native_thread_id=?4
+                   AND t.execution_harness='claude' AND t.status='failed' AND s.busy=0
+                   AND NOT EXISTS(SELECT 1 FROM turns newer
+                     WHERE newer.session_id=s.id AND newer.id>t.id
+                     AND (newer.native_thread_id IS NOT NULL OR newer.status='running'))
+                   AND NOT EXISTS(SELECT 1 FROM interaction_instructions correction
+                     WHERE correction.session_id=s.id AND correction.id<>?5
+                     AND json_extract(correction.doc,'$.local_turn')=t.id))",
+                params![local, input.human_id, attempt.to_string(), native, current.id],
+                |row| row.get(0),
+            )?;
+            if current.phase == Phase::Accepted {
+                let recorded: bool = tx.query_row(
+                    "SELECT coalesce(json_extract(doc,'$.console_terminal_recovery.terminal')=?2,0)
+                     FROM interaction_instructions WHERE id=?1",
+                    params![current.id, receipt.terminal_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(
+                    recorded,
+                    "Claude terminal recovery already settled differently"
+                );
+                return Ok(Vec::new());
+            }
+            anyhow::ensure!(
+                current.phase == Phase::Uncertain && valid,
+                "Claude terminal recovery no longer matches the retained execution"
+            );
+        }
         let reply = match (current.phase, outcome["phase"].as_str()) {
             (Phase::Submitting, Some("completed"))
                 if current.native_thread.as_deref() == outcome["sessionId"].as_str() =>
@@ -2747,6 +3902,7 @@ impl Store {
                         .context("Routed native reply missing")?,
                 )
             }
+            (Phase::Uncertain, Some("completed")) if recovery.is_some() => outcome["text"].as_str(),
             (Phase::Submitting | Phase::Queued | Phase::Cancelled, _) => None,
             _ => bail!("Routed native attempt already settled"),
         };
@@ -2757,6 +3913,11 @@ impl Store {
                 .as_ref()
                 .is_some_and(|binding| match binding.harness {
                     Harness::Claude => true,
+                    Harness::Qwen => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true)
+                    }
                     Harness::Muse => {
                         let command = outcome["commandId"]
                             .as_str()
@@ -2925,10 +4086,24 @@ impl Store {
                 job["portable_projection"] = json!(true);
                 super::artifacts::artifact_job_stage_on(&tx, local, input.human_id, &job)?;
             }
+            let live_steers: usize = if harness == Harness::Claude {
+                tx.query_row(
+                    "SELECT count(DISTINCT i.id) FROM interaction_instructions i
+                     JOIN interaction_results z ON z.local_turn=?1 AND z.native_turn=?2
+                        AND z.item_id LIKE ('claude-correction:'||i.id||':%')
+                     WHERE i.session_id=?3 AND json_extract(i.doc,'$.local_turn')=?1 AND i.id<>?4",
+                    params![local, anchor, current.target_session, input.id],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
             if harness == Harness::Claude
                 && outcome["steerSubmitted"]
                     .as_array()
-                    .is_some_and(|submitted| submitted.len() > covered_steers + cancelled_steers)
+                    .is_some_and(|submitted| {
+                        submitted.len() > covered_steers + cancelled_steers + live_steers
+                    })
             {
                 tx.execute(
                     "UPDATE interaction_instructions
@@ -2975,6 +4150,9 @@ impl Store {
                 _ => Phase::Uncertain,
             };
             super::interaction::transport_on(&tx, &input.id, input.human_id, local, phase, None)?;
+            if phase == Phase::Rejected {
+                super::model_activation::refund_on(&tx, local)?;
+            }
             if phase == Phase::Uncertain
                 && outcome["phase"] == "uncertain"
                 && outcome["reason"] == "native_tool_declined_without_reply"
@@ -3053,7 +4231,9 @@ impl Store {
                     | "muse_subscription_credential_required"
                     | "muse_host_unavailable"
                     | "muse_native_session_unconfirmed"
-                    | "gateway_submission_not_recorded"),
+                    | "gateway_submission_not_recorded"
+                    | "topic_native_session_unavailable"
+                    | "claude_resume_session_missing"),
                 ) => Some(reason),
                 _ if outcome.is_null() => Some("adapter_preparation_failed"),
                 _ => None,
@@ -3132,9 +4312,9 @@ impl Store {
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3,
             execution_native_scope=coalesce(?5,execution_native_scope),
             native_thread_id=coalesce(?7,native_thread_id),execution_body=coalesce(?8,execution_body)
-            WHERE id=?4 AND status='running'
+            WHERE id=?4 AND status=?9
               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)",
-            params![if reply.is_some() {"completed"} else {"failed"},reply,now_string(),local,missing_scope,self.instance_id,missing_session,missing_body])?==1,
+            params![if reply.is_some() {"completed"} else {"failed"},reply,now_string(),local,missing_scope,self.instance_id,missing_session,missing_body,if recovery.is_some() {"failed"} else {"running"}])?==1,
             "Routed result writer changed");
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
@@ -3145,10 +4325,20 @@ impl Store {
             [local],
         )?;
         super::topic_publications::completed_handoff_projection_on(&tx, input, local, &deliveries)?;
+        super::topic_publications::handoff_turn_failed_on(&tx, local)?;
         if let Some(entry) = projection_entry {
             for original in exchange_inputs {
                 super::topic_publications::portable_exchange_on(&tx, &original, local, entry)?;
             }
+        }
+        if let Some((attempt, receipt)) = recovery {
+            let evidence = json!({"attempt":attempt, "root":receipt.root_id, "answer":receipt.answer_id,
+                "terminal":receipt.terminal_id});
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.console_terminal_recovery',json(?2),
+                    '$.native_input_accepted',json('true')) WHERE id=?1",
+                params![current.id, evidence.to_string()],
+            )?;
         }
         tx.commit()?;
         Ok(deliveries)
@@ -3386,7 +4576,10 @@ mod tests {
             review_mode: None,
             override_search_mode: None,
         };
-        let (local, paired) = store.begin_routed_portable(&input, &request).unwrap();
+        let (local, paired) = store
+            .begin_routed_portable(&input, &request)
+            .unwrap()
+            .unwrap();
         assert!(paired);
         let owner =
             json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
@@ -3600,7 +4793,10 @@ mod tests {
             prompt: next.text.clone(),
             ..request
         };
-        let (local, paired) = store.begin_routed_portable(&next, &continuation).unwrap();
+        let (local, paired) = store
+            .begin_routed_portable(&next, &continuation)
+            .unwrap()
+            .unwrap();
         assert!(paired);
         assert!(
             store
@@ -3805,6 +5001,388 @@ mod tests {
     }
 
     #[test]
+    fn claude_native_renewal_preserves_pending_handoffs_and_selects_only_the_successor()
+    -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let prior = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let original = Uuid::new_v4();
+        let insert = |native: Option<Uuid>| -> Result<i64> {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,
+                    execution_generation,execution_harness,native_thread_id)
+                 SELECT ?1,100,'fixture','completed',?2,generation,'claude',?3
+                 FROM conversation_entry_generations WHERE session_id=?1",
+                params![session.id, now_string(), native.map(|id| id.to_string())],
+            )?;
+            Ok(conn.last_insert_rowid())
+        };
+        let old = insert(Some(prior))?;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("INSERT INTO interaction_session_requests
+                          (id,human_id,caller_chat,caller_topic,parent_instruction,target_instruction,phase,doc)
+                          VALUES('pending',100,100,7,'parent','target','requested','{}')", [])?;
+        }
+        let first = insert(None)?;
+        assert_eq!(
+            store.topic_native_predecessor(first)?.as_deref(),
+            Some(prior.to_string().as_str())
+        );
+        assert!(!store.renew_claude_native(key, 101, prior, original)?);
+        assert!(!store.renew_claude_native(key, 100, next, original)?);
+        assert!(store.renew_claude_native(key, 100, prior, original)?);
+        assert!(!store.renew_claude_native(key, 100, prior, original)?);
+        assert!(store.topic_native_predecessor(first)?.is_none());
+        let bound = insert(Some(next))?;
+        assert!(store.topic_native_predecessor(bound)?.is_none());
+        let second = insert(None)?;
+        assert!(!store.renew_claude_native(key, 100, next, original)?);
+        assert_eq!(
+            store.topic_native_predecessor(second)?.as_deref(),
+            Some(next.to_string().as_str())
+        );
+        let conn = store.conn.lock().unwrap();
+        let (same_generation, cut, pending): (bool, i64, String) = conn.query_row(
+            "SELECT (SELECT count(DISTINCT execution_generation)=1 FROM turns WHERE session_id=?1),
+                (SELECT predecessor_turn FROM claude_native_renewals WHERE session_id=?1),
+                (SELECT phase FROM interaction_session_requests WHERE id='pending')",
+            [session.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(
+            (same_generation, cut, pending),
+            (true, old, "requested".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn owner_recovers_an_idle_claude_queue_on_its_completed_native_session() -> Result<()> {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "2490f942-7224-4221-8985-1219a0ae42f8";
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+            [json!({"id":123}).to_string()],
+        )?;
+        let admit = |update: i64| -> Result<Instruction> {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update),
+                },
+                text: format!("Source {update}"),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                [format!("stop_input_epoch:{update}")],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )?;
+            drop(conn);
+            Ok(store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Claude, &worker.transport.source, false),
+                    None,
+                )?
+                .0)
+        };
+        let first = admit(41)?;
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: first.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (failed, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        store.finish_routed_portable(
+            &first,
+            failed,
+            &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            None,
+            None,
+        )?;
+        assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
+        let first = store.interaction_instruction(&first.id, 100)?.unwrap();
+        assert!(first.recovered_claude_session.is_none());
+
+        let (local, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        let attempt = Uuid::new_v4();
+        assert!(store.expose_routed_portable(
+            &first,
+            local,
+            &owner,
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64),
+                "residentAttempt":attempt,"residentOutputCursor":1}),
+            false,
+            Default::default()
+        )?);
+        let later = admit(42)?;
+        store.interaction_transport(&later.id, 100, local, Phase::Steering, None)?;
+        store.interaction_transport(&later.id, 100, local, Phase::Rejected, None)?;
+        assert!(store.interaction_requeue_rejected(&later.id, 100)?);
+        store.interaction_unfinished(&later.id, 100)?;
+        assert!(!store.interaction_recover_telegram_owner(&later.id, 100)?);
+        #[cfg(target_os = "linux")]
+        {
+            store.finish_routed_portable(
+                &first,
+                local,
+                &json!({"phase":"uncertain","sessionId":native}),
+                None,
+                None,
+            )?;
+            let blocked = admit(45)?;
+            let (blocked_turn, _) = store.begin_routed_portable(&blocked, &request)?.unwrap();
+            store.finish_routed_portable(
+                &blocked,
+                blocked_turn,
+                &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+                None,
+                None,
+            )?;
+            assert!(!store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+            let receipt = ConsoleTerminalReceipt {
+                input_id: Uuid::parse_str(&first.id)?,
+                session_id: Uuid::parse_str(native)?,
+                root_id: Uuid::new_v4(),
+                answer_id: Uuid::new_v4(),
+                terminal_id: Uuid::new_v4(),
+                text: "Recovered fixture reply".into(),
+            };
+            assert!(
+                store
+                    .recover_claude_console_terminal(
+                        &first,
+                        local,
+                        Uuid::new_v4(),
+                        &receipt,
+                        cfg.entry()
+                    )
+                    .is_err()
+            );
+            store.recover_claude_console_terminal(&first, local, attempt, &receipt, cfg.entry())?;
+            assert!(
+                store
+                    .recover_claude_console_terminal(&first, local, attempt, &receipt, cfg.entry())?
+                    .is_empty()
+            );
+            let result_count: i64 = store.conn.lock().unwrap().query_row(
+                "SELECT count(*) FROM interaction_results WHERE local_turn=?1 AND body=?2",
+                params![local, receipt.text],
+                |row| row.get(0),
+            )?;
+            assert_eq!(result_count, 1);
+            assert!(store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+            let ready = store.interaction_instruction(&blocked.id, 100)?.unwrap();
+            assert_eq!(ready.recovered_claude_session.as_deref(), Some(native));
+            let correction = admit(47)?;
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions
+                 SET phase='accepted',doc=json_set(doc,'$.phase','accepted',
+                     '$.local_turn',?2,'$.native_thread',?3) WHERE id=?1",
+                params![correction.id, local, native],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,
+                     '$.native_claude_resume_fenced',json('true')) WHERE id=?1",
+                [&first.id],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{local}"), first.id],
+            )?;
+            drop(conn);
+            let unanswered = ConsoleUnansweredReceipt {
+                input_id: Uuid::parse_str(&correction.id)?,
+                session_id: Uuid::parse_str(native)?,
+                root_id: Uuid::new_v4(),
+            };
+            assert!(
+                store
+                    .reconcile_unanswered_console_correction(
+                        &correction,
+                        &first.id,
+                        local,
+                        Uuid::new_v4(),
+                        &unanswered,
+                    )
+                    .is_err()
+            );
+            store.reconcile_unanswered_console_correction(
+                &correction,
+                &first.id,
+                local,
+                attempt,
+                &unanswered,
+            )?;
+            let retained = store.interaction_instruction(&correction.id, 100)?.unwrap();
+            assert_eq!(retained.phase, Phase::Accepted);
+            let conn = store.conn.lock().unwrap();
+            let fence: (Option<bool>, String, i64) = conn.query_row(
+                "SELECT json_extract(doc,'$.native_claude_resume_fenced'),
+                    json_extract(doc,'$.native_claude_resume_reconciliation.reply'),
+                    (SELECT count(*) FROM interaction_results WHERE local_turn=?2)
+                 FROM interaction_instructions WHERE id=?1",
+                params![first.id, local],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(fence, (None, "unconfirmed".into(), 1));
+            drop(conn);
+            let late = admit(48)?;
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='uncertain',
+                   doc=json_set(doc,'$.phase','uncertain','$.local_turn',?2,'$.native_thread',?3)
+                 WHERE id=?1",
+                params![late.id, local, native],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,
+                   '$.native_claude_resume_fenced',json('true')) WHERE id=?1",
+                [&first.id],
+            )?;
+            drop(conn);
+            let late_reply = ConsoleTerminalReceipt {
+                input_id: Uuid::parse_str(&late.id)?,
+                session_id: Uuid::parse_str(native)?,
+                root_id: Uuid::new_v4(),
+                answer_id: Uuid::new_v4(),
+                terminal_id: Uuid::new_v4(),
+                text: "Late correction answer".into(),
+            };
+            assert!(
+                store
+                    .recover_late_claude_correction(
+                        &late,
+                        &first.id,
+                        local,
+                        Uuid::new_v4(),
+                        &late_reply
+                    )
+                    .is_err()
+            );
+            let recovered = store.recover_late_claude_correction(
+                &late,
+                &first.id,
+                local,
+                attempt,
+                &late_reply,
+            )?;
+            assert_eq!(recovered.len(), 1);
+            assert!(
+                store
+                    .recover_late_claude_correction(&late, &first.id, local, attempt, &late_reply)
+                    .is_err()
+            );
+            let retained = store.interaction_instruction(&late.id, 100)?.unwrap();
+            assert_eq!(retained.phase, Phase::Accepted);
+            assert_eq!(
+                retained.native_turn.as_deref(),
+                Some(format!("gateway:claude:{}", late.id).as_str())
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        store.finish_routed_portable(
+            &first,
+            local,
+            &json!({"phase":"completed","sessionId":native,"text":"Fixture reply"}),
+            None,
+            None,
+        )?;
+        assert!(!store.interaction_recover_telegram_owner(&later.id, 101)?);
+        assert!(store.interaction_recover_telegram_owner(&later.id, 100)?);
+        let queued = admit(43)?;
+        assert!(store.interaction_recover_telegram_owner(&queued.id, 100)?);
+        for input in [&later, &queued] {
+            let retained = store.interaction_instruction(&input.id, 100)?.unwrap();
+            assert_eq!(retained.phase, Phase::Queued);
+            assert_eq!(retained.recovered_claude_session.as_deref(), Some(native));
+            assert!(retained.local_turn.is_none() && retained.native_turn.is_none());
+        }
+        let uncertain = admit(44)?;
+        store.interaction_transport(&uncertain.id, 100, local, Phase::Steering, None)?;
+        store.interaction_transport(&uncertain.id, 100, local, Phase::Uncertain, None)?;
+        assert!(!store.interaction_recover_telegram_owner(&uncertain.id, 100)?);
+        assert!(!store.interaction_recover_telegram_owner(&first.id, 100)?);
+        let request = TurnRequest {
+            prompt: later.text.clone(),
+            ..request
+        };
+        let (next, _) = store.begin_routed_portable(&later, &request)?.unwrap();
+        // An adapter can allocate another session ID before its send fence.
+        // That ID must never receive the original in the current generation.
+        assert!(!store.expose_routed_portable(
+            &later,
+            next,
+            &owner,
+            &json!({"native_session_id":Uuid::new_v4(),"native_session_scope":"a".repeat(64)}),
+            false,
+            Default::default(),
+        )?);
+        assert_eq!(
+            store
+                .interaction_instruction(&later.id, 100)?
+                .unwrap()
+                .phase,
+            Phase::Queued
+        );
+        assert!(store.expose_routed_portable(
+            &later,
+            next,
+            &owner,
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            false,
+            Default::default(),
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn settled_telegram_input_is_valid_only_for_its_exact_native_parent() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
@@ -3841,11 +5419,12 @@ mod tests {
             VALUES(41,?1,'settled','fixture',46,'2026-11-28')", [raw.to_string()]).unwrap();
         assert_eq!(telegram_original_epoch(&conn, &source, key).unwrap(), None);
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((45, "native", "turn"))).unwrap(),
+            telegram_original_epoch_on(&conn, &source, key, Some((45, "native", "turn")), false)
+                .unwrap(),
             None
         );
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")))
+            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")), false)
                 .unwrap()
                 .as_deref(),
             Some("initial")
@@ -3856,7 +5435,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn"))).unwrap(),
+            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")), false)
+                .unwrap(),
             None
         );
         conn.execute(
@@ -3871,16 +5451,49 @@ mod tests {
             (46, "native", "other"),
         ] {
             assert_eq!(
-                telegram_original_epoch_on(&conn, &source, key, Some(parent)).unwrap(),
+                telegram_original_epoch_on(&conn, &source, key, Some(parent), false).unwrap(),
                 None
             );
         }
         assert_eq!(
-            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")))
+            telegram_original_epoch_on(&conn, &source, key, Some((46, "native", "turn")), false)
                 .unwrap()
                 .as_deref(),
             Some("initial")
         );
+    }
+
+    #[test]
+    fn topic_continuity_includes_uncertain_predecessors_and_respects_explicit_generation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let owner = store
+            .ensure_session(SessionKey::new(100, Some(7)), 100, &defaults)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let turn = |harness, generation, status, native| {
+            conn.query_row(
+                "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                   execution_harness,execution_generation)
+                 VALUES (?1,100,'test',?2,'2026-11-30',?3,?4,?5) RETURNING id",
+                params![owner.id, status, native, harness, generation], |row| row.get::<_, i64>(0),
+            ).unwrap()
+        };
+        for harness in ["claude", "antigravity", "qwen", "minimax", "muse", "goose"] {
+            turn(harness, "before-reset", "completed", Some("older"));
+            turn(harness, "before-reset", "failed", Some("latest"));
+            turn(harness, "before-reset", "failed", None);
+            let local = turn(harness, "before-reset", "running", None);
+            assert_eq!(
+                topic_native_predecessor_on(&conn, local)
+                    .unwrap()
+                    .as_deref(),
+                Some("latest")
+            );
+            let renewed = turn(harness, "after-reset", "running", None);
+            assert_eq!(topic_native_predecessor_on(&conn, renewed).unwrap(), None);
+        }
     }
 
     #[test]
@@ -4113,6 +5726,39 @@ mod tests {
             assert_eq!(found["exchanges"].as_array().unwrap().len(), 1);
             assert_eq!(found["exchanges"][0]["turn"], prior);
             assert_eq!(found["exchanges"][0]["human"], "Review the layout.");
+            let cross_topic = owned_history_in_scope_on(
+                &conn,
+                0,
+                Some((session.id, 100)),
+                &body,
+                false,
+                Some("LAYOUT"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(cross_topic, found);
+            let other_owner = owned_history_in_scope_on(
+                &conn,
+                0,
+                Some((session.id, 101)),
+                &body,
+                false,
+                Some("LAYOUT"),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(other_owner["exchanges"].as_array().unwrap().is_empty());
+            let other_body = owned_history_in_scope_on(
+                &conn,
+                0,
+                Some((session.id, 100)),
+                &json!({"beingRef":"other","embodimentId":"claude"}),
+                false,
+                Some("LAYOUT"),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(other_body["exchanges"].as_array().unwrap().is_empty());
             let reordered =
                 owned_history_seed_on(&conn, researching, &body, false, Some("layout UPDATE"))
                     .unwrap()

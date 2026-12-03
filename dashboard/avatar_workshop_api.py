@@ -84,10 +84,10 @@ def install(app,config,provider,authorize,origins,mission_host=None):
 
     @app.get('/api/interaction/avatars/voice')
     async def voices(request:Request):
-        from .voice_studio import configured_profiles
+        from .voice_studio import configured_profiles,LIVE_MODELS
         value=await call(request,store.voice_snapshot)
         profiles=configured_profiles(config)
-        return {**value,'profiles':profiles,'profile_source':'receiving_configuration',
+        return {**value,'profiles':profiles,'profile_source':'receiving_configuration','compatible_models':list(LIVE_MODELS),
                 'audition_available':previews.available(await owner(request)),'selection_scope':'next_logical_conversation',
                 'message':None if profiles else 'OpenAI voice is not configured for this account.'}
 

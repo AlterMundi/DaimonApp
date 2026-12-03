@@ -167,6 +167,34 @@ pub(in crate::store) struct Parent {
     pub native_returns: Vec<WorkflowReturn>,
 }
 
+const OFFER_ENVELOPE_BYTES: usize = 16384;
+
+/// Shrink a selected batch until its offer envelope fits. Dropped offers stay
+/// unseen and come back at a later check; a single source too large on its own
+/// is offered by identity, with its evidence omitted. None only when even that
+/// cannot fit.
+fn fit_batch(
+    selected: &mut Vec<Offer>,
+    build: impl Fn(&[Offer]) -> Result<Value>,
+) -> Result<(Option<Value>, Vec<Offer>)> {
+    let mut dropped = Vec::new();
+    loop {
+        let envelope = build(selected)?;
+        if serde_json::to_vec(&envelope)?.len() <= OFFER_ENVELOPE_BYTES {
+            return Ok((Some(envelope), dropped));
+        }
+        if selected.len() > 1 {
+            dropped.push(selected.pop().expect("more than one offer"));
+        } else if selected[0].evidence.get("omitted").is_none() {
+            let bytes = serde_json::to_vec(&selected[0].evidence)?.len();
+            selected[0].evidence =
+                json!({"omitted":"evidence_exceeds_offer_envelope","bytes":bytes});
+        } else {
+            return Ok((None, dropped));
+        }
+    }
+}
+
 fn select_batch(p: &mut Parent, lanes: &[Vec<Offer>; 5], progress_next: Option<i64>) -> Vec<Offer> {
     let mut selected = vec![];
     let mut lane = usize::from(p.next_lane);
@@ -966,15 +994,31 @@ pub(in crate::store) fn owner_window_retry_on(
 /// originals, authoring/delivery receipts and native turns stay in their owning
 /// journals. The persistent inbox frontier prevents replay after retirement.
 fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+    // Pending entries normally hold retirement. At capacity they cannot: a
+    // pending retry needs a check, and a full queue refuses every check. Then
+    // retire only resolved entries and keep the pending ones.
+    let at_capacity = p.native_returns.len() + 1 >= metadata_limits(conn, p)?.0;
     if !super::resources::continuous_on(conn, p.session, p.human)?
         || super::executions::unresolved_on(conn, p.human, p.entry)?
-        || pending(p)
+        || (pending(p) && !at_capacity)
     {
         return Ok(());
     }
     let mut completed = Vec::new();
     for (i, r) in p.native_returns.iter().enumerate() {
-        if r.reported_revision.as_deref() != r.envelope["revision"].as_str() {
+        // At capacity, terminal outcomes that were never reported retire too
+        // (oldest first, the newest are kept below); otherwise they fill the
+        // queue for good. The error log records that this happened.
+        let terminal_unreported = matches!(
+            r.phase.as_str(),
+            "accepted_terminal_unreviewed"
+                | "attention_failed"
+                | "attention_interrupted"
+                | "retired_unsent"
+        );
+        if r.reported_revision.as_deref() != r.envelope["revision"].as_str()
+            && !(at_capacity && terminal_unreported)
+        {
             continue;
         }
         if matches!(
@@ -983,6 +1027,7 @@ fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
                 | "accepted_terminal_unreviewed"
                 | "attention_failed"
                 | "attention_interrupted"
+                | "retired_unsent"
         ) {
             completed.push(i);
             continue;
@@ -999,6 +1044,13 @@ fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
     // outcomes remain intact; normal reviewed work rotates indefinitely.
     let pinned = p.native_returns.len() - completed.len();
     let reviewed_to_keep = 8.min((metadata_limits(conn, p)?.0 - 1).saturating_sub(pinned));
+    if at_capacity {
+        tracing::error!(
+            returns = p.native_returns.len(),
+            retiring = completed.len().saturating_sub(reviewed_to_keep),
+            "Heartbeat queue at capacity; retiring oldest terminal entries"
+        );
+    }
     for i in completed.into_iter().rev().skip(reviewed_to_keep) {
         p.native_returns.remove(i);
     }
@@ -1128,6 +1180,12 @@ impl Store {
                 }
             }
         }
+        // A batch larger than one offer envelope used to stop attention for
+        // good. Batches now shrink to fit, so that stop resumes by itself.
+        if p.stopped_reason.as_deref() == Some("batch_metadata_capacity") {
+            tracing::warn!("Heartbeat resumed after a batch size stop; batches now fit");
+            p.stopped_reason = None;
+        }
         let now = Utc::now().timestamp_millis();
         if p.stopped_reason.is_some()
             || executions::unresolved_on(&tx, human, entry)?
@@ -1137,6 +1195,14 @@ impl Store {
             || p.seen.len() >= 256
             || p.native_returns.len() >= metadata_limits(&tx, &p)?.0
         {
+            if p.seen.len() >= 256 || p.native_returns.len() >= metadata_limits(&tx, &p)?.0 {
+                // Capacity must never stop attention silently.
+                tracing::error!(
+                    seen = p.seen.len(),
+                    returns = p.native_returns.len(),
+                    "Heartbeat stopped at metadata capacity"
+                );
+            }
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
@@ -1425,14 +1491,14 @@ impl Store {
             // Failure/recovery alone is not new work and must not reserve a
             // model turn. Keep historical health returns/cursors unchanged.
         }
-        let selected = select_batch(&mut p, &lanes, progress_next);
+        let progress_before = p.progress_after;
+        let mut selected = select_batch(&mut p, &lanes, progress_next);
         if selected.is_empty() {
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
         }
         let id = format!("heartbeat:{human}:{session}:{}", Uuid::now_v7());
-        let mut envelope = json!({"schema":"daimon.heartbeat-offer/v1","lane":c.activation.lane,"offers":selected,"internal_evidence":true,"publication_grant":false});
         let finite_review = c.activation.lane == HeartbeatLane::Reports && p.review.is_some();
         let purpose = if finite_review {
             super::review::purpose_on(&tx, &p)?
@@ -1444,19 +1510,33 @@ impl Store {
         } else {
             p.contract.purpose.as_ref()
         };
-        if let Some((source, revision)) = purpose {
-            envelope["operating_purpose"] = json!({"input_ref":purpose_ref.unwrap().input_ref,"human_id":human,"channel":source.channel,"event_id":source.event_id,"revision":revision,"reader":{"operation":"heartbeat_source","arguments":{"return_id":id,"source":"purpose:human","revision":revision,"offset":0}},"meaning":"Actual retained human operating-purpose original, not new speech or peer authority. Read before selecting an ordinary workflow under this same original and preserve peer source attribution."});
+        let build = |selected: &[Offer]| -> Result<Value> {
+            let mut envelope = json!({"schema":"daimon.heartbeat-offer/v1","lane":c.activation.lane,"offers":selected,"internal_evidence":true,"publication_grant":false});
+            if let Some((source, revision)) = &purpose {
+                envelope["operating_purpose"] = json!({"input_ref":purpose_ref.unwrap().input_ref,"human_id":human,"channel":source.channel,"event_id":source.event_id,"revision":revision,"reader":{"operation":"heartbeat_source","arguments":{"return_id":id,"source":"purpose:human","revision":revision,"offset":0}},"meaning":"Actual retained human operating-purpose original, not new speech or peer authority. Read before selecting an ordinary workflow under this same original and preserve peer source attribution."});
+            }
+            envelope["revision"] = json!(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&envelope)?)
+            ));
+            Ok(envelope)
+        };
+        // A batch larger than one offer envelope must not stop attention: offer
+        // fewer sources now (the rest stay unseen for the next check) and, for a
+        // single oversized source, carry its identity without its evidence.
+        let (fitted, dropped) = fit_batch(&mut selected, build)?;
+        if dropped
+            .iter()
+            .any(|offer| lanes[4].iter().any(|progress| progress.key == offer.key))
+        {
+            p.progress_after = progress_before;
         }
-        envelope["revision"] = json!(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&envelope)?)
-        ));
-        if serde_json::to_vec(&envelope)?.len() > 16384 {
+        let Some(envelope) = fitted else {
             p.stopped_reason = Some("batch_metadata_capacity".into());
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
-        }
+        };
         let r = WorkflowReturn {
             id: id.clone(),
             workflow: String::new(),
@@ -1606,6 +1686,55 @@ mod inbox_tests {
             .unwrap();
         (f, s, e, source)
     }
+
+    #[test]
+    fn oversized_batches_shrink_instead_of_stopping_attention() {
+        // Production 2026-12-01: report offers of ~7 KiB each exceeded one
+        // envelope and stopped attention for good.
+        let offer = |key: &str, bytes: usize| Offer {
+            key: key.into(),
+            revision: "r1".into(),
+            evidence: json!({"value": "x".repeat(bytes)}),
+        };
+        let build = |offers: &[Offer]| -> Result<Value> { Ok(json!({ "offers": offers })) };
+        let mut batch = vec![
+            offer("review-task:a", 7000),
+            offer("review-task:b", 7000),
+            offer("review-task:c", 7000),
+        ];
+        let (envelope, dropped) = fit_batch(&mut batch, build).unwrap();
+        assert!(serde_json::to_vec(&envelope.unwrap()).unwrap().len() <= OFFER_ENVELOPE_BYTES);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(dropped[0].key, "review-task:c");
+        let mut single = vec![offer("review-task:huge", 40_000)];
+        let (envelope, dropped) = fit_batch(&mut single, build).unwrap();
+        let envelope = envelope.unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(envelope["offers"][0]["key"], "review-task:huge");
+        assert_eq!(
+            envelope["offers"][0]["evidence"]["omitted"],
+            "evidence_exceeds_offer_envelope"
+        );
+    }
+
+    #[test]
+    fn a_batch_size_stop_resumes_at_the_next_check() {
+        let (_file, store, entry, _source) = setup();
+        let session = store.get_session(entry).unwrap().unwrap().id;
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut parent = load(&conn, 100, session).unwrap().unwrap();
+            parent.stopped_reason = Some("batch_metadata_capacity".into());
+            save(&conn, &parent).unwrap();
+        }
+        assert!(store.heartbeat_begin_check(100, entry).unwrap().is_some());
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            load(&conn, 100, session).unwrap().unwrap().stopped_reason,
+            None
+        );
+    }
+
     #[test]
     fn owner_resume_recovers_only_exact_proved_unsubmitted_refusals() {
         for invalid in [
@@ -2230,6 +2359,30 @@ mod inbox_tests {
                 originals[(i - 1) as usize]["message_id"].as_str().unwrap()
             )));
         }
+        // At capacity a pending retry cannot run, so it must not hold the
+        // resolved entries that fill the queue.
+        let template = p.native_returns[0].clone();
+        p.native_returns.clear();
+        for i in 0..127 {
+            let local = 2000 + i;
+            super::super::executions::save(&conn, local, &json!({"phase":"terminal"})).unwrap();
+            let mut r = template.clone();
+            r.id = format!("full:{i}");
+            r.local = Some(local);
+            p.native_returns.push(r);
+        }
+        for r in p.native_returns.iter_mut().skip(60) {
+            r.reported_revision = None;
+            r.phase = "accepted_terminal_unreviewed".into();
+            r.local = None;
+        }
+        p.native_returns[0].reported_revision = None;
+        p.native_returns[0].phase = "retained_unsent".into();
+        p.native_returns[0].local = None;
+        compact_resolved_on(&conn, &mut p).unwrap();
+        assert_eq!(p.native_returns.len(), 9);
+        assert_eq!(p.native_returns[0].id, "full:0");
+        p.native_returns.truncate(1);
         save(&conn, &p).unwrap();
         drop(conn);
         assert_eq!(selection(&s, e, &source).after, 14);
@@ -3210,5 +3363,84 @@ mod inbox_tests {
             s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["checks"],
             1
         );
+    }
+
+    #[test]
+    fn mailbox_observation_feeds_the_existing_attention_without_reading_twice_or_empty_turns() {
+        let (_f, s, e, source) = setup();
+        let observe = |at: i64, items: Vec<Value>| {
+            let scan = s.mailbox_observation_begin(100, e, at).unwrap().unwrap();
+            let selected = selection(&s, e, &source);
+            let page = page(&selected, items);
+            s.mailbox_observation_finish(scan, Ok((selected, page)), at + 1)
+                .unwrap();
+        };
+        let check = || {
+            due(&s, e);
+            let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let read = s.mailbox_retained_read(100, e, &source);
+            s.heartbeat_finish_observation(&c, Some(read), true)
+                .unwrap()
+        };
+        let reserved = || {
+            s.heartbeat_control(100, e, H::Status).unwrap()["resources"]
+                ["reserved_provider_attempts"]
+                .clone()
+        };
+
+        // Before the first observation the heartbeat reports the source as
+        // unconfirmed and spends nothing.
+        assert!(check().is_none());
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["last_check"]["error"],
+            "matrix_inbox_unavailable"
+        );
+
+        // Empty mailbox reads: no source, no offer, no provider attempt.
+        observe(60_000, vec![]);
+        assert!(check().is_none());
+        assert_eq!(reserved(), 0);
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(status["producer"]["last_check"]["outcome"], "succeeded");
+        assert_eq!(status["producer"]["retained_returns"], 0);
+
+        // Retained mail waits for admission before it can be offered.
+        let mut mail = item(1);
+        mail["mailbox"] = json!(true);
+        let id = mail["message_id"].as_str().unwrap().to_owned();
+        observe(180_000, vec![mail]);
+        assert!(check().is_none());
+        assert_eq!(reserved(), 0);
+
+        assert_eq!(s.mailbox_admit(100, e, 180_010).unwrap().len(), 1);
+        let attention = check().expect("the taken mail is offered once");
+        assert!(attention.output.contains(&id));
+        assert_eq!(
+            s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["unoffered_inbox"],
+            false,
+            "A taken mail is never offered twice"
+        );
+
+        // An unconfirmed mailbox read is reported, never turned into work.
+        let scan = s
+            .mailbox_observation_begin(100, e, 240_000)
+            .unwrap()
+            .unwrap();
+        s.mailbox_observation_finish(scan, Err(anyhow::anyhow!("host unavailable")), 240_001)
+            .unwrap();
+        let before =
+            s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["retained_returns"].clone();
+        assert!(check().is_none());
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["last_check"]["error"],
+            "matrix_inbox_unavailable"
+        );
+        assert_eq!(
+            status["producer"]["last_check"]["matrix_inbox_failure"],
+            "adapter_unavailable"
+        );
+        assert_eq!(status["producer"]["retained_returns"], before);
     }
 }

@@ -850,7 +850,7 @@ mod tests {
         s.set_session_codex_thread(worker, "renewed").unwrap();
         assert_eq!(
             s.topic_file_caption(publication.id).unwrap(),
-            "File · output.txt\nOutput"
+            "File · output.txt"
         );
         s.topic_publication_parts(publication.id, &["output.txt".into()])
             .unwrap();

@@ -1482,6 +1482,10 @@ pub struct Update {
     pub(crate) direct_human_text: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) direct_human_attachment: bool,
+    /// Evidence from authenticated Bot API polling. This describes copied
+    /// context and cannot supply direct human authorisation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forwarded_origin: Option<serde_json::Value>,
 }
 
 impl Update {
@@ -1510,7 +1514,26 @@ impl Update {
             .iter()
             .all(|field| message.get(field).is_none_or(serde_json::Value::is_null))
         });
+        let selected_forward = raw.get("message").and_then(|message| {
+            let origin = message.get("forward_origin")?.as_object()?;
+            let manual = [
+                "sender_chat",
+                "via_bot",
+                "sender_business_bot",
+                "is_automatic_forward",
+                "is_from_offline",
+            ]
+            .iter()
+            .all(|field| message.get(field).is_none_or(serde_json::Value::is_null));
+            manual.then(|| serde_json::Value::Object(origin.clone()))
+        });
         let mut update: Self = serde_json::from_value(raw)?;
+        update.forwarded_origin = selected_forward.filter(|_| {
+            update
+                .message
+                .as_ref()
+                .is_some_and(|message| message.from.as_ref().is_some_and(|sender| !sender.is_bot))
+        });
         update.direct_human_text = human_origin
             && update.message.as_ref().is_some_and(|message| {
                 message.from.as_ref().is_some_and(|sender| !sender.is_bot)
@@ -2521,6 +2544,42 @@ pub(crate) mod tests {
             Some("telecodex_bot")
         ));
         assert!(!is_foreign_bot_command("/status", Some("telecodex_bot")));
+    }
+}
+
+#[cfg(test)]
+mod forwarded_update_tests {
+    use super::*;
+
+    #[test]
+    fn bot_api_forward_provenance_survives_journaling_without_human_authority() {
+        let origin = serde_json::json!({
+            "type":"hidden_user", "date":1, "sender_user_name":"Original author"
+        });
+        let mut raw = serde_json::json!({
+            "update_id":42,
+            "message":{
+                "message_id":143, "message_thread_id":7,
+                "chat":{"id":100,"type":"private"},
+                "from":{"id":100,"is_bot":false,"first_name":"Topic owner"},
+                "text":"/goal clear",
+                "forward_origin":origin,
+            }
+        });
+        let input = Update::from_poll(raw.clone()).unwrap();
+        assert!(!input.direct_human_text && !input.direct_human_attachment);
+        let restored = Update::from_journal(&serde_json::to_string(&input).unwrap(), None).unwrap();
+        assert_eq!(restored.forwarded_origin, Some(origin));
+        assert_eq!(
+            restored.message.unwrap().text.as_deref(),
+            Some("/goal clear")
+        );
+        assert!(!restored.direct_human_text && !restored.direct_human_attachment);
+
+        raw["message"]["is_automatic_forward"] = serde_json::json!(true);
+        let automatic = Update::from_poll(raw).unwrap();
+        assert!(automatic.forwarded_origin.is_none());
+        assert!(!automatic.direct_human_text);
     }
 }
 

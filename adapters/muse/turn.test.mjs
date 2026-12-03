@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { museCommandId, observeMuseCapacity, runMuseTurn } from './turn.mjs';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { museCommandId, observeMuseCapacity, readSystemPromptAppend, runMuseTurn } from './turn.mjs';
+
+const exec = promisify(execFile);
 
 const binary = process.env.MUSE_TEST_BINARY;
 
@@ -152,5 +157,110 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     }
   } finally {
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+
+const fixtureLog = fileURLToPath(new URL('./fixtures/system-prompt-append-session.jsonl', import.meta.url));
+
+test('Muse readback returns the system prompt append recorded for each native run', async () => {
+  // Recorded from Muse Code 1.4.25 serve --provider echo: two hosts set
+  // run.system_prompt_append, the third resumed without it.
+  const runs = {
+    '01a23c97-c45e-7f63-b484-92937bd4e52a': 'ID-ONE',
+    '01a23c97-c6ca-7dce-ae10-923d451f676e': 'ID-TWO',
+    // The session keeps its last append when a later host omits the setting.
+    '01a23c97-c903-7fbc-adea-d4213c8365b4': 'ID-TWO',
+  };
+  for (const [run, text] of Object.entries(runs)) {
+    assert.equal(await readSystemPromptAppend(fixtureLog, run), text);
+  }
+  assert.equal(await readSystemPromptAppend(fixtureLog, museCommandId()), undefined);
+  await assert.rejects(readSystemPromptAppend('relative.jsonl', museCommandId()), TypeError);
+});
+
+test('Muse places the standing identity at the system rank and reports its durable readback', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'muse-standing-identity-'));
+  try {
+    const fixture = join(cwd, 'muse');
+    const log = join(cwd, 'session.jsonl');
+    const sessionId = randomUUID();
+    await writeFile(fixture, String.raw`#!${process.execPath}
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const readline = require('node:readline');
+const flag = process.argv.indexOf('-c');
+assert.ok(flag > 0);
+const [key, ...value] = process.argv[flag + 1].split('=');
+assert.equal(key, 'run.system_prompt_append');
+const append = JSON.parse(value.join('='));
+const recorded = process.env.MUSE_TEST_RECORDED ?? append;
+const respond = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+const record = payload_type => payload => fs.appendFileSync(${JSON.stringify(log)},
+  JSON.stringify({schema_version:1, record_type:'event', payload_type, payload}) + '\n');
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const request = JSON.parse(line);
+  switch (request.method) {
+    case 'initialize':
+      return respond(request.id, {schema:{version:1},sessionDurability:'durable',experimentalApi:true});
+    case 'initialized': return;
+    case 'account/read': return respond(request.id, {state:'accountLogin',credentialRequired:true});
+    case 'session/start':
+      return respond(request.id, {session:{sessionId:${JSON.stringify(sessionId)}, path:${JSON.stringify(log)},
+        workspaceRoot:process.cwd(),status:'idle',approvalMode:{mode:'allowAll'}}});
+    case 'turn/start': {
+      const turnId = request.params.commandId;
+      record('runtime.session.metadata')({kind:'metadata',record:{system_prompt_append:{source:'settings',text:recorded}}});
+      record('runtime.session')({kind:'run',run_id:turnId,event:{kind:'started'}});
+      respond(request.id, {commandId:turnId, turnId, status:'accepted', disposition:'started', startedNewTurn:true});
+      const params = {sessionId:request.params.sessionId, turnId};
+      console.log(JSON.stringify({jsonrpc:'2.0',method:'item/completed',params:{...params,
+        item:{kind:'agentMessage',messagePhase:'finalAnswer',turnId,text:'Fixture reply.'}}}));
+      console.log(JSON.stringify({jsonrpc:'2.0',method:'turn/completed',params:{...params,terminal:'completed'}}));
+      return;
+    }
+    default: process.exit(42);
+  }
+});
+`, { mode: 0o700 });
+    const identity = 'Fixture standing identity.\nSecond line.\n';
+    const run = env => runMuseTurn({
+      binary: fixture, cwd, provider: 'meta', model: 'muse-wonder-1.0-contributor', env,
+      commandId: museCommandId(), text: 'Synthetic original', timeoutMs: 5000,
+      systemPromptAppend: identity, beforeSubmit: () => true,
+    });
+    const completed = await run({});
+    assert.equal(completed.phase, 'completed', completed.reason);
+    assert.equal(completed.standingIdentitySha256, createHash('sha256').update(identity).digest('hex'));
+    const changed = await run({ MUSE_TEST_RECORDED: 'Another identity.' });
+    assert.equal(changed.phase, 'uncertain');
+    assert.equal(changed.reason, 'muse_identity_readback_unconfirmed');
+    assert.equal(changed.text, undefined);
+    await assert.rejects(runMuseTurn({ binary: fixture, cwd, commandId: museCommandId(), text: 'x',
+      systemPromptAppend: '', beforeSubmit: () => true }), TypeError);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('real Muse records the standing identity as its system prompt append', {
+  skip: !binary, timeout: 45_000,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'muse-identity-home-'));
+  const cwd = join(home, 'workspace');
+  try {
+    await mkdir(cwd);
+    const identity = 'Fixture standing identity ' + randomUUID() + '.';
+    const outcome = await runMuseTurn({ binary, cwd, provider: 'echo', env: { HOME: home, PATH: '/usr/bin:/bin' },
+      commandId: museCommandId(), text: 'Synthetic original', systemPromptAppend: identity,
+      beforeSubmit: async () => true });
+    // The echo provider has no base instructions, so Muse refuses the run
+    // instead of running it without the system rank text.
+    assert.equal(outcome.phase, 'uncertain');
+    assert.equal(outcome.reason, 'muse_native_result_unconfirmed');
+    const { stdout } = await exec('find', [home, '-path', '*' + outcome.sessionId + '/session.jsonl']);
+    assert.equal(await readSystemPromptAppend(stdout.trim(), outcome.nativeTurn), identity);
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });

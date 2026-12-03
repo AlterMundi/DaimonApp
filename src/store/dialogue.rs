@@ -461,7 +461,7 @@ impl Store {
         key: SessionKey,
         human: i64,
     ) -> Result<Vec<serde_json::Value>> {
-        self.interaction_target_input_context(key, human, None)
+        self.interaction_target_input_context(key, human, None, false)
     }
 
     /// Related source deltas for a worker packet; unrelated topic activity must
@@ -472,7 +472,17 @@ impl Store {
         human: i64,
         requests: &[String],
     ) -> Result<Vec<serde_json::Value>> {
-        self.interaction_target_input_context(key, human, Some(requests))
+        self.interaction_target_input_context(key, human, Some(requests), false)
+    }
+
+    /// Exact roots of the requests selected by the integrating controller.
+    pub fn interaction_target_request_antecedents(
+        &self,
+        key: SessionKey,
+        human: i64,
+        requests: &[String],
+    ) -> Result<Vec<serde_json::Value>> {
+        self.interaction_target_input_context(key, human, Some(requests), true)
     }
 
     /// Chronology references for raw native inputs captured after a delayed
@@ -528,6 +538,7 @@ impl Store {
         key: SessionKey,
         human: i64,
         requests: Option<&[String]>,
+        roots_only: bool,
     ) -> Result<Vec<serde_json::Value>> {
         use serde_json::{Value, json};
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -539,7 +550,7 @@ impl Store {
           AND (json_extract(i.doc,'$.native_thread')=s.codex_thread_id OR json_extract(i.doc,'$.native_thread') IS NULL))
           OR (json_extract(i.doc,'$.target_execution.harness') IN ('claude','goose','antigravity','muse','qwen','minimax')
           AND json_extract(i.doc,'$.target_execution.revision')=?5))
-          AND (?4 IS NULL OR EXISTS(SELECT 1 FROM interaction_request_links l JOIN json_each(?4) r ON r.value=l.request_id WHERE l.instruction_id=i.id)) ORDER BY i.sequence DESC LIMIT 16")?;
+          AND (?4 IS NULL OR EXISTS(SELECT 1 FROM interaction_request_links l JOIN json_each(?4) r ON r.value=l.request_id WHERE l.instruction_id=i.id)) AND (NOT ?6 OR EXISTS(SELECT 1 FROM json_each(?4) root WHERE root.value=i.id)) ORDER BY i.sequence DESC LIMIT 16")?;
         let rows = query.query_map(
             params![
                 key.chat_id,
@@ -547,6 +558,7 @@ impl Store {
                 human,
                 requests.map(serde_json::to_string).transpose()?,
                 revision,
+                roots_only,
             ],
             |r| {
                 Ok((

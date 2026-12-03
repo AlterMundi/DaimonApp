@@ -434,6 +434,43 @@ class AdapterTests(unittest.TestCase):
             [],
         )
 
+    def test_mailbox_rows_are_marked_only_by_their_signed_sender_address(self):
+        sent = self.broker.submit(
+            self.scope, {"text": "Mailbox original; still no human instruction."}, 1
+        )
+        source = {
+            "being_ref": self.receiver.lane.being_ref,
+            "embodiment_id": self.receiver.lane.local_embodiment_id,
+        }
+        client = SignedGroupClient(self.fixture, self.receiver)
+        invoke = SignedGroupClient.invoke
+        request = {"source": source, "channel_id": "tribe", "after": 0, "limit": 3}
+
+        def mailbox(address):
+            def respond(selected, method, params):
+                headers, response = invoke(selected, method, params)
+                if method == "messaging.inbox":
+                    # The ordinary model-free read: no extra parameter.
+                    self.assertEqual(params, {"channel_id": "tribe", "after": 0, "limit": 3})
+                    for row in response["result"]["items"]:
+                        row["message"]["from"] = address
+                return headers, response
+            return respond
+
+        group = operator_inbox(request, client, timeout=1)
+        self.assertNotIn("mailbox", group["items"][0])
+        with patch.object(SignedGroupClient, "invoke", mailbox("eko@medusa")):
+            page = operator_inbox(request, client, timeout=1)
+        self.assertEqual(page["items"][0]["message_id"], sent["message_id"])
+        self.assertIs(page["items"][0]["mailbox"], True)
+        for invalid in ("Eko@Medusa", "eko", "@medusa", 7):
+            with patch.object(SignedGroupClient, "invoke", mailbox(invalid)):
+                self.assertNotIn(
+                    "mailbox", operator_inbox(request, client, timeout=1)["items"][0]
+                )
+
+
+
     def test_new_inbox_bounds_owner_and_failed_pages_do_not_supply_a_cursor(self):
         source = {
             "being_ref": self.receiver.lane.being_ref,
