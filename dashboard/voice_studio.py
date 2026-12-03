@@ -2,13 +2,17 @@
 import copy
 import re
 import uuid
-from .avatar_workshop_voice import voice_profile
+from scripts.speech_render import LIVE_MODELS, live_model
+from .avatar_workshop_voice import compatible_profile, voice_profile
 
-# Official GPT-Live voice options; regional labels are not language restrictions.
+# Official GPT-Live voice options (default marin, plus the documented additional
+# voices); regional labels are not language restrictions. The guide publishes one
+# catalogue for GPT-Live; it names no per-model difference for gpt-live-1.1.
 # https://developers.openai.com/api/docs/guides/live-conversations#voice-options
-LIVE_VOICES=('marin','cedar','quartz','ripple','vesper','willow','stone','gleam',
-    'meridian','bossa','tempo','beacon','delta','cinder','nuri','juni','flitz',
-    'brise','sillage','nira','harema','shida','noeul')
+LIVE_VOICES=('marin','cedar','pearl','quartz','ripple','halo','vesper','willow','stone',
+    'gleam','meridian','bossa','tempo','beacon','delta','cinder','calandria','compas',
+    'hornero','luciernaga','destello','nuri','juni','flitz','brise','sillage','nira',
+    'harema','shida','noeul')
 
 
 def configured_profiles(config):
@@ -22,7 +26,8 @@ def configured_profiles(config):
     if (not isinstance(approved,list) or len(approved)>len(LIVE_VOICES)
             or any(not isinstance(name,str) or name not in LIVE_VOICES for name in approved)):
         raise ValueError('Select documented receiving-qualified studio voices')
-    return [{'provider':'openai','api':'gpt-live','model':'gpt-live-1','voice':name}
+    model=live_model(selected.get('model'))
+    return [{'provider':'openai','api':'gpt-live','model':model,'voice':name}
             for name in dict.fromkeys((voice,*approved))]
 
 
@@ -49,9 +54,13 @@ def validate_choice(value):
 
 def apply_choice(spec,value,compatible_profiles=None):
     value=validate_choice(value);profile=value['profile'];result=copy.deepcopy(spec)
-    if (profile['api']!='gpt-live' or profile['model']!=result['model']
+    # The session keeps its own configured model; a revision recorded for
+    # another GPT-Live model contributes only its voice and delivery.
+    if (profile['api']!='gpt-live' or profile['model'] not in LIVE_MODELS
+            or result.get('model') not in LIVE_MODELS
             or not isinstance(result.get('audio'),dict) or not isinstance(result['audio'].get('output'),dict)
-            or (profile not in compatible_profiles if compatible_profiles is not None
+            or (compatible_profile(profile,[p for p in compatible_profiles if p.get('model')==result['model']]) is None
+                if compatible_profiles is not None
                 else profile['voice']!=result.get('audio',{}).get('output',{}).get('voice'))):
         raise ValueError('The frozen voice is incompatible with this connection')
     result['audio']['output']['voice']=profile['voice']

@@ -530,6 +530,26 @@ class Mounted(unittest.TestCase):
         history.record_close_reason(self.ident,100,self.owner.public_live_binding('a'*64),'source_owner_changed')
         self.assertEqual(self.read(),value,'A later diagnostic cannot replace the original observation')
 
+    def test_configured_model_reaches_creation_and_deprecated_model_is_explicit_until_shutdown(self):
+        with self.socket() as socket:
+            created=self.start(socket);self.assertEqual(created.spec['model'],'gpt-live-1.1');self.close(socket)
+        app=self.app_with_history()
+        async def authorize(request):return {'human':100,'csrf':'fresh'}
+        config={**self.config,'openai_live':{**self.config['openai_live'],'model':'gpt-live-1'}}
+        self.assertTrue(install(app,config,self.owner,authorize,['https://example.test']))
+        self.ident=str(uuid.uuid4());self.meta={'id':self.ident,'binding':'a'*64,'csrf':'fresh'}
+        with TestClient(app,base_url='https://example.test') as client,patch.object(self,'client',client):
+            with self.socket() as socket:
+                explicit=self.start(socket);self.assertEqual(explicit.spec['model'],'gpt-live-1');self.close(socket)
+        self.assertEqual(self.read()['model'],'gpt-live-1')
+        for model in ('gpt-live-2','gpt-realtime-2.1',1):
+            with self.assertRaises(ValueError):
+                install(self.app_with_history(),{**self.config,'openai_live':{**self.config['openai_live'],'model':model}},
+                        self.owner,authorize,['https://example.test'])
+        with patch('scripts.speech_render.time.strftime',return_value='2027-06-01'):
+            with self.assertRaisesRegex(ValueError,'shut down'):install(self.app_with_history(),config,self.owner,authorize,['https://example.test'])
+            self.assertTrue(install(self.app_with_history(),self.config,self.owner,authorize,['https://example.test']))
+
     def test_studio_choice_reaches_provider_and_reconnect_keeps_frozen_delivery(self):
         from dashboard.avatar_workshop import AvatarWorkshop
         store=AvatarWorkshop(self.state)
@@ -544,6 +564,9 @@ class Mounted(unittest.TestCase):
             self.meta['voice_start']='new'
             with self.socket() as socket:
                 first=self.start(socket);self.assertTrue(first.spec['instructions'].endswith('Warm.'))
+                # A revision saved for gpt-live-1 serves the current model unchanged.
+                self.assertEqual((first.spec['model'],first.spec['audio']['output']['voice']),('gpt-live-1.1','cedar'))
+                self.assertEqual(self.read()['model'],'gpt-live-1.1')
                 store.voice_save(100,b,profile,'Neutral.',a,2);store.voice_select(100,b,3,[profile])
                 self.assertTrue(first.spec['instructions'].endswith('Warm.'))
                 self.close(socket)

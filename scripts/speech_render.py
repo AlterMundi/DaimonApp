@@ -32,6 +32,32 @@ SCHEMA = 'telecodex.speech-route/v1'
 ENDPOINT = 'https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize'
 MAX_INPUT = 32768
 MAX_AUDIO = 8 * 1024 * 1024
+# Public GPT-Live models. New sessions default to gpt-live-1.1. OpenAI deprecated
+# gpt-live-1 on 2026-12-01 with shutdown on 2027-06-01; it stays selectable only
+# by explicit configuration until then. Recorded gpt-live-1 history stays valid.
+# https://developers.openai.com/api/docs/deprecations
+LIVE_MODEL = 'gpt-live-1.1'
+LIVE_MODELS = ('gpt-live-1.1', 'gpt-live-1')
+LIVE_SHUTDOWN = {'gpt-live-1': '2027-06-01'}
+
+
+def live_model(value=None):
+    """A known GPT-Live model, the current default when none is configured."""
+    if value is None:
+        return LIVE_MODEL
+    if not isinstance(value, str) or value not in LIVE_MODELS:
+        raise ValueError('Select a supported GPT-Live model')
+    return value
+
+
+def admit_live_model(value=None, *, today=None):
+    """Model for new sessions; a shut-down model refuses configuration."""
+    model = live_model(value)
+    shutdown = LIVE_SHUTDOWN.get(model)
+    today = time.strftime('%Y-%m-%d', time.gmtime()) if today is None else today
+    if shutdown is not None and today >= shutdown:
+        raise ValueError('The configured GPT-Live model has shut down; select ' + LIVE_MODEL)
+    return model
 
 
 class RenderError(Exception):
@@ -211,7 +237,7 @@ def route(path):
             or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
         raise RenderError('invalid-speech-route')
     if value['provider']=='openai-live' and (
-            value.get('model')!='gpt-live-1' or not isinstance(value.get('instruction',''),str)
+            value.get('model') not in LIVE_MODELS or not isinstance(value.get('instruction',''),str)
             or len(value.get('instruction','').encode())>2048
             or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
         raise RenderError('invalid-speech-route')

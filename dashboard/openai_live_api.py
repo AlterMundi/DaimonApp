@@ -34,7 +34,7 @@ from .openai_live_native_backend import (NativeReturnNeedsReview, observed_retur
 from .openai_live_native_session import PublicLiveSessionContext
 from .native_context import ResumePending
 from .provider import Provider, ProviderUnavailable, VoiceStorageFull
-from scripts.speech_render import private_bytes, RenderError, route
+from scripts.speech_render import private_bytes, RenderError, route, admit_live_model
 
 
 def _startup_failure_code(error):
@@ -68,12 +68,14 @@ def install(app, config, provider, authorize, origins):
         raise ValueError('Select whether Avatar can use previous visit context')
     if (set(selected)-{'enabled','api_key_file','identity_file','native_identity_file','backend_instructions_file',
             'backend_model','backend_tools','session_options','backend_options','continuous_renewal',
-            'delegation_options','session_seconds','resume_mode','conversation_context','native_originals','source_seals','backend_mode','native_backend_enabled','default_native','match_conversation_voice','prior_visit_context'}
+            'delegation_options','session_seconds','resume_mode','conversation_context','native_originals','source_seals','backend_mode','native_backend_enabled','default_native','match_conversation_voice','prior_visit_context','model'}
             or any(not isinstance(selected.get(key),str) or not Path(selected[key]).is_absolute()
                    for key in (('api_key_file','identity_file') if native_backend else ('api_key_file','identity_file','backend_instructions_file')))
             or type(selected.get('session_seconds',600)) is not int
             or not 300 <= selected.get('session_seconds',600) <= 600):
         raise ValueError('Select owner-configured public GPT-Live and bounded capture')
+    # Unset selects gpt-live-1.1; a deprecated model only by explicit choice.
+    model=admit_live_model(selected.get('model'))
     instructions=private_bytes(selected['identity_file'],8192).decode()
     continuous_renewal=selected.get('continuous_renewal',False)
     if type(continuous_renewal) is not bool:raise ValueError('Select explicit continuous native voice renewal')
@@ -109,7 +111,7 @@ def install(app, config, provider, authorize, origins):
     if native_backend and (context or not source_seals):
         raise ValueError('Native backend requires source seals and uses native context, not Responses tools')
     if context:tools.append(TOOL)
-    options={'session_options':selected.get('session_options'),'delegation_options':selected.get('delegation_options')}
+    options={'session_options':selected.get('session_options'),'delegation_options':selected.get('delegation_options'),'model':model}
     spec=(session_spec(native_instructions,client_delegation=True,**options) if native_backend else
         session_spec(instructions, backend_model=selected.get('backend_model'),
             backend_instructions=backend, backend_tools=tools,backend_options=selected.get('backend_options'),**options))

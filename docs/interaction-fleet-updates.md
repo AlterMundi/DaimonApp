@@ -498,10 +498,14 @@ The current maintained OpenAI consumers have distinct contracts: Conversation
 reading uses the explicit Realtime2.1/mini binding; file ASR uses its selected
 `gpt-transcribe` binding; live transcription uses `gpt-live-transcribe`. The Live
 session builder and its creation-request validator, context composition, saved
-voice catalogue and Live speech renderer coherently select `gpt-live-1`.
+voice catalogue and Live speech renderer coherently select one configured model:
+`gpt-live-1.1` by default (`openai_live.model`), with deprecated `gpt-live-1`
+only by explicit configuration before its 2027-06-01 shutdown. Recorded
+`gpt-live-1` visits, transcript context and saved voices remain valid history.
 `session_options.model` is not a supported override. A proposed next Live version
 requires all those consumers to be qualified together; do not relax one literal
-or silently replace it with Realtime. Keep image/other vendor consumers in the
+or silently replace it with Realtime. See
+[model selection](interaction-public-gpt-live.md#model-selection). Keep image/other vendor consumers in the
 owning Cluster inventory rather than inventing an App image pipeline. A404 from
 the selected account/project for a candidate remains unavailable even when a
 public catalogue describes it. No candidate activation follows from this guide.

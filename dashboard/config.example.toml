@@ -132,6 +132,7 @@ Development = "/your-development-mount"
 # [openai_live]
 # enabled = false
 # api_key_file = "/private/explicit-openai-project-key"
+# model = "gpt-live-1.1" # default; deprecated "gpt-live-1" only by explicit choice before its 2027-06-01 shutdown
 # identity_file = "/private/selected-live-identity.txt"
 # native_backend_enabled = false # separately selectable native client mode
 # native_identity_file = "/private/selected-native-live-identity.txt" # native template, <=8192bytes
