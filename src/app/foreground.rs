@@ -2026,7 +2026,8 @@ pub(super) async fn recover_claude_console(
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
         );
     }
-    let sdk_abort = receipt_flag == "--sdk-topic-receipt";
+    let sdk_quota = receipt_flag == "--sdk-quota-receipt";
+    let sdk_receipt = sdk_quota || receipt_flag == "--sdk-topic-receipt";
     let correction = receipt_flag == "--console-correction-receipt";
     let unanswered = receipt_flag == "--console-unanswered-receipt";
     let root = if unanswered || correction {
@@ -2040,7 +2041,7 @@ pub(super) async fn recover_claude_console(
             resident::verify_unanswered_console_correction(resident, attempt, &root, id, native)?;
         }
         Some(root)
-    } else if sdk_abort {
+    } else if sdk_receipt {
         None
     } else {
         resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
@@ -2059,7 +2060,14 @@ pub(super) async fn recover_claude_console(
         .context("Claude worker profile missing")?;
     let mut child = tokio::process::Command::new(&worker.worker_command[0])
         .args(&worker.worker_command[1..position])
-        .args([receipt_flag, profile])
+        .args([
+            if sdk_receipt {
+                "--sdk-topic-receipt"
+            } else {
+                receipt_flag
+            },
+            profile,
+        ])
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2078,7 +2086,7 @@ pub(super) async fn recover_claude_console(
         output.status.success(),
         "No matching native receipt from this console"
     );
-    if sdk_abort {
+    if sdk_receipt {
         anyhow::ensure!(
             serde_json::from_slice::<Value>(&output.stdout)?
                 == json!({"topicId":session.id.to_string(),
@@ -2086,8 +2094,12 @@ pub(super) async fn recover_claude_console(
             "Selected topic is not on the ordinary Claude worker"
         );
         let scope = store.claude_sdk_abort_scope(&input, local, native)?;
-        resident::verify_retired_claude_sdk(resident, attempt, id, native, &scope)?;
-        store.reconcile_retired_claude_sdk(&input, local, attempt, native, &scope)?;
+        if sdk_quota {
+            resident::verify_claude_sdk_quota_terminal(resident, attempt, id, native, &scope)?;
+        } else {
+            resident::verify_retired_claude_sdk(resident, attempt, id, native, &scope)?;
+        }
+        store.reconcile_retired_claude_sdk(&input, local, attempt, native, &scope, sdk_quota)?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"uncertain",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),

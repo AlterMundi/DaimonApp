@@ -436,6 +436,111 @@ pub(super) fn verify_retired_claude_sdk(
     Ok(())
 }
 
+/// A terminal quota result retires the SDK writer even when work and steers
+/// ran before the limit. This verifies a boundary, never the earlier effects.
+pub(super) fn verify_claude_sdk_quota_terminal(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let (input, output) = retired_console_frames(config, attempt, root)?;
+    sdk_quota_terminal(&input, &output, native, scope)
+}
+
+fn sdk_quota_terminal(input: &[Value], output: &[Value], native: &str, scope: &str) -> Result<()> {
+    let [start, decision, remaining @ ..] = input else {
+        anyhow::bail!("No committed SDK original");
+    };
+    let prepared = output.first().context("No SDK preparation receipt")?;
+    let terminal = output.last().context("No SDK terminal outcome")?;
+    ensure!(
+        start["type"] == "start"
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "subscription_limited"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["terminalObserved"] == true
+            && remaining
+                .iter()
+                .all(|frame| matches!(frame["type"].as_str(), Some("controller_reply" | "steer"))),
+        "No terminal quota result for this pinned SDK session"
+    );
+    let submitted: Vec<_> = remaining
+        .iter()
+        .filter(|frame| frame["type"] == "steer")
+        .map(|frame| &frame["id"])
+        .collect();
+    let accepted: Vec<_> = output
+        .iter()
+        .filter(|frame| frame["type"] == "steer_accepted")
+        .map(|frame| {
+            frame["ids"]
+                .as_array()
+                .context("Invalid SDK correction receipt")
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    ensure!(
+        accepted == submitted
+            && terminal["outcome"]["steerSubmitted"] == json!(submitted)
+            && submitted.iter().all(|id| id.as_str().is_some_and(
+                |id| uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+            ))
+            && submitted
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == submitted.len(),
+        "SDK quota journal has an unresolved steer"
+    );
+    Ok(())
+}
+
+#[test]
+fn sdk_quota_boundary_requires_the_exact_terminal_and_all_steers() -> Result<()> {
+    let native = "1a29903d-f42c-4ac3-8be8-88f2c56caffa";
+    let steer = "2a29903d-f42c-4ac3-8be8-88f2c56caffa";
+    let input = [
+        json!({"type":"start","resume":{"sessionId":native,"scope":"exact"}}),
+        json!({"type":"submission_decision","committed":true}),
+        json!({"type":"controller_reply"}),
+        json!({"type":"steer","id":steer}),
+    ];
+    let prepared =
+        json!({"type":"prepare_submission","nativeSessionId":native,"sessionScope":"exact"});
+    let receipt = json!({"type":"steer_accepted","ids":[steer]});
+    let mut terminal = json!({"type":"outcome","outcome":{
+        "phase":"subscription_limited","terminalObserved":true,"sessionId":native,
+        "workObserved":true,"steerSubmitted":[steer]}});
+    sdk_quota_terminal(
+        &input,
+        &[prepared.clone(), receipt.clone(), terminal.clone()],
+        native,
+        "exact",
+    )?;
+    assert!(
+        sdk_quota_terminal(
+            &input,
+            &[prepared.clone(), terminal.clone()],
+            native,
+            "exact"
+        )
+        .is_err()
+    );
+    terminal["outcome"]["terminalObserved"] = json!(false);
+    assert!(sdk_quota_terminal(&input, &[prepared, receipt, terminal], native, "exact").is_err());
+    Ok(())
+}
+
 type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
 
 #[derive(Clone)]

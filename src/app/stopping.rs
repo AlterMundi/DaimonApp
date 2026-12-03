@@ -31,6 +31,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
+        || args.starts_with("input reconcile-claude-sdk-quota ")
         || args.starts_with("input recover-claude-console-correction ")
         || args.starts_with("input recover-unreleased-claude-console ")
         || args.starts_with("input topic-projects ")
@@ -373,11 +374,17 @@ pub(super) async fn command(
         .await;
     }
     #[cfg(target_os = "linux")]
-    if let Some(selected) = args.strip_prefix("input reconcile-claude-sdk-abort ") {
+    if let Some((selected, receipt)) = args
+        .strip_prefix("input reconcile-claude-sdk-abort ")
+        .map(|selected| (selected, "--sdk-topic-receipt"))
+        .or_else(|| {
+            args.strip_prefix("input reconcile-claude-sdk-quota ")
+                .map(|selected| (selected, "--sdk-quota-receipt"))
+        })
+    {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(app, human, &id, "--sdk-topic-receipt")
-            .await;
+        return super::foreground::recover_claude_console(app, human, &id, receipt).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
         return conversation_inputs::command(app, human, selected).await;

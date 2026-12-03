@@ -1091,6 +1091,14 @@ the current ordinary worker, signed body, native scope and generation. The
 original and its outcome remain uncertain. Only a different, definitely unsent
 message may use the pinned session after reconciliation.
 
+When an ordinary SDK worker exited normally at a provider quota limit after
+some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
+Gateway checks the released resident journal for the exact committed native
+session and scope, a terminal quota result, and acceptance of every written
+steer. This makes the session eligible to continue from a different original.
+The earlier work and reply remain uncertain. The command performs no native
+submission.
+
 During a native Claude Code Mode goal, a correction can receive its own
 reply before the goal finishes. Gateway accepts the reply only for the exact
 incorporated human original. The console requires a native answer explicitly

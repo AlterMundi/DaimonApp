@@ -3567,6 +3567,7 @@ impl Store {
         attempt: Uuid,
         native: &str,
         scope: &str,
+        quota: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3575,13 +3576,19 @@ impl Store {
                 && !super::maintenance_writer_held_on(&tx, input.target)?,
             "Topic is held"
         );
+        let marker = if quota {
+            "$.native_claude_quota_resume_observed"
+        } else {
+            "$.native_claude_sdk_abort_observed"
+        };
         let changed = tx.execute(
             "UPDATE interaction_instructions AS i
-             SET doc=json_set(doc,'$.native_claude_sdk_abort_observed',json_object('native',?4,'turn',?3,'attempt',?5))
+             SET doc=json_set(doc,?8,json_object('native',?4,'turn',?3,'attempt',?5))
              WHERE id=?1 AND phase='uncertain' AND session_id=?2
                AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
-               AND json_extract(doc,'$.native_input_accepted')=1
-               AND json_type(doc,'$.native_claude_sdk_abort_observed') IS NULL
+               AND ((?9 AND json_type(doc,'$.subscription_limit')='object')
+                 OR (NOT ?9 AND json_extract(doc,'$.native_input_accepted')=1))
+               AND json_type(doc,?8) IS NULL
                AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
                AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
                AND EXISTS(SELECT 1 FROM turns t
@@ -3593,7 +3600,7 @@ impl Store {
                        AND t.status='failed' AND s.busy=0)
                AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
                    AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
-            params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope],
+            params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope,marker,quota],
         )?;
         anyhow::ensure!(changed == 1, "SDK turn or selected topic changed");
         tx.commit()?;
