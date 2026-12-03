@@ -992,6 +992,9 @@ def main(path):
                 return send_outcome(refused)
             profile.update(binary=member["binary"], subscriptionEmail=member["email"])
             profile["configurationDirectory"] = member["configurationDirectory"]
+            if not prior or member.get("previousScope") is not None:
+                account_scope = [scope, member["email"], member["configurationDirectory"], member["binary"]]
+                scope = hashlib.sha256(json.dumps(account_scope).encode()).hexdigest()
             start = dict(start, resumeAlternates=[], ownerAccountContinuation=member.get("previousScope") is not None)
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
         env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
