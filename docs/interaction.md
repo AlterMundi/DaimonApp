@@ -1660,9 +1660,14 @@ to select an existing checkout for subsequent turns without moving any files,
 rotating native history or changing the directory of an active turn. The
 equivalent local control is `topics workspace set-cwd TOPIC SESSION_ID PATH`.
 A worker profile that requires a fixed directory rejects a different checkout.
-An explicitly selected empty topic profile still gets its own permanent
-conversation folder when a root is configured, while its worker starts from
-the profile's configured directory.
+The controller advertises the actions available for the current turn and
+profile. A Claude attributed return can read its own workspace status.
+An explicitly selected empty Claude topic starts in its new permanent folder
+when a root is configured. Existing topics keep their current binding until
+relocation is qualified. Use
+`topics workspace plan TOPIC SESSION_ID [CANONICAL_REPO]` to read the binding
+and selected Git commit before preparing a migration. See
+[Preparing topic workspace migration](topic-workspace-migration.md).
 
 During an active paired-human turn in a Claude work topic, discover
 `topic_history` through the local Gateway controller. It searches earlier

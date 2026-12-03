@@ -1263,6 +1263,39 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
         creation::workspace_owner_command(&app, 100, &plan).unwrap(),
         preview
     );
+    let canonical = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(canonical.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Canonical fixture",
+    ]);
+    let repo_plan = format!("{plan} {}", canonical.path().display());
+    let selected_repo = creation::workspace_owner_command(&app, 100, &repo_plan).unwrap();
+    assert_eq!(
+        selected_repo["repository"]["origin"],
+        serde_json::json!(canonical.path().canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_repo["repository"]["commit"],
+        run_git(&["rev-parse", "HEAD"])
+    );
+    assert!(run_git(&["status", "--porcelain"]).is_empty());
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
     assert!(creation::workspace_owner_command(&app, 101, &plan).is_err());
     assert!(creation::workspace_owner_command(&app, 101, &selected).is_err());
     assert!(creation::workspace_owner_command(&app, 100, "adopt 13 1000").is_err());
