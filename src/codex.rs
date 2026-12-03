@@ -946,7 +946,9 @@ impl CodexRunner {
                 let mut boundary_seen = false;
                 let mut anchor_seen = false;
                 process.initialize().await?;
-                for _ in 0..6 {
+                // Search metadata only. The exact returned turn and its items
+                // are still bounded independently of this scan.
+                for _ in 0..24 {
                     let id = process.send_request("thread/turns/list", json!({
                         "threadId":native,"limit":100,"sortDirection":"desc","itemsView":"notLoaded","cursor":cursor
                     })).await?;

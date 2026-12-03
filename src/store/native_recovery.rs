@@ -293,9 +293,22 @@ impl Store {
         Ok(text)
     }
 
-    pub fn native_collection_failed(&self, local: i64) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE native_collections SET detail='Native observation temporarily unavailable; retained output recovery pending' WHERE local_turn=? AND phase='open'",[local])?;
-        Ok(())
+    pub fn native_collection_failed(&self, local: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE native_collections SET detail='Native observation temporarily unavailable; retained output recovery pending'
+             WHERE local_turn=?1 AND phase='open'",
+            [local],
+        )?;
+        let warn = changed > 0
+            && tx.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value)
+             SELECT 'native_recovery_warned:'||session_id,'true' FROM turns WHERE id=?1",
+                [local],
+            )? > 0;
+        tx.commit()?;
+        Ok(warn)
     }
 
     /// Commit a complete bounded read, oldest first, into the existing durable
@@ -448,6 +461,13 @@ impl Store {
                     "Native output reconciled"
                 }
             ],
+        )?;
+        tx.execute(
+            "DELETE FROM bot_state WHERE key=(SELECT 'native_recovery_warned:'||session_id FROM turns WHERE id=?1)
+             AND NOT EXISTS(SELECT 1 FROM native_collections n JOIN turns t ON t.id=n.local_turn
+               WHERE t.session_id=(SELECT session_id FROM turns WHERE id=?1) AND n.phase='open'
+                 AND n.detail LIKE 'Native observation%unavailable%')",
+            [selected.local],
         )?;
         tx.commit()?;
         Ok(Some(last.clone()))

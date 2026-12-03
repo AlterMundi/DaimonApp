@@ -38,7 +38,7 @@ impl Maintenance for App {
                 if self.shared.config.codex.shared_app_server
                     && native_recovery::tick(self).await.is_err()
                 {
-                    tracing::warn!("Native output recovery remains pending; no input replayed");
+                    tracing::debug!("Native collection scan temporarily unavailable");
                 }
             }
             Recovery::CanonicalAttention => {
