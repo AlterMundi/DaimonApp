@@ -434,6 +434,32 @@ class AdapterTests(unittest.TestCase):
             [],
         )
 
+    def test_passive_inbox_requires_native_read_only_proof(self):
+        source = {
+            "being_ref": self.receiver.lane.being_ref,
+            "embodiment_id": self.receiver.lane.local_embodiment_id,
+        }
+        client = SignedGroupClient(self.fixture, self.receiver)
+        invoke = SignedGroupClient.invoke
+        request = {
+            "source": source, "channel_id": "tribe", "after": 0, "limit": 3,
+            "passive_mailbox": True,
+        }
+
+        def native(proof):
+            def respond(selected, method, params):
+                if method != "messaging.inbox":
+                    return invoke(selected, method, params)
+                self.assertEqual(params, {k: v for k, v in request.items() if k != "source"})
+                return {}, {"ok": True, "result": {"channel_id": "tribe", "items": [], **proof}}
+            return respond
+
+        with patch.object(SignedGroupClient, "invoke", native({})):
+            with self.assertRaisesRegex(MatrixExecutionError, "Authenticated selected inbox"):
+                operator_inbox(request, client, timeout=1)
+        with patch.object(SignedGroupClient, "invoke", native({"mailbox_read_only": True})):
+            self.assertEqual(operator_inbox(request, client, timeout=1)["items"], [])
+
     def test_new_inbox_bounds_owner_and_failed_pages_do_not_supply_a_cursor(self):
         source = {
             "being_ref": self.receiver.lane.being_ref,

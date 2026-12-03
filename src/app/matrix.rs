@@ -178,7 +178,7 @@ pub(super) async fn tool(
                 biased;
                 _=closed.cancelled()=>bail!("Inbox read closed; retained cursor unchanged"),
                 _=app.shared.shutdown.cancelled()=>bail!("Inbox read shutdown; retained cursor unchanged"),
-                result=read_inbox(app,human,key,&source)=>result?,
+                result=read_inbox(app,human,key,&source,false)=>result?,
             };
             super::observer::tool_owner(&app.shared, key, human, native)?;
             anyhow::ensure!(
@@ -647,6 +647,7 @@ pub(super) async fn read_inbox(
     human: i64,
     entry: SessionKey,
     source: &crate::store::HeartbeatInboxSource,
+    passive_mailbox: bool,
 ) -> Result<(
     crate::store::MatrixInboxSelection,
     crate::store::MatrixInboxPage,
@@ -663,7 +664,10 @@ pub(super) async fn read_inbox(
         .store
         .matrix_inbox_selection(human, entry, source.source.clone(), &source.channel_id)
         .context(InboxFailure::OwnerSelectionUnavailable)?;
-    let input = json!({"source":selected.owner,"channel_id":selected.channel,"after":selected.after,"limit":3});
+    let mut input = json!({"source":selected.owner,"channel_id":selected.channel,"after":selected.after,"limit":3});
+    if passive_mailbox {
+        input["passive_mailbox"] = json!(true);
+    }
     let raw = host_command_mode(
         cfg.matrix_transport
             .as_ref()

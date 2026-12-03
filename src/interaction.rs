@@ -67,6 +67,9 @@ pub struct InteractionConfig {
     pub matrix_publication: Option<crate::store::PublicationConfig>,
     /// One owner-selected incoming channel; no automatic reader is enabled.
     pub matrix_inbox_channel: Option<String>,
+    /// Model-free receipt retention in the existing receiver heartbeat.
+    #[serde(default)]
+    pub matrix_mailbox_observation: bool,
     #[serde(default = "default_active_workers")]
     pub max_active_workers: usize,
 }
@@ -687,6 +690,9 @@ impl InteractionConfig {
             {
                 bail!("Select one bounded owner inbox channel with its existing host transport");
             }
+        }
+        if self.matrix_mailbox_observation && self.matrix_inbox_channel.is_none() {
+            bail!("Continuous mailbox observation requires an owner-selected inbox");
         }
         for target in &self.targets {
             if target
@@ -1359,6 +1365,7 @@ mod tests {
             antigravity_foreground: None,
             antigravity_matrix_foreground: None,
             matrix_inbox_channel: None,
+            matrix_mailbox_observation: false,
             matrix_publication: None,
             targets: vec![
                 Target {

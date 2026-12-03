@@ -96,6 +96,13 @@ pub(super) async fn execute(
     value["executions"] =
         serde_json::to_value(app.shared.store.heartbeat_executions(human, entry, false)?)?;
     value["cancellation_observations"] = serde_json::to_value(observations)?;
+    if cfg.matrix_mailbox_observation {
+        value["mailbox"] = app.shared.store.mailbox_observation_status(
+            human,
+            entry,
+            Utc::now().timestamp_millis(),
+        )?;
+    }
     readiness::annotate(app, human, entry, &mut value).await;
     Ok(value)
 }
@@ -313,19 +320,27 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
+    if cfg.matrix_mailbox_observation && observe_mailbox(app, cfg).await.is_err() {
+        tracing::warn!("Mailbox observation remains unconfirmed");
+    }
     let Some(session) = app.shared.store.get_session(cfg.entry())? else {
         return Ok(());
     };
     if session.codex_thread_id.is_none() {
         return Ok(());
     }
-    let Some(check): Option<crate::store::HeartbeatCheck> = app
+    let Some(mut check): Option<crate::store::HeartbeatCheck> = app
         .shared
         .store
         .heartbeat_begin_check(cfg.human_id, cfg.entry())?
     else {
         return Ok(());
     };
+    if cfg.matrix_mailbox_observation {
+        // The independent mailbox observation owns this cursor. Keep existing
+        // finite reports and replies without offering the same inbox twice.
+        check.matrix_inbox = None;
+    }
     let read = if let Some(source) = &check.matrix_inbox {
         if !app.shared.store.heartbeat_check_current(&check)? {
             return Ok(());
@@ -333,7 +348,7 @@ pub(super) async fn tick(app: &App) -> Result<()> {
         Some(tokio::select! {
             biased;
             _=app.shared.shutdown.cancelled()=>return Ok(()),
-            result=super::matrix::read_inbox(app,cfg.human_id,cfg.entry(),source)=>result,
+            result=super::matrix::read_inbox(app,cfg.human_id,cfg.entry(),source,false)=>result,
         })
     } else {
         None
@@ -413,6 +428,46 @@ pub(super) async fn tick(app: &App) -> Result<()> {
         super::goals::attach_active(app, cfg.human_id, &args).await?;
     }
     Ok(())
+}
+
+async fn observe_mailbox(app: &App, cfg: &crate::interaction::InteractionConfig) -> Result<()> {
+    use crate::{
+        interaction::MatrixDestination,
+        store::{HeartbeatInboxSource, MatrixAuthor},
+    };
+    let (Some(channel_id), Some(transport)) = (&cfg.matrix_inbox_channel, &cfg.matrix_transport)
+    else {
+        return Ok(());
+    };
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &transport.source
+    else {
+        return Ok(());
+    };
+    let store = &app.shared.store;
+    let Some(scan) = store.mailbox_observation_begin(
+        cfg.human_id,
+        cfg.entry(),
+        Utc::now().timestamp_millis(),
+    )?
+    else {
+        return Ok(());
+    };
+    let source = HeartbeatInboxSource {
+        channel_id: channel_id.clone(),
+        source: MatrixAuthor {
+            being_ref: being_ref.clone(),
+            embodiment_id: embodiment_id.clone(),
+        },
+    };
+    let read = tokio::select! {
+        biased;
+        _ = app.shared.shutdown.cancelled() => return Ok(()),
+        result = super::matrix::read_inbox(app, cfg.human_id, cfg.entry(), &source, true) => result,
+    };
+    store.mailbox_observation_finish(scan, read, Utc::now().timestamp_millis())
 }
 
 /// Recover only lifecycle metadata for already admitted exact physical turns.
