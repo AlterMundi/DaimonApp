@@ -754,7 +754,8 @@ def main(path):
             pool = account_pool.load_pool(profile["accountPoolFile"])
             member = account_pool.select_account(
                 pool, home=profile["home"], workspace=profile["workspace"], native=native,
-                resumed=bool(prior), original={"email": profile["subscriptionEmail"],
+                resumed=bool(prior), scope=prior.get("scope") if prior else None,
+                original={"email": profile["subscriptionEmail"],
                     "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
             )
             if "reason" in member:
@@ -764,7 +765,7 @@ def main(path):
                 return send_outcome(refused)
             profile.update(binary=member["binary"], subscriptionEmail=member["email"])
             profile["configurationDirectory"] = member["configurationDirectory"]
-            start = dict(start, resumeAlternates=[])
+            start = dict(start, resumeAlternates=[], ownerAccountContinuation=member.get("previousScope") is not None)
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
         env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
                                             profile.get("configurationDirectory")), HOME=profile["home"])
@@ -906,7 +907,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                  "resumeUnavailable": {key: selected[0][key] for key in ("sessionId", "scope")}})
         return
     native = prior["sessionId"] if prior else start["freshNativeSessionId"]
-    if prior and isinstance(prior.get("scope"), str):
+    if prior and isinstance(prior.get("scope"), str) and not start.get("ownerAccountContinuation"):
         scope = prior["scope"]
     transcript = cmw.workspace_transcript(config, workspace, native)
     if not cmw.account_verified(profile, env):
@@ -930,7 +931,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
     try:
-        if console.running_session() != native or not console.owned_server():
+        if (start.get("ownerAccountContinuation") is True
+                or console.running_session() != native or not console.owned_server()):
             trust_workspace(config, workspace)
             launch = launch_command(profile, native, transcript.exists(), console.state, start, controller)
             console.start(launch, workspace, env)

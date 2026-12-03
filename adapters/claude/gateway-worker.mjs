@@ -877,7 +877,7 @@ async function main() {
       poolSelection = {
         home: profile.home, workspace: profile.cwd,
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
-        resumed: !!first.resume,
+        resumed: !!first.resume, scope: first.resume?.scope,
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };
@@ -969,14 +969,15 @@ async function main() {
       }, stop.signal);
       return;
     }
-    const retained = previous ?? legacy;
+    const continuedAccount = account?.previousScope === first.resume?.scope && account?.previousScope !== undefined;
+    const retained = previous ?? legacy ?? (continuedAccount ? first.resume : undefined);
     if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
         outcome: { phase: 'not_submitted', reason: 'claude_pinned_subscription_scope_unavailable' },
       }, stop.signal);
       return;
     }
-    const scope = retained?.scope ?? continuityScope;
+    const scope = continuedAccount ? continuityScope : (retained?.scope ?? continuityScope);
     const resume = retained !== undefined;
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
@@ -986,7 +987,7 @@ async function main() {
       if (account) {
         const latest = await subscriptionPool(current, 'select', poolSelection, stop.signal);
         if (latest.email !== account.email || latest.configurationDirectory !== account.configurationDirectory
-            || latest.binary !== account.binary) return false;
+            || latest.binary !== account.binary || latest.previousScope !== account.previousScope) return false;
         current = withSubscription(current, latest);
       }
       if (workspace !== undefined) {
