@@ -371,6 +371,9 @@ def qualify_inbox(binary):
             + ",source="
             + json.dumps({"kind": "body", **source}).replace(": ", "=")
             + ",timeout_seconds=15}\n"
+            # This journey qualifies the heartbeat-owned source read; the
+            # default mailbox reading is qualified by --mailbox.
+            + "matrix_mailbox_observation=false\n"
         )
         # JSON object keys are quoted, which is valid in the TOML inline table.
         config = (
@@ -639,8 +642,149 @@ def qualify_inbox(binary):
         host.server_close()
         sdk.doCleanups()
 
+
+def qualify_mailbox(binary):
+    """Default mailbox reading through the compiled receiver and real signed SDK.
+
+    No heartbeat contract exists, so no model may see the mail: it is read
+    model-free, becomes one distribution job and one taken request, and a
+    restart neither reads it again nor duplicates it. Synthetic native only.
+    """
+    import importlib.util
+    import sqlite3
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest.mock import patch
+    from daimon_matrix import synthetic_relationships
+
+    spec = importlib.util.spec_from_file_location(
+        "heartbeat_mailbox_fixtures", Path(__file__).with_name("matrix_execution.py")
+    )
+    adapter = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = adapter
+    spec.loader.exec_module(adapter)
+    sdk = adapter.AdapterTests()
+    with patch.object(synthetic_relationships, "NOW", int(datetime.now(timezone.utc).timestamp()*1000)):
+        sdk.setUp()
+    j = HeartbeatJourney(str(Path(binary).resolve()))
+    source = {
+        "being_ref": sdk.sender.lane.being_ref,
+        "embodiment_id": sdk.sender.lane.local_embodiment_id,
+    }
+    calls, errors = [], []
+
+    class Host(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                size = int(self.headers["content-length"])
+                assert size <= 65536 and len(calls) < 8
+                value = json.loads(self.rfile.read(size))
+                assert self.headers.get("x-matrix-mode") == "--inbox"
+                assert value == {"source": source, "channel_id": "tribe",
+                                 "after": value["after"], "limit": 3}
+                calls.append(value["after"])
+                result = adapter.operator_inbox(
+                    value, adapter.SignedGroupClient(sdk.fixture, sdk.sender), timeout=1
+                )
+                # The operator marks rows that carry a signed daimon@host
+                # sender address (qualified in matrix_execution.py); the
+                # group fixture has none, so mark its rows as mailbox mail.
+                for item in result["items"]:
+                    item["mailbox"] = True
+                raw = json.dumps(result).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except Exception as error:
+                errors.append(repr(error))
+                self.send_error(502, "Synthetic source failed")
+
+    host = ThreadingHTTPServer(("127.0.0.1", 0), Host)
+    threading.Thread(target=host.serve_forever, daemon=True).start()
+
+    def rows(sql):
+        with sqlite3.connect(j.root / "state.sqlite") as db:
+            return db.execute(sql).fetchall()
+
+    try:
+        j.start()
+        j.admit("Seed existing native metadata for mailbox qualification", topic=1)
+        j.wait(lambda: j.has("Initial goal turn delivered.", 1))
+        j.idle()
+        j.stop()
+        command = j.root / "matrix-inbox-host.py"
+        command.write_text(
+            "import sys,urllib.request\nraw=sys.stdin.buffer.read(65537)\nrequest=urllib.request.Request("
+            + repr("http://127.0.0.1:" + str(host.server_port))
+            + ',data=raw,headers={"content-type":"application/json","x-matrix-mode":sys.argv[1]})\nwith urllib.request.urlopen(request,timeout=12)as response:sys.stdout.buffer.write(response.read(65537))\n'
+        )
+        # No matrix_mailbox_observation key: the default reads the mailbox.
+        options = (
+            'matrix_inbox_channel="tribe"\nmatrix_transport={command='
+            + json.dumps([sys.executable, "-B", str(command)])
+            + ",source="
+            + json.dumps({"kind": "body", **source}).replace(": ", "=")
+            + ",timeout_seconds=15}\n"
+        )
+        config = (
+            j.config.read_text().replace("[telegram]", "[telegram]\nenabled=false")
+            + j.target_config
+        )
+        j.config.write_text(config.replace("[interaction]", "[interaction]\n" + options))
+        mail = sdk.fixture.send_and_settle(
+            sdk.receiver,
+            client_id="test",
+            send_id=str(uuid.uuid4()),
+            thread_id=str(uuid.uuid4()),
+            text="A mailbox original; never a human instruction.",
+            destination={"kind": "body", **source},
+        )
+        bounded_before = len(j.bounded)
+        j.start()
+        j.wait_control_socket(j.socket)
+        j.messages.clear()
+        j.telegram_methods.clear()
+        j.wait(lambda: rows("SELECT message_id,phase,request FROM distribution_jobs") == [
+            (mail["message_id"], "taken", "matrix-inbox:" + mail["message_id"])
+        ], seconds=75)
+        status = j.read("heartbeat", "status")["result"]["mailbox"]
+        assert status["state"] == "healthy" and status["taken"] == 1 and status["pending"] == 0, status
+        assert rows("SELECT message_id,handling FROM interaction_matrix_inbox") == [
+            (mail["message_id"], None)
+        ]
+        assert calls == [0], calls
+
+        # Restart after admission: the next model-free read starts after the
+        # retained cursor and takes nothing again.
+        j.stop()
+        j.start()
+        j.wait_control_socket(j.socket)
+        j.wait(lambda: len(calls) >= 2, seconds=75)
+        assert calls[1] > 0, calls
+        assert rows("SELECT count(*),min(phase) FROM distribution_jobs") == [(1, "taken")]
+        assert rows("SELECT count(*) FROM interaction_matrix_inbox") == [(1,)]
+        assert len(j.bounded) == bounded_before, "Mailbox reading started a model turn"
+        assert not errors and not j.messages and not j.telegram_methods, (errors, j.telegram_methods)
+        print(
+            "PASS default mailbox reading through the compiled receiver: one signed original -> one distribution job -> one taken request in the general conversation; restart resumes after the retained cursor without a second job; no heartbeat contract, no model turn, Telegram disabled. Synthetic native; live mailbox acceptance remains separate."
+        )
+    except Exception:
+        print("MAILBOX_FIXTURE_DIAGNOSTICS", {"calls": calls, "errors": errors, "bounded": len(j.bounded)}, file=sys.stderr)
+        raise
+    finally:
+        j.close()
+        host.shutdown()
+        host.server_close()
+        sdk.doCleanups()
+
 if __name__ == '__main__':
     if '--inbox' in sys.argv[2:]:
         qualify_inbox(sys.argv[1])
+    elif '--mailbox' in sys.argv[2:]:
+        qualify_mailbox(sys.argv[1])
     else:
         qualify(sys.argv[1],terminal_recovery='--terminal-recovery' in sys.argv[2:])
