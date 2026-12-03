@@ -75,6 +75,93 @@ pub(in crate::app) struct WorkerSteering<'a> {
 
 const MAX_WORKER_STEERS: usize = 8;
 
+/// Labels the console steer decider may report. A decision is diagnostics:
+/// it goes to the Gateway log only, never to a reply, draft or user surface.
+const STEER_TOOL_REASONS: &[&str] = &[
+    "wait",
+    "observation",
+    "read",
+    "in_process_tool",
+    "may_have_effects",
+    "background_launch",
+    "unclassified",
+    "substitution",
+    "writes_file",
+    "parallel_tools",
+    "ambiguous_process",
+    "process_not_found",
+    "shared_process_group",
+];
+
+/// (tool use, tool, decision, reason) of one well-formed decider report.
+fn steer_tool_decision(frame: &Value) -> Option<(&str, &str, &str, &str)> {
+    fn label<'a>(frame: &'a Value, name: &str) -> Option<&'a str> {
+        frame[name]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_graphic()))
+    }
+    let decision = (
+        label(frame, "toolUseId")?,
+        label(frame, "tool")?,
+        label(frame, "decision")?,
+        label(frame, "reason")?,
+    );
+    let cut = matches!(decision.3, "wait" | "observation" | "read");
+    (frame.as_object().is_some_and(|object| object.len() == 8)
+        && STEER_TOOL_REASONS.contains(&decision.3)
+        && match decision.2 {
+            "cancelled" => cut,
+            "deferred" => !cut,
+            _ => false,
+        })
+    .then_some(decision)
+}
+
+fn log_steer_tool_decision(frame: &Value) {
+    match steer_tool_decision(frame) {
+        Some((tool_use, tool, decision, reason)) => tracing::info!(
+            target: "daimon_gateway::steer_decider",
+            tool_use,
+            tool,
+            decision,
+            reason,
+            "Native steer tool decision"
+        ),
+        None => tracing::warn!(
+            target: "daimon_gateway::steer_decider",
+            "Ignored a malformed native steer tool decision"
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steer_tool_decisions_are_bounded_diagnostic_labels() {
+    let frame = |decision: &str, reason: &str| {
+        json!({"schema":"s","inputId":"i","sessionId":"x","type":"steer_tool_decision",
+            "toolUseId":"toolu_1","tool":"Bash","decision":decision,"reason":reason})
+    };
+    assert_eq!(
+        steer_tool_decision(&frame("cancelled", "wait")),
+        Some(("toolu_1", "Bash", "cancelled", "wait"))
+    );
+    assert!(steer_tool_decision(&frame("deferred", "writes_file")).is_some());
+    assert!(steer_tool_decision(&frame("deferred", "parallel_tools")).is_some());
+    // A write, an effectful command or an unknown label is never reported as cut.
+    assert!(steer_tool_decision(&frame("cancelled", "writes_file")).is_none());
+    assert!(steer_tool_decision(&frame("cancelled", "may_have_effects")).is_none());
+    assert!(steer_tool_decision(&frame("deferred", "wait")).is_none());
+    assert!(steer_tool_decision(&frame("interrupted", "wait")).is_none());
+    assert!(steer_tool_decision(&frame("deferred", "sleep 600 && git push")).is_none());
+    let mut extra = frame("cancelled", "wait");
+    extra["command"] = json!("sleep 600");
+    assert!(steer_tool_decision(&extra).is_none());
+    let mut long = frame("cancelled", "wait");
+    long["tool"] = json!("x".repeat(129));
+    assert!(steer_tool_decision(&long).is_none());
+}
+
 pub(super) struct WorkerProgress {
     drafts: tokio::sync::watch::Sender<String>,
     task: tokio::task::JoinHandle<()>,
@@ -682,6 +769,7 @@ pub(in crate::app) async fn execute_worker(
         let mut frame = receive(&mut output, schema, id, session).await?;
         let mut native_session = None;
         let mut negotiated_steering = false;
+        let mut negotiated_tool_cancel = false;
         let mut live_correction_replies = false;
         let mut live_goal_clear = None;
         let mut pending_goal_clear = None;
@@ -862,6 +950,13 @@ pub(in crate::app) async fn execute_worker(
                 negotiated_interrupt.store(true, Ordering::Relaxed);
                 decision["targetedInterrupt"] = json!(true);
             }
+            if negotiated_steering
+                && engine == ForegroundEngine::Claude
+                && frame["steerToolCancel"] == true
+            {
+                negotiated_tool_cancel = true;
+                decision["steerToolCancel"] = json!(true);
+            }
             send(&mut input, decision).await?;
             frame = Value::Null;
         }
@@ -926,8 +1021,12 @@ pub(in crate::app) async fn execute_worker(
                                 let _ = request.response.send(Err(crate::codex::CodexSteerError::Rejected(
                                     "This turn cannot accept another goal control".into())));
                             } else if let Some(wire) = adapter.prepare(request).await {
-                                send(&mut input, json!({"schema":schema,"type":"steer",
-                                    "inputId":id, "sessionId":session, "id":wire.0, "text":wire.1})).await?;
+                                let mut steer = json!({"schema":schema,"type":"steer",
+                                    "inputId":id, "sessionId":session, "id":wire.0, "text":wire.1});
+                                if negotiated_tool_cancel && adapter.paired_original(&wire.0) {
+                                    steer["priority"] = json!("human");
+                                }
+                                send(&mut input, steer).await?;
                             }
                         }
                     }
@@ -1114,6 +1213,15 @@ pub(in crate::app) async fn execute_worker(
                     && (frame["text"].is_null() || frame["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536)),
                     "Invalid native steering result");
                 steer_results.push(json!({"ids":frame["ids"].take(),"text":frame["text"].take()}));
+                frame = Value::Null;
+                continue;
+            }
+            if frame["type"] == "steer_tool_decision" {
+                anyhow::ensure!(
+                    negotiated_tool_cancel && steer_ready,
+                    "Unexpected native steer tool decision"
+                );
+                log_steer_tool_decision(&frame);
                 frame = Value::Null;
                 continue;
             }
@@ -1410,6 +1518,15 @@ impl WorkerSteering<'_> {
             );
         }
         Ok(id.to_owned())
+    }
+
+    /// A paired human's direct original may cut one safely cancellable tool.
+    fn paired_original(&self, id: &str) -> bool {
+        self.app
+            .shared
+            .store
+            .interaction_paired_original(id, self.root.human_id)
+            .unwrap_or(false)
     }
 
     async fn prepare(
@@ -2193,6 +2310,7 @@ pub(super) async fn recover_resident_turn(
         mut interrupt_sent,
         targeted_interrupt,
         steering,
+        steer_tool_cancel,
         progress_after,
         workspace,
     } = resident::reattach_committed(
@@ -2335,8 +2453,12 @@ pub(super) async fn recover_resident_turn(
                             "This turn cannot accept more corrections".into(),
                         )));
                     } else if let Some((id, text)) = adapter.prepare(request).await {
-                        wire_input.send(json!({"schema":schema,"type":"steer","inputId":input.id,
-                            "sessionId":selected.attempt,"id":id,"text":text})).await?;
+                        let mut steer = json!({"schema":schema,"type":"steer","inputId":input.id,
+                            "sessionId":selected.attempt,"id":id,"text":text});
+                        if steer_tool_cancel && adapter.paired_original(&id) {
+                            steer["priority"] = json!("human");
+                        }
+                        wire_input.send(steer).await?;
                         steer_ids.push(id);
                     }
                 } else {
@@ -2467,6 +2589,9 @@ pub(super) async fn recover_resident_turn(
                     };
                     store.interaction_transport(operation, input.human_id, local, phase, None)?;
                 }
+            }
+            Some("steer_tool_decision") if steer_tool_cancel => {
+                log_steer_tool_decision(&frame);
             }
             Some("steer_result") if steering => {
                 anyhow::ensure!(steer_results.len() < MAX_WORKER_STEERS

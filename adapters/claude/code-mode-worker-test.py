@@ -231,6 +231,225 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                     if child.poll() is None:
                         child.kill()
 
+    def test_steer_decider_cuts_only_effect_free_waits(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        cancellable = {
+            "sleep 600": "wait",
+            "while ! test -f /tmp/ready; do sleep 5; done": "wait",
+            "gh run watch 123 --exit-status": "observation",
+            "gh pr checks 42 --watch 2>&1 | tail -n 20": "observation",
+            "tail -f /var/log/syslog": "observation",
+            "timeout 60 journalctl --user -f -u example": "observation",
+            "rg -n needle src | head -50": "read",
+            "git -C /work log --oneline -5 && git status --short": "read",
+            "curl -fsSL https://example.invalid/health >/dev/null": "read",
+            "for i in 1 2 3; do ls /tmp; sleep 1; done": "wait",
+        }
+        for command, label in cancellable.items():
+            self.assertEqual(console.decide_tool("Bash", {"command": command}), (True, label), command)
+        never = {
+            "git push origin HEAD": "may_have_effects",
+            "git commit -am fix": "may_have_effects",
+            "sleep 5; rm -rf build": "may_have_effects",
+            "sleep 5 && echo done > status.txt": "writes_file",
+            "cat a >> b": "writes_file",
+            "ls | tee listing.txt": "may_have_effects",
+            "sed -i s/a/b/ file": "may_have_effects",
+            "curl -X POST https://example.invalid/deploy": "may_have_effects",
+            "curl -o out.bin https://example.invalid/file": "may_have_effects",
+            "timeout 60 curl -X POST https://example.invalid/x": "may_have_effects",
+            "gh api -X PATCH repos/o/r -f state=closed": "may_have_effects",
+            "gh pr merge 42": "may_have_effects",
+            "systemctl --user restart example": "may_have_effects",
+            "./deploy.sh": "may_have_effects",
+            "cargo test": "may_have_effects",
+            "python3 manage.py migrate": "may_have_effects",
+            "find . -name '*.tmp' -delete": "may_have_effects",
+            "echo $(rm -rf x)": "substitution",
+            "sleep 1 && cat <<EOF > f\nx\nEOF": "writes_file",
+            "sudo sleep 5": "may_have_effects",
+        }
+        for command, label in never.items():
+            self.assertEqual(console.decide_tool("Bash", {"command": command}), (False, label), command)
+        self.assertEqual(console.decide_tool("Bash", {"command": "sleep 60", "run_in_background": True}),
+                         (False, "background_launch"))
+        for tool in ("Write", "Edit", "NotebookEdit", "REPL", "Agent", "mcp__gateway__interaction_controller"):
+            self.assertEqual(console.decide_tool(tool, {"command": "sleep 60"}), (False, "may_have_effects"))
+        self.assertEqual(console.decide_tool("Poll", {}), (False, "in_process_tool"))
+
+    def run_aggressive_steer(self, command, *, priority="human"):
+        """Drive one console turn whose single Bash tool runs command when a steer arrives."""
+        harness = r"""import importlib.util, json, subprocess, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state = Path(sys.argv[2])
+native = sys.argv[3]
+transcript = state / "transcript.jsonl"
+transcript.touch()
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+fake = subprocess.Popen([sys.executable, "-B", sys.argv[4], str(state), native])
+pastes = []
+
+def paste(packet):
+    pastes.append(packet)
+    name = "original" if len(pastes) == 1 else "steer"
+    (state / (name + ".tmp")).write_text(packet)
+    (state / (name + ".tmp")).rename(state / name)
+
+console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True, native_pid=lambda: fake.pid)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+try:
+    worker.run_turn({"workspace": str(state), "aggressiveSteer": True}, "fixture-scope", "", {}, start,
+                    coordinates, outcome, console, False, None)
+finally:
+    fake.wait(timeout=60)
+"""
+        native_fixture = r"""import json, os, subprocess, sys, time
+from pathlib import Path
+from uuid import uuid4
+
+state, native = Path(sys.argv[1]), sys.argv[2]
+transcript = state / "transcript.jsonl"
+command = (state / "command").read_text()
+stamp = lambda: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+parent = None
+def row(**fields):
+    global parent
+    fields.setdefault("uuid", str(uuid4()))
+    value = dict(sessionId=native, parentUuid=parent, timestamp=stamp(), **fields)
+    parent = fields["uuid"]
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(value) + "\n")
+    return value
+def wait_for(name, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not (state / name).exists():
+        if time.monotonic() > deadline:
+            raise SystemExit("missing " + name)
+        time.sleep(.05)
+    return (state / name).read_text()
+
+row(type="user", message={"content": wait_for("original")})
+row(type="assistant", message={"content": [{"type": "tool_use", "id": "toolu_fixture", "name": "Bash",
+                                            "input": {"command": command}}], "stop_reason": "tool_use"})
+quoted = "'" + command.replace("'", "'\"'\"'") + "'"
+began = time.monotonic()
+shell = subprocess.Popen(["/bin/bash", "-c", "true && eval " + quoted + " < /dev/null && pwd -P >| /dev/null"],
+                         cwd=state, start_new_session=True)
+(state / "tool-running").write_text(str(shell.pid))
+code = shell.wait()
+elapsed = time.monotonic() - began
+row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "toolu_fixture",
+                                       "is_error": code != 0, "content": "Exit code %d" % code}]})
+# The queued correction joins the same native turn at this tool boundary.
+steer = wait_for("steer")
+row(type="attachment", attachment={"type": "queued_command", "prompt": steer})
+answer = row(type="assistant", message={"content": "tool exit %d after %.1fs; correction applied" % (code, elapsed),
+                                        "stop_reason": "end_turn"})
+summary = row(type="system", subtype="stop_hook_summary", preventedContinuation=False)
+row(type="system", subtype="turn_duration")
+(state / "tool-exit").write_text(json.dumps({"code": code, "elapsed": elapsed}))
+"""
+        with TemporaryDirectory(prefix="claude-console-steer-") as root:
+            base = Path(root)
+            (base / "command").write_text(command)
+            fixture = base / "native-fixture.py"
+            fixture.write_text(native_fixture)
+            native = str(uuid4())
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            steer = str(uuid4())
+            child = subprocess.Popen(
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, str(fixture)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+            frames = []
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    prepared = read(child)
+                    self.assertIs(prepared["steerToolCancel"], True)
+                    send(child, dict(**coords, type="submission_decision", committed=True, steering=True,
+                                     steerToolCancel=True, observeAcceptance=True))
+                    deadline = time.monotonic() + 20
+                    while not (base / "tool-running").exists():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.05)
+                    time.sleep(.3)
+                    correction = dict(**coords, type="steer", id=steer, text="Stop waiting; do this instead")
+                    if priority:
+                        correction["priority"] = priority
+                    send(child, correction)
+                    while True:
+                        frame = read(child)
+                        frames.append(frame)
+                        if frame["type"] == "outcome":
+                            break
+                    self.assertEqual(child.wait(timeout=60), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            exit_ = json.loads((base / "tool-exit").read_text())
+            log = base / "steer-decisions.jsonl"
+            decisions = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            effect = (base / "effect.txt").read_text() if (base / "effect.txt").exists() else None
+            return frames, exit_, decisions, effect, steer, native
+
+    def test_human_steer_cuts_a_cancellable_wait_and_continues_the_same_turn(self):
+        frames, exit_, decisions, _, steer, native = self.run_aggressive_steer("sleep 45")
+        kinds = [frame["type"] for frame in frames]
+        self.assertEqual(kinds.count("steer_tool_decision"), 1, kinds)
+        decision = next(frame for frame in frames if frame["type"] == "steer_tool_decision")
+        self.assertEqual({key: decision[key] for key in ("toolUseId", "tool", "decision", "reason")},
+                         dict(toolUseId="toolu_fixture", tool="Bash", decision="cancelled", reason="wait"))
+        self.assertEqual(len(decision), 8)
+        self.assertNotIn("sleep", json.dumps(decision))
+        self.assertNotEqual(exit_["code"], 0)
+        self.assertLess(exit_["elapsed"], 20)
+        self.assertIn(dict(type="steer_accepted", ids=[steer]),
+                      [{k: v for k, v in frame.items() if k in ("type", "ids")} for frame in frames])
+        self.assertLess(kinds.index("steer_tool_decision"), kinds.index("steer_accepted"))
+        result = frames[-1]["outcome"]
+        self.assertEqual(result["phase"], "completed")
+        self.assertEqual(result["sessionId"], native)
+        self.assertIn("correction applied", result["text"])
+        self.assertEqual([entry["decision"] for entry in decisions], ["cancelled"])
+        self.assertNotIn("sleep", json.dumps(decisions))
+
+    def test_human_steer_never_interrupts_a_write(self):
+        frames, exit_, decisions, effect, steer, _ = self.run_aggressive_steer(
+            "sleep 3 && echo written > effect.txt")
+        self.assertEqual(exit_["code"], 0)
+        self.assertGreaterEqual(exit_["elapsed"], 2.5)
+        self.assertEqual(effect, "written\n")
+        decision = [frame for frame in frames if frame["type"] == "steer_tool_decision"]
+        self.assertEqual([(frame["decision"], frame["reason"]) for frame in decision],
+                         [("deferred", "writes_file")])
+        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
+                         [("deferred", "writes_file")])
+        self.assertIn(steer, [frame.get("ids", [None])[0] for frame in frames if frame["type"] == "steer_accepted"])
+        self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
+
+    def test_attributed_steer_waits_for_the_next_tool_boundary(self):
+        frames, exit_, decisions, _, steer, _ = self.run_aggressive_steer("sleep 3", priority=None)
+        self.assertEqual(exit_["code"], 0)
+        self.assertGreaterEqual(exit_["elapsed"], 2.5)
+        self.assertFalse([frame for frame in frames if frame["type"] == "steer_tool_decision"])
+        self.assertEqual(decisions, [])
+        self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
+
     def test_acknowledgement_requires_exact_permission_and_work_resumes(self):
         with TemporaryDirectory(prefix="code-mode-handoff-fixture-") as root:
             base = Path(root)

@@ -351,8 +351,14 @@ fn interrupted_console_steers(
     for frame in &output[1..output.len() - 1] {
         match frame["type"].as_str() {
             Some(
-                "input_accepted" | "steer_ready" | "controller_call" | "session_usage" | "activity"
-                | "progress" | "checkpoint",
+                "input_accepted"
+                | "steer_ready"
+                | "controller_call"
+                | "session_usage"
+                | "activity"
+                | "progress"
+                | "checkpoint"
+                | "steer_tool_decision",
             ) => {}
             Some("steer_accepted") => {
                 for id in frame["ids"]
@@ -767,6 +773,8 @@ pub(super) struct ReattachedWorker {
     pub interrupt_sent: bool,
     pub targeted_interrupt: bool,
     pub steering: bool,
+    /// The worker may cut one safe tool call for a paired human's correction.
+    pub steer_tool_cancel: bool,
     pub progress_after: u64,
     pub workspace: Option<PathBuf>,
 }
@@ -797,6 +805,7 @@ pub(super) async fn reattach_committed(
         live_goal_clear,
         interrupt_sent,
         targeted_interrupt,
+        steer_tool_cancel,
         progress_after,
         workspace,
     ) = tokio::time::timeout(ATTACH_TIMEOUT, async {
@@ -825,6 +834,7 @@ pub(super) async fn reattach_committed(
         let mut seq = 2;
         let mut last_call = 0;
         let steering = decision["receipt"]["steering"] == true;
+        let steer_tool_cancel = steering && decision["receipt"]["steerToolCancel"] == true;
         let live_goal_clear = steering && decision["receipt"]["liveGoalClear"] == true;
         let mut steer_ids = Vec::new();
         let mut goal_clear_ids = Vec::new();
@@ -890,6 +900,7 @@ pub(super) async fn reattach_committed(
             live_goal_clear,
             interrupt_sent,
             targeted_interrupt,
+            steer_tool_cancel,
             progress_after,
             workspace,
         ))
@@ -916,6 +927,7 @@ pub(super) async fn reattach_committed(
         interrupt_sent,
         targeted_interrupt,
         steering,
+        steer_tool_cancel,
         progress_after,
         workspace,
     })
@@ -1134,6 +1146,8 @@ mod unreleased_console_tests {
         let mut output = vec![
             json!({"type":"prepare_submission","nativeSessionId":native}),
             json!({"type":"input_accepted","nativeSessionId":native}),
+            json!({"type":"steer_tool_decision","toolUseId":"toolu_1","tool":"Bash",
+                "decision":"deferred","reason":"writes_file"}),
             json!({"type":"steer_accepted","ids":[correction]}),
             json!({"type":"outcome","outcome":{"phase":"uncertain","sessionId":native,
                 "reason":"console_interrupted_with_corrections","steerSubmitted":[correction]}}),
@@ -1143,9 +1157,9 @@ mod unreleased_console_tests {
             vec![correction]
         );
         assert!(interrupted_console_steers(&input, &output, "other").is_err());
-        let accepted = output.remove(2);
+        let accepted = output.remove(3);
         assert!(interrupted_console_steers(&input, &output, native).is_err());
-        output.insert(2, accepted);
+        output.insert(3, accepted);
         input.pop();
         assert!(interrupted_console_steers(&input, &output, native).is_err());
         Ok(())

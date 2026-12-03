@@ -3,6 +3,21 @@ use super::*;
 use crate::interaction::{Delivery, Instruction, ReturnRoute, worker_result};
 use std::collections::HashSet;
 
+/// Joins for a paired original's source, Telegram update and Conversation input.
+const PAIRED_ORIGINAL_SOURCES: &str =
+    "JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+    LEFT JOIN interaction_session_authors a ON a.input_id=s.id
+    LEFT JOIN incoming_updates tg ON tg.update_id=s.update_id AND s.channel LIKE 'telegram:%'
+    LEFT JOIN conversation_inputs web ON web.id=s.event_id AND s.channel='conversation'
+       AND web.human_id=s.human_id AND web.session_id=i.session_id AND web.retired=0";
+/// A direct paired-human original: no attributed author, no Tribu source.
+const PAIRED_ORIGINAL: &str =
+    "a.input_id IS NULL AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
+    AND ((json_extract(web.doc,'$.paired_actor')=1)
+         OR (json_extract(tg.payload_json,'$.message.from.id')=s.human_id
+             AND (json_extract(tg.payload_json,'$.direct_human_text')=1
+               OR json_extract(tg.payload_json,'$.direct_human_attachment')=1)))";
+
 pub(super) fn delivery_freshness(conn: &Connection, delivery: &Delivery) -> Result<(bool, bool)> {
     let local = conn.query_row(
         "SELECT r.local_turn FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
@@ -1086,6 +1101,28 @@ impl Store {
         Ok(())
     }
 
+    /// Whether one instruction is a direct original of the paired human from
+    /// Telegram or Conversation: the highest steer priority below an explicit
+    /// interruption. Attributed requests, returns and Tribu sources are not.
+    pub(crate) fn interaction_paired_original(
+        &self,
+        instruction: &str,
+        human: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN {PAIRED_ORIGINAL} THEN 1 ELSE 0 END
+                     FROM interaction_instructions i {PAIRED_ORIGINAL_SOURCES} WHERE i.id=?1"
+                ),
+                params![instruction, human],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Rank pending paired originals before attributed work at the next
     /// available writer boundary. Within a rank retain the queue's order.
     pub(crate) fn interaction_priority_order(
@@ -1097,22 +1134,13 @@ impl Store {
             return Ok(pending.to_vec());
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT pending.value
              FROM json_each(?1) pending
              JOIN interaction_instructions i ON i.id=pending.value AND i.phase='queued'
-             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
-             LEFT JOIN interaction_session_authors a ON a.input_id=s.id
-             LEFT JOIN incoming_updates tg ON tg.update_id=s.update_id AND s.channel LIKE 'telegram:%'
-             LEFT JOIN conversation_inputs web ON web.id=s.event_id AND s.channel='conversation'
-                AND web.human_id=s.human_id AND web.session_id=i.session_id AND web.retired=0
-             ORDER BY CASE WHEN a.input_id IS NULL AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
-                  AND ((json_extract(web.doc,'$.paired_actor')=1)
-                       OR (json_extract(tg.payload_json,'$.message.from.id')=s.human_id
-                           AND (json_extract(tg.payload_json,'$.direct_human_text')=1
-                             OR json_extract(tg.payload_json,'$.direct_human_attachment')=1)))
-                  THEN 0 ELSE 1 END, pending.key",
-        )?;
+             {PAIRED_ORIGINAL_SOURCES}
+             ORDER BY CASE WHEN {PAIRED_ORIGINAL} THEN 0 ELSE 1 END, pending.key"
+        ))?;
         Ok(stmt
             .query_map(params![serde_json::to_string(pending)?, human], |row| {
                 row.get(0)
@@ -1243,8 +1271,13 @@ mod tests {
                 &[peer.id.clone(), web.id.clone(), telegram.id.clone()],
                 100
             )?,
-            vec![web.id, telegram.id, peer.id],
+            vec![web.id.clone(), telegram.id.clone(), peer.id.clone()],
         );
+        assert!(store.interaction_paired_original(&web.id, 100)?);
+        assert!(store.interaction_paired_original(&telegram.id, 100)?);
+        assert!(!store.interaction_paired_original(&peer.id, 100)?);
+        assert!(!store.interaction_paired_original(&web.id, 101)?);
+        assert!(!store.interaction_paired_original("missing", 100)?);
         Ok(())
     }
 

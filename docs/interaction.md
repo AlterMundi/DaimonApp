@@ -1153,6 +1153,31 @@ and may still need to reach a native tool boundary before accepting a steer.
 Inside the running turn, an attributed steer also waits for earlier steers
 of that turn, as described under session requests.
 
+Aggressive steering lets such a paired original reach that boundary sooner in
+the resident Claude console. It is negotiated per turn: the console offers
+`steerToolCancel` only when its owner profile sets `"aggressiveSteer": true`,
+and Gateway marks a steer `"priority":"human"` only for a direct paired
+original (never an attributed request, return or Tribu source). An explicit
+interruption still takes precedence. A decider then looks at the one running
+native tool call. Only a foreground `Bash` command it recognizes as a wait,
+an observation or a read with no file output (for example `sleep`, polling
+loops of `test`/`sleep`, `gh run watch`, `tail -f`, `rg`, `git log`) is cut:
+the worker sends SIGTERM (then SIGKILL after three seconds) to that call's own
+process group, identified by its exact command among the native process's
+children. Claude receives that call's failed result and absorbs the queued
+correction in the same turn. Writes, redirections to files, git/gh mutations,
+deploys, migrations, builds, command substitution, unknown commands, background
+launches, in-process tools (`Read`, `Poll`, `Edit`, `REPL`, MCP, subagents)
+and parallel tool calls are never cut; the correction waits for the next tool
+boundary as before. At most one call is cut per waiting correction.
+
+Each decision is diagnostics only. The worker appends
+`{toolUseId, tool, decision, reason}` to `steer-decisions.jsonl` in its console
+state (rotated at 256 KiB) and reports the same labels to Gateway as a
+`steer_tool_decision` frame, which Gateway logs under the
+`daimon_gateway::steer_decider` target. Command text is never reported, and no
+reply, draft or user surface shows the decision.
+
 During a native Claude Code Mode goal, a correction can receive its own
 reply before the goal finishes. Gateway accepts the reply only for the exact
 incorporated human original. The console requires a native answer explicitly

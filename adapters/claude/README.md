@@ -791,6 +791,18 @@ keeps its effect after the return. These controls do not change the account or
 request a new native session. Existing profile selections are not migrated.
 
 
+### Aggressive steering in the console
+
+The resident console profile (`console-worker.py`) accepts
+`"aggressiveSteer": true`. When a paired human's correction arrives during a
+turn, the console may then cut one running foreground Bash call that its
+decider recognizes as a wait, an observation or a read without file output,
+so the correction joins the same native turn at that boundary. Writes and
+anything unrecognized keep running. Decisions go only to the console's
+`steer-decisions.jsonl` and the Gateway log. It is off unless set. See the
+[Gateway interaction contract](../../docs/interaction.md).
+
+
 ### Handoff acknowledgement
 
 Selected topics use the ordinary worker protocol for the acknowledgement and
