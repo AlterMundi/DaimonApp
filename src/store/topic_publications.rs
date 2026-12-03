@@ -949,6 +949,31 @@ pub(super) fn accepted_on(
 }
 
 impl Store {
+    pub(crate) fn describe_queued_handoff(
+        &self,
+        call: &super::session_requests::SessionRequest,
+        reason: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE topic_publications AS p
+             SET body=substr(body,1,instr(body,char(10))-1-length('queued'))
+                      ||?3||substr(body,instr(body,char(10)))
+             WHERE p.kind='handoff_request' AND p.source=?1 AND p.human_id=?2
+               AND p.phase='ready' AND instr(body,char(10))>0
+               AND substr(body,instr(body,char(10))-length(' · queued'),length(' · queued'))=' · queued'
+               AND NOT EXISTS(SELECT 1 FROM topic_publication_parts r WHERE r.publication=p.id)
+               AND EXISTS(SELECT 1 FROM interaction_session_requests call
+                 JOIN interaction_instructions i ON i.id=call.target_instruction
+                 JOIN sessions s ON s.id=p.session_id AND s.creator_user_id=call.human_id
+                   AND s.chat_id=call.caller_chat AND s.thread_id=call.caller_topic
+                 WHERE call.id=p.source AND call.human_id=p.human_id
+                   AND call.phase='requested' AND i.phase='queued')",
+            params![call.id, call.human, reason],
+        )?;
+        Ok(())
+    }
+
     pub fn topic_projection_entry_selection(
         &self,
         config: Option<&crate::interaction::InteractionConfig>,

@@ -478,15 +478,20 @@ pub(super) fn tool_call(
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
+                    let error=if fresh && call.hold.is_none() {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
+                    let current=app.shared.store.interaction_instruction(&i.id,human)?;
+                    let waiting_for=current.as_ref().and_then(|input|super::routing::handoff_wait_reason(&app.shared,input));
                     if call.report_to_topic {
+                        if let Some(reason)=waiting_for {
+                            app.shared.store.describe_queued_handoff(&call,reason)?;
+                        }
                         let _ = super::topic_publications::recover_handoffs(app.shared.clone());
                     }
-                    let error=if fresh && call.hold.is_none() {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
-                    let instruction=app.shared.store.interaction_instruction(&i.id,human)?.map(|current|json!({
+                    let instruction=current.map(|current|json!({
                         "id":current.id,"target":current.target,"phase":current.phase,"local_turn":current.local_turn,
                         "native_thread":current.native_thread,"native_turn":current.native_turn
                     }));
-                    Ok(json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting":"Nonblocking admission. Continue other work or finish this turn with the dependency deferred. Its canonical progress and completed results return as session-authored context; do not poll."}))
+                    Ok(json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting_for":waiting_for,"waiting":"Nonblocking admission. Continue other work or finish this turn with the dependency deferred. Its canonical progress and completed results return as session-authored context; do not poll."}))
                 }
                 _=>bail!("Unsupported local worker operation"),
             }

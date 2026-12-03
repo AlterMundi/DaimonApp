@@ -28,12 +28,21 @@ pub(super) fn record_native_message_on(
     }
     // A return binding can belong to an earlier human turn on this native
     // thread. It does not authorize progress from an internal-only execution.
+    let attributed_steer = item
+        .strip_prefix("claude-correction:")
+        .and_then(|suffix| suffix.split_once(':'))
+        .map(|(id, _)| id);
     let internal_only: bool = conn.query_row(
         &format!(
-            "SELECT ({}) FROM turns t WHERE t.id=?1",
+            "SELECT ({}) OR EXISTS(SELECT 1 FROM interaction_instructions i
+                JOIN interaction_session_authors a ON a.input_id=i.input_id
+                WHERE i.id=?2 AND i.session_id=t.session_id AND i.phase='accepted'
+                  AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND json_extract(i.doc,'$.native_turn')=?3)
+             FROM turns t WHERE t.id=?1",
             super::presentation::ONLY_INTERNAL_HANDOFF
         ),
-        [local_turn],
+        params![local_turn, attributed_steer, turn],
         |row| row.get(0),
     )?;
     let inserted = conn.execute(

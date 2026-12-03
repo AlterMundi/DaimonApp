@@ -1621,14 +1621,37 @@ pub(super) fn handoff_acknowledgement_author(author: &serde_json::Value) -> bool
     author["kind"] == "session_request" && author["claude_goal"] != true
 }
 
-fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
-    let needs_acknowledgement = shared.config.interaction.as_ref().is_some_and(|config| {
+fn requires_fresh_acknowledgement(shared: &AppShared, i: &Instruction) -> bool {
+    shared.config.interaction.as_ref().is_some_and(|config| {
         config.requires_handoff_acknowledgement(i.target)
             && match shared.store.interaction_author(&i.id, i.human_id) {
                 Ok(author) => author.as_ref().is_some_and(handoff_acknowledgement_author),
                 Err(_) => true,
             }
-    });
+    })
+}
+
+pub(super) fn handoff_wait_reason(shared: &AppShared, i: &Instruction) -> Option<&'static str> {
+    if i.phase != P::Queued {
+        return None;
+    }
+    let waiting = shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .get(&i.target)
+        .is_some_and(|run| run.pending.contains(&i.id));
+    waiting.then(|| {
+        if requires_fresh_acknowledgement(shared, i) {
+            "waiting for the active turn to finish before acknowledgement"
+        } else {
+            "waiting for the active turn to finish because live delivery is unavailable"
+        }
+    })
+}
+
+fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
+    let needs_acknowledgement = requires_fresh_acknowledgement(shared, i);
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
         if let Some(run) = runs.get_mut(&i.target) {
@@ -1641,7 +1664,9 @@ fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnS
             {
                 Some(Some(active.clone()))
             } else {
-                run.pending.push(i.id.clone());
+                if !run.pending.contains(&i.id) {
+                    run.pending.push(i.id.clone());
+                }
                 None
             }
         } else {
@@ -2021,7 +2046,11 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .shared
                 .store
                 .routed_claude_preserves_quote(&source, i.target)?
-            || (attributed && !live_claude_goal_clear)
+            || (attributed
+                && !live_claude_goal_clear
+                && !(claude
+                    && (source.channel == "local-session-result"
+                        || (source.channel == "local-session" && active.live_attributed_reply))))
             || forwarded
             || app
                 .shared
@@ -2036,7 +2065,8 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     // Inputs that need separate context preparation use the existing run queue.
     // A released hold owns a separate turn and result, even if its destination
     // is still closing the turn that satisfied the start condition.
-    if needs_human_turn
+    if requires_fresh_acknowledgement(&app.shared, &i)
+        || needs_human_turn
         || (direct_portable_topic(&i) && source.transcription.is_some())
         || needs_fresh_worker_turn
         || (source.channel == "local-session"
