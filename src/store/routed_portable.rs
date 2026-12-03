@@ -1995,8 +1995,8 @@ fn claude_goal_resume_on(
         if row.get::<_, String>(2)? != "accepted"
             || !retained.is_some_and(|evidence| evidence["state"] == "paused")
             || previous.native_thread.as_deref() != Some(native)
-            || !super::dialogue::original_order_on(conn, &origin)?
-                .is_some_and(|pause_order| pause_order < resume_order)
+            || super::dialogue::original_order_on(conn, &origin)?
+                .is_none_or(|pause_order| pause_order >= resume_order)
             || Uuid::parse_str(receipt).is_err()
             || crate::interaction::claude_live_goal_condition(&format!("/goal {condition}"))
                 .as_deref()

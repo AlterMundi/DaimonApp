@@ -304,6 +304,7 @@ pub(super) fn handle_telegram_handoff_reply(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_portable_topic(
     app: &App,
     message: &Message,
@@ -344,11 +345,9 @@ pub(super) async fn handle_portable_topic(
         );
         return Ok(());
     };
-    if !forwarded
-        && !with_files
-        && text.trim_start().starts_with('/')
-        && !(engine == crate::interaction::ForegroundEngine::Claude && native_claude_goal(text))
-    {
+    let native_goal =
+        engine == crate::interaction::ForegroundEngine::Claude && native_claude_goal(text);
+    if !forwarded && !with_files && text.trim_start().starts_with('/') && !native_goal {
         let commands = match engine {
             crate::interaction::ForegroundEngine::Claude => {
                 "Use /status for activity and the next turn's model, /model and /effort to choose them, /new for a fresh session, /goal for Claude's goal, /pwd or /cd for the workspace, /interrupt to stop the current turn, or /interaction to inspect a saved input."

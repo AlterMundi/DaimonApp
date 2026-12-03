@@ -302,54 +302,6 @@ pub(crate) fn workspace_marker_matches(folder: &Path, claim: &str) -> Result<boo
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn originals_require_exact_bytes_and_safe_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("state.sqlite");
-        let dir = root.path().join("state.sqlite.files");
-        std::fs::create_dir(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let raw = b"%PDF-1.4\nfixture\n%%EOF";
-        let r = FileReference {
-            file_id: uuid::Uuid::now_v7().to_string(),
-            sha256: format!("{:x}", Sha256::digest(raw)),
-            name: "sketch.pdf".into(),
-            mime: "application/pdf".into(),
-            size: raw.len() as u64,
-        };
-        let path = dir.join(&r.sha256);
-        std::fs::write(&path, raw).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let items = attachments(&db, std::slice::from_ref(&r)).unwrap();
-        assert_eq!(items[0].file_name, "sketch.pdf");
-        assert!(
-            rendered(&db, std::slice::from_ref(&r))
-                .unwrap()
-                .contains(&r.sha256)
-        );
-        assert!(attachments(&db, &[r.clone(), r.clone()]).is_err());
-        let mut bad = r.clone();
-        bad.name = "../escape.pdf".into();
-        assert!(bad.validate().is_err());
-        bad = r.clone();
-        bad.size = u64::MAX;
-        assert!(attachments(&db, &[bad.clone(), bad]).is_err());
-        std::fs::write(path, b"changed").unwrap();
-        assert!(attachments(&db, &[r]).is_err());
-    }
-}
-
 /// Traverse held directory FDs, refusing symlinks in every component.
 #[cfg(unix)]
 pub(crate) fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
@@ -396,4 +348,52 @@ pub(crate) fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
         "Projection input grew beyond bound"
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn originals_require_exact_bytes_and_safe_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("state.sqlite");
+        let dir = root.path().join("state.sqlite.files");
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let raw = b"%PDF-1.4\nfixture\n%%EOF";
+        let r = FileReference {
+            file_id: uuid::Uuid::now_v7().to_string(),
+            sha256: format!("{:x}", Sha256::digest(raw)),
+            name: "sketch.pdf".into(),
+            mime: "application/pdf".into(),
+            size: raw.len() as u64,
+        };
+        let path = dir.join(&r.sha256);
+        std::fs::write(&path, raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let items = attachments(&db, std::slice::from_ref(&r)).unwrap();
+        assert_eq!(items[0].file_name, "sketch.pdf");
+        assert!(
+            rendered(&db, std::slice::from_ref(&r))
+                .unwrap()
+                .contains(&r.sha256)
+        );
+        assert!(attachments(&db, &[r.clone(), r.clone()]).is_err());
+        let mut bad = r.clone();
+        bad.name = "../escape.pdf".into();
+        assert!(bad.validate().is_err());
+        bad = r.clone();
+        bad.size = u64::MAX;
+        assert!(attachments(&db, &[bad.clone(), bad]).is_err());
+        std::fs::write(path, b"changed").unwrap();
+        assert!(attachments(&db, &[r]).is_err());
+    }
 }
