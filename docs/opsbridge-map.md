@@ -109,3 +109,18 @@ projection.
 - A goal paused from another topic is reflected after the next refresh (or
   event) without OpsBridge writing any state.
 - Holodeck and the web show the same stations for the same participant.
+
+## Example and acceptance fixtures
+
+`docs/fixtures/opsbridge-map/` holds a reproducible example for the Nicolás +
+CompAII pair and the acceptance journey Holodeck integrates against:
+
+- `snapshot-nicolas-compaii.json`: a `dm.opsbridge-map/v1` snapshot built from
+  real sources observed on 2026-12-03 (Gateway topics, a coordination-graph
+  page with exact request IDs, repository commits and issue counts). Missing
+  sources are listed under `unknown` with their reason; topic→project links
+  are marked inferred until project checkpoints exist.
+- `acceptance-journey.json`: World → Command → Bridge → topic cabin → return,
+  with the latency baseline measured by #Bridge and the acceptance targets.
+- `check.py`: validates both files offline and prints the snapshot's canonical
+  SHA-256 for coherence checks.
