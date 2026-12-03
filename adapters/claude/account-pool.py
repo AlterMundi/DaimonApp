@@ -32,7 +32,9 @@ def load_pool(path):
     if len(raw) > 16384:
         raise ValueError("Claude account pool is too large")
     pool = json.loads(raw)
-    if (set(pool) != {"binary", "stateDirectory", "accounts"} or not Path(pool["binary"]).is_absolute()
+    required = {"binary", "stateDirectory", "accounts"}
+    if (not required <= pool.keys() or not pool.keys() <= required | {"continuations"}
+            or not Path(pool["binary"]).is_absolute()
             or not 1 <= len(pool["accounts"]) <= 16):
         raise ValueError("Invalid Claude account pool")
     pool["stateDirectory"] = private_directory(pool["stateDirectory"])
@@ -53,6 +55,14 @@ def load_pool(path):
             raise ValueError("Claude account draining must precede expiry")
         seen_emails.add(email)
         seen_dirs.add(directory)
+    continuations = pool.get("continuations", {})
+    if not isinstance(continuations, dict) or len(continuations) > 32:
+        raise ValueError("Invalid Claude account continuations")
+    for native, target in continuations.items():
+        if (str(UUID(native)) != native or set(target) != {"email", "previousScope"}
+                or target["email"] not in seen_emails
+                or not re.fullmatch(r"[0-9a-f]{64}", target["previousScope"])):
+            raise ValueError("Invalid pinned Claude account continuation")
     return pool
 
 
@@ -96,7 +106,7 @@ def database(pool):
     return db
 
 
-def select_account(pool, *, home, workspace, native, resumed, original, now=None, authenticate=verified):
+def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None, authenticate=verified):
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
@@ -110,6 +120,35 @@ def select_account(pool, *, home, workspace, native, resumed, original, now=None
             email, config, binary = original["email"], original["configurationDirectory"], original["binary"]
             pin = email, config, binary
         limits = dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
+        # Owner-selected moves are exact native bindings. The active writer
+        # must have retired and its local transcript must already be staged
+        # under the destination account before the owning profile adds one.
+        move = pool.get("continuations", {}).get(native) if resumed else None
+        if move is not None and move["previousScope"] == scope:
+            account = accounts[move["email"]]
+            if account.get("expiresAt", float("inf")) <= now:
+                return {"reason": "claude_pinned_subscription_unavailable"}
+            if account["email"] in limits:
+                return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": limits[account["email"]]}
+            directory = account["configurationDirectory"]
+            if directory is None:
+                return {"reason": "claude_continuation_history_unverified"}
+            try:
+                project = re.sub(r"[^A-Za-z0-9-]", "-", workspace)
+                path = Path(private_directory(directory)) / "projects" / project / f"{native}.jsonl"
+                info = path.lstat()
+                if (path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.getuid() or info.st_mode & 0o077
+                        or info.st_nlink != 1 or not info.st_size):
+                    return {"reason": "claude_continuation_history_unverified"}
+            except (OSError, ValueError):
+                return {"reason": "claude_continuation_history_unverified"}
+            if not authenticate(pool["binary"], account, home, workspace):
+                return {"reason": "claude_pinned_subscription_unavailable"}
+            db.execute("INSERT INTO pins VALUES(?,?,?,?) ON CONFLICT(native) DO UPDATE SET email=excluded.email,config=excluded.config,binary=excluded.binary",
+                       (native, account["email"], account["configurationDirectory"], pool["binary"]))
+            return {"email": account["email"], "configurationDirectory": account["configurationDirectory"],
+                    "binary": pool["binary"], "previousScope": scope}
         if pin is not None:
             email, config, binary = pin
             account = accounts.get(email)

@@ -40,6 +40,29 @@ class AccountPoolTest(unittest.TestCase):
                 "reason": "claude_subscription_pool_unavailable", "resetsAt": reset - 120,
             })
 
+    def test_owner_move_needs_exact_previous_scope_and_private_native_transcript(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "second"
+            profile.mkdir(mode=0o700)
+            first = {"email": "first@example.invalid", "configurationDirectory": None}
+            second = {"email": "second@example.invalid", "configurationDirectory": str(profile)}
+            native = str(uuid4())
+            scope = "a" * 64
+            pool = {"stateDirectory": directory, "binary": "/claude", "accounts": [first, second],
+                    "continuations": {native: {"email": second["email"], "previousScope": scope}}}
+            def resume(previous):
+                return pooler.select_account(pool, home=directory, workspace="/workspace", native=native,
+                    scope=previous, resumed=True, original={**first, "binary": "/legacy"},
+                    authenticate=lambda *_: True)
+            self.assertEqual(resume("b" * 64)["email"], first["email"])
+            self.assertEqual(resume(scope)["reason"], "claude_continuation_history_unverified")
+            transcript = profile / "projects/-workspace" / f"{native}.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("fixture history")
+            transcript.chmod(0o600)
+            self.assertEqual(resume(scope)["previousScope"], scope)
+            self.assertEqual(resume("c" * 64)["email"], second["email"])
+
     def test_draining_prevents_new_sessions_but_does_not_move_a_live_pin(self):
         with tempfile.TemporaryDirectory() as directory:
             account = {"email": "a@example.invalid", "configurationDirectory": "/cfg/a",
