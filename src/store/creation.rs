@@ -1256,7 +1256,7 @@ fn direct_creation_original_on(
             && !super::maintenance_writer_held_on(conn, entry)?,
         "Original topic is unavailable for owner creation"
     );
-    let parent: String = conn
+    let parent: Option<String> = conn
         .query_row(
             "SELECT i.id
          FROM interaction_direct_parents direct
@@ -1272,7 +1272,10 @@ fn direct_creation_original_on(
             params![update, human, origin.chat_id, origin.thread_id, channel],
             |row| row.get(0),
         )
-        .context("Direct original has no current accepted native receipt")?;
+        .optional()?;
+    let Some(parent) = parent else {
+        return direct_portable_creation_original_on(conn, origin, human, update, channel);
+    };
     let original = super::session_requests::instruction_on(conn, &parent, human)?;
     anyhow::ensure!(
         original.target == origin
@@ -1290,6 +1293,67 @@ fn direct_creation_original_on(
         "Actual human input required"
     );
     Ok((source, message))
+}
+
+/// A routed Claude root keeps durable native acceptance on its exact instruction
+/// and turn, rather than in the Codex direct-parent receipt tables.
+fn direct_portable_creation_original_on(
+    conn: &Connection,
+    origin: SessionKey,
+    human: i64,
+    update: i64,
+    channel: &str,
+) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
+    let (parent, payload): (String, String) = conn
+        .query_row(
+            "SELECT i.id, u.payload_json FROM interaction_sources x
+             JOIN interaction_instructions i ON i.input_id=x.id
+             JOIN incoming_updates u ON u.update_id=x.update_id
+             JOIN sessions s ON s.id=i.session_id AND s.creator_user_id=x.human_id
+             JOIN users h ON h.tg_user_id=s.creator_user_id AND h.allowed=1
+             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+               AND t.session_id=s.id AND t.from_user_id=s.creator_user_id
+             JOIN bot_state r ON r.key='execution_root:'||t.id AND r.value=json_quote(i.id)
+             WHERE x.update_id=?1 AND x.human_id=?2 AND x.channel=?3
+               AND x.origin_chat=?4 AND x.origin_thread=?5
+               AND s.chat_id=x.origin_chat AND s.thread_id=x.origin_thread
+               AND t.execution_harness='claude' AND i.phase='accepted'
+               AND json_extract(i.doc,'$.native_input_accepted')=1
+               AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+               AND json_extract(u.payload_json,'$.direct_human_text')=1
+               AND u.forwarded_origin_json IS NULL AND u.media_group_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+                              WHERE w.parent_instruction=i.id)",
+            params![update, human, channel, origin.chat_id, origin.thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("Direct original has no current accepted native receipt")?;
+    let instruction = super::session_requests::instruction_on(conn, &parent, human)?;
+    anyhow::ensure!(
+        instruction.target == origin
+            && super::session_requests::bound_accepted_original_turn_on(conn, &instruction)?,
+        "Original topic rebound after the retained input"
+    );
+    let source = super::routing::source_on(conn, &parent, human)?;
+    let captured = crate::telegram::Update::from_journal(&payload, None)?;
+    let message = captured.message.context("Original message missing")?;
+    anyhow::ensure!(
+        captured.update_id == update
+            && captured.direct_human_text
+            && captured.forwarded_origin.is_none()
+            && message
+                .from
+                .as_ref()
+                .is_some_and(|user| user.id == human && !user.is_bot)
+            && message.chat.id == origin.chat_id
+            && message.message_thread_id == Some(origin.thread_id)
+            && source.origin.message_id == Some(message.message_id)
+            && (source.transcription.is_some() || message.text.as_deref() == Some(&source.text)),
+        "Portable root does not match the captured human original"
+    );
+    super::matrix::unclaimed_on(conn, human, channel, &source.event_id, Some(update))?;
+    Ok((source, Some(message)))
 }
 
 #[allow(clippy::too_many_arguments)]
