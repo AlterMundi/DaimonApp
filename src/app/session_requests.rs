@@ -108,27 +108,30 @@ async fn topic_workspace(
             &closed,
             crate::store::ProjectShadowCommand::Workspace,
         )?;
-        if let Command::Status {} = &command {
-            let mut status = super::creation::workspace_for_topic(&app, key, human, None)?;
-            let cfg = super::routing::profile(&app.shared)?;
-            status["cwd_change_requires_profile_transition"] = json!(
-                super::creation::topic_workspace_pinned(store, &cfg, key, human)?
-            );
-            return Ok(status);
-        }
-        let session = store
-            .get_session(key)?
-            .context("Topic session is unavailable")?;
-        anyhow::ensure!(!closed.is_cancelled(), "Workspace invocation closed");
-        match command {
-            Command::Status {} => unreachable!(),
-            Command::Adopt {} => {
-                super::creation::workspace_for_topic(&app, key, human, Some(session.id))
+        let mut result = if let Command::Status {} = &command {
+            super::creation::workspace_for_topic(&app, key, human, None)?
+        } else {
+            let session = store
+                .get_session(key)?
+                .context("Topic session is unavailable")?;
+            anyhow::ensure!(!closed.is_cancelled(), "Workspace invocation closed");
+            match command {
+                Command::Status {} => unreachable!(),
+                Command::Adopt {} => {
+                    super::creation::workspace_for_topic(&app, key, human, Some(session.id))?
+                }
+                Command::SetCwd { path } => {
+                    super::creation::set_topic_cwd(&app, key, human, session.id, &path)?
+                }
             }
-            Command::SetCwd { path } => {
-                super::creation::set_topic_cwd(&app, key, human, session.id, &path)
-            }
-        }
+        };
+        // Every action reads back the same binding, including whether a
+        // different directory needs a profile transition.
+        let cfg = super::routing::profile(&app.shared)?;
+        result["cwd_change_requires_profile_transition"] = json!(
+            super::creation::topic_workspace_pinned(store, &cfg, key, human)?
+        );
+        Ok(result)
     })
     .await?
 }

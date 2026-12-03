@@ -934,7 +934,9 @@ timeout_seconds=5
         workspace = j.read('topics', 'workspace', 'status', '77')['result']
         assert workspace['folder_ready']
         assert pathlib.Path(workspace['conversation_folder']).parent == j.root / 'conversation-folders'
-        assert pathlib.Path(workspace['working_directory']) == j.root
+        # A new Claude topic starts in its permanent folder; fixed workers keep their profile directory.
+        working_directory = pathlib.Path(workspace['working_directory'])
+        assert working_directory == (pathlib.Path(workspace['conversation_folder']) if claude else j.root)
         assert j.row('SELECT id,codex_thread_id,force_fresh_thread FROM sessions WHERE thread_id=77') == [
             (binding['conversation_id'], None, 1)]
         assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
@@ -1055,7 +1057,7 @@ timeout_seconds=5
                     [(anchor,)] = j.row('SELECT resident_output_anchor FROM turns WHERE id=?', (local,))
                     anchor = json.loads(anchor)
                     out = pathlib.Path(anchor['directory'])
-                    assert out.relative_to(j.root).parts[:2] == ('.telecodex', 'turns')
+                    assert out.relative_to(working_directory).parts[:2] == ('.telecodex', 'turns')
                     assert out.name == 'out' and out.is_dir()
                     assert (out.stat().st_dev, out.stat().st_ino) == (anchor['device'], anchor['inode'])
                 if retry_reply:
