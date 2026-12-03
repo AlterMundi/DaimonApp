@@ -96,3 +96,9 @@ local goal command timed out at an idle prompt. The local owner can run
 retired attempt and release the resume fence for future inputs. The original
 goal's result remains uncertain. The command neither repeats it nor changes
 the native goal.
+
+For a resident turn that has stalled, the owner socket accepts
+`topics interrupt-turn THREAD_ID LOCAL_TURN_ID`. It targets the exact
+running collector and reports whether it requested interruption. Check
+the native terminal receipt separately. It does not alter native goals
+or withdraw work on other topics.
