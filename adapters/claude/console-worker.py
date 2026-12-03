@@ -959,6 +959,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     steering_offered = full_access and (not command_turn or goal_condition is not None)
     cmw.send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
              inputAcceptance=True, workAcceptance=True,
+             **({"previousSessionScope": prior["scope"]} if prior and start.get("ownerAccountContinuation") else {}),
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True} if steering_offered else {}),

@@ -1177,6 +1177,7 @@ async function main() {
         if (!await scopeStillActive()) return false;
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
+          ...(continuedAccount ? { previousSessionScope: account.previousScope } : {}),
           inputAcceptance: true, workAcceptance: true,
           ...(progressOffered ? { progressStream: true } : {}),
           ...(workspace === undefined ? {} : { workspace }),
