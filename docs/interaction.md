@@ -1533,7 +1533,7 @@ summaries or start work. The resulting registry is shared by observer inventory,
 explicit selectors and dispatch; ownership is checked again by those operations.
 
 Configured and created destinations retain their assigned names. Discovered
-single-token titles are presentation labels; duplicate labels require `#tID`.
+single-token owner titles select the current topic after /rename. Duplicate labels require `#tID`.
 Other titles use `#tID` directly, including titles that could impersonate a stable
 selector or collide with a Matrix target. Discovery does not change client grant
 scope or expiry. Changing the receiving configuration changes its binding bytes;
