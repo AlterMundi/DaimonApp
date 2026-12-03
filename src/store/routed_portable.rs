@@ -5109,6 +5109,18 @@ mod tests {
             review_mode: None,
             override_search_mode: None,
         };
+        let (failed, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        store.finish_routed_portable(
+            &first,
+            failed,
+            &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            None,
+            None,
+        )?;
+        assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
+        let first = store.interaction_instruction(&first.id, 100)?.unwrap();
+        assert!(first.recovered_claude_session.is_none());
+
         let (local, _) = store.begin_routed_portable(&first, &request)?.unwrap();
         let attempt = Uuid::new_v4();
         assert!(store.expose_routed_portable(

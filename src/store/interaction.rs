@@ -738,7 +738,8 @@ pub(super) fn recover_on(
         "SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
          JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id
          WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1
-         AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued' AND t.busy=0))",
+         AND (NOT ?3 OR t.busy=0)
+         AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued'))",
         params![id,human,owner_recovery],|r|Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let Some((doc, phase)) = row else {
@@ -841,7 +842,25 @@ pub(super) fn recover_on(
                             )
                             .optional()?;
                         if unsent_preparation && previous.is_none() {
-                            return Ok(false);
+                            // An unsent first Claude preparation can be retried
+                            // after fixing the worker, even if this topic has
+                            // prior native turns on a different harness.
+                            let has_claude_attempt: bool = conn.query_row(
+                                "SELECT EXISTS(
+                                   SELECT 1 FROM turns t JOIN conversation_entry_generations g
+                                     ON g.session_id=t.session_id AND g.generation=t.execution_generation
+                                   WHERE t.session_id=?1 AND t.execution_harness='claude'
+                                     AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
+                                       WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
+                                     AND (t.native_thread_id IS NOT NULL OR t.resident_attempt IS NOT NULL
+                                          OR t.status='running')
+                                 )",
+                                [instruction.target_session],
+                                |row| row.get(0),
+                            )?;
+                            if has_claude_attempt {
+                                return Ok(false);
+                            }
                         }
                         if instruction
                             .native_thread
