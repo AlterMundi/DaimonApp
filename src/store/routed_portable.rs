@@ -3369,9 +3369,13 @@ impl Store {
         let answered = if outcome["phase"] == "completed"
             && handoff_current_on(&tx, &current, &self.instance_id)?
         {
-            let message = outcome["text"]
-                .as_str()
-                .context("Missing acknowledgement text")?;
+            // Publish only the prose; a work declaration belongs to the work turn.
+            let message = crate::interaction::visible_answer(
+                outcome["text"]
+                    .as_str()
+                    .context("Missing acknowledgement text")?,
+            )
+            .trim();
             let native = outcome["sessionId"]
                 .as_str()
                 .context("Missing acknowledgement session")?;

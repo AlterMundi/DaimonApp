@@ -4049,7 +4049,8 @@ mod tests {
             serde_json::to_value(store.handoff_acknowledgement(&first.id, 100)?.unwrap())?;
         assert_eq!(observed["phase"], "answered");
         assert_eq!(observed["native_session"], native);
-        assert_eq!(observed["question"], "Which workspace?");
+        // A worker question is ordinary acknowledgement text; it does not gate work.
+        assert!(observed["question"].is_null());
         assert_eq!(
             store
                 .interaction_instruction(&first.id, 100)?
@@ -4082,13 +4083,19 @@ mod tests {
         let destination = send(target.key.thread_id)?;
         assert_eq!(destination.len(), 1);
         assert!(destination[0].0.starts_with("← Response to request from #"));
-        assert!(destination[0].0.ends_with("Which workspace?"));
+        assert!(destination[0].0.ends_with("I will read the project."));
         let origin = send(caller.key.thread_id)?;
         assert_eq!(origin.len(), 1);
         assert!(origin[0].0.starts_with("→ Response from #"));
         assert!(send(target.key.thread_id)?.is_empty());
         assert!(send(caller.key.thread_id)?.is_empty());
 
+        // Both publications are confirmed, so the original is admitted once.
+        let released = store.requeue_acknowledged_handoffs(100, &[])?;
+        assert_eq!(
+            released.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str()]
+        );
         assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
 
         let (ready, work_request) = admission("ready-to-work", "Read the project.", true)?;
@@ -4250,58 +4257,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ack["completed"], Value::Null);
-        use sha2::{Digest, Sha256};
-        let (publication, generation): (i64, String) = store.conn.lock().unwrap().query_row(
-            "SELECT id,generation FROM visible_handoff_acknowledgements
-             WHERE session_id=?1 AND clarification_pending=1",
-            [target.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let source = format!("handoff-ack:{publication}");
-        let revision = format!("{:x}", Sha256::digest(format!("{source}:{generation}")));
-        let capture = |id: &str, revision: &str, paired: bool| {
-            store.conversation_input_capture_files(
-                100,
-                caller.key,
-                store.conversation_request_binding(100, caller.key)?["binding"]
-                    .as_str()
-                    .unwrap(),
-                id,
-                "Use the project checkout.",
-                Some(crate::store::ConversationReply {
-                    source: source.clone(),
-                    revision: revision.into(),
-                    context_only: false,
-                }),
-                None,
-                None,
-                vec![],
-                paired,
-            )
-        };
-        let answer = Uuid::new_v4().to_string();
-        assert!(capture(&answer, &"a".repeat(64), true).is_err());
-        assert!(capture(&answer, &revision, false).is_err());
-        let (saved, fresh) = capture(&answer, &revision, true)?;
-        assert!(fresh);
-        assert_eq!(saved.phase, "answered");
-        assert!(!capture(&answer, &revision, true)?.1);
-        assert!(capture(&Uuid::new_v4().to_string(), &revision, true).is_err());
-        assert_eq!(
-            store.handoff_clarification(&first.id, 100)?,
-            Some(json!({
-                "channel":"conversation", "original":answer, "text":"Use the project checkout."
-            }))
-        );
-        assert!(store.handoff_clarification(&first.id, 101)?.is_none());
-
         let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
-        assert_eq!(inputs.len(), 3);
-        assert_eq!(inputs[1].id, ready.id);
-        assert_eq!(inputs[2].id, app.id);
+        assert_eq!(
+            inputs.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [ready.id.as_str(), app.id.as_str()]
+        );
+        // The earlier release belonged to the replaced writer; use one admitted now.
         let work = &inputs[0];
-        assert_eq!(work.id, first.id);
-        assert_eq!(work.text, first.text);
+        assert_eq!(work.text, ready.text);
         assert!(work.local_turn.is_none());
         assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
         assert!(

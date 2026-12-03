@@ -203,7 +203,7 @@ timeout_seconds=5
                                   "AND source=(SELECT id FROM interaction_session_requests WHERE target_instruction=?)",
                                   (instruction,))
         assert len(publications) == 2
-        assert all(MESSAGE in body and "<daimon-result>" not in body for body, in publications)
+        assert all(MESSAGE in body and "<daimon-result>" not in body for body, in publications), publications
         journey.stop()
         journey.start()
         journey.wait_control_socket(journey.socket)

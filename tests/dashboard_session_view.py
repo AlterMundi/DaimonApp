@@ -202,6 +202,7 @@ class PortableHistory(unittest.TestCase):
                     update_id, origin_chat, origin_thread, origin_message, created_at);
                 CREATE TABLE interaction_session_authors(input_id);
                 CREATE TABLE interaction_results(id,local_turn,native_thread,native_turn,item_id,body);
+                CREATE TABLE interaction_native_messages(native_thread,native_turn,item_id,observed_at);
                 CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body);
                 CREATE TABLE turns(id, session_id, from_user_id, execution_harness,
                   execution_generation, status, assistant_text, started_at, completed_at, native_thread_id);
