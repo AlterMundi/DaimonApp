@@ -794,8 +794,11 @@ request a new native session. Existing profile selections are not migrated.
 ### Aggressive steering in the console
 
 The resident console profile (`console-worker.py`) accepts
-`"aggressiveSteer": true`. When a paired human's correction arrives during a
-turn, the console may then cut one running foreground Bash call that its
+`"aggressiveSteer": "off" | "auto" | "on"` (`true` = `"on"`, `false` or
+missing = `"off"`). With `"on"`, a paired human's correction, and with
+`"auto"` only one that reads as urgent (`!!`, a leading `!`, mostly uppercase,
+or a word from `URGENCY_WORDS`), lets the console cut one running foreground
+Bash call that its
 decider recognizes as a wait, an observation or a read without file output,
 so the correction joins the same native turn at that boundary. Writes and
 anything unrecognized keep running. Decisions go only to the console's

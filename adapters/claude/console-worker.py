@@ -454,6 +454,52 @@ def _row_epoch(row):
         return None
 
 
+# Aggressive steering mode per console profile: "off" | "auto" | "on".
+# Booleans stay accepted: true means "on", false or a missing key means "off".
+STEER_MODES = ("off", "auto", "on")
+
+
+def steer_mode(profile):
+    value = profile.get("aggressiveSteer")
+    if value is True:
+        return "on"
+    return value if value in STEER_MODES else "off"
+
+
+# Model-free urgency check for "auto". Extend these lists only: each entry is a
+# lowercase word or space-separated phrase matched on whole words, accents kept
+# ("pará" is urgent, "para" is not). Tone never overrides the tool decider.
+URGENCY_WORDS = (
+    # Spanish
+    "pará", "pare", "paren", "pará ya", "frená", "frene", "frenen", "detené", "detenete", "detente",
+    "deténgase", "alto", "urgente", "urgencia", "ya mismo", "ahora", "ahora mismo", "cancelá",
+    "cancele", "cancelalo", "esperá", "espere", "no sigas", "basta",
+    # English
+    "stop", "halt", "wait", "cancel", "abort", "urgent", "asap", "right now", "immediately",
+    "hold on", "emergency",
+)
+SHOUT_MIN_LETTERS = 4  # shorter all-caps words are treated as acronyms (PR, CI, API)
+
+
+def steer_urgency(text):
+    """(urgent, reason label) for a human correction; never returns its text."""
+    if not isinstance(text, str):
+        return False, "not_urgent"
+    if "!!" in text:
+        return True, "double_exclamation"
+    if text.lstrip().startswith("!"):
+        return True, "leading_exclamation"
+    words = re.findall(r"[^\W\d_]+", text)
+    long_words = [word for word in words if len(word) >= SHOUT_MIN_LETTERS]
+    shouted = [word for word in long_words if word.isupper()]
+    if shouted and len(shouted) * 2 > len(long_words) and (len(shouted) >= 2 or len(long_words) == 1):
+        return True, "uppercase"
+    joined = " " + " ".join(word.lower() for word in words) + " "
+    if any(f" {phrase} " in joined for phrase in URGENCY_WORDS):
+        return True, "urgency_word"
+    return False, "not_urgent"
+
+
 class SteerDecider:
     """Cut one exact running tool call for a waiting human correction, or defer it."""
 
@@ -892,7 +938,7 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True, "targetedInterrupt": True} if full_access else {}),
-             **({"steerToolCancel": True} if full_access and profile.get("aggressiveSteer") is True else {}))
+             **({"steerToolCancel": True} if full_access and steer_mode(profile) != "off" else {}))
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):
@@ -903,7 +949,8 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     progress = progress_offered and decision.get("progressStream") is True
     observe = decision.get("observeAcceptance") is True
     decider = None
-    if steering and decision.get("steerToolCancel") is True:
+    mode = steer_mode(profile) if full_access else "off"
+    if steering and mode != "off" and decision.get("steerToolCancel") is True:
         log_decision = steer_decision_log(console.state)
         reported = []
 
@@ -966,7 +1013,11 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                         pending_steers[steer_packet] = sid
                         console.paste(steer_packet)
                         if decider is not None and message.get("priority") == "human":
-                            decider.steer(sid)
+                            urgent, reason = (True, "mode_on") if mode == "on" else steer_urgency(message["text"])
+                            log_decision({"steerId": sid, "decision": "early" if urgent else "next_safe_point",
+                                          "reason": reason})
+                            if urgent:
+                                decider.steer(sid)
             if listener is not None and listener in ready:
                 bridge.serve()
             for row in journal.poll():

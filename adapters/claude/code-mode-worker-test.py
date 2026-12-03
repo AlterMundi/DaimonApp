@@ -279,7 +279,8 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
             self.assertEqual(console.decide_tool(tool, {"command": "sleep 60"}), (False, "may_have_effects"))
         self.assertEqual(console.decide_tool("Poll", {}), (False, "in_process_tool"))
 
-    def run_aggressive_steer(self, command, *, priority="human"):
+    def run_aggressive_steer(self, command, *, priority="human", mode="on",
+                             text="Stop waiting; do this instead"):
         """Drive one console turn whose single Bash tool runs command when a steer arrives."""
         harness = r"""import importlib.util, json, subprocess, sys, time
 from pathlib import Path
@@ -311,7 +312,7 @@ coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
     worker.cmw.send(coordinates, "outcome", outcome=value)
 try:
-    worker.run_turn({"workspace": str(state), "aggressiveSteer": True}, "fixture-scope", "", {}, start,
+    worker.run_turn({"workspace": str(state), "aggressiveSteer": json.loads(sys.argv[5])}, "fixture-scope", "", {}, start,
                     coordinates, outcome, console, False, None)
 finally:
     fake.wait(timeout=60)
@@ -371,7 +372,7 @@ row(type="system", subtype="turn_duration")
             coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
             steer = str(uuid4())
             child = subprocess.Popen(
-                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, str(fixture)],
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, str(fixture), json.dumps(mode)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             frames = []
@@ -380,7 +381,7 @@ row(type="system", subtype="turn_duration")
                     send(child, dict(**coords, type="start", freshNativeSessionId=native,
                                      text="Fixture original", humanOriginal=True))
                     prepared = read(child)
-                    self.assertIs(prepared["steerToolCancel"], True)
+                    self.assertIs(prepared.get("steerToolCancel", False), mode not in (False, "off"))
                     send(child, dict(**coords, type="submission_decision", committed=True, steering=True,
                                      steerToolCancel=True, observeAcceptance=True))
                     deadline = time.monotonic() + 20
@@ -388,7 +389,7 @@ row(type="system", subtype="turn_duration")
                         self.assertLess(time.monotonic(), deadline)
                         time.sleep(.05)
                     time.sleep(.3)
-                    correction = dict(**coords, type="steer", id=steer, text="Stop waiting; do this instead")
+                    correction = dict(**coords, type="steer", id=steer, text=text)
                     if priority:
                         correction["priority"] = priority
                     send(child, correction)
@@ -404,6 +405,8 @@ row(type="system", subtype="turn_duration")
             exit_ = json.loads((base / "tool-exit").read_text())
             log = base / "steer-decisions.jsonl"
             decisions = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            for entry in decisions:
+                self.assertNotIn(text, json.dumps(entry))
             effect = (base / "effect.txt").read_text() if (base / "effect.txt").exists() else None
             return frames, exit_, decisions, effect, steer, native
 
@@ -425,7 +428,8 @@ row(type="system", subtype="turn_duration")
         self.assertEqual(result["phase"], "completed")
         self.assertEqual(result["sessionId"], native)
         self.assertIn("correction applied", result["text"])
-        self.assertEqual([entry["decision"] for entry in decisions], ["cancelled"])
+        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
+                         [("early", "mode_on"), ("cancelled", "wait")])
         self.assertNotIn("sleep", json.dumps(decisions))
 
     def test_human_steer_never_interrupts_a_write(self):
@@ -438,9 +442,72 @@ row(type="system", subtype="turn_duration")
         self.assertEqual([(frame["decision"], frame["reason"]) for frame in decision],
                          [("deferred", "writes_file")])
         self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
-                         [("deferred", "writes_file")])
+                         [("early", "mode_on"), ("deferred", "writes_file")])
         self.assertIn(steer, [frame.get("ids", [None])[0] for frame in frames if frame["type"] == "steer_accepted"])
         self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
+
+    def test_auto_mode_cuts_only_for_an_urgent_human_message(self):
+        frames, exit_, decisions, _, _, _ = self.run_aggressive_steer(
+            "sleep 45", mode="auto", text="PARÁ, eso no!!")
+        self.assertNotEqual(exit_["code"], 0)
+        self.assertLess(exit_["elapsed"], 20)
+        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
+                         [("early", "double_exclamation"), ("cancelled", "wait")])
+        self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
+        frames, exit_, decisions, _, steer, _ = self.run_aggressive_steer(
+            "sleep 3", mode="auto", text="cuando termines, revisá también el README")
+        self.assertEqual(exit_["code"], 0)
+        self.assertGreaterEqual(exit_["elapsed"], 2.5)
+        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
+                         [("next_safe_point", "not_urgent")])
+        self.assertFalse([frame for frame in frames if frame["type"] == "steer_tool_decision"])
+        self.assertIn(steer, [frame.get("ids", [None])[0] for frame in frames if frame["type"] == "steer_accepted"])
+
+    def test_auto_mode_never_cuts_a_write_however_urgent(self):
+        frames, exit_, decisions, effect, _, _ = self.run_aggressive_steer(
+            "sleep 3 && echo written > effect.txt", mode="auto", text="STOP!! URGENTE")
+        self.assertEqual(exit_["code"], 0)
+        self.assertEqual(effect, "written\n")
+        self.assertEqual([(entry["decision"], entry["reason"]) for entry in decisions],
+                         [("early", "double_exclamation"), ("deferred", "writes_file")])
+
+    def test_off_mode_never_cuts_even_if_gateway_offers(self):
+        for mode in ("off", False):
+            frames, exit_, decisions, _, _, _ = self.run_aggressive_steer("sleep 3", mode=mode, text="stop!!")
+            self.assertEqual(exit_["code"], 0)
+            self.assertGreaterEqual(exit_["elapsed"], 2.5)
+            self.assertEqual(decisions, [])
+            self.assertFalse([frame for frame in frames if frame["type"] == "steer_tool_decision"])
+
+    def test_steer_mode_and_urgency_check(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        for value, mode in ((True, "on"), ("on", "on"), ("auto", "auto"), ("off", "off"), (False, "off"),
+                            (None, "off"), ("loud", "off")):
+            profile = {} if value is None else {"aggressiveSteer": value}
+            self.assertEqual(console.steer_mode(profile), mode, value)
+        urgent = {
+            "esto está mal!! revisá": "double_exclamation",
+            "  !cambiá de rama": "leading_exclamation",
+            "NO HAGAS ESO TODAVIA": "uppercase",
+            "STOP": "uppercase",
+            "pará, eso no": "urgency_word",
+            "Frená el deploy": "urgency_word",
+            "esto es urgente": "urgency_word",
+            "hacelo ya mismo": "urgency_word",
+            "ahora usá la otra rama": "urgency_word",
+            "wait, wrong file": "urgency_word",
+            "please halt the job": "urgency_word",
+            "cancel that": "urgency_word",
+        }
+        for text, reason in urgent.items():
+            self.assertEqual(console.steer_urgency(text), (True, reason), text)
+        calm = ("cuando puedas, mirá el README", "use the CI and PR links para revisar",
+                "this is for the API docs", "Gracias! Seguimos después.", "Check the JSON and HTTP output",
+                "stopwatch values look fine", "", None)
+        for text in calm:
+            self.assertEqual(console.steer_urgency(text), (False, "not_urgent"), text)
 
     def test_attributed_steer_waits_for_the_next_tool_boundary(self):
         frames, exit_, decisions, _, steer, _ = self.run_aggressive_steer("sleep 3", priority=None)

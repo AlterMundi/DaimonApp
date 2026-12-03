@@ -1154,12 +1154,20 @@ Inside the running turn, an attributed steer also waits for earlier steers
 of that turn, as described under session requests.
 
 Aggressive steering lets such a paired original reach that boundary sooner in
-the resident Claude console. It is negotiated per turn: the console offers
-`steerToolCancel` only when its owner profile sets `"aggressiveSteer": true`,
-and Gateway marks a steer `"priority":"human"` only for a direct paired
-original (never an attributed request, return or Tribu source). An explicit
-interruption still takes precedence. A decider then looks at the one running
-native tool call. Only a foreground `Bash` command it recognizes as a wait,
+the resident Claude console. The owner console profile selects it per topic
+with `"aggressiveSteer": "off" | "auto" | "on"` (`true` means `"on"`; `false`
+or a missing key means `"off"`). With `"off"` nothing changes. Otherwise
+the console offers `steerToolCancel` per turn, and Gateway marks a steer
+`"priority":"human"` only for a direct paired original (never an attributed
+request, return or Tribu source). With `"on"`, every such message tries to
+enter early. With `"auto"`, only a message that reads as urgent does, by a
+model-free check: `!!` anywhere, a leading `!`, mostly uppercase words of at
+least four letters (shorter ones count as acronyms), or a stop/urgency word or
+phrase from `URGENCY_WORDS` in `adapters/claude/console-worker.py` (for
+example pará, frená, urgente, ya mismo, ahora, stop, wait, halt, cancel). A
+calm message waits for the next safe point. An explicit interruption still
+takes precedence. Tone never changes the safety decider, which then looks at
+the one running native tool call. Only a foreground `Bash` command it recognizes as a wait,
 an observation or a read with no file output (for example `sleep`, polling
 loops of `test`/`sleep`, `gh run watch`, `tail -f`, `rg`, `git log`) is cut:
 the worker sends SIGTERM (then SIGKILL after three seconds) to that call's own
@@ -1171,11 +1179,12 @@ launches, in-process tools (`Read`, `Poll`, `Edit`, `REPL`, MCP, subagents)
 and parallel tool calls are never cut; the correction waits for the next tool
 boundary as before. At most one call is cut per waiting correction.
 
-Each decision is diagnostics only. The worker appends
+Each decision is diagnostics only. The worker appends the urgency decision
+`{steerId, decision: early|next_safe_point, reason}` and each tool decision
 `{toolUseId, tool, decision, reason}` to `steer-decisions.jsonl` in its console
-state (rotated at 256 KiB) and reports the same labels to Gateway as a
+state (rotated at 256 KiB) and reports the tool labels to Gateway as a
 `steer_tool_decision` frame, which Gateway logs under the
-`daimon_gateway::steer_decider` target. Command text is never reported, and no
+`daimon_gateway::steer_decider` target. Command and message text are never reported, and no
 reply, draft or user surface shows the decision.
 
 During a native Claude Code Mode goal, a correction can receive its own
