@@ -2339,8 +2339,14 @@ impl Store {
                           OR (exposed.status='failed' AND i.phase='uncertain'
                               AND (json_extract(i.doc,'$.native_claude_sdk_abort_observed.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn') IS NOT exposed.id)
-                              AND (json_extract(i.doc,'$.native_claude_quota_resume_observed.native') IS NOT exposed.native_thread_id
-                                   OR json_extract(i.doc,'$.native_claude_quota_resume_observed.turn') IS NOT exposed.id)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM interaction_instructions root
+                                  WHERE root.session_id=i.session_id
+                                    AND json_extract(root.doc,'$.local_turn')=exposed.id
+                                    AND root.phase IN ('rejected','uncertain')
+                                    AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=exposed.native_thread_id
+                                    AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=exposed.id
+                              )
                               AND NOT EXISTS (
                                   SELECT 1 FROM prior recovered
                                   JOIN interaction_instructions accepted
@@ -6353,6 +6359,25 @@ mod tests {
                     json!({"local_turn":cut,"subscription_limit":{"window":"seven_day"}})
                         .to_string()
                 ],
+            )
+            .unwrap();
+        }
+        {
+            // The root records the terminal boundary. A sibling steer can
+            // remain uncertain without treating it as accepted or replayable.
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                VALUES('steer',100,'conversation','steer',100,7,'{}','2026-11-28')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                (id,input_id,session_id,sequence,phase,doc,instance_id)
+                VALUES('steer','steer',?1,?2,'uncertain',?3,'test')",
+                params![session.id, following + 1, json!({"local_turn":cut}).to_string()],
             )
             .unwrap();
         }
