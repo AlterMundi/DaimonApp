@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
+import { RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { runClaudeTurn, SKILL_NAMESPACE } from './turn.mjs';
 
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
@@ -682,6 +683,9 @@ async function main() {
     const nativeGoalCommand = first?.nativeGoalCommand === true;
     const sessionInstructions = first?.sessionInstructions;
     const workspace = first?.workspace;
+    // An owner-committed topic migration: resume this exact session from the
+    // new workspace after moving its transcript out of the previous one.
+    const relocation = first?.relocation;
     // Gateway names the topic on every Claude turn; only full-access turns in
     // a workspace use it for topic model selection here.
     const namedTopic = first?.topicId;
@@ -741,6 +745,7 @@ async function main() {
       ...(standingIdentity === undefined ? [] : ['standingIdentity']),
       ...(standingIdentityFirst ? ['standingIdentityFirst'] : []),
       ...(workspace === undefined ? [] : ['workspace']),
+      ...(relocation === undefined ? [] : ['relocation']),
       ...(namedTopic === undefined ? [] : ['topicId']),
       ...(selection === undefined ? [] : ['selection']),
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
@@ -757,6 +762,10 @@ async function main() {
         || Buffer.byteLength(standingIdentity) > 8 * 1024))
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
+      || (relocation !== undefined && (workspace === undefined || !closed(relocation, ['sessionId', 'from'])
+        || typeof relocation.sessionId !== 'string' || !UUID.test(relocation.sessionId)
+        || typeof relocation.from !== 'string' || !isAbsolute(relocation.from) || relocation.from.includes('\0')
+        || Buffer.byteLength(relocation.from) > 4096 || relocation.from === workspace))
       || (namedTopic !== undefined && (typeof namedTopic !== 'string' || !/^[1-9][0-9]{0,18}$/.test(namedTopic)))
       || (topicId !== undefined && (!topicSelection || workspace === undefined))
       || (selection !== undefined && (!sessionSelection || !validSelection(selection)))
@@ -870,7 +879,39 @@ async function main() {
     const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
-    const previous = [first.resume, ...alternates].find(prior =>
+    let relocated;
+    if (relocation) {
+      // The recorded scope of the relocated session was computed in its
+      // previous workspace; the next turn records the scope of the new one.
+      const before = { ...profile, cwd: relocation.from };
+      const beforeInputs = [before, binding ?? '', skillScopeRevision(before, skills), foundation,
+        hostTools, fullAccess, scopeController, sessionInstructions];
+      const beforeContinuity = turnScope(...beforeInputs);
+      const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
+      const prior = [first.resume, ...alternates].find(item => item?.sessionId === relocation.sessionId
+        && [beforeContinuity, beforeActive, continuityScope, activeScope].includes(item.scope));
+      if (prior) {
+        let moved;
+        try {
+          moved = await relocateTranscript(profile.configurationDirectory ?? join(profile.home, '.claude'),
+            relocation.from, workspace, relocation.sessionId);
+        } catch (error) {
+          if (!(error instanceof RelocationConflict)) throw error;
+          await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
+            phase: 'not_submitted', reason: 'claude_workspace_relocation_conflict' } }, stop.signal);
+          return;
+        }
+        if (moved === 'missing') {
+          await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
+            phase: 'not_submitted', reason: 'claude_resume_session_missing',
+            resumeUnavailable: { sessionId: prior.sessionId, scope: prior.scope } } }, stop.signal);
+          return;
+        }
+        relocated = { sessionId: prior.sessionId,
+          scope: [beforeActive, activeScope].includes(prior.scope) && messaging ? activeScope : continuityScope };
+      }
+    }
+    const previous = relocated ?? [first.resume, ...alternates].find(prior =>
       prior?.scope === continuityScope || prior?.scope === activeScope);
     if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
@@ -998,9 +1039,11 @@ async function main() {
         'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
         { operation: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()) },
         async ({ operation, arguments: args }) => {
-          if (!committed || stop.signal.aborted || Buffer.byteLength(JSON.stringify(args)) > 15600) {
-            return { isError: true, content: [{ type: 'text', text: 'Controller call is unavailable for this turn or arguments.' }] };
-          }
+          const unavailable = stop.signal.aborted ? 'This turn’s Gateway connection closed.'
+            : !committed ? 'This turn does not have a current Gateway submission binding.'
+            : Buffer.byteLength(JSON.stringify(args)) > 15600 ? 'The controller arguments exceed 15,600 bytes.'
+            : undefined;
+          if (unavailable) return { isError: true, content: [{ type: 'text', text: unavailable }] };
           const callId = ++nextCall;
           const response = new Promise(resolve => { pending.set(callId, resolve); });
           try {

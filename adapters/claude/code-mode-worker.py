@@ -52,6 +52,70 @@ def workspace_transcript(config, workspace, native):
     return Path(config) / "projects" / project / (native + ".jsonl")
 
 
+class RelocationConflict(ValueError):
+    """The native session already has a different transcript in the new workspace."""
+
+
+def selected_relocation(start, workspace):
+    """Gateway's exact relocation of a committed topic migration, or None."""
+    value = start.get("relocation")
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value) != {"sessionId", "from"}
+            or not canonical_uuid(value["sessionId"]) or not isinstance(value["from"], str)
+            or not os.path.isabs(value["from"]) or "\0" in value["from"]
+            or len(value["from"].encode()) > 4096 or value["from"] == workspace
+            or start.get("workspace") != workspace):
+        raise ValueError("Unsupported workspace relocation")
+    return value
+
+
+def relocate_transcript(config, source, workspace, native):
+    """Move one native transcript to the new workspace's project directory.
+
+    The transcript keeps its inode: it is hard-linked into the new project and
+    only then unlinked from the previous one, so a retry after a crash finishes
+    the move. The previous path stops naming the transcript, closing it to
+    writes from the earlier directory. Returns unchanged, relocated, already or
+    missing.
+    """
+    old_file = workspace_transcript(config, source, native)
+    new_file = workspace_transcript(config, workspace, native)
+    if old_file == new_file:
+        return "unchanged"
+    old_dir, new_dir = old_file.with_suffix(""), new_file.with_suffix("")
+
+    def entry(path):
+        try:
+            return os.lstat(path)
+        except FileNotFoundError:
+            return None
+
+    old, new, old_tree, new_tree = map(entry, (old_file, new_file, old_dir, new_dir))
+    if any(found and not stat.S_ISREG(found.st_mode) for found in (old, new)):
+        raise RelocationConflict("Unexpected native transcript entry")
+    if any(found and not stat.S_ISDIR(found.st_mode) for found in (old_tree, new_tree)):
+        raise RelocationConflict("Unexpected native session entry")
+    if old_tree and new_tree:
+        raise RelocationConflict("Native session directory exists in both workspaces")
+    if old and new and (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino):
+        raise RelocationConflict("Native transcript exists in both workspaces")
+    if not old and not new:
+        return "missing"
+    new_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if old_tree:
+        os.rename(old_dir, new_dir)
+    if not old:
+        return "already"
+    if not new:
+        try:
+            os.link(old_file, new_file)
+        except FileExistsError as error:
+            raise RelocationConflict("Native transcript appeared during relocation") from error
+    os.unlink(old_file)
+    return "relocated"
+
+
 def private_bytes(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -436,7 +500,24 @@ def main(path, check_only=False):
         return
     workspace = profile["workspace"]
     selected = [start.get("resume"), *start.get("resumeAlternates", [])]
-    prior = next((item for item in selected if item and item["scope"] == scope), None)
+    try:
+        relocation = selected_relocation(start, workspace)
+    except ValueError:
+        send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_relocation_not_supported"})
+        return
+    prior = None
+    if relocation:
+        # The selected profile moved with the topic, so its scope changed; the
+        # exact session named by Gateway continues from the new workspace.
+        prior = next((item for item in selected if item and item.get("sessionId") == relocation["sessionId"]), None)
+        if prior:
+            try:
+                relocate_transcript(config, relocation["from"], workspace, prior["sessionId"])
+            except RelocationConflict:
+                send(coordinates, "outcome", outcome={"phase": "not_submitted",
+                                                      "reason": "claude_workspace_relocation_conflict"})
+                return
+    prior = prior or next((item for item in selected if item and item["scope"] == scope), None)
     if not prior and any(selected):
         send(coordinates, "outcome", outcome={"phase": "not_submitted", "reason": "code_mode_resume_scope_unavailable"})
         return

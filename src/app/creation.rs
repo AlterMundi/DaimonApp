@@ -509,7 +509,15 @@ async fn execute_claimed(
         app.apply_independent_topic_workspace(&mut template, workspace);
     }
     if let Some(cwd) = empty_cwd {
-        app.apply_independent_topic_workspace(&mut template, cwd);
+        // Claude accepts an owner-selected workspace per turn. Keep the
+        // directory of a newly allocated topic from its first native write.
+        if empty
+            .as_ref()
+            .is_none_or(|selection| selection.harness != crate::execution::Harness::Claude)
+            || folder.is_none()
+        {
+            app.apply_independent_topic_workspace(&mut template, cwd);
+        }
         template.session_prompt = None;
     }
     if intent["context"]["purpose"] == "interview" {
@@ -897,7 +905,13 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         .as_ref()
         .context("Interaction is unavailable")?;
     anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
-    let parts: Vec<_> = args.splitn(4, ' ').collect();
+    // Migration commands take an ID; set-cwd and plan keep a trailing path intact.
+    let limit = if matches!(args.split(' ').next(), Some("prepare" | "commit" | "abort")) {
+        5
+    } else {
+        4
+    };
+    let parts: Vec<_> = args.splitn(limit, ' ').collect();
     let topic = parts
         .get(1)
         .context("A specific topic is required")?
@@ -908,10 +922,76 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         ["status", _] => workspace_for_topic(app, key, human, None),
         ["adopt", _, session] => workspace_for_topic(app, key, human, Some(session.parse()?)),
         ["set-cwd", _, session, path] => set_topic_cwd(app, key, human, session.parse()?, path),
+        ["plan", _, session] => workspace_migration_plan(app, key, human, session.parse()?, None),
+        ["plan", _, session, repo] => {
+            workspace_migration_plan(app, key, human, session.parse()?, Some(repo))
+        }
+        ["prepare", _, session, id] => {
+            super::workspace_migration::prepare(app, key, human, session.parse()?, id, None)
+        }
+        ["prepare", _, session, id, repo] => {
+            super::workspace_migration::prepare(app, key, human, session.parse()?, id, Some(repo))
+        }
+        ["commit", _, session, id] => {
+            super::workspace_migration::commit(app, key, human, session.parse()?, id)
+        }
+        ["abort", _, session, id] => {
+            super::workspace_migration::abort(app, key, human, session.parse()?, id)
+        }
         _ => bail!(
-            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID or set-cwd TOPIC SESSION_ID PATH"
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID or abort TOPIC SESSION_ID MIGRATION_ID"
         ),
     }
+}
+
+pub(super) fn workspace_migration_plan(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+    repository: Option<&str>,
+) -> Result<Value> {
+    let binding = workspace_for_topic(app, key, human, None)?;
+    let cfg = super::routing::profile(&app.shared)?;
+    let root = cfg
+        .topic_workspace_root
+        .as_deref()
+        .context("No topic workspace root selected")?;
+    let root = App::validate_independent_topic_workspace(root)?;
+    let current = app
+        .shared
+        .store
+        .get_session(key)?
+        .filter(|row| row.id == session && binding["session_id"] == session)
+        .context("Topic session changed")?;
+    let store = &app.shared.store;
+    let observation = store
+        .interaction_observation(key, human)?
+        .filter(|value| value.session_id == session)
+        .context("Topic execution changed")?;
+    let repository = repository
+        .map(|path| -> Result<Value> {
+            let (repo, commit) = super::workspace_migration::canonical_repository(path, &root)?;
+            Ok(json!({"origin":repo,"commit":commit,"locator":format!("git:{}",repo.display())}))
+        })
+        .transpose()?;
+    let harness = cfg
+        .portable_route(key)
+        .map(|(engine, _)| engine.harness().name())
+        .unwrap_or("codex");
+    Ok(json!({
+        "schema":"daimon.topic-workspace-migration-plan/v1",
+        "workspace":binding,
+        "workspace_root":root,
+        "repository":repository,
+        "harness":harness,
+        "execution":observation.execution,
+        "last_retained_native_item":observation.native_item,
+        "active":current.busy || observation.local_turn.as_ref().is_some_and(|(_, phase, _)| phase == "running"),
+        "writer_held":store.native_writer_held(key)?,
+        "native_relocation":"requires_exact_resume_proof",
+        "changes_applied":false,
+    }))
 }
 
 pub(super) fn set_topic_cwd(
@@ -925,17 +1005,7 @@ pub(super) fn set_topic_cwd(
     anyhow::ensure!(binding["session_id"] == session, "Topic session changed");
     let cwd = App::validate_independent_topic_workspace(Path::new(path))?;
     let cfg = super::routing::profile(&app.shared)?;
-    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
-        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-            || worker.agy_cli
-            || worker.goose_topic_store_id.is_some()
-    });
-    let pinned_empty_worker = app
-        .shared
-        .store
-        .empty_topic_profile(key, human)?
-        .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
-    if fixed_worker || pinned_empty_worker {
+    if topic_workspace_pinned(&app.shared.store, &cfg, key, human)? {
         anyhow::ensure!(
             binding["working_directory"] == json!(cwd),
             "The selected worker requires its configured directory"
@@ -945,6 +1015,23 @@ pub(super) fn set_topic_cwd(
         .store
         .set_owned_topic_cwd(key, human, session, &cwd)?;
     workspace_for_topic(app, key, human, None)
+}
+
+pub(super) fn topic_workspace_pinned(
+    store: &crate::store::Store,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+) -> Result<bool> {
+    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
+        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+            || worker.agy_cli
+            || worker.goose_topic_store_id.is_some()
+    });
+    let pinned_empty_worker = store
+        .empty_topic_profile(key, human)?
+        .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
+    Ok(fixed_worker || pinned_empty_worker)
 }
 
 pub(super) fn workspace_for_topic(

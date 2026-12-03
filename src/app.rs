@@ -82,6 +82,7 @@ mod tribu;
 mod turns;
 mod voice;
 mod workflows;
+mod workspace_migration;
 
 use crate::{
     codex::{

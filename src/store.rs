@@ -227,7 +227,9 @@ mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
+mod workspace_migration;
 pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
+pub(crate) use workspace_migration::{WorkspaceMigration, WorkspaceRelocation};
 mod observer_freshness;
 mod presentation;
 pub use observer::SessionObservation;
@@ -414,6 +416,7 @@ impl Store {
         store.init_goal_alerts()?;
         store.init_observer_cards()?;
         store.init_project_checkpoints()?;
+        store.init_workspace_migrations()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
         // A restarted process cannot continue a previous command's activity lease.

@@ -3,6 +3,7 @@
 import fcntl
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import select
@@ -756,6 +757,296 @@ worker.main(sys.argv[3])
                                  {"phase": "interrupted", "sessionId": native, "cancelled": []})
                 self.assertTrue((base / "synthetic-interrupt").exists())
                 self.assertEqual(child.wait(timeout=4), 0)
+
+    def test_relocation_moves_the_same_transcript_idempotently(self):
+        spec = importlib.util.spec_from_file_location("code_mode_worker", WORKER)
+        cmw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cmw)
+        with TemporaryDirectory(prefix="claude-relocation-") as config:
+            native = str(uuid4())
+            old = cmw.workspace_transcript(config, "/topics/shared", native)
+            new = cmw.workspace_transcript(config, "/topics/Design--1-2/project", native)
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+                             "missing")
+            (old.parent / native / "subagents").mkdir(parents=True)
+            old.write_text("prior\n")
+            inode = old.stat().st_ino
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+                             "relocated")
+            self.assertEqual((new.stat().st_ino, new.read_text()), (inode, "prior\n"))
+            self.assertTrue((new.parent / native / "subagents").is_dir())
+            self.assertFalse(old.exists() or (old.parent / native).exists())
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+                             "already")
+            os.link(new, old)
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+                             "relocated")
+            self.assertFalse(old.exists())
+            old.write_text("different\n")
+            with self.assertRaises(cmw.RelocationConflict):
+                cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native)
+            self.assertEqual((old.read_text(), new.read_text()), ("different\n", "prior\n"))
+            start = {"workspace": "/topics/new", "relocation": {"sessionId": native, "from": "/topics/old"}}
+            self.assertEqual(cmw.selected_relocation(start, "/topics/new"), start["relocation"])
+            self.assertIsNone(cmw.selected_relocation({"workspace": "/topics/new"}, "/topics/new"))
+            for bad in ({"sessionId": native, "from": "relative"}, {"sessionId": "x", "from": "/a"},
+                        {"sessionId": native, "from": "/topics/new"}, {"sessionId": native, "from": "/a", "extra": 1}):
+                with self.assertRaises(ValueError):
+                    cmw.selected_relocation({"workspace": "/topics/new", "relocation": bad}, "/topics/new")
+            with self.assertRaises(ValueError):
+                cmw.selected_relocation({"workspace": "/topics/other", "relocation": start["relocation"]}, "/topics/new")
+
+    def test_code_mode_resumes_the_same_session_from_a_migrated_workspace(self):
+        with TemporaryDirectory(prefix="code-mode-relocation-") as root:
+            base = Path(root)
+            shim = base / "fake-claude"
+            shim.write_text("#!/usr/bin/python3\n" + FIXTURE)
+            shim.chmod(0o700)
+            old, new = base / "shared checkout", base / "Design--1-17"
+            old.mkdir()
+            new.mkdir()
+            body = {"beingRef": "fixture", "embodimentId": "fixture-body",
+                    "incarnationId": "fixture-incarnation", "manifestHash": "0" * 64}
+            profile = base / "profile.json"
+
+            def select(workspace):
+                profile.write_text(json.dumps({"binary": str(shim), "home": root, "workspace": str(workspace),
+                    "topicId": "17", "model": "fixture", "subscriptionEmail": "fixture@example.invalid",
+                    "body": body}))
+                profile.chmod(0o600)
+
+            def transcript(workspace, native):
+                return base / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(workspace)) / (native + ".jsonl")
+
+            def invoke(workspace, resume=None, *, acknowledgement=False, relocation=None):
+                with subprocess.Popen(["/usr/bin/python3", "-B", str(WORKER), "--profile", str(profile),
+                                       "--topic-models-v1", "--session-selection-v1"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
+                    coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                    packet = dict(**coordinates, type="start", freshNativeSessionId=str(uuid4()),
+                                  text="Fixture only", humanOriginal=False, routedHuman=True,
+                                  routedHostAccess=True, body=body, workspace=str(workspace), topicId="17",
+                                  resume=resume)
+                    if acknowledgement:
+                        packet["handoffAcknowledgement"] = True
+                    if relocation:
+                        packet["relocation"] = relocation
+                    send(child, packet)
+                    prepared = read(child)
+                    if prepared["type"] == "outcome":
+                        self.assertEqual(child.wait(timeout=4), 0)
+                        return None, prepared["outcome"]
+                    send(child, dict(**coordinates, type="submission_decision", committed=True,
+                                     **({"handoffAcknowledgement": True} if acknowledgement else {})))
+                    result = read(child)["outcome"]
+                    self.assertEqual(child.wait(timeout=4), 0)
+                    return prepared, result
+
+            select(old)
+            prepared, first = invoke(old, acknowledgement=True)
+            native = prepared["nativeSessionId"]
+            self.assertEqual(first["sessionId"], native)
+            history = transcript(old, native).read_bytes()
+            pin = {"sessionId": native, "scope": prepared["sessionScope"]}
+
+            # Gateway committed the migration and the owner selected the new profile.
+            select(new)
+            _, refused = invoke(new, pin)
+            self.assertEqual(refused["reason"], "code_mode_resume_scope_unavailable")
+            relocation = {"sessionId": native, "from": str(old)}
+            _, refused = invoke(new, pin, relocation={"sessionId": native, "from": str(new)})
+            self.assertEqual(refused["reason"], "code_mode_relocation_not_supported")
+            self.assertEqual(transcript(old, native).read_bytes(), history)
+            continued, finished = invoke(new, pin, relocation=relocation)
+            self.assertEqual(continued["nativeSessionId"], native)
+            self.assertNotEqual(continued["sessionScope"], pin["scope"])
+            self.assertEqual(continued["workspace"], str(new))
+            self.assertEqual(finished["sessionId"], native)
+            self.assertEqual(finished["text"], "Receipt verified")
+            self.assertFalse(transcript(old, native).exists())
+            moved = transcript(new, native).read_bytes()
+            self.assertTrue(moved.startswith(history) and len(moved) > len(history))
+            # A retry after the relocation is idempotent and keeps the same session.
+            pin = {"sessionId": native, "scope": continued["sessionScope"]}
+            again, finished = invoke(new, pin, relocation=relocation)
+            self.assertEqual((again["nativeSessionId"], finished["sessionId"]), (native, native))
+
+    def test_console_relocates_only_without_a_previous_directory_writer(self):
+        with TemporaryDirectory(prefix="claude-console-relocation-") as root:
+            base = Path(root)
+            shim = base / "fake-claude"
+            shim.write_text("#!/usr/bin/python3\n" + FIXTURE)
+            shim.chmod(0o700)
+            old, new = base / "shared checkout", base / "Design--1-17"
+            old.mkdir()
+            new.mkdir()
+            body = {"beingRef": "fixture", "embodimentId": "fixture-body",
+                    "incarnationId": "fixture-incarnation", "manifestHash": "0" * 64}
+            profile = base / "profile.json"
+
+            def select(workspace):
+                profile.write_text(json.dumps({"binary": str(shim), "home": root, "workspace": str(workspace),
+                    "topicId": "17", "model": "fixture", "subscriptionEmail": "fixture@example.invalid",
+                    "body": body}))
+                profile.chmod(0o600)
+
+            harness = r"""import importlib.util, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+worker.STATE_ROOT = Path(sys.argv[2])
+status = sys.argv[4]
+worker.Console.unit_status = lambda self: SimpleNamespace(
+    stdout=status + "\n", returncode={"inactive": 4, "active": 0}[status])
+worker.Console.server_alive = lambda self: status == "active"
+worker.main(sys.argv[3])
+"""
+            state = base / "17"
+            state.mkdir()
+
+            def transcript(workspace, native):
+                return base / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(workspace)) / (native + ".jsonl")
+
+            def invoke(workspace, status="inactive", resume=None, relocation=None):
+                with subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE),
+                                       root, str(profile), status], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, bufsize=0) as child:
+                    coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                    packet = dict(**coordinates, type="start", freshNativeSessionId=str(uuid4()),
+                                  text="Fixture only", humanOriginal=False, routedHuman=True,
+                                  routedHostAccess=True, body=body, workspace=str(workspace), topicId="17",
+                                  resume=resume, handoffAcknowledgement=True)
+                    if relocation:
+                        packet["relocation"] = relocation
+                    send(child, packet)
+                    result = read(child)
+                    selected = None
+                    if result["type"] == "prepare_submission":
+                        selected = result
+                        send(child, dict(**coordinates, type="submission_decision", committed=True,
+                                         handoffAcknowledgement=True))
+                        result = read(child)
+                    self.assertEqual(child.wait(timeout=4), 0)
+                    return selected, result["outcome"]
+
+            select(old)
+            prepared, outcome = invoke(old)
+            native = prepared["nativeSessionId"]
+            self.assertEqual(outcome["sessionId"], native)
+            history = transcript(old, native).read_bytes()
+            pin = {"sessionId": native, "scope": prepared["sessionScope"]}
+            relocation = {"sessionId": native, "from": str(old)}
+
+            select(new)
+            # Without the relocation the new directory has no transcript to resume.
+            selected, refused = invoke(new, resume=pin)
+            self.assertIsNone(selected)
+            self.assertEqual(refused["reason"], "claude_resume_session_missing")
+            # A console still running from the previous directory keeps the transcript.
+            selected, refused = invoke(new, "active", resume=pin, relocation=relocation)
+            self.assertIsNone(selected)
+            self.assertEqual(refused["reason"], "console_acknowledgement_resident_writer_present")
+            self.assertEqual(transcript(old, native).read_bytes(), history)
+
+            # The fixture CLI asserts that --resume finds the transcript under the new cwd.
+            continued, outcome = invoke(new, resume=pin, relocation=relocation)
+            self.assertEqual(continued["nativeSessionId"], native)
+            self.assertEqual(continued["sessionScope"], pin["scope"])
+            self.assertEqual(outcome["sessionId"], native)
+            self.assertFalse(transcript(old, native).exists())
+            moved = transcript(new, native).read_bytes()
+            self.assertTrue(moved.startswith(history))
+            self.assertEqual(len(moved.splitlines()), 2)
+
+    def test_console_restarts_a_resident_writer_from_the_previous_directory(self):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, config, old, new = map(Path, sys.argv[2:6])
+native = sys.argv[6]
+worker.cmw.account_verified = lambda *_: True
+worker.trust_workspace = lambda *_: None
+events = []
+worker.launch_command = lambda profile, native, resume, *_: events.append(["launch", native, resume]) or ["claude"]
+(state / "workspace").write_text(str(old))
+transcript = worker.cmw.workspace_transcript(config, str(new), native)
+
+def paste(packet):
+    root, answer, summary = [str(uuid4()) for _ in range(3)]
+    rows = [
+        dict(type="user", uuid=root, message={"content": packet}),
+        dict(type="assistant", uuid=answer, parentUuid=root,
+             message={"content": "Native answer", "stop_reason": "end_turn"}),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
+             preventedContinuation=False),
+        dict(type="system", subtype="turn_duration", parentUuid=summary),
+    ]
+    with transcript.open("a") as out:
+        out.write("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+
+running = {"alive": True}
+def stop():
+    events.append(["stop", (state / "workspace").read_text()])
+    running["alive"] = False
+def start(command, workspace, env):
+    events.append(["start", workspace, worker.cmw.workspace_transcript(config, str(old), native).exists()])
+    running["alive"] = True
+console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: running["alive"], working=lambda: False, stop=stop,
+                          start=start, ready=lambda **_: True,
+                          session_file=lambda: state / "native-session")
+start_frame = worker.cmw.frame(3)
+coordinates = {key: start_frame[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start_frame, coordinates,
+                outcome, console, False, None)
+(state / "events.json").write_text(json.dumps(events))
+"""
+        with TemporaryDirectory(prefix="claude-console-restart-") as root:
+            base = Path(root)
+            state, config, old, new = base / "state", base / "config", base / "old", base / "new"
+            for path in (state, config, old, new):
+                path.mkdir()
+            native = str(uuid4())
+            project = config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(old))
+            project.mkdir(parents=True)
+            (project / (native + ".jsonl")).write_text(json.dumps({"sessionId": native, "type": "user"}) + "\n")
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            child = subprocess.Popen(
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(old),
+                 str(new), native],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()),
+                                     text="Fixture original", humanOriginal=True, workspace=str(new),
+                                     resume={"sessionId": native, "scope": "a" * 64},
+                                     relocation={"sessionId": native, "from": str(old)}))
+                    prepared = read(child)
+                    self.assertEqual(prepared["nativeSessionId"], native)
+                    self.assertEqual(prepared["workspace"], str(new))
+                    send(child, dict(**coords, type="submission_decision", committed=True))
+                    self.assertEqual(read(child)["outcome"],
+                                     dict(phase="completed", sessionId=native, text="Native answer"))
+                    self.assertEqual(child.wait(timeout=4), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            events = json.loads((state / "events.json").read_text())
+            # The previous-directory console stops before the move; the new one resumes it.
+            self.assertEqual(events, [["stop", str(old)], ["launch", native, True], ["start", str(new), False]])
+            self.assertEqual((state / "workspace").read_text(), str(new))
+            self.assertFalse((project / (native + ".jsonl")).exists())
 
 
 if __name__ == "__main__":

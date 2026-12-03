@@ -120,6 +120,14 @@ resume, refusal and the controller relay. Qualify real inference and the
 receiving file and MCP behavior before pointing a dedicated topic at the worker.
 Keep the SDK route selected for all other topics.
 
+### Workspace relocation
+
+After an owner commits a topic workspace migration, Gateway sends
+`relocation: {sessionId, from}` with the new `workspace`. The SDK, console and
+Code Mode workers move that exact transcript with `transcript-relocation.mjs`
+or `relocate_transcript` and resume the same native session from the new
+directory. See [Preparing topic workspace migration](../../docs/topic-workspace-migration.md).
+
 ### Claude as the integrating conversation
 
 Qualify Code Mode in a separate topic before changing the integrating
