@@ -804,3 +804,15 @@ Gateway supplies the acknowledgement prompt, publishes its final text, then
 admits the work once with the same native session and scope. A question in the
 acknowledgement does not hold work for human input. See the
 [Gateway interaction contract](../../docs/interaction.md).
+
+
+### Resuming a legacy restricted turn
+
+A paired direct input can resume its Gateway-selected Claude predecessor when
+the worker can recompute the exact legacy scope for the same subscription,
+body configuration, and session instructions. The SDK keeps the predecessor's
+configured native directory and receives the selected topic workspace as an
+additional directory. Its standing prompt tells it about the transition. The
+new input still requires ordinary Gateway admission. Attributed requests and
+native goal commands do not take this compatibility path. A missing or
+unrecognized predecessor remains a known-unsent failure.

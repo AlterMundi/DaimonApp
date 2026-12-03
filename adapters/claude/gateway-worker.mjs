@@ -896,10 +896,30 @@ async function main() {
         if (messaging) resumeScopes.add(forSkills(revision, messaging));
       }
     }
-    const previous = [first.resume, ...alternates].find(prior => resumeScopes.has(prior?.scope));
-    const scope = previous?.scope ?? continuityScope;
-    const resume = previous !== undefined;
-    const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
+    const candidates = [first.resume, ...alternates];
+    const previous = candidates.find(prior => resumeScopes.has(prior?.scope));
+    // Earlier routed turns used the configured working directory and a
+    // restricted tool set. Recompute that exact scope for the same body,
+    // account, and instructions, only for a direct paired human original.
+    // Gateway supplies the eligible native binding and verifies it again
+    // before exposure. Keep the native directory so the SDK finds its history.
+    const restrictedScopes = new Set();
+    if (!previous && first.humanOriginal === true && fullAccess && !nativeGoalCommand) {
+      const legacyProfile = { ...profile, cwd: profileCwd };
+      restrictedScopes.add(turnScope(legacyProfile, binding ?? '', selectedSkillRevision,
+        foundation, [], false, false, sessionInstructions, undefined));
+      if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+        for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+          if (revision) restrictedScopes.add(turnScope(legacyProfile, binding ?? '', revision,
+            foundation, [], false, false, sessionInstructions, undefined));
+        }
+      }
+    }
+    const legacy = candidates.find(prior => restrictedScopes.has(prior?.scope));
+    const retained = previous ?? legacy;
+    const scope = retained?.scope ?? continuityScope;
+    const resume = retained !== undefined;
+    const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
       if (subscriptionRequired && !current.subscriptionEmail) return false;
@@ -1063,10 +1083,15 @@ async function main() {
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
         historySeed: recoveredHistory,
         interruption: resume ? undefined : interruption,
-        quotaBoundary: previous?.quotaBoundary === true,
+        quotaBoundary: retained?.quotaBoundary === true,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
-        binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,
+        binary: profile.binary, cwd: legacy ? profileCwd : profile.cwd, cliVersion: profile.cliVersion,
+        ...(!legacy ? {} : {
+          additionalDirectories: profile.cwd === profileCwd ? [] : [profile.cwd],
+          continuityNotice: 'Gateway resumed this exact Claude session from a legacy restricted turn. The current execution uses the paired human context and current instructions.' +
+            (profile.cwd === profileCwd ? '' : ` Your topic workspace is ${JSON.stringify(profile.cwd)}. Use that workspace for project work. Claude started from the original native directory to preserve its session history.`),
+        }),
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
@@ -1106,8 +1131,8 @@ async function main() {
         return committed;
       },
     });
-    if (outcome.reason === 'claude_resume_session_missing' && previous) {
-      outcome.resumeUnavailable = previous;
+    if (outcome.reason === 'claude_resume_session_missing' && retained) {
+      outcome.resumeUnavailable = retained;
     }
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);
   } finally {

@@ -461,6 +461,7 @@ export async function runClaudeTurn({
           : profile.bodyGuidance,
       ] : []),
       ...(profile.sessionInstructions ? [profile.sessionInstructions] : []),
+      ...(profile.continuityNotice ? [profile.continuityNotice] : []),
       ...(!profile.outputDirectory && !acknowledgement && !input.nativeGoalCommand ? [
         'If Gateway assigns an output directory, use only the directory in the current input. Otherwise leave files in the project workspace. Never look up another turn’s output directory.',
       ] : []),
@@ -495,6 +496,7 @@ export async function runClaudeTurn({
       prompt: prompt(),
       options: {
         abortController, cwd: profile.cwd, pathToClaudeCodeExecutable: profile.binary,
+        ...(profile.additionalDirectories?.length ? { additionalDirectories: profile.additionalDirectories } : {}),
         ...(steering || onProgress ? { includePartialMessages: true } : {}),
         env: {
           ...profile.env,
