@@ -22,7 +22,7 @@ mod user_input;
 mod visual;
 mod voice;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::time::{Duration, sleep};
 use tracing_subscriber::EnvFilter;
 
@@ -58,9 +58,14 @@ async fn main() -> Result<()> {
     };
     if gateway && first == Some("--identity-prompt") {
         anyhow::ensure!(
-            args.len() == 4,
-            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix"
+            args.len() == 4 || args.len() == 5,
+            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix [claude|antigravity|muse]"
         );
+        let harness = match args.get(4) {
+            Some(name) => identity_prompt::IdentityHarness::parse(name)
+                .context("Unknown standing identity harness")?,
+            None => identity_prompt::IdentityHarness::Claude,
+        };
         let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
         let topic = if args[3] == "matrix" {
             None
@@ -70,7 +75,7 @@ async fn main() -> Result<()> {
         let preview = config
             .identity_prompt
             .as_ref()
-            .map(|identity| identity.preview_claude(topic))
+            .map(|identity| identity.preview(harness, topic))
             .transpose()?
             .flatten();
         println!("{}", serde_json::to_string_pretty(&preview)?);

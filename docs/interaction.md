@@ -2374,7 +2374,7 @@ fit whole. Source-read failures emit fixed diagnostic categories, without privat
 conversation text. `tests/observer_io.py` exercises a long active turn and unchanged
 reinspection without new source work or repeated synthesis.
 
-### Owner-selected standing identity for Claude
+### Owner-selected standing identity for Claude, Antigravity and Muse
 
 Gateway can read one UTF-8 standing identity file from the receiving being's
 identity checkout and compose it into the Claude Code system preset. Select this
@@ -2408,6 +2408,54 @@ session ID from this subset to restore preset plus append, or remove it from
 both lists to withdraw the standing file when all-topic selection is disabled. The Matrix route remains
 preset plus append. Changing this selection does not change the native session
 scope or tool inventory.
+
+Antigravity (agy ACP) and Muse topics select the same file with their own
+lists, each at the highest instruction rank its client protocol exposes:
+
+```toml
+[identity_prompt]
+antigravity_topics = [123] # or antigravity_all_topics = true
+muse_topics = [124]        # or muse_all_topics = true
+```
+
+agy receives the bytes in `session/new` and `session/load` as
+`_meta.antigravity.systemPrompt.append`, which agy advertises in `initialize`
+and appends to the end of its system instruction. The worker refuses to open a
+session when that capability is absent, and attests the SHA-256 of the bytes it
+placed in `prepare_submission`; Gateway requires that digest before it commits
+the original. agy keeps the append with the native conversation: identical text
+is not repeated on load, and a changed revision is added after the earlier one.
+Start a new native session to drop an earlier revision.
+
+Muse receives the bytes as `muse serve -c run.system_prompt_append=...`, an
+append to the provider's base (system) instructions. Muse records the effective
+value in a durable `runtime.session.metadata` record before each run. The worker
+reads that record for the run back from the session log and reports its digest;
+Gateway accepts a completed or subscription-limited Muse reply only with the
+selected digest, otherwise the result stays uncertain. Muse keeps the last append
+on the session when a later host omits it, so withdrawing the selection does not
+clear an existing session. Providers without base instructions, such as Muse's
+echo provider, refuse the run instead of running it without the identity.
+
+Read back each harness with `daimon-gateway --identity-prompt CONFIG SESSION_ID
+claude|antigravity|muse`. To check that the served text equals the identity
+repository's main, run
+`scripts/standing_identity_parity.py --gateway GATEWAY --config CONFIG --topic
+SESSION_ID --repo IDENTITY_CHECKOUT --ref origin/main --path IDENTITY_FILE`. It
+reports only digests, positions and the commit, and exits 1 when a harness is
+unselected or differs. CI runs it against the built executable with a fixture
+repository (`tests/standing_identity_parity_io.py`).
+
+Real-binary readback without accounts or provider traffic:
+
+```sh
+AGY_TEST_BINARY=/absolute/agy node --test adapters/acp/antigravity-turn.test.mjs
+MUSE_TEST_BINARY=/absolute/muse-bin node --test adapters/muse/turn.test.mjs
+```
+
+The agy case uses a loopback Gemini endpoint and checks that the provider-facing
+system instruction ends with the identity on fresh and loaded sessions. The Muse
+case uses the echo provider and reads the durable record.
 
 A paired Qwen profile can select an owner-controlled `standingIdentityFile`
 for its native ACP system identity slot. Supply the harness identity sentence

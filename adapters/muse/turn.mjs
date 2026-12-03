@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
+import { createReadStream } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import { createInterface } from 'node:readline';
 import { frames, UUID, writeFrame } from '../worker-pipes.mjs';
 
 export function museCommandId() {
@@ -15,9 +18,57 @@ export function museCommandId() {
 
 const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_TEXT = 16 * 1024;
+const MAX_SYSTEM_APPEND_BYTES = 8 * 1024;
 
-function openHost({ binary, cwd, env, provider, model, unrestricted, stop }) {
+/** Validate the standing identity text placed at Muse's system prompt rank. */
+export function validSystemPromptAppend(value) {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')
+    && Buffer.byteLength(value) <= MAX_SYSTEM_APPEND_BYTES;
+}
+
+/**
+ * Read back the system prompt append that Muse recorded for one native run.
+ * The host writes a durable `runtime.session.metadata` record with the
+ * effective `system_prompt_append` before the run starts. Returns the text in
+ * effect when the run started, or undefined when the log has no such record.
+ */
+export async function readSystemPromptAppend(path, runId) {
+  if (typeof path !== 'string' || !isAbsolute(path) || !UUID.test(runId ?? '')) {
+    throw new TypeError('Durable Muse session log required');
+  }
+  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
+  let current;
+  try {
+    for await (const line of lines) {
+      if (!line.includes('runtime.session')) continue;
+      const entry = JSON.parse(line);
+      // Transactions retain their records as nested JSON children.
+      const records = Array.isArray(entry?.children)
+        ? entry.children.map(child => JSON.parse(child.record_json)) : [entry];
+      for (const record of records) {
+        const payload = record?.payload;
+        if (record?.payload_type === 'runtime.session.metadata') {
+          const append = payload?.record?.system_prompt_append;
+          if (append !== undefined) current = typeof append?.text === 'string' ? append.text : undefined;
+        } else if (record?.payload_type === 'runtime.session' && payload?.kind === 'run'
+            && payload.run_id === runId && payload.event?.kind === 'started') {
+          return current;
+        }
+      }
+    }
+  } finally {
+    lines.close();
+  }
+  return undefined;
+}
+
+function openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend }) {
   const args = ['serve', '--provider', provider, '--disable-request-user-input'];
+  // The highest instruction rank Muse exposes to a client: appended to the
+  // provider's base (system) instructions for every run this host serves.
+  if (systemPromptAppend !== undefined) {
+    args.push('-c', `run.system_prompt_append=${JSON.stringify(systemPromptAppend)}`);
+  }
   if (provider === 'meta') args.push('--model', model, '--contributor-mode', 'on');
   if (unrestricted) args.push('--disable-sandbox', '--trust-workspace');
   else if (provider === 'echo') args.push('--disable-write', '--disable-shell');
@@ -131,9 +182,10 @@ function subscriptionLimit(terminal) {
 /** Execute a discrete MSP turn only after the caller journals the command and native session. */
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
-  timeoutMs = 90_000, unrestricted = provider === 'meta',
+  timeoutMs = 90_000, unrestricted = provider === 'meta', systemPromptAppend,
 }) {
   if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
+    || (systemPromptAppend !== undefined && !validSystemPromptAppend(systemPromptAppend))
     || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
     || !['meta', 'echo'].includes(provider)) {
     throw new TypeError('Invalid selected Muse original');
@@ -146,7 +198,7 @@ export async function runMuseTurn({
   let reason = 'muse_host_unavailable';
   try {
     stop.throwIfAborted();
-    host = openHost({ binary, cwd, env, provider, model, unrestricted, stop });
+    host = openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend });
     const { request, receive } = host;
     const hello = await host.initialize();
     if (provider === 'meta') {
@@ -209,11 +261,23 @@ export async function runMuseTurn({
       throw new Error('MSP original was not confirmed on an independent native turn');
     }
     while (terminal?.turnId !== nativeTurn) event(await receive());
+    let identity = {};
+    if (systemPromptAppend !== undefined) {
+      // Report completion only when Muse's own durable record shows this run
+      // started with the exact standing identity at the system rank.
+      reason = 'muse_identity_readback_unconfirmed';
+      const loaded = await readSystemPromptAppend(opened.session.path, nativeTurn).catch(() => undefined);
+      if (loaded !== systemPromptAppend) {
+        return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn };
+      }
+      identity = { standingIdentitySha256: createHash('sha256').update(loaded).digest('hex') };
+      reason = 'muse_native_result_unconfirmed';
+    }
     const quota = subscriptionLimit(terminal);
     if (quota) {
       return {
         phase: 'subscription_limited', sessionId: selected, commandId, nativeTurn,
-        terminalObserved: true,
+        terminalObserved: true, ...identity,
         ...(finalItem?.turnId === nativeTurn ? { workObserved: true } : {}),
         limit: quota,
       };
@@ -223,7 +287,7 @@ export async function runMuseTurn({
         || Buffer.byteLength(finalItem.text) > MAX_TEXT) {
       return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn };
     }
-    return { phase: 'completed', sessionId: selected, commandId, nativeTurn, text: finalItem.text };
+    return { phase: 'completed', sessionId: selected, commandId, nativeTurn, text: finalItem.text, ...identity };
   } catch {
     return exposed ? { phase: 'uncertain', reason, sessionId: selected, commandId }
       : { phase: 'not_submitted', reason };

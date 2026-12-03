@@ -46,6 +46,14 @@ result to the original request and returns it to the caller. Visible handoff
 reports, outbound controller calls from Muse, mid-turn steering and Matrix
 messaging require separate adapter support.
 
+## Standing identity
+
+A selected standing identity reaches Muse as `run.system_prompt_append`, the
+system rank of `muse serve`. The worker reads the run's durable
+`runtime.session.metadata` record back and reports its SHA-256; Gateway accepts
+the reply only with the selected digest. See
+[Owner-selected standing identity](../../docs/interaction.md#owner-selected-standing-identity-for-claude-antigravity-and-muse).
+
 ## Pre-work acknowledgement capability
 
 The installed Muse Code 1.4.25 canary rejects experimental

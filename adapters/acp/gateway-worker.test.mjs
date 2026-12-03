@@ -70,7 +70,9 @@ async function runWorker(t, profile, text, beforeDecision, agy, controller, goos
   const { nativeSessionId, ...correlation } = first;
   assert.ok(nativeSessionId);
   assert.deepEqual(correlation, { ...same, type: 'prepare_submission',
-    ...(agy ? { workspace: agy.workspace, inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
+    ...(agy ? { workspace: agy.workspace, inputAcceptance: true, workAcceptance: true, longTurn: true,
+      targetedInterrupt: true } : {}),
+    ...(agy?.standingIdentity ? { standingIdentitySha256: createHash('sha256').update(agy.standingIdentity).digest('hex') } : {}),
     ...(goose ? { workspace: goose.workspace, storeId: goose.storeId,
       ...(goose.handoffAcknowledgement ? { handoffAcknowledgement: true } : { targetedInterrupt: true }),
     } : {}) });
@@ -598,4 +600,47 @@ exec "$0.native" "$@"
     });
   }
   assert.deepEqual(await readFile(database), before);
+});
+
+
+test('an agy topic attests the standing identity it placed at the system prompt rank', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-standing-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const profile = join(root, 'profile.json');
+  const binary = join(root, 'agy-fixture.cjs');
+  const receipts = join(root, 'requests.jsonl');
+  await writeFile(binary, String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify({ method, params }) + '\n');
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId: '00000000-0000-4000-8000-0000000000aa', configOptions: [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+      { id: 'thought', category: 'thought_level', currentValue: 'medium' },
+    ] } });
+  }
+});
+`, { mode: 0o700 });
+  await writeFile(profile, JSON.stringify({
+    adapter: 'agy', binary, cwd: root, home: root, model: 'gemini-4-neon', effort: 'medium', body,
+    matrixStatusCommand: await fixtureObservation(root),
+  }), { mode: 0o600 });
+  const standingIdentity = 'Fixture standing identity.\n';
+  const result = await runWorker(t, profile, 'Keep this fixture unsent.', () => false, {
+    workspace: root, resumeNativeSessionId: null, standingIdentity,
+  });
+  assert.deepEqual(result.outcome, { phase: 'not_submitted', reason: 'gateway_submission_not_recorded' });
+  const opened = (await readFile(receipts, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    .find(row => row.method === 'session/new');
+  assert.deepEqual(opened.params._meta, { antigravity: { systemPrompt: { append: standingIdentity } } });
+  const invalid = await runWorker(t, profile, 'Fixture', null, {
+    workspace: root, resumeNativeSessionId: null, standingIdentity: ' ',
+  }).catch(error => error);
+  assert.ok(invalid instanceof Error, 'a blank standing identity fails the worker start');
 });

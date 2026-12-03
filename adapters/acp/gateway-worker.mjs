@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { observeMatrixBody, readDmkObservation, validObservationCommand } from '../owner-observation.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 import { CONTROLLER, callController, controllerBridge, controllerCallKey, controllerError } from './controller-bridge.mjs';
-import { runAntigravityTurn } from './antigravity-turn.mjs';
+import { runAntigravityTurn, validSystemPromptAppend } from './antigravity-turn.mjs';
 import { handoffOutcome } from './handoff-acknowledgement.mjs';
 import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
@@ -305,7 +306,9 @@ async function main(path) {
       ...(acknowledgement ? ['handoffAcknowledgement'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'attachments') ? ['attachments'] : []),
       ...(agy && first?.controller === true ? ['controller'] : []),
-      ...(agy && Object.hasOwn(first ?? {}, 'selectedProfile') ? ['selectedProfile'] : [])])
+      ...(agy && Object.hasOwn(first ?? {}, 'selectedProfile') ? ['selectedProfile'] : []),
+      ...(agy && Object.hasOwn(first ?? {}, 'standingIdentity') ? ['standingIdentity'] : [])])
+        || (first.standingIdentity !== undefined && !validSystemPromptAppend(first.standingIdentity))
         || first.schema !== schema || first.type !== 'start'
         || typeof first.inputId !== 'string' || typeof first.sessionId !== 'string'
         || !UUID.test(first.inputId) || !UUID.test(first.sessionId)
@@ -313,6 +316,8 @@ async function main(path) {
       throw new Error('Invalid ACP foreground start');
     }
     const correlation = { schema, inputId: first.inputId, sessionId: first.sessionId };
+    const identityDigest = first.standingIdentity === undefined ? undefined
+      : createHash('sha256').update(first.standingIdentity).digest('hex');
     if (first.selectedProfile !== undefined
         && (!closed(first.selectedProfile, ['model', 'effort'])
           || first.selectedProfile.model !== profile.model
@@ -399,6 +404,7 @@ async function main(path) {
       interruptSignal: topic && !acknowledgement ? interrupt.signal : undefined,
       ...(agy ? { model: profile.model, effort: profile.effort,
         instructions, images, nativeTools: profile.nativeTools, allowLongTurn: () => longTurn,
+        systemPromptAppend: first.standingIdentity,
         onInputAccepted: accept,
         async onToolPermission(nativeSessionId, toolCall) {
           if (toolCall.name !== 'mcp_matrix_' + CONTROLLER) return true;
@@ -441,6 +447,8 @@ async function main(path) {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission', nativeSessionId,
           ...(topic ? { workspace: profile.cwd, ...(!agy ? { storeId: first.storeId } : {}) } : {}),
           ...(agy ? { inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
+          // The session opened with this exact text at agy's system prompt rank.
+          ...(identityDigest ? { standingIdentitySha256: identityDigest } : {}),
           ...(topic && !acknowledgement ? { targetedInterrupt: true } : {}),
           ...(acknowledgement ? { handoffAcknowledgement: true } : {}) }, stop.signal);
         const decision = (await pipe.next()).value;
