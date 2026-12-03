@@ -2343,11 +2343,13 @@ pub(super) fn started(
             vec![]
         }
     };
-    for id in pending {
-        if let Some(i) = app.shared.store.interaction_instruction(
-            &id,
-            app.shared.config.interaction.as_ref().unwrap().human_id,
-        )? {
+    let human = app.shared.config.interaction.as_ref().unwrap().human_id;
+    for id in app
+        .shared
+        .store
+        .interaction_priority_order(&pending, human)?
+    {
+        if let Some(i) = app.shared.store.interaction_instruction(&id, human)? {
             if i.phase == P::Queued {
                 steer(app.clone(), i, active.clone())?;
             }
@@ -2380,11 +2382,14 @@ pub(super) fn native_started(app: &App, key: SessionKey, local: i64, native: &st
             run.active.clone().unwrap(),
         )
     };
-    for id in pending {
-        if let Some(i) = app.shared.store.interaction_instruction(
-            &id,
-            app.shared.config.interaction.as_ref().unwrap().human_id,
-        )? && i.phase == P::Queued
+    let human = app.shared.config.interaction.as_ref().unwrap().human_id;
+    for id in app
+        .shared
+        .store
+        .interaction_priority_order(&pending, human)?
+    {
+        if let Some(i) = app.shared.store.interaction_instruction(&id, human)?
+            && i.phase == P::Queued
         {
             steer(app.clone(), i, active.clone())?;
         }
@@ -2432,7 +2437,12 @@ pub(super) fn finish_execution(
                 }
             }
         }
-        for id in run.pending {
+        for id in app
+            .shared
+            .store
+            .interaction_priority_order(&run.pending, human)
+            .unwrap_or(run.pending)
+        {
             if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
                 && i.phase == P::Queued
                 && dispatch_allowed(&app.shared, &i).unwrap_or(false)
@@ -2503,7 +2513,12 @@ pub(super) fn release_unstarted(
         ?key,
         "Released a topic reservation whose head was no longer queued"
     );
-    for id in run.pending {
+    for id in app
+        .shared
+        .store
+        .interaction_priority_order(&run.pending, human)
+        .unwrap_or(run.pending)
+    {
         if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
             && i.phase == P::Queued
             && dispatch_allowed(&app.shared, &i).unwrap_or(false)

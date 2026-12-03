@@ -1070,6 +1070,40 @@ impl Store {
         Ok(())
     }
 
+    /// Rank pending paired originals before attributed work at the next
+    /// available writer boundary. Within a rank retain the queue's order.
+    pub(crate) fn interaction_priority_order(
+        &self,
+        pending: &[String],
+        human: i64,
+    ) -> Result<Vec<String>> {
+        if pending.len() < 2 {
+            return Ok(pending.to_vec());
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT pending.value
+             FROM json_each(?1) pending
+             JOIN interaction_instructions i ON i.id=pending.value AND i.phase='queued'
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             LEFT JOIN interaction_session_authors a ON a.input_id=s.id
+             LEFT JOIN incoming_updates tg ON tg.update_id=s.update_id AND s.channel LIKE 'telegram:%'
+             LEFT JOIN conversation_inputs web ON web.id=s.event_id AND s.channel='conversation'
+                AND web.human_id=s.human_id AND web.session_id=i.session_id AND web.retired=0
+             ORDER BY CASE WHEN a.input_id IS NULL AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
+                  AND ((json_extract(web.doc,'$.paired_actor')=1)
+                       OR (json_extract(tg.payload_json,'$.message.from.id')=s.human_id
+                           AND (json_extract(tg.payload_json,'$.direct_human_text')=1
+                             OR json_extract(tg.payload_json,'$.direct_human_attachment')=1)))
+                  THEN 0 ELSE 1 END, pending.key",
+        )?;
+        Ok(stmt
+            .query_map(params![serde_json::to_string(pending)?, human], |row| {
+                row.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Queued originals older than `age_secs` in topics with no running turn
     /// and not busy, oldest first per topic: (instruction id, human).
     pub fn interaction_stalled_queued(&self, age_secs: i64) -> Result<Vec<(String, i64)>> {
@@ -1154,6 +1188,50 @@ mod tests {
         .unwrap()
         .0
     }
+    #[test]
+    fn paired_surface_originals_precede_attributed_inputs_in_the_pending_queue() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let target = target(&store, 7);
+        let peer = admit(&store, &target, 11, R::New);
+        let telegram = admit(&store, &target, 12, R::New);
+        let web = admit(&store, &target, 13, R::New);
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE interaction_sources SET channel='telegram:9' WHERE id=?1",
+            [&telegram.input_id],
+        )?;
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(12,?1,'handled',?2,?3)",
+            params![
+                serde_json::json!({"message":{"from":{"id":100}},"direct_human_text":true})
+                    .to_string(),
+                store.instance_id,
+                now_string()
+            ],
+        )?;
+        conn.execute(
+            "UPDATE interaction_sources SET channel='conversation' WHERE id=?1",
+            [&web.input_id],
+        )?;
+        conn.execute(
+            "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+             VALUES('13',100,?1,'native-7','queued',?2,?3,?4)",
+            params![target.id, serde_json::json!({"paired_actor":true}).to_string(), store.instance_id, now_string()],
+        )?;
+        drop(conn);
+        assert_eq!(
+            store.interaction_priority_order(
+                &[peer.id.clone(), web.id.clone(), telegram.id.clone()],
+                100
+            )?,
+            vec![web.id, telegram.id, peer.id],
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_routed_original_keeps_its_admitted_target_execution() {
         let file = tempfile::NamedTempFile::new().unwrap();

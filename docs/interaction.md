@@ -1099,6 +1099,12 @@ steer. This makes the session eligible to continue from a different original.
 The earlier work and reply remain uncertain. The command performs no native
 submission.
 
+When a routed turn opens live steering or releases its writer, queued
+paired originals from Telegram and Conversation are considered before
+attributed session requests and returns. Each priority keeps its existing
+queue order. An already submitted native operation keeps its own receipt
+and may still need to reach a native tool boundary before accepting a steer.
+
 During a native Claude Code Mode goal, a correction can receive its own
 reply before the goal finishes. Gateway accepts the reply only for the exact
 incorporated human original. The console requires a native answer explicitly
