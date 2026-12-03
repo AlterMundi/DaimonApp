@@ -947,6 +947,11 @@ fn workspace_migration_plan(
         .get_session(key)?
         .filter(|row| row.id == session && binding["session_id"] == session)
         .context("Topic session changed")?;
+    let store = &app.shared.store;
+    let observation = store
+        .interaction_observation(key, human)?
+        .filter(|value| value.session_id == session)
+        .context("Topic execution changed")?;
     let repository = repository
         .map(|path| -> Result<Value> {
             let repo = App::validate_independent_topic_workspace(Path::new(path))?;
@@ -987,7 +992,10 @@ fn workspace_migration_plan(
         "workspace_root":root,
         "repository":repository,
         "harness":harness,
-        "active":current.busy,
+        "execution":observation.execution,
+        "last_retained_native_item":observation.native_item,
+        "active":current.busy || observation.local_turn.as_ref().is_some_and(|(_, phase, _)| phase == "running"),
+        "writer_held":store.native_writer_held(key)?,
         "native_relocation":"requires_exact_resume_proof",
         "changes_applied":false,
     }))

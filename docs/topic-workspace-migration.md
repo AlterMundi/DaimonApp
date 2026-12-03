@@ -9,6 +9,8 @@ remaining CompAII topics, followed by one being at a time.
 The owner can run `topics workspace plan TOPIC SESSION_ID [CANONICAL_REPO]`
 through the existing Gateway control route. It reads the current claim and
 working directory and, when supplied, pins the selected canonical Git HEAD.
+It also reports the exact execution binding and retained output identity
+available to Gateway and whether a writer is active or fenced.
 It does not allocate a folder, clone, write checkpoints, or switch cwd.
 
 ## Operation contract
@@ -35,6 +37,10 @@ It does not allocate a folder, clone, write checkpoints, or switch cwd.
    and commit. Preserve an existing authored file. Issue references retain an
    issue UUID, provider/locator and provenance. A GitHub URL is one locator,
    and using another issue backend must not require a GitHub ID.
+   The roadmap's issue contract additionally requires collaborators to recover
+   open issues, discussions and commit links without GitHub or the originating
+   server, and to reconcile offline edits by stable ID with explicit conflicts.
+   Qualification for repository migration cannot substitute for that check.
 5. Qualify the existing native writer at the new path before selecting it.
    For Claude, verify the exact same native ID, prior exchanges, user/project
    directory mapping and receiving scope. Reading history in the old directory

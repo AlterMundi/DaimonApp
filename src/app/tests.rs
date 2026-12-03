@@ -1250,6 +1250,11 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     assert_eq!(preview["changes_applied"], false);
     assert_eq!(preview["native_relocation"], "requires_exact_resume_proof");
     assert_eq!(
+        preview["execution"]["native_session"],
+        "older-native-thread"
+    );
+    assert_eq!(preview["writer_held"], false);
+    assert_eq!(
         preview["workspace"]["working_directory"],
         serde_json::json!(checkout.path())
     );
