@@ -639,6 +639,55 @@ mod tests {
     fn snapshot(id: &str, status: &str, text: &str) -> Value {
         json!({"id":id,"status":status,"items":[{"id":format!("{id}-answer"),"type":"agentMessage","phase":"final_answer","text":text}]})
     }
+
+    #[test]
+    fn pruned_heartbeat_binding_allows_canonical_recovery_without_exposure() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, key) = start(&store);
+        let session = store.get_session(key).unwrap().unwrap().id;
+        store
+            .save_bot_state(
+                &format!("workflow_return_local:{local}"),
+                &json!([format!("heartbeat:100:{session}:retired")]).to_string(),
+            )
+            .unwrap();
+        store
+            .save_bot_state(
+                &format!("collector_attachment:{local}"),
+                &json!({"native_turn":"first","native_return_human":false}).to_string(),
+            )
+            .unwrap();
+        store
+            .record_turn_finished(local, "completed", None)
+            .unwrap();
+        let selected = store.native_collection_next().unwrap().unwrap();
+        assert!(store.workflow_native_collection(local).unwrap().is_none());
+        store
+            .native_collection_observed(
+                &selected,
+                &[snapshot("first", "completed", "Canonical final")],
+                false,
+            )
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let (phase, retained, published): (String, bool, bool) = conn
+            .query_row(
+                "SELECT n.phase, EXISTS(SELECT 1 FROM interaction_native_messages m
+                   WHERE m.local_turn=n.local_turn AND m.phase='final_answer'
+                     AND m.presentation_input='workflow-internal'),
+                 EXISTS(SELECT 1 FROM topic_publications p WHERE p.local_turn=n.local_turn)
+                 FROM native_collections n WHERE n.local_turn=?1",
+                [local],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (phase.as_str(), retained, published),
+            ("complete", true, false)
+        );
+    }
+
     #[test]
     fn live_collection_closes_only_with_exact_terminal_and_canonical_final() {
         for (physical, final_retained, complete) in [

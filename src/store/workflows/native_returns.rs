@@ -205,6 +205,16 @@ fn selected_on(conn: &Connection, id: &str) -> Result<(ReturnContext, usize)> {
         .context("Missing workflow return")?;
     Ok((ReturnContext::workflow(w), index))
 }
+
+fn observed_binding_on(conn: &Connection, id: &str) -> Result<Option<(ReturnContext, usize)>> {
+    if id.starts_with("heartbeat:") {
+        return Ok(
+            super::super::heartbeat::producer::retained_return(conn, id)?
+                .map(|(parent, index)| (ReturnContext::heartbeat(parent), index)),
+        );
+    }
+    selected_on(conn, id).map(Some)
+}
 fn current_on(
     conn: &Connection,
     context: &ReturnContext,
@@ -417,7 +427,11 @@ fn associated_sources_on(
     }
     let mut sources = Vec::new();
     for id in &bindings {
-        let (w, index) = selected_on(conn, id)?;
+        let Some((w, index)) = observed_binding_on(conn, id)? else {
+            // Canonical recovery can retain the item. A retired binding
+            // cannot grant exposure or borrow a surviving sibling's grant.
+            return Ok(Some(Vec::new()));
+        };
         if matches!(w.parent, ReturnParent::Foreground(_)) {
             // Context never contributes a publication grant or a negative
             // fence against an independently admitted human/work source.
@@ -872,7 +886,15 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         for id in bindings_on(&tx, local)? {
-            let (w, index) = selected_on(&tx, &id)?;
+            let Some((w, index)) = observed_binding_on(&tx, &id)? else {
+                let detached: bool = tx.query_row(
+                    "SELECT status='observing' FROM turns WHERE id=?1",
+                    [local],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(!detached, "Exact workflow observation source was retired");
+                continue;
+            };
             let r = &w.native_returns[index];
             if r.collection_local != Some(local) {
                 continue;
@@ -898,7 +920,9 @@ impl Store {
 /// cannot obtain publication authority or be reported as reconciled.
 pub(in crate::store) fn reconcile_on(conn: &Connection, local: i64, turns: &[Value]) -> Result<()> {
     for id in bindings_on(conn, local)? {
-        let (mut w, index) = selected_on(conn, &id)?;
+        let Some((mut w, index)) = observed_binding_on(conn, &id)? else {
+            continue;
+        };
         let r = &w.native_returns[index];
         if r.collection_local != Some(local) {
             continue;

@@ -288,6 +288,19 @@ pub(in crate::store) fn load_return(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<(Parent, usize)>> {
+    if !id.starts_with("heartbeat:") {
+        return Ok(None);
+    }
+    Ok(Some(
+        retained_return(conn, id)?.context("Heartbeat return is unavailable")?,
+    ))
+}
+
+/// A historic turn's binding can outlive its terminal heartbeat cache entry.
+pub(in crate::store) fn retained_return(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(Parent, usize)>> {
     let Some(rest) = id.strip_prefix("heartbeat:") else {
         return Ok(None);
     };
@@ -295,13 +308,11 @@ pub(in crate::store) fn load_return(
     anyhow::ensure!(fields.len() == 3, "Invalid heartbeat return identity");
     let human: i64 = fields[0].parse()?;
     let session: i64 = fields[1].parse()?;
-    let p = load(conn, human, session)?.context("Heartbeat source is unavailable")?;
-    let index = p
-        .native_returns
-        .iter()
-        .position(|r| r.id == id)
-        .context("Heartbeat return is unavailable")?;
-    Ok(Some((p, index)))
+    let Some(p) = load(conn, human, session)? else {
+        return Ok(None);
+    };
+    let index = p.native_returns.iter().position(|r| r.id == id);
+    Ok(index.map(|index| (p, index)))
 }
 pub(super) fn bound(conn: &Connection, p: &Parent) -> Result<bool> {
     let Ok((session, native)) = super::super::presentation::entry_on(conn, p.human, p.entry) else {
