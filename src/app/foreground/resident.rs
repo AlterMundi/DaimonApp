@@ -285,7 +285,7 @@ fn retired_console_frames(
     ensure!(
         written.len() < 129
             && observed.len() < 129
-            && written.len() >= 3
+            && written.len() >= 2
             && !observed.is_empty()
             && written
                 .iter()
@@ -444,6 +444,71 @@ pub(super) fn verify_retired_claude_sdk(
 
 /// A terminal quota result retires the SDK writer even when work and steers
 /// ran before the limit. This verifies a boundary, never the earlier effects.
+/// Confirm a retired local goal command without inferring whether Claude
+/// installed the goal. This only permits a later, distinct input to resume.
+pub(super) fn verify_unconfirmed_claude_goal(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let (input, output) = retired_console_frames(config, attempt, root)?;
+    unconfirmed_claude_goal(&input, &output, native, scope)
+}
+
+fn unconfirmed_claude_goal(
+    input: &[Value],
+    output: &[Value],
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let [start, decision] = input else {
+        anyhow::bail!("A goal receipt cannot retire pending steers");
+    };
+    let [prepared, ready, terminal] = output else {
+        anyhow::bail!("Expected a retired, unconfirmed native goal command");
+    };
+    ensure!(
+        start["type"] == "start"
+            && start["nativeGoalCommand"] == true
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && ready["type"] == "steer_ready"
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "uncertain"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["reason"] == "console_native_goal_unverified"
+            && terminal["outcome"]["steerSubmitted"] == json!([]),
+        "No released idle console goal boundary for this native scope"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unconfirmed_goal_retires_only_a_released_local_command_without_steers() -> Result<()> {
+    let input = vec![
+        json!({"type":"start","nativeGoalCommand":true,"resume":{"sessionId":"native","scope":"scope"}}),
+        json!({"type":"submission_decision","committed":true}),
+    ];
+    let mut output = vec![
+        json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope"}),
+        json!({"type":"steer_ready"}),
+        json!({"type":"outcome","outcome":{"phase":"uncertain","sessionId":"native",
+               "reason":"console_native_goal_unverified","steerSubmitted":[]}}),
+    ];
+    unconfirmed_claude_goal(&input, &output, "native", "scope")?;
+    assert!(unconfirmed_claude_goal(&input, &output, "native", "different").is_err());
+    output[2]["outcome"]["steerSubmitted"] = json!(["steer"]);
+    assert!(unconfirmed_claude_goal(&input, &output, "native", "scope").is_err());
+    Ok(())
+}
+
 pub(super) fn verify_claude_sdk_quota_terminal(
     config: &ResidentWorkerConfig,
     attempt: uuid::Uuid,
