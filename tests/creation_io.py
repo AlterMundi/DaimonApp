@@ -976,7 +976,8 @@ timeout_seconds=5
                     (binding['conversation_id'],),
                 )
                 missing = j.admit('Continue the missing session.', topic=77)
-                j.wait(lambda: j.has("session could not be resumed", 77) and j.has("/new in the affected topic", 77))
+                # Product copy since eeab6b58 is the paired human's Spanish notice.
+                j.wait(lambda: j.has("La sesión anterior no está disponible", 77) and j.has("/new en este topic", 77))
                 pending = (
                     "SELECT i.phase,json_extract(i.doc,'$.preparation_failure'),t.native_thread_id "
                     "FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id "

@@ -37,25 +37,27 @@ pub(super) fn empty_topic_profile_on(
 
 fn topic_selector(config: &InteractionConfig, topic: i64, title: Option<String>) -> String {
     title
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= 128
-                && !name.eq_ignore_ascii_case("general")
-                && !name.chars().any(|c| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
-                })
-                && name
-                    .strip_prefix('t')
-                    .or_else(|| name.strip_prefix('T'))
-                    .is_none_or(|value| value.parse::<i64>().is_err())
-                && !config
-                    .matrix_targets
-                    .iter()
-                    .any(|target| target.name.eq_ignore_ascii_case(name))
-        })
+        .filter(|name| selectable_title(config, name))
         .unwrap_or_else(|| format!("t{topic}"))
+}
+
+/// A title can select its topic when it is one token that cannot impersonate a
+/// stable tID selector, the owner-only entry alias or a Matrix target.
+fn selectable_title(config: &InteractionConfig, name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.eq_ignore_ascii_case("general")
+        && !name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
+        })
+        && name
+            .strip_prefix('t')
+            .or_else(|| name.strip_prefix('T'))
+            .is_none_or(|value| value.parse::<i64>().is_err())
+        && !config
+            .matrix_targets
+            .iter()
+            .any(|target| target.name.eq_ignore_ascii_case(name))
 }
 
 pub(super) fn creation_scope_for_update(
@@ -181,8 +183,10 @@ impl Store {
                 });
             }
         }
-        // A saved owner title supersedes a configured selector or a creation
-        // label without changing the target ID, worker, or native binding.
+        // A saved owner title that can select its topic supersedes a configured
+        // selector or a creation label without changing the target ID, worker,
+        // or native binding. Any other title, such as one with several words,
+        // stays presentation only and the existing selector keeps resolving.
         let mut explicit_titles = conn.prepare_cached(
             "SELECT s.thread_id, b.value FROM sessions s
              JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
@@ -194,13 +198,15 @@ impl Store {
         })?;
         for row in renamed {
             let (topic_id, title) = row?;
-            let name = topic_selector(&cfg, topic_id, Some(title));
+            if !selectable_title(&cfg, &title) {
+                continue;
+            }
             if let Some(target) = cfg
                 .targets
                 .iter_mut()
                 .find(|target| target.topic_id == topic_id)
             {
-                target.name = name;
+                target.name = title;
             }
         }
         cfg.validate()?;
@@ -1846,12 +1852,15 @@ mod tests {
         );
 
         // An explicit rename does not let a topic select another topic's ID
-        // or turn the owner-only entry alias into a work destination.
+        // or turn the owner-only entry alias into a work destination. Such a
+        // title, like one with several words, keeps the configured selector.
         for title in ["Two Words", "t3", "general"] {
             store.set_explicit_session_title(configured, title).unwrap();
             let renamed = store.interaction_profile(&cfg).unwrap();
-            assert_eq!(renamed.targets[0].name, "t10");
+            assert_eq!(renamed.targets[0].name, "Explicit");
+            assert_eq!(renamed.resolve("Explicit"), vec![configured]);
             assert_eq!(renamed.resolve("t10"), vec![configured]);
+            assert!(renamed.resolve("Refactor").is_empty());
         }
         assert_eq!(
             store.interaction_profile(&cfg).unwrap().resolve("t3"),
