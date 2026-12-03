@@ -1881,6 +1881,10 @@ held until the retained profile reports capacity after its recorded reset.
 Ambiguous submissions and interrupted or partially executed work require
 inspection. They are ineligible for automatic retry.
 
+Consult-only arbiter topics (for example SabioGPT and SabioClaude) add
+Gateway-enforced reason/evidence, quota, token, single-answer and visibility
+rules to this path; see [arbiter-topics.md](arbiter-topics.md).
+
 Use `session_holds` for active holds linked to the current topic and
 `session_requests` or `coordination_graph` for the retained outcome. An owner
 can run `daimon-gateway --control CONFIG hold list`, `hold show ID`,

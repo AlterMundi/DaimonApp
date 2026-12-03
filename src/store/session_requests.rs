@@ -1,11 +1,14 @@
 //! Attributed, bounded local session dependencies, separate from human speech.
 use super::*;
-use crate::interaction::session_hold::{HoldCondition, HoldPhase, HoldReceipt, HoldSpec};
+use crate::interaction::session_hold::{
+    HoldCondition, HoldPhase, HoldReceipt, HoldSpec, HoldStart,
+};
 use crate::interaction::{InputReference, Instruction, RequestRelation, SourceInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(super) mod acknowledgements;
+pub(super) mod arbiter;
 pub(super) mod holds;
 
 pub(crate) const MAX_LOCAL_SESSION_DEPENDENCIES: i64 = 16;
@@ -964,6 +967,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS interaction_direct_parents(instruction TEXT PRIMARY KEY REFERENCES interaction_instructions(id) ON DELETE CASCADE);"
         )?;
         acknowledgements::init_on(&tx)?;
+        arbiter::init_on(&tx)?;
         acknowledgements::recover_on(&tx, &self.instance_id)?;
         tx.commit()?;
         Ok(())
@@ -1216,6 +1220,123 @@ impl Store {
         hold: Option<HoldSpec>,
         claude_goal: bool,
     ) -> Result<(SessionRequest, Instruction, bool)> {
+        self.session_request_admission(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            text,
+            closed,
+            portable_local,
+            config,
+            report_to_topic,
+            hold,
+            claude_goal,
+            None,
+        )
+    }
+
+    /// Admit one consultation of a consult-only arbiter topic. Reason, evidence,
+    /// quota, token cap, single answer and forced visibility are enforced here,
+    /// in the same transaction as the handoff, never by the arbiter's prompt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interaction_arbiter_request_scoped(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        question: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: &crate::interaction::InteractionConfig,
+        report_to_topic: Option<bool>,
+        hold: Option<HoldSpec>,
+        arbiter: &crate::interaction::arbiter::ArbiterRequest,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        anyhow::ensure!(
+            !crate::interaction::arbiter::refused_control(question),
+            "Goal and loop control are refused on a consult-only arbiter topic"
+        );
+        self.session_request_admission(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            &arbiter.compose(question),
+            closed,
+            portable_local,
+            Some(config),
+            report_to_topic,
+            hold,
+            false,
+            Some(arbiter),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session_request_admission(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        text: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: Option<&crate::interaction::InteractionConfig>,
+        report_to_topic: Option<bool>,
+        hold: Option<HoldSpec>,
+        claude_goal: bool,
+        arbiter: Option<&crate::interaction::arbiter::ArbiterRequest>,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        // Consult-only arbiter topics: refuse before any durable effect.
+        let arbiter_policy = config.and_then(|cfg| cfg.arbiter(target));
+        anyhow::ensure!(
+            config.is_none_or(|cfg| cfg.arbiter(caller).is_none()),
+            "A consult-only arbiter topic answers once and cannot start requests, goals or loops"
+        );
+        let report_to_topic = match (arbiter_policy, arbiter) {
+            (None, None) => report_to_topic,
+            (None, Some(_)) => return Err(anyhow!("The selected topic is not an arbiter topic")),
+            (Some(_), None) => {
+                return Err(anyhow!(
+                    "An arbiter consultation requires a reason and evidence; goal or loop control is refused"
+                ));
+            }
+            (Some(policy), Some(_)) => {
+                anyhow::ensure!(
+                    !claude_goal,
+                    "Goal and loop control are refused on a consult-only arbiter topic"
+                );
+                anyhow::ensure!(
+                    hold.is_none(),
+                    "Arbiter consultations are scheduled by the Gateway quota; omit hold"
+                );
+                anyhow::ensure!(
+                    report_to_topic != Some(false),
+                    "An arbiter consultation is always visible in both topics; report_to_topic cannot be false"
+                );
+                anyhow::ensure!(
+                    crate::interaction::arbiter::estimate_tokens(text) <= policy.max_request_tokens,
+                    "The consultation exceeds this arbiter's cap of {} request tokens",
+                    policy.max_request_tokens
+                );
+                Some(true)
+            }
+        };
         if (caller == target && !claude_goal)
             || text.trim().is_empty()
             || text.len() > 16000
@@ -1449,7 +1570,32 @@ impl Store {
             ));
         }
         save_epoch(&tx, &mut i, epoch)?;
-        let hold = if let Some(spec) = hold {
+        // An arbiter consultation is charged to now or, over quota, held by
+        // the Gateway until its first window with room. It is never dropped.
+        let quota_hold = match (arbiter_policy, arbiter) {
+            (Some(policy), Some(request)) => {
+                let now = Utc::now();
+                let slot = arbiter::admit_on(
+                    &tx,
+                    human,
+                    caller,
+                    target,
+                    policy,
+                    request,
+                    &id,
+                    parent,
+                    crate::interaction::arbiter::estimate_tokens(text),
+                    now,
+                )?;
+                (slot > now).then(|| HoldSpec {
+                    start: HoldStart::Single(HoldCondition::Time { not_before: slot }),
+                    expires_at: crate::interaction::arbiter::quota_hold_expiry(now, slot),
+                })
+            }
+            _ => None,
+        };
+        let automatic = hold.is_none() && quota_hold.is_some();
+        let hold = if let Some(spec) = hold.or(quota_hold) {
             let now = Utc::now();
             spec.validate(now)?;
             for condition in spec.conditions() {
@@ -1477,7 +1623,7 @@ impl Store {
                 cancellation_original: None,
                 result_id: None,
                 quota: None,
-                automatic: false,
+                automatic,
             })
         } else {
             None
@@ -1503,6 +1649,13 @@ impl Store {
         }
         if report_to_topic {
             author["report_to_topic"] = json!(true);
+        }
+        if let Some(policy) = arbiter_policy {
+            // Attribution for the arbiter: one answer, bounded by the Gateway.
+            author["arbiter_consultation"] = json!({
+                "single_answer": true,
+                "max_answer_tokens": policy.max_answer_tokens,
+            });
         }
         if route.is_some() {
             crate::interaction::portable_handoff_packet(&i, &author)?;
@@ -1826,7 +1979,10 @@ impl Store {
             return Ok(None);
         };
         let goal_control = result_status == "goal_control_confirmed";
-        let progress = !goal_control && result_status != "completed";
+        // A consult-only arbiter returns exactly one answer: its first result
+        // closes the request, whatever completion the worker declared.
+        let arbiter_policy = config.and_then(|cfg| cfg.arbiter(helper.target));
+        let progress = arbiter_policy.is_none() && !goal_control && result_status != "completed";
         let event = if progress {
             let event = progress_event(&call.id, &result_id);
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_sources WHERE channel='local-session-result' AND event_id=?1)",
@@ -1858,19 +2014,32 @@ impl Store {
             return Ok(None);
         }
         let route = local_portable_route(config, call.caller)?;
+        let (body, answer) = match arbiter_policy {
+            Some(policy) => {
+                let (capped, truncated) = crate::interaction::arbiter::truncate_to_tokens(
+                    &d.body,
+                    policy.max_answer_tokens,
+                );
+                let tokens = crate::interaction::arbiter::estimate_tokens(&d.body);
+                (capped, Some((tokens, truncated)))
+            }
+            None => (d.body.clone(), None),
+        };
         let result_text = if let Some(limit) =
             route.and_then(|(engine, _, agy_cli)| engine.attributed_handoff_text_limit(agy_cli))
         {
-            let end = d
-                .body
+            let end = body
                 .char_indices()
                 .find(|(index, ch)| index + ch.len_utf8() > limit)
-                .map_or(d.body.len(), |(index, _)| index);
-            d.body[..end].to_owned()
+                .map_or(body.len(), |(index, _)| index);
+            body[..end].to_owned()
         } else {
-            d.body.chars().take(16000).collect()
+            body.chars().take(16000).collect()
         };
         let status = match result_status {
+            _ if answer.is_some() => {
+                "Arbiter answer: the single answer to this consultation. No follow-up is accepted on this request; a new question needs a new human original."
+            }
             "goal_control_confirmed" => "Gateway verified the exact native goal control receipt.",
             "progress" => "Worker reported progress and left this dependency open.",
             "final_unconfirmed" => {
@@ -1916,6 +2085,10 @@ impl Store {
         let mut author = json!({"kind":"session_result","session":helper.target,"native_thread":result_native,"native_turn":result_turn,"parent_instruction":call.parent_instruction,"local_request":call.id,"canonical_result":result_id,"authorized_human":human});
         if goal_control {
             author["result_origin"] = json!("native_goal_control");
+        }
+        if let Some((tokens, truncated)) = answer {
+            author["arbiter_answer"] = json!({"answer_tokens": tokens, "truncated": truncated});
+            arbiter::record_answer_on(&tx, &call.id, tokens, truncated, Utc::now())?;
         }
         if progress {
             author["dependency_status"] = json!("progress");
@@ -3756,6 +3929,428 @@ mod tests {
             .unwrap()
             .unwrap();
         (caller, target, instruction, profile)
+    }
+
+    fn arbiter_limits(
+        topic: i64,
+        daily: u32,
+        weekly: u32,
+        request_tokens: u32,
+        answer_tokens: u32,
+    ) -> crate::interaction::arbiter::ArbiterTopic {
+        crate::interaction::arbiter::ArbiterTopic {
+            topic_id: topic,
+            daily_requests_per_caller: daily,
+            weekly_requests_per_caller: weekly,
+            max_request_tokens: request_tokens,
+            max_answer_tokens: answer_tokens,
+        }
+    }
+
+    /// Another directly captured human original in the caller topic, accepted
+    /// in its own native turn.
+    fn paired_original(store: &Store, caller: &SessionRecord, turn: &str) -> Instruction {
+        let event = Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                caller.key,
+                &binding,
+                &event,
+                "Another human task",
+                None,
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: caller.key.thread_id,
+                        message_id: None,
+                    },
+                    text: "Another human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, "initial")
+            .unwrap();
+        accept(store, caller, &instruction, turn);
+        store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn arbiter_evidence() -> crate::interaction::arbiter::ArbiterRequest {
+        crate::interaction::arbiter::ArbiterRequest::new(
+            Some("Two designs disagree"),
+            Some(&["benchmark: 41ms vs 55ms".to_owned()]),
+        )
+        .unwrap()
+    }
+
+    fn consultations(store: &Store) -> Vec<Value> {
+        store.arbiter_usage_log(100, 50).unwrap()["consultations"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn arbiter_consultation_requires_reason_evidence_cap_and_forced_visibility() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 3, 10, 60, 100)];
+        let profile = profile;
+        let arbiter = arbiter_evidence();
+        let consult = |id: &str, question: &str, report: Option<bool>, hold: Option<HoldSpec>| {
+            store.interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                target.key,
+                question,
+                &Default::default(),
+                None,
+                &profile,
+                report,
+                hold,
+                &arbiter,
+            )
+        };
+        // Without reason and evidence the ordinary path refuses the arbiter.
+        let plain = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "plain",
+            target.key,
+            "Which design?",
+            &Default::default(),
+            None,
+            Some(&profile),
+            None,
+            None,
+            false,
+        );
+        assert!(
+            plain
+                .unwrap_err()
+                .to_string()
+                .contains("reason and evidence")
+        );
+        let private = consult("private", "Which design?", Some(false), None).unwrap_err();
+        assert!(
+            private
+                .to_string()
+                .contains("report_to_topic cannot be false")
+        );
+        let hold = HoldSpec {
+            start: HoldStart::Single(HoldCondition::Capacity {
+                capacity: crate::interaction::session_hold::HoldCapacity::Target,
+            }),
+            expires_at: Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        assert!(consult("held", "Which design?", None, Some(hold)).is_err());
+        for control in ["/goal ship it", "/loop 5m check", "  /goal"] {
+            let refused = consult("control", control, None, None).unwrap_err();
+            assert!(
+                refused.to_string().contains("Goal and loop control"),
+                "{control}"
+            );
+        }
+        let oversized = consult("oversized", &"long question ".repeat(40), None, None);
+        assert!(
+            oversized
+                .unwrap_err()
+                .to_string()
+                .contains("60 request tokens")
+        );
+        // Nothing was retained by any refusal.
+        assert!(consultations(&store).is_empty());
+        assert!(handoff_notices(&store).is_empty());
+
+        let (call, child, fresh) = consult("visible", "Which design?", None, None).unwrap();
+        assert!(fresh && call.report_to_topic && call.hold.is_none());
+        assert!(
+            child
+                .text
+                .starts_with("[Arbiter consultation]\nReason: Two designs disagree")
+        );
+        let notices = handoff_notices(&store);
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().any(|(topic, kind, body)| *topic == 7
+            && kind == "handoff_request"
+            && body.contains("Evidence:\n- benchmark: 41ms vs 55ms")));
+        assert!(notices.iter().any(|(topic, kind, body)| *topic == 8
+            && kind == "handoff_request"
+            && body.contains("Question:\nWhich design?")));
+        // An exact replay keeps its identity and is not charged twice.
+        assert!(!consult("visible", "Which design?", None, None).unwrap().2);
+        // A second question from the same original is a follow-up: refused.
+        let follow_up = consult("follow-up", "And now?", None, None).unwrap_err();
+        assert!(follow_up.to_string().contains("one arbiter consultation"));
+        let log = consultations(&store);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["request_id"], call.id);
+        assert_eq!(log[0]["reason"], "Two designs disagree");
+        assert_eq!(log[0]["evidence"], json!(["benchmark: 41ms vs 55ms"]));
+        assert_eq!(log[0]["answered_at"], Value::Null);
+        // A non-arbiter destination does not accept arbiter fields.
+        let mut ordinary = profile.clone();
+        ordinary.arbiter_topics.clear();
+        let not_arbiter = store.interaction_arbiter_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "not-arbiter",
+            target.key,
+            "Which design?",
+            &Default::default(),
+            None,
+            &ordinary,
+            None,
+            None,
+            &arbiter,
+        );
+        assert!(
+            not_arbiter
+                .unwrap_err()
+                .to_string()
+                .contains("not an arbiter topic")
+        );
+    }
+
+    #[test]
+    fn arbiter_topic_cannot_start_requests_or_goal_loops() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        // The caller topic itself is the consult-only arbiter.
+        profile.arbiter_topics = vec![arbiter_limits(7, 3, 10, 500, 500)];
+        let onward = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "onward",
+            target.key,
+            "Please also check this",
+            &Default::default(),
+            None,
+            Some(&profile),
+            None,
+            None,
+            false,
+        );
+        assert!(
+            onward
+                .unwrap_err()
+                .to_string()
+                .contains("consult-only arbiter")
+        );
+        let goal = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "own-goal",
+            caller.key,
+            "/goal keep going",
+            &Default::default(),
+            Some(1),
+            Some(&profile),
+            None,
+            None,
+            true,
+        );
+        assert!(
+            goal.unwrap_err()
+                .to_string()
+                .contains("consult-only arbiter")
+        );
+        assert!(handoff_notices(&store).is_empty());
+    }
+
+    #[test]
+    fn arbiter_returns_exactly_one_answer_capped_at_its_token_limit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 3, 10, 200, 3)];
+        let (call, child, _) = store
+            .interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "capped",
+                target.key,
+                "Which design?",
+                &Default::default(),
+                None,
+                &profile,
+                None,
+                None,
+                &arbiter_evidence(),
+            )
+            .unwrap();
+        let delivery = result(&store, &target, &child);
+        let returned = store
+            .interaction_session_return_scoped(&delivery.id, 100, &profile)
+            .unwrap()
+            .expect("one answer returns");
+        assert!(returned.text.contains("Arbiter answer: the single answer"));
+        // "Selected dependency answer" keeps three tokens (twelve characters).
+        assert!(returned.text.ends_with(&format!(
+            "Selected dep{}",
+            crate::interaction::arbiter::TRUNCATION_MARKER
+        )));
+        let author = store
+            .interaction_author(&returned.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(author["arbiter_answer"]["truncated"], true);
+        assert!(author.get("dependency_status").is_none());
+        // The request is closed: the same or any later result returns nothing.
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_none()
+        );
+        let selected = store
+            .interaction_session_selected(caller.key, 100, "native-7", &call.id)
+            .unwrap();
+        assert_eq!(selected.phase, "returned");
+        let log = consultations(&store);
+        assert_eq!(log[0]["answer_truncated"], true);
+        assert!(log[0]["answered_at"].is_string());
+        assert!(log[0]["answer_tokens"].as_i64().unwrap() > 3);
+        // Both topics show the visible result.
+        let results: Vec<_> = handoff_notices(&store)
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "handoff_result")
+            .map(|(topic, _, _)| topic)
+            .collect();
+        assert_eq!(results, vec![7, 8]);
+    }
+
+    #[test]
+    fn arbiter_quota_holds_excess_until_the_next_window_instead_of_dropping() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, first_parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 1, 5, 200, 200)];
+        let tomorrow =
+            crate::interaction::arbiter::day_start(Utc::now()) + chrono::TimeDelta::days(1);
+        let consult = |parent: &Instruction, turn: &str, id: &str| {
+            store.interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                turn,
+                &parent.id,
+                id,
+                target.key,
+                "Which design?",
+                &Default::default(),
+                None,
+                &profile,
+                None,
+                None,
+                &arbiter_evidence(),
+            )
+        };
+        let (first, _, _) = consult(&first_parent, "parent-turn", "first").unwrap();
+        assert!(first.hold.is_none());
+        let second_parent = paired_original(&store, &caller, "second-turn");
+        let (second, held, fresh) = consult(&second_parent, "second-turn", "second").unwrap();
+        assert!(fresh);
+        let receipt = second
+            .hold
+            .as_ref()
+            .expect("over quota is held, not dropped");
+        assert!(receipt.automatic && receipt.phase == HoldPhase::Held);
+        assert_eq!(
+            receipt.spec.start,
+            HoldStart::Single(HoldCondition::Time {
+                not_before: tomorrow
+            })
+        );
+        assert_eq!(held.phase, P::RetainedUnsent);
+        // The Gateway-created hold does not break exact replay.
+        assert!(!consult(&second_parent, "second-turn", "second").unwrap().2);
+        let usage = store.arbiter_usage(100, caller.key, &profile).unwrap();
+        assert_eq!(usage[0]["day_used"], 1);
+        assert_eq!(consultations(&store).len(), 2);
+        // Another caller topic has its own quota.
+        assert_eq!(
+            store
+                .arbiter_usage(100, SessionKey::new(100, Some(10)), &profile)
+                .unwrap()[0]["day_used"],
+            0
+        );
+        // Canceling the held consultation releases its reserved window.
+        store
+            .settle_session_hold(100, &second.id, Utc::now(), false, None, &profile)
+            .unwrap();
+        let third_parent = paired_original(&store, &caller, "third-turn");
+        let (third, _, _) = consult(&third_parent, "third-turn", "third").unwrap();
+        assert_eq!(
+            third.hold.as_ref().unwrap().spec.start,
+            HoldStart::Single(HoldCondition::Time {
+                not_before: tomorrow
+            })
+        );
+        // The ordinary hold driver releases it once its window opens.
+        let early = tomorrow - chrono::TimeDelta::seconds(1);
+        assert!(
+            store
+                .release_session_hold(100, &third.id, early, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .release_session_hold(100, &third.id, tomorrow, false, false)
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn handoff_kinds(store: &Store, session: i64) -> Vec<String> {
