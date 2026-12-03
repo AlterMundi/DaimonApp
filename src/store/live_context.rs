@@ -187,6 +187,12 @@ pub(crate) struct LiveAssistantSource {
 
 /// App-reported trusted-sideband language, never a canonical human original,
 /// utterance boundary, execution request or measurement of played/heard words.
+/// GPT-Live models whose transcripts may be attributed context. gpt-live-1 is
+/// deprecated but its recorded transcripts remain readable history.
+fn is_live_model(model: &str) -> bool {
+    matches!(model, "gpt-live-1.1" | "gpt-live-1")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveTranscriptFragment {
@@ -206,7 +212,7 @@ impl LiveTranscriptFragment {
         bounded(&self.provider_event_id, 1024)?;
         let start = self.start_ms.as_f64().unwrap_or(f64::NAN);
         let end = self.end_ms.as_f64().unwrap_or(f64::NAN);
-        if self.model != "gpt-live-1"
+        if !is_live_model(&self.model)
             || !matches!(self.speaker.as_str(), "input" | "output")
             || self.authority != "transcript_context_only"
             || self.event_sha256.len() != 64
@@ -259,7 +265,7 @@ impl LiveTranscript {
                         && s.bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 };
-                if block.model != "gpt-live-1"
+                if !is_live_model(&block.model)
                     || block.authority != "transcript_context_only"
                     || !digest(&block.journal_revision)
                     || !digest(&block.journal_sha256)
@@ -2350,6 +2356,35 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn public_transcripts_accept_current_and_recorded_live_models_only() {
+        let f = Fixture::new();
+        for model in ["gpt-live-1.1", "gpt-live-1"] {
+            let mut fragment = transcript(&f, "input", model);
+            fragment["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert_eq!(
+                f.call(fragment).unwrap()["assistant_receipts"][0]["fresh"],
+                true
+            );
+            let mut block = transcript_block(&f);
+            block["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert_eq!(
+                f.call(block).unwrap()["assistant_receipts"][0]["fresh"],
+                true
+            );
+        }
+        let high = f.read(true)["high"].clone();
+        for model in ["gpt-live-2", "gpt-realtime-2.1", ""] {
+            let mut fragment = transcript(&f, "input", "Unknown model");
+            fragment["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert!(f.call(fragment).is_err());
+            let mut block = transcript_block(&f);
+            block["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert!(f.call(block).is_err());
+        }
+        assert_eq!(f.read(true)["high"], high);
     }
 
     #[test]

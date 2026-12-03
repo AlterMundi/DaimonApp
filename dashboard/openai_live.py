@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
-from scripts.speech_render import private_bytes, RenderError
+from scripts.speech_render import private_bytes, RenderError, LIVE_MODEL, LIVE_MODELS
 
 
 class LiveUnavailable(Exception):
@@ -32,7 +32,8 @@ def _text(value, limit):
 
 def session_spec(instructions, *, backend_model=None, backend_instructions=None,
                  backend_tools=(), client_delegation=False,
-                 session_options=None, backend_options=None, delegation_options=None):
+                 session_options=None, backend_options=None, delegation_options=None,
+                 model=LIVE_MODEL):
     """Owner-selected session configuration; never accept this from a browser.
 
     Responses is the initial public comparison. Client delegation is explicit
@@ -43,6 +44,7 @@ def session_spec(instructions, *, backend_model=None, backend_instructions=None,
     backend_options = {} if backend_options is None else backend_options
     delegation_options = {} if delegation_options is None else delegation_options
     if (not _text(instructions, 8192) or type(client_delegation) is not bool
+            or not isinstance(model, str) or model not in LIVE_MODELS
             or not isinstance(session_options, dict) or not isinstance(backend_options, dict)
             or not isinstance(delegation_options, dict)
             or {'model', 'instructions', 'delegation'} & session_options.keys()
@@ -66,7 +68,7 @@ def session_spec(instructions, *, backend_model=None, backend_instructions=None,
             'tools': list(backend_tools), **backend_options}}
     delegation.update(delegation_options)
     # Freeze the owner's input, reject non-JSON/nonfinite values and bound tools.
-    raw = json.dumps({'model': 'gpt-live-1', 'instructions': instructions,
+    raw = json.dumps({'model': model, 'instructions': instructions,
                       'delegation': delegation, **session_options}, allow_nan=False, ensure_ascii=False)
     if len(raw.encode()) > 32768:
         raise ValueError('Public Live session configuration exceeds its bound')
@@ -82,19 +84,23 @@ def creation_request(sdp, spec):
     options = {key: value for key, value in spec.items()
                if key not in ('model', 'instructions', 'delegation')}
     delegation = spec['delegation']
+    # A recorded intent keeps its own known model; no silent model substitution.
+    model = spec['model']
+    if not isinstance(model, str) or model not in LIVE_MODELS:
+        raise ValueError('Select the requested GPT-Live model without overrides')
     if not isinstance(delegation, dict):
         raise ValueError('Select a Live delegation mode')
     delegation_options = {key: value for key, value in delegation.items() if key not in ('type', 'responses')}
     if delegation.get('type') == 'client' and 'responses' not in delegation:
         frozen = session_spec(spec['instructions'], client_delegation=True,
-            session_options=options, delegation_options=delegation_options)
+            session_options=options, delegation_options=delegation_options, model=model)
     elif delegation.get('type') == 'responses':
         backend = delegation.get('responses')
         if not isinstance(backend, dict) or not {'model', 'instructions', 'tools'} <= backend.keys():
             raise ValueError('Select a Responses delegation specification')
         frozen = session_spec(spec['instructions'], backend_model=backend['model'],
             backend_instructions=backend['instructions'], backend_tools=backend['tools'],
-            session_options=options, delegation_options=delegation_options,
+            session_options=options, delegation_options=delegation_options, model=model,
             backend_options={key: value for key, value in backend.items()
                 if key not in ('model', 'instructions', 'tools')})
     else:

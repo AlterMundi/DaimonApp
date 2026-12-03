@@ -60,11 +60,24 @@ For the complete currently supported built-in catalogue:
 ```toml
 [voice_studio]
 voices = [
-  "marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam",
-  "meridian", "bossa", "tempo", "beacon", "delta", "cinder", "nuri", "juni",
+  "marin", "cedar", "pearl", "quartz", "ripple", "halo", "vesper", "willow",
+  "stone", "gleam", "meridian", "bossa", "tempo", "beacon", "delta", "cinder",
+  "calandria", "compas", "hornero", "luciernaga", "destello", "nuri", "juni",
   "flitz", "brise", "sillage", "nira", "harema", "shida", "noeul",
 ]
 ```
+
+The 2026-12-03 guide adds `pearl`, `halo` and the Spanish voices `calandria`,
+`compas`, `hornero` (Argentine) and `luciernaga`, `destello` (Mexican). It
+publishes one GPT-Live catalogue and names no per-model difference between
+`gpt-live-1` and `gpt-live-1.1`; no paid audition of the new IDs was made.
+
+Saved revisions keep their exact recorded profile, including the model. A revision
+saved for `gpt-live-1` stays selectable and is spoken with the same voice through
+the configured `gpt-live-1.1` model (and the reverse while `gpt-live-1` is
+explicitly configured). Only the voice and delivery transfer; an unknown model,
+another API or an unconfigured voice still needs review. See
+[model selection](interaction-public-gpt-live.md#model-selection).
 
 Use the same voice-idle web maintenance route for this receiving configuration
 change. Verify the authenticated `GET /api/interaction/avatars/voice` catalogue, unchanged

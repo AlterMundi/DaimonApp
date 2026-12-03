@@ -10,6 +10,8 @@ import json
 import re
 import time
 
+from scripts.speech_render import LIVE_MODELS
+
 from .codex_voice_history import history_lock
 
 
@@ -33,6 +35,20 @@ def voice_profile(profile,delivery):
         raise ValueError('Select a bounded compatible voice and delivery instruction')
     canonical=json.dumps({'profile':profile,'delivery':delivery},sort_keys=True,separators=(',',':'),ensure_ascii=False)
     return canonical,hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def compatible_profile(profile,profiles):
+    """The configured profile that serves a saved one, or None.
+
+    GPT-Live models share one voice catalogue: a revision saved for gpt-live-1
+    keeps its exact recorded profile and digest while a configured gpt-live-1.1
+    session uses the same voice (and vice versa until shutdown).
+    """
+    if not isinstance(profile,dict):return None
+    if profile in profiles:return profile
+    if profile.get('api')!='gpt-live' or profile.get('model') not in LIVE_MODELS:return None
+    return next((p for p in profiles if isinstance(p,dict) and p.get('model') in LIVE_MODELS
+                 and {**profile,'model':p['model']}==p),None)
 
 
 class WorkshopVoiceRevisions:
@@ -82,7 +98,7 @@ class WorkshopVoiceRevisions:
             if row is None:raise KeyError('Voice revision unavailable for this account')
             _,digest=voice_profile(row['profile'],row['delivery'])
             if digest!=row['sha256']:raise ValueError('Voice revision needs review')
-            if row['profile'] not in compatible_profiles:
+            if compatible_profile(row['profile'],compatible_profiles) is None:
                 raise ValueError('This voice is not available for the selected service')
             voice=copy.deepcopy(voice);voice['active']=ident;voice['generation']+=1
             value['voice']=voice;self._write(human,value)
@@ -96,6 +112,6 @@ class WorkshopVoiceRevisions:
             row=next(r for r in voice['versions'] if r['id']==voice['active'])
             _,digest=voice_profile(row['profile'],row['delivery'])
             if digest!=row['sha256']:raise ValueError('Voice revision needs review')
-            if row['profile'] not in compatible_profiles:
+            if compatible_profile(row['profile'],compatible_profiles) is None:
                 raise ValueError('Selected voice needs review for this service')
             return copy.deepcopy(row)
