@@ -120,6 +120,19 @@ resume, refusal and the controller relay. Qualify real inference and the
 receiving file and MCP behavior before pointing a dedicated topic at the worker.
 Keep the SDK route selected for all other topics.
 
+For a persistent console profile, set `topicId` to the Gateway session ID as
+a JSON string, for example `"76"`. This is the logical Gateway session ID
+and is distinct from the Telegram thread ID. Run `console-worker.py --check-profile`
+before selecting the profile. A numeric ID cannot bind a Gateway start frame.
+
+When a legacy SDK session was opened in the worker's default directory by a
+restricted attributed turn, a later paired-human input may resume that same
+native session from its original transcript directory. The SDK adds the
+current topic workspace as an allowed directory. The worker and Gateway
+verify the historical scope and session ID before releasing the original.
+A changed account, an unverified binding, or a prior uncertain submission
+does not grant a fresh session or replay.
+
 ### Claude as the integrating conversation
 
 Qualify Code Mode in a separate topic before changing the integrating
