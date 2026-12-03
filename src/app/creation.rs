@@ -509,7 +509,15 @@ async fn execute_claimed(
         app.apply_independent_topic_workspace(&mut template, workspace);
     }
     if let Some(cwd) = empty_cwd {
-        app.apply_independent_topic_workspace(&mut template, cwd);
+        // Claude accepts an owner-selected workspace per turn. Keep the
+        // directory of a newly allocated topic from its first native write.
+        if empty
+            .as_ref()
+            .is_none_or(|selection| selection.harness != crate::execution::Harness::Claude)
+            || folder.is_none()
+        {
+            app.apply_independent_topic_workspace(&mut template, cwd);
+        }
         template.session_prompt = None;
     }
     if intent["context"]["purpose"] == "interview" {

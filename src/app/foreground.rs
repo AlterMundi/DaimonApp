@@ -2719,8 +2719,14 @@ pub(super) async fn run_routed_portable(
             ForegroundEngine::Claude | ForegroundEngine::Qwen | ForegroundEngine::MiniMax
         )
     {
+        let configured = super::creation::empty_workspace(&cfg, profile)?;
+        let permanent = if engine == ForegroundEngine::Claude {
+            store.topic_folder(input.target, input.human_id)?
+        } else {
+            None
+        };
         anyhow::ensure!(
-            super::creation::empty_workspace(&cfg, profile)? == session.cwd,
+            configured == session.cwd || permanent.as_ref() == Some(&session.cwd),
             "Selected topic worker workspace changed"
         );
     }
