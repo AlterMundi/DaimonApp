@@ -2,8 +2,8 @@
 // The caller owns the Matrix broker and the canonical request journal.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { open, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
 
@@ -13,6 +13,39 @@ export const SKILL_NAMESPACE = 'compaii-shared';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
+const MAX_COMPLETE_TEXT_BYTES = 256 * 1024;
+const MAX_REPLY_FIELDS_BYTES = 480 * 1024;
+const FULL_REPLY_NAME = 'respuesta-completa.md';
+
+function utf8Prefix(bytes, limit) {
+  // Streaming mode leaves an incomplete trailing code point undecoded.
+  return new TextDecoder().decode(bytes.subarray(0, limit), { stream: true });
+}
+
+async function boundedRootReply(text, outputDirectory) {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= MAX_RESULT_BYTES) return { text };
+  let suffix = '\n\n(Respuesta parcial. Se alcanzó el límite de entrega.)';
+  let attached = false;
+  if (outputDirectory) {
+    try {
+      await writeFile(join(outputDirectory, FULL_REPLY_NAME), bytes, { flag: 'wx', mode: 0o600 });
+      suffix = `\n\n(Respuesta completa en ${FULL_REPLY_NAME}.)`;
+      attached = true;
+    } catch {
+      // The native result remains successful even if file delivery is unavailable.
+    }
+  }
+  const preview = utf8Prefix(bytes, MAX_RESULT_BYTES - Buffer.byteLength(suffix));
+  const reply = { text: preview.trimEnd() + suffix };
+  if (!attached && bytes.length <= MAX_COMPLETE_TEXT_BYTES) {
+    const complete = { ...reply, completeText: text };
+    // Leave room for native usage/correlation fields in the worker frame.
+    if (Buffer.byteLength(JSON.stringify(complete)) <= MAX_REPLY_FIELDS_BYTES) return complete;
+  }
+  return reply;
+}
+
 const MAX_ACKNOWLEDGEMENT_BYTES = 4000;
 const MAX_ACKNOWLEDGEMENT_QUESTION_BYTES = 1000;
 const ACKNOWLEDGEMENT_SCHEMA = {
@@ -41,7 +74,7 @@ function acknowledgementResult(value) {
   }
   return { text: value.message.trim(), handoffAcknowledgement: { question: value.question?.trim() ?? null } };
 }
-const MAX_CHECKPOINT_CHARS = 3000;
+const MAX_CHECKPOINT_BYTES = 3000;
 const TOOL_SEARCH_MIN_CATALOG = 10;
 
 // Operational guidance for the identity-first variant. Verify the native
@@ -217,7 +250,7 @@ export async function runClaudeTurn({
       if (rootDraft && native?.type === 'content_block_delta' && native.delta?.type === 'text_delta'
           && typeof native.delta.text === 'string' && native.delta.text.length > 0) {
         if (streamingMessage) displayedMessages.add(streamingMessage);
-        progress = { kind: 'draft', text: native.delta.text.slice(0, 512) };
+        progress = { kind: 'draft', text: utf8Prefix(Buffer.from(native.delta.text), 512) };
       }
       const block = native?.content_block;
       if (rootDraft && native?.type === 'content_block_start' && block?.type === 'tool_use'
@@ -232,9 +265,10 @@ export async function runClaudeTurn({
     if (event.type === 'assistant' && attributedReply && !event.ambient
         && typeof event.message?.id === 'string' && !displayedMessages.has(event.message.id)
         && Array.isArray(event.message.content)) {
-      const text = event.message.content
+      const joined = event.message.content
         .filter(block => block?.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text.slice(0, 512)).join('').slice(0, 512);
+        .map(block => utf8Prefix(Buffer.from(block.text), 512)).join('');
+      const text = utf8Prefix(Buffer.from(joined), 512);
       if (text.trim()) {
         displayedMessages.add(event.message.id);
         progress = { kind: 'draft', text };
@@ -427,6 +461,7 @@ export async function runClaudeTurn({
           : profile.bodyGuidance,
       ] : []),
       ...(profile.sessionInstructions ? [profile.sessionInstructions] : []),
+      ...(profile.continuityNotice ? [profile.continuityNotice] : []),
       ...(!profile.outputDirectory && !acknowledgement && !input.nativeGoalCommand ? [
         'If Gateway assigns an output directory, use only the directory in the current input. Otherwise leave files in the project workspace. Never look up another turn’s output directory.',
       ] : []),
@@ -461,6 +496,7 @@ export async function runClaudeTurn({
       prompt: prompt(),
       options: {
         abortController, cwd: profile.cwd, pathToClaudeCodeExecutable: profile.binary,
+        ...(profile.additionalDirectories?.length ? { additionalDirectories: profile.additionalDirectories } : {}),
         ...(steering || onProgress ? { includePartialMessages: true } : {}),
         env: {
           ...profile.env,
@@ -563,7 +599,8 @@ export async function runClaudeTurn({
           goalIteration = iterations;
           if (goalReply && remainingCheckpoints) {
             remainingCheckpoints--;
-            await onProgress({ kind: 'checkpoint', iteration: iterations, text: goalReply.slice(0, MAX_CHECKPOINT_CHARS) });
+            const text = utf8Prefix(Buffer.from(goalReply), MAX_CHECKPOINT_BYTES);
+            await onProgress({ kind: 'checkpoint', iteration: iterations, text });
           }
           goalReply = undefined;
         }
@@ -644,7 +681,7 @@ export async function runClaudeTurn({
       }
       const successful = event.subtype === 'success' && event.is_error === false
         && typeof event.result === 'string' && event.result.trim()
-        && Buffer.byteLength(event.result) <= MAX_RESULT_BYTES;
+        && (!rootOutcome || Buffer.byteLength(event.result) <= MAX_RESULT_BYTES);
       const emptySuccess = event.subtype === 'success' && event.is_error === false
         && typeof event.result === 'string' && !event.result.trim();
       if (!rootOutcome && interruptPending && answered.length === 1 && answered[0] === input.id) {
@@ -668,7 +705,7 @@ export async function runClaudeTurn({
             && receipt.cancelled.every(id => submitted.has(id))) {
           if (successful) {
             return withTurnEvidence({ phase: 'completed', sessionId: input.sessionId,
-              text: event.result, cancelled: receipt.cancelled });
+              ...await boundedRootReply(event.result, profile.outputDirectory), cancelled: receipt.cancelled });
           }
           if (emptySuccess || (event.is_error === true && event.subtype === 'error_during_execution')) {
             return withTurnEvidence({ phase: 'interrupted', sessionId: input.sessionId, cancelled: receipt.cancelled });
@@ -688,7 +725,8 @@ export async function runClaudeTurn({
             ? 'claude_budget_exhausted' : 'claude_result_unqualified';
           return withTurnEvidence({ phase: 'uncertain', reason, sessionId: input.sessionId });
         }
-        rootOutcome = { phase: 'completed', sessionId: input.sessionId, text: event.result };
+        rootOutcome = { phase: 'completed', sessionId: input.sessionId,
+          ...await boundedRootReply(event.result, profile.outputDirectory) };
         steering?.close();
         if (consumed.length) await steering.result(consumed, null);
         if (interruptSignal?.aborted) return withTurnEvidence(rootOutcome);

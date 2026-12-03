@@ -46,10 +46,11 @@ function validSkillContinuity(value) {
   const fields = ['layoutRevision'];
   if (Object.hasOwn(value ?? {}, 'previousRevision')) fields.push('previousRevision');
   if (Object.hasOwn(value ?? {}, 'layoutMembers')) fields.push('layoutMembers');
+  if (Object.hasOwn(value ?? {}, 'inventoryRevision')) fields.push('inventoryRevision');
   if (!closed(value, fields) || typeof value.layoutRevision !== 'string'
     || !SCOPE_HASH.test(value.layoutRevision)
-    || (fields.includes('previousRevision') && (typeof value.previousRevision !== 'string'
-      || !SCOPE_HASH.test(value.previousRevision)))) return false;
+    || ['previousRevision', 'inventoryRevision'].some(field => fields.includes(field)
+      && (typeof value[field] !== 'string' || !SCOPE_HASH.test(value[field])))) return false;
   if (!fields.includes('layoutMembers')) return true;
   const members = value.layoutMembers;
   return members && typeof members === 'object' && !Array.isArray(members)
@@ -423,11 +424,15 @@ async function sharedSkillInventory(root) {
   return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex'), layoutMembers };
 }
 
+function compatibleSkillLayout(continuity, inventory) {
+  return continuity && (continuity.layoutRevision === inventory.layoutRevision
+    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
+      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)));
+}
+
 function skillScopeRevision(profile, inventory) {
   const continuity = profile.skillContinuity;
-  if (continuity && (continuity.layoutRevision === inventory.layoutRevision
-    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
-      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)))) {
+  if (compatibleSkillLayout(continuity, inventory)) {
     return continuity.previousRevision ?? 'skill-layout/v1:' + continuity.layoutRevision;
   }
   const anchor = profile.skillResumeAnchor;
@@ -918,10 +923,22 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const scopeInputs = [profile, binding ?? '', skillScopeRevision(profile, skills), foundation,
-      hostTools, fullAccess, scopeController, sessionInstructions];
-    const continuityScope = turnScope(...scopeInputs);
-    const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
+    const forSkills = (revision, chat) => turnScope(profile, binding ?? '', revision,
+      foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
+    const selectedSkillRevision = skillScopeRevision(profile, skills);
+    const continuityScope = forSkills(selectedSkillRevision);
+    const activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
+    const resumeScopes = new Set([continuityScope, activeScope]);
+    // Topics started before an owner selected the compatible layout may be
+    // indexed by its exact inventory digest. Keep the original scope for
+    // those sessions. All other scope coordinates are still recomputed.
+    if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+      for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+        if (!revision) continue;
+        resumeScopes.add(forSkills(revision));
+        if (messaging) resumeScopes.add(forSkills(revision, messaging));
+      }
+    }
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
     let relocated;
@@ -956,16 +973,42 @@ async function main() {
           scope: [beforeActive, activeScope].includes(prior.scope) && messaging ? activeScope : continuityScope };
       }
     }
-    const previous = relocated ?? [first.resume, ...alternates].find(prior =>
-      prior?.scope === continuityScope || prior?.scope === activeScope);
+    const candidates = [first.resume, ...alternates];
+    const previous = relocated ?? candidates.find(prior => resumeScopes.has(prior?.scope));
     if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
         phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
       } }, stop.signal);
       return;
     }
+    // Earlier routed turns used the configured working directory and a
+    // restricted tool set. Recompute that exact scope for the same body,
+    // account, and instructions, only for a direct paired human original.
+    // Gateway supplies the eligible native binding and verifies it again
+    // before exposure. Keep the native directory so the SDK finds its history.
+    const restrictedScopes = new Set();
+    if (!previous && first.humanOriginal === true && workspace !== undefined
+      && workspace !== profileCwd && !nativeGoalCommand) {
+      const legacyProfile = { ...profile, cwd: profileCwd };
+      restrictedScopes.add(turnScope(legacyProfile, binding ?? '', selectedSkillRevision,
+        foundation, [], false, false, sessionInstructions, undefined));
+      if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+        for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+          if (revision) restrictedScopes.add(turnScope(legacyProfile, binding ?? '', revision,
+            foundation, [], false, false, sessionInstructions, undefined));
+        }
+      }
+    }
+    const legacy = candidates.find(prior => restrictedScopes.has(prior?.scope));
+    const legacyDirectory = legacy ? await directoryIdentity(profileCwd).catch(() => undefined) : undefined;
+    if (legacy && !legacyDirectory) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+        outcome: { phase: 'not_submitted', reason: 'claude_workspace_unavailable' },
+      }, stop.signal);
+      return;
+    }
     const continuedAccount = account?.previousScope === first.resume?.scope && account?.previousScope !== undefined;
-    const retained = previous ?? (continuedAccount ? first.resume : undefined);
+    const retained = previous ?? legacy ?? (continuedAccount ? first.resume : undefined);
     if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
         outcome: { phase: 'not_submitted', reason: 'claude_pinned_subscription_scope_unavailable' },
@@ -990,6 +1033,7 @@ async function main() {
           || await directoryIdentity(workspace).catch(() => undefined) !== selectedDirectory) return false;
         current = { ...current, cwd: workspace };
       }
+      if (legacy && await directoryIdentity(profileCwd).catch(() => undefined) !== legacyDirectory) return false;
       if (!Object.keys(expectedBody).every(key => current.body[key] === expectedBody[key])) return false;
       const [bytes, inventory, currentFoundation, currentGuidance, currentMessaging] = await Promise.all([
         sharedDmkBinding(current), sharedSkillInventory(current.sharedSkillsDirectory), matrixFoundation(current),
@@ -1147,10 +1191,15 @@ async function main() {
         handoffAcknowledgement,
         historySeed: recoveredHistory,
         interruption: resume ? undefined : interruption,
-        quotaBoundary: previous?.quotaBoundary === true,
+        quotaBoundary: retained?.quotaBoundary === true,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
-        binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,
+        binary: profile.binary, cwd: legacy ? profileCwd : profile.cwd, cliVersion: profile.cliVersion,
+        ...(!legacy ? {} : {
+          additionalDirectories: profile.cwd === profileCwd ? [] : [profile.cwd],
+          continuityNotice: 'Gateway resumed this exact Claude session from a legacy restricted turn. The current execution uses the paired human context and current instructions.' +
+            (profile.cwd === profileCwd ? '' : ` Your topic workspace is ${JSON.stringify(profile.cwd)}. Use that workspace for project work. Claude started from the original native directory to preserve its session history.`),
+        }),
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
