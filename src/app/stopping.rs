@@ -135,18 +135,23 @@ pub(super) async fn command(
             "Topic owner changed"
         );
         let worker = app.workers.lock().await.get(&key).cloned();
-        let requested = worker.is_some_and(|worker| {
+        let requested = if let Some(worker) = worker {
             let cancel = worker.cancel.lock().expect("cancel mutex poisoned");
-            let steer = worker.steer.lock().expect("steer mutex poisoned");
-            if let (Some(cancel), Some(steer)) = (&*cancel, &*steer)
-                && steer.turn_id == local_turn
-                && !cancel.is_cancelled()
+            let token = cancel.as_ref().filter(|token| !token.is_cancelled());
+            if let Some(token) = token
+                && app
+                    .shared
+                    .store
+                    .owned_topic_turn_running(key, human, local_turn)?
             {
-                cancel.cancel();
-                return true;
+                token.cancel();
+                true
+            } else {
+                false
             }
+        } else {
             false
-        });
+        };
         return Ok(json!({"thread_id": thread_id, "local_turn": local_turn,
             "interruption_requested": requested}));
     }
