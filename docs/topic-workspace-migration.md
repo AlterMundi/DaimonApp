@@ -6,6 +6,11 @@ owned topic. Dry runs and qualification use a disposable topic. Production
 selection starts with one CompAII topic at the end of the roadmap, then the
 remaining CompAII topics, followed by one being at a time.
 
+The owner can run `topics workspace plan TOPIC SESSION_ID [CANONICAL_REPO]`
+through the existing Gateway control route. It reads the current claim and
+working directory and, when supplied, pins the selected canonical Git HEAD.
+It does not allocate a folder, clone, write checkpoints, or switch cwd.
+
 ## Operation contract
 
 1. Resolve the immutable logical topic and signed owner, current harness,
