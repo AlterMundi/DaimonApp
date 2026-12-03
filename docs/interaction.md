@@ -40,9 +40,12 @@ Use the same creation reference when inspecting an attempt.
 
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-worker/v3`, submit
+When `create.empty_profile` advertises `owner-selected-worker/v4`, submit
 the exact human original, title and reason, an empty `context_selectors`
 list, and an `empty_profile` selecting an installed direct worker.
+For Codex, Gateway allocates a permanent topic workspace. Omit both model
+fields for the receiving defaults, or supply an exact model and effort from
+the signed-in Codex catalog. The older v3 capability lacks Codex selection.
 For Antigravity, include the exact configured `model` and `effort`. For
 Claude, Qwen and MiniMax, specify only `harness`. Their owner-installed
 profiles select the account and model. Claude requires a direct worker with

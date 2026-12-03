@@ -955,8 +955,9 @@ impl Store {
             "SELECT s.id FROM sessions s
             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
             AND s.codex_thread_id IS NULL AND s.force_fresh_thread=1
-            -- A new Claude topic with a permanent folder starts in that folder.
-            AND (s.cwd=?4 OR (?5 AND s.topic_folder_owner=?3 AND s.cwd=s.topic_folder))
+            AND ((NOT ?6 AND s.cwd=?4)
+                OR ((?5 OR ?6) AND s.cwd=s.topic_folder AND s.topic_folder_owner=?3
+                    AND s.topic_folder_claim IS NOT NULL))
             AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id)
             AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id)",
             params![
@@ -964,7 +965,8 @@ impl Store {
                 topic,
                 human,
                 d["context"]["empty_workspace"].as_str(),
-                selected.harness == crate::execution::Harness::Claude
+                selected.harness == crate::execution::Harness::Claude,
+                selected.harness == crate::execution::Harness::Codex
             ],
             |row| row.get(0),
         )?;
