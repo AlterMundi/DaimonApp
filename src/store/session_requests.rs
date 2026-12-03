@@ -5,6 +5,7 @@ use crate::interaction::{InputReference, Instruction, RequestRelation, SourceInp
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) mod acknowledgements;
 pub(super) mod holds;
 
 pub(crate) const MAX_LOCAL_SESSION_DEPENDENCIES: i64 = 16;
@@ -78,6 +79,22 @@ fn result_status_on(
     result: &str,
     helper: &Instruction,
 ) -> Result<Option<&'static str>> {
+    if delivery.internal == Some(true)
+        && !delivery.declared
+        && helper.phase == crate::interaction::TransportPhase::Accepted
+        && helper.native_input_accepted
+        && let Some(receipt) = helper.claude_goal_control.as_ref()
+            .and_then(|control| control["receipt"].as_str())
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results
+               WHERE id=?1 AND local_turn=?2 AND native_thread=?3 AND native_turn=?4 AND item_id=?5)",
+            params![result, helper.local_turn, helper.native_thread, helper.native_turn,
+                format!("claude-correction:{}:{receipt}", helper.id)],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Some("goal_control_confirmed"));
+    }
     let (current, correction) = super::routing::delivery_freshness(conn, delivery)?;
     if correction || (delivery.declared && (!current || !delivery.covered.contains(&helper.id))) {
         return Ok(None);
@@ -238,9 +255,7 @@ fn local_portable_route(
 ) -> Result<Option<crate::interaction::ForegroundAdmission<'_>>> {
     let route = config.and_then(|cfg| cfg.portable_route(target));
     anyhow::ensure!(
-        route.is_none_or(|(engine, worker)| engine
-            .attributed_handoff_text_limit(worker.agy_cli)
-            .is_some()),
+        route.is_none_or(|(engine, worker)| worker.supports_attributed_handoffs(engine)),
         "This portable harness does not support attributed session dependencies"
     );
     Ok(route.map(|(engine, worker)| (engine, &worker.transport.source, worker.agy_cli)))
@@ -606,21 +621,26 @@ pub(super) fn relayed_telegram_original_on(
     };
     let mut stmt = conn.prepare(
         "SELECT r.id,p.id,i.id,x.channel
-         FROM interaction_direct_parents direct
-         JOIN interaction_instructions p ON p.id=direct.instruction
+         FROM interaction_instructions p
          JOIN interaction_sources x ON x.id=p.input_id
          JOIN interaction_session_requests r ON r.parent_instruction=p.id AND r.human_id=x.human_id
          JOIN interaction_instructions i ON i.id=r.target_instruction
          JOIN interaction_session_authors a ON a.input_id=i.input_id
          JOIN sessions e ON e.id=i.session_id
-         JOIN native_input_receipts n ON n.update_id=x.update_id
-           AND n.native_thread=json_extract(p.doc,'$.native_thread')
-           AND n.native_turn=json_extract(p.doc,'$.native_turn')
          WHERE x.update_id=?1 AND x.human_id=?2 AND x.channel LIKE 'telegram:%'
            AND x.origin_chat=?3 AND NOT (x.origin_chat=?5 AND x.origin_thread=?6)
            AND (?4 IS NULL OR x.origin_thread=?4)
            AND r.caller_chat=x.origin_chat AND r.caller_topic=x.origin_thread
            AND e.chat_id=?5 AND e.thread_id=?6 AND e.creator_user_id=?2
+           AND (
+             (EXISTS(SELECT 1 FROM interaction_direct_parents direct WHERE direct.instruction=p.id)
+               AND EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=x.update_id
+                   AND n.native_thread=json_extract(p.doc,'$.native_thread')
+                   AND n.native_turn=json_extract(p.doc,'$.native_turn')))
+             OR (json_extract(p.doc,'$.native_input_accepted')=1
+               AND json_extract(p.doc,'$.target_execution.harness') IN ('claude','antigravity','qwen','minimax','muse','goose')
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors actor WHERE actor.input_id=p.input_id))
+           )
            AND p.phase='accepted' AND i.phase='accepted' AND r.phase='requested'
            AND json_extract(a.doc,'$.kind')='session_request'
            AND json_extract(a.doc,'$.local_request')=r.id
@@ -668,19 +688,49 @@ pub(super) fn relayed_telegram_original_on(
     {
         return Ok(None);
     }
-    let (source, message) = super::dialogue::original_owned_on(
-        conn,
-        original.target,
-        human,
-        original
-            .native_thread
-            .as_deref()
-            .context("Relay original native binding missing")?,
-        reference,
-        channel,
-        false,
-    )?;
-    let message = message.context("Relay original is not a Telegram message")?;
+    let portable = original
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable());
+    let (source, message) = if portable {
+        let source = super::routing::source_on(conn, &original.id, human)?;
+        if source.update_id != Some(update)
+            || source.channel != *channel
+            || source.origin.chat_id != original.target.chat_id
+            || source.origin.thread_id != original.target.thread_id
+            || !paired_original_on(conn, &original, &source)?
+            || original.admission_epoch.as_deref()
+                != Some(super::stopping::admission_epoch_on(conn, original.target)?.as_str())
+        {
+            return Ok(None);
+        }
+        let (raw, group): (String, Option<String>) = conn.query_row(
+            "SELECT payload_json,media_group_id FROM incoming_updates WHERE update_id=?1",
+            [update],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let message = crate::telegram::Update::from_journal(&raw, group)?
+            .message
+            .context("Relay original is not a Telegram message")?;
+        (source, message)
+    } else {
+        let (source, message) = super::dialogue::original_owned_on(
+            conn,
+            original.target,
+            human,
+            original
+                .native_thread
+                .as_deref()
+                .context("Relay original native binding missing")?,
+            reference,
+            channel,
+            false,
+        )?;
+        (
+            source,
+            message.context("Relay original is not a Telegram message")?,
+        )
+    };
     if message
         .from
         .as_ref()
@@ -905,12 +955,17 @@ pub(super) fn withdraw_local_requests_on(conn: &Connection, caller: SessionKey) 
 
 impl Store {
     pub(super) fn init_session_requests(&self) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute_batch(
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS interaction_session_requests(id TEXT PRIMARY KEY,human_id INTEGER NOT NULL,caller_chat INTEGER NOT NULL,caller_topic INTEGER NOT NULL,parent_instruction TEXT NOT NULL,target_instruction TEXT NOT NULL UNIQUE,phase TEXT NOT NULL,doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS interaction_session_authors(input_id TEXT PRIMARY KEY REFERENCES interaction_sources(id),doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS interaction_session_withdrawals(parent_instruction TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS interaction_direct_parents(instruction TEXT PRIMARY KEY REFERENCES interaction_instructions(id) ON DELETE CASCADE);"
         )?;
+        acknowledgements::init_on(&tx)?;
+        acknowledgements::recover_on(&tx, &self.instance_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1279,6 +1334,7 @@ impl Store {
                 || matches!(
                     engine,
                     crate::interaction::ForegroundEngine::Muse
+                        | crate::interaction::ForegroundEngine::Goose
                         | crate::interaction::ForegroundEngine::Qwen
                         | crate::interaction::ForegroundEngine::MiniMax
                 )
@@ -1769,7 +1825,8 @@ impl Store {
         let Some(result_status) = result_status_on(&tx, &d, &result_id, &helper)? else {
             return Ok(None);
         };
-        let progress = result_status != "completed";
+        let goal_control = result_status == "goal_control_confirmed";
+        let progress = !goal_control && result_status != "completed";
         let event = if progress {
             let event = progress_event(&call.id, &result_id);
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_sources WHERE channel='local-session-result' AND event_id=?1)",
@@ -1814,6 +1871,7 @@ impl Store {
             d.body.chars().take(16000).collect()
         };
         let status = match result_status {
+            "goal_control_confirmed" => "Gateway verified the exact native goal control receipt.",
             "progress" => "Worker reported progress and left this dependency open.",
             "final_unconfirmed" => {
                 "Native final answer retained. Task completion was not declared and the dependency stays open."
@@ -1856,6 +1914,9 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut author = json!({"kind":"session_result","session":helper.target,"native_thread":result_native,"native_turn":result_turn,"parent_instruction":call.parent_instruction,"local_request":call.id,"canonical_result":result_id,"authorized_human":human});
+        if goal_control {
+            author["result_origin"] = json!("native_goal_control");
+        }
         if progress {
             author["dependency_status"] = json!("progress");
             author["result_status"] = json!(result_status);
@@ -2526,9 +2587,9 @@ mod tests {
             let mut recovery = store.resident_recoveries().unwrap().pop().unwrap();
             assert_eq!(recovery.instruction.id, delivered.id);
             recovery.cursor += 1;
-            assert!(!store.adopt_resident_recovery(&recovery, &[]).unwrap());
+            assert!(!store.adopt_resident_recovery(&recovery, &[], &[]).unwrap());
             recovery.cursor -= 1;
-            assert!(store.adopt_resident_recovery(&recovery, &[]).unwrap());
+            assert!(store.adopt_resident_recovery(&recovery, &[], &[]).unwrap());
             assert!(
                 !store
                     .interaction_session_input_allowed(&delivered.id, 100)
@@ -3919,6 +3980,322 @@ mod tests {
             .filter(|(kind, _)| kind == "handoff_outcome")
             .collect();
         assert_eq!(sent8.len(), 4);
+    }
+
+    #[test]
+    fn handoff_acknowledgement_keeps_the_original_unsent_and_fences_work() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let target = setup(&store, 10);
+        let admission = |name, text, visible| -> Result<(Instruction, TurnRequest)> {
+            let (_, input, _) = store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                name,
+                target.key,
+                text,
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(visible),
+                None,
+                false,
+            )?;
+            let request = TurnRequest {
+                session_key: target.key,
+                from_user_id: 100,
+                prompt: input.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            Ok((input, request))
+        };
+        let (first, request) = admission("ask-before-work", "Summarize the project.", true)?;
+        let (local, paired) = store
+            .begin_routed_portable_mode(&first, &request, true)?
+            .unwrap();
+        assert!(paired);
+        let native = Uuid::new_v4().to_string();
+        let prepared = json!({"native_session_id":native,"native_session_scope":"a".repeat(64)});
+        assert!(store.expose_routed_portable(
+            &first,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        assert_eq!(
+            store
+                .interaction_instruction(&first.id, 100)?
+                .unwrap()
+                .phase,
+            P::Queued
+        );
+        let outcome = json!({"phase":"completed","sessionId":native,"text":"I will read the project.",
+            "handoffAcknowledgement":{"question":"Which workspace?"}});
+        store.finish_routed_handoff_acknowledgement(&first, local, &outcome, true)?;
+        let observed =
+            serde_json::to_value(store.handoff_acknowledgement(&first.id, 100)?.unwrap())?;
+        assert_eq!(observed["phase"], "answered");
+        assert_eq!(observed["native_session"], native);
+        // A worker question is ordinary acknowledgement text; it does not gate work.
+        assert!(observed["question"].is_null());
+        assert_eq!(
+            store
+                .interaction_instruction(&first.id, 100)?
+                .unwrap()
+                .phase,
+            P::RetainedUnsent
+        );
+        assert!(store.handoff_acknowledgement(&first.id, 101)?.is_none());
+        assert!(
+            store
+                .finish_routed_handoff_acknowledgement(&first, local, &outcome, true)
+                .is_err()
+        );
+
+        let send = |topic| -> Result<Vec<(String, bool)>> {
+            let mut seen = vec![];
+            let key = SessionKey::new(100, Some(topic));
+            while let Some(p) = store.topic_publication_claim(key, 100)? {
+                let parts = store.topic_publication_parts(p.id, std::slice::from_ref(&p.body))?;
+                assert_eq!(parts.len(), 1);
+                assert!(store.topic_publication_reserve(p.id, 0)?);
+                store.topic_publication_receipt(p.id, 0, Some(1000 + p.id), false)?;
+                store.topic_publication_finish(p.id)?;
+                if p.kind == "handoff_acknowledgement" {
+                    seen.push((p.body, p.direct));
+                }
+            }
+            Ok(seen)
+        };
+        let destination = send(target.key.thread_id)?;
+        assert_eq!(destination.len(), 1);
+        assert!(destination[0].0.starts_with("← Response to request from #"));
+        assert!(destination[0].0.ends_with("I will read the project."));
+        let origin = send(caller.key.thread_id)?;
+        assert_eq!(origin.len(), 1);
+        assert!(origin[0].0.starts_with("→ Response from #"));
+        assert!(send(target.key.thread_id)?.is_empty());
+        assert!(send(caller.key.thread_id)?.is_empty());
+
+        // Both publications are confirmed, so the original is admitted once.
+        let released = store.requeue_acknowledged_handoffs(100, &[])?;
+        assert_eq!(
+            released.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str()]
+        );
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+
+        let (ready, work_request) = admission("ready-to-work", "Read the project.", true)?;
+        let (ready_ack, _) = store
+            .begin_routed_portable_mode(&ready, &work_request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &ready,
+            ready_ack,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        let mut no_question = outcome.clone();
+        no_question["handoffAcknowledgement"]["question"] = Value::Null;
+        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &no_question, true)?;
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert_eq!(send(target.key.thread_id)?.len(), 1);
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert_eq!(send(caller.key.thread_id)?.len(), 1);
+
+        let (private, request) = admission("private-ack", "Read only the draft.", false)?;
+        let (local, _) = store
+            .begin_routed_portable_mode(&private, &request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &private,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        store.finish_routed_handoff_acknowledgement(&private, local, &no_question, true)?;
+        // Leave the destination's private acknowledgement exposed but without
+        // a Telegram receipt. The other topic must never get a copy.
+        let attempted = store.topic_publication_claim(target.key, 100)?.unwrap();
+        assert_eq!(attempted.kind, "handoff_acknowledgement");
+        assert_eq!(
+            store
+                .topic_publication_parts(attempted.id, std::slice::from_ref(&attempted.body))?
+                .len(),
+            1,
+        );
+        assert!(store.topic_publication_reserve(attempted.id, 0)?);
+        assert!(send(caller.key.thread_id)?.is_empty());
+
+        let (_, app, _) = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "no-telegram-work",
+            target.key,
+            "Read without Telegram.",
+            &Default::default(),
+            None,
+            Some(&profile),
+            Some(true),
+            None,
+            false,
+        )?;
+        let (app_ack, _) = store
+            .begin_routed_portable_mode(&app, &work_request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &app,
+            app_ack,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            },
+        )?);
+        let mut app_outcome = no_question.clone();
+        app_outcome["text"] = json!("I can read this from the app.");
+        store.finish_routed_handoff_acknowledgement(&app, app_ack, &app_outcome, false)?;
+        {
+            let conn = store.conn.lock().unwrap();
+            let published: i64 = conn.query_row(
+                "SELECT count(*) FROM visible_handoff_acknowledgements
+                 WHERE body LIKE '%I can read this from the app.%' AND phase='ready'
+                 AND wait_for_telegram=0",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(published, 2);
+        }
+        let (second, request) = admission("wait-for-native-proof", "Read the notes.", false)?;
+        let (local, _) = store
+            .begin_routed_portable_mode(&second, &request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &second,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        // The next writer may inspect the durable record, but cannot claim the
+        // submitted acknowledgement again or convert it into work.
+        let path = file.path();
+        drop(store);
+        let store = Store::open(path, &[100], &defaults)?;
+        let conn = store.conn.lock().unwrap();
+        assert!(acknowledgements::exists_on(&conn, &second.id)?);
+        assert!(!acknowledgements::submit_on(
+            &conn,
+            &second.id,
+            local,
+            &store.instance_id,
+            &native
+        )?);
+        assert_eq!(
+            conn.query_row(
+                "SELECT phase FROM topic_publications WHERE id=?1",
+                [attempted.id],
+                |row| row.get::<_, String>(0)
+            )?,
+            "uncertain"
+        );
+        let app_publications: i64 = conn.query_row(
+            "SELECT count(*) FROM visible_handoff_acknowledgements
+             WHERE wait_for_telegram=0 AND phase='ready'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(app_publications, 2);
+        drop(conn);
+        let observed =
+            serde_json::to_value(store.handoff_acknowledgement(&second.id, 100)?.unwrap())?;
+        assert_eq!(observed["phase"], "uncertain");
+
+        let entry_page = store.interaction_presentation_list(100, caller.key, 0, 0)?;
+        let ack = entry_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| {
+                source["kind"] == "integrator_handoff_acknowledgement"
+                    && source["preview"]
+                        .as_str()
+                        .unwrap()
+                        .contains("I can read this from the app.")
+            })
+            .unwrap();
+        assert_eq!(ack["completed"], Value::Null);
+        let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
+        assert_eq!(
+            inputs.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [ready.id.as_str(), app.id.as_str()]
+        );
+        // The earlier release belonged to the replaced writer; use one admitted now.
+        let work = &inputs[0];
+        assert_eq!(work.text, ready.text);
+        assert!(work.local_turn.is_none());
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert!(
+            store
+                .begin_routed_portable_mode(work, &work_request, true)?
+                .is_none()
+        );
+        let (local, _) = store.begin_routed_portable(work, &work_request)?.unwrap();
+        assert_ne!(local, ready_ack);
+        let wrong_scope = json!({"native_session_id":native,"native_session_scope":"b".repeat(64)});
+        assert!(!store.expose_routed_portable(
+            work,
+            local,
+            &json!({}),
+            &wrong_scope,
+            true,
+            Default::default(),
+        )?);
+        assert!(store.expose_routed_portable(
+            work,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            Default::default(),
+        )?);
+        let submitted = store.interaction_instruction(&work.id, 100)?.unwrap();
+        assert_eq!(submitted.phase, P::Submitting);
+        assert_eq!(submitted.native_thread.as_deref(), Some(native.as_str()));
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        Ok(())
     }
 
     #[test]

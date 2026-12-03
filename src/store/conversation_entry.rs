@@ -22,6 +22,10 @@ impl Store {
         conn.execute_batch(&format!("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS conversation_entry_generations(
             session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
             generation TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS claude_native_renewals(
+                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                generation TEXT NOT NULL, predecessor_turn INTEGER NOT NULL REFERENCES turns(id),
+                original TEXT NOT NULL UNIQUE, PRIMARY KEY(session_id,generation,predecessor_turn));
             INSERT OR IGNORE INTO conversation_entry_generations(session_id,generation)
             SELECT id,lower(hex(randomblob(16))) FROM sessions;
             CREATE TRIGGER IF NOT EXISTS conversation_entry_created AFTER INSERT ON sessions BEGIN

@@ -7,6 +7,7 @@ goals and queued corrections keep running natively. Each Gateway turn pastes
 its input into the console, follows the native transcript for acceptance,
 progress and the final answer, and reports the usual worker outcome.
 """
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import re
 import select
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -129,6 +131,15 @@ class Console:
         except FileNotFoundError:
             return None
 
+    def unit_status(self):
+        return subprocess.run(["systemctl", "--user", "is-active", self.name],
+                              env=systemd_env(), capture_output=True, text=True, timeout=10)
+
+    def has_no_resident_writer(self):
+        unit = self.unit_status()
+        return (unit.returncode in (3, 4) and unit.stdout.strip() == "inactive"
+                and not self.server_alive() and not (self.state / "turn-active").exists())
+
     def stop(self):
         subprocess.run(["systemctl", "--user", "stop", self.name], env=systemd_env(),
                        capture_output=True, timeout=20)
@@ -164,15 +175,29 @@ class Console:
     def key(self, name):
         self.tmux("send-keys", "-t", "main", name)
 
-    def ready(self, timeout=60):
+    def ready(self, timeout=60, *, code_mode=False):
         """Clear first-run prompts and wait for the input prompt."""
         deadline = time.monotonic() + timeout
+        code_mode_confirmed = False
         while time.monotonic() < deadline:
-            visible = re.sub(r"\s+", "", self.screen())
+            screen = self.screen()
+            visible = re.sub(r"\s+", "", screen)
             if "CLAUDE_EXITED=" in visible:
                 (self.state / "last-screen.txt").write_text(self.screen())
                 raise ValueError("Console exited")
-            if "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
+            if ("Code Mode (experimental)" in screen and "Yes, turn on Code Mode" in screen
+                    and "No, start without it" in screen):
+                if not code_mode:
+                    raise ValueError("Unexpected Code Mode confirmation")
+                selected_no = re.search(r"^\s*❯\s*No, start without it\s*$", screen, re.M)
+                selected_yes = re.search(r"^\s*❯\s*Yes, turn on Code Mode\s*$", screen, re.M)
+                if not code_mode_confirmed and selected_no:
+                    self.key("Down")
+                    time.sleep(.3)
+                if not code_mode_confirmed and (selected_no or selected_yes):
+                    self.key("Enter")
+                    code_mode_confirmed = True
+            elif "Yes,Itrustthisfolder" in visible or "Yes,Iaccept" in visible:
                 self.key("Down")
                 time.sleep(.3)
                 self.key("Enter")
@@ -180,7 +205,7 @@ class Console:
                 raise ValueError("Console login required")
             elif "Choosethetextstyle" in visible or "PressEntertocontinue" in visible:
                 self.key("Enter")
-            elif "❯" in self.screen() and ("shift+tab" in self.screen() or "for shortcuts" in self.screen()):
+            elif "❯" in screen and ("shift+tab" in screen or "for shortcuts" in screen):
                 return True
             time.sleep(.5)
         (self.state / "last-screen.txt").write_text(self.screen())
@@ -231,6 +256,56 @@ def prompt_of(row):
     if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
         return attachment.get("prompt") or ""
     return None
+
+
+def retained_terminal_receipt(path, native, input_id):
+    """Read a finished original from the pinned console's native transcript."""
+    marker = f"[Gateway original {input_id}]"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_mode & 0o022:
+            raise ValueError("Unsafe native transcript")
+        offset = max(0, before.st_size - 16 * 1024 * 1024)
+        stream.seek(offset)
+        data = stream.read(before.st_size - offset)
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError("Native transcript changed during observation")
+    if offset:
+        _, _, data = data.partition(b"\n")
+    data = data[:data.rfind(b"\n") + 1]
+    root = answer = summary = terminal = None
+    for line in data.splitlines():
+        row = json.loads(line)
+        if row.get("sessionId") != native or row.get("isSidechain"):
+            continue
+        prompt = prompt_of(row)
+        if prompt is not None and marker in prompt:
+            if root is not None or row.get("type") != "user":
+                raise ValueError("Ambiguous original in native transcript")
+            root = row
+        elif root is not None and terminal is None:
+            if prompt is not None and row.get("type") == "user":
+                raise ValueError("A different prompt precedes the terminal receipt")
+            if row.get("type") == "assistant":
+                message = row.get("message") or {}
+                answer = row if message.get("stop_reason") == "end_turn" and text_of(row).strip() else None
+                summary = None
+            if answer and row.get("type") == "system":
+                if (row.get("subtype") == "stop_hook_summary" and row.get("parentUuid") == answer.get("uuid")
+                        and row.get("preventedContinuation") is False):
+                    summary = row
+                elif (summary and row.get("subtype") == "turn_duration"
+                      and row.get("parentUuid") == summary.get("uuid")):
+                    terminal = row
+    if not all(row and cmw.canonical_uuid(row.get("uuid")) for row in (root, answer, summary, terminal)):
+        raise ValueError("No exact terminal receipt for the original")
+    text = text_of(answer).strip()
+    if len(text.encode()) > 65000:
+        raise ValueError("Native answer exceeds the retained result bound")
+    return {"inputId": input_id, "sessionId": native, "rootId": root["uuid"],
+            "answerId": answer["uuid"], "terminalId": terminal["uuid"], "text": text}
 
 
 def trust_workspace(config, workspace):
@@ -383,6 +458,17 @@ def main(path):
     def outcome(value):
         cmw.send(coordinates, "outcome", outcome=value)
 
+    acknowledgement = start.get("handoffAcknowledgement") is True
+    if "handoffAcknowledgement" in start and (
+        not acknowledgement or start.get("humanOriginal") is not False
+        or start.get("routedHuman") is not True or start.get("routedHostAccess") is not True
+        or "controller" in start or "nativeGoalCommand" in start or start.get("attachments")
+        or start.get("resumeAlternates") and not start.get("resume")
+        or start.get("workspace") != profile["workspace"]
+    ):
+        outcome({"phase": "not_submitted", "reason": "console_acknowledgement_input_not_supported"})
+        return
+
     text = start.get("text")
     selection = start.get("selection") if isinstance(start.get("selection"), dict) else {}
     profile["model"] = selection.get("model", profile["model"])
@@ -393,10 +479,27 @@ def main(path):
             or (not text.strip() and not start.get("attachments")) or len(text.encode()) > 16 * 1024):
         outcome({"phase": "not_submitted", "reason": "console_input_not_supported"})
         return
+    console = Console(profile["topicId"])
+    fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
+            return
+        run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, lease.fileno())
+
+
+def run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, writer_fd):
+    text = start["text"]
     workspace = profile["workspace"]
     selected = [start.get("resume"), *start.get("resumeAlternates", [])]
     prior = next((item for item in selected if item and cmw.canonical_uuid(item.get("sessionId"))
                   and cmw.workspace_transcript(config, workspace, item["sessionId"]).exists()), None)
+    if selected[0] and (not prior or (acknowledgement and selected[0] is not prior)):
+        outcome({"phase": "not_submitted", "reason": "claude_resume_session_missing",
+                 "resumeUnavailable": {key: selected[0][key] for key in ("sessionId", "scope")}})
+        return
     native = prior["sessionId"] if prior else start["freshNativeSessionId"]
     if prior and isinstance(prior.get("scope"), str):
         scope = prior["scope"]
@@ -404,21 +507,32 @@ def main(path):
     if not cmw.account_verified(profile, env):
         outcome({"phase": "not_submitted", "reason": "console_subscription_unverified"})
         return
-    console = Console(profile["topicId"])
+    if acknowledgement:
+        if text.lstrip().startswith("/") or any(ord(char) < 32 and char not in "\n\t" for char in text):
+            outcome({"phase": "not_submitted", "reason": "console_acknowledgement_input_not_supported"})
+        elif transcript.exists() != bool(prior):
+            outcome({"phase": "not_submitted", "reason": "console_transcript_selection_changed"})
+        elif not console.has_no_resident_writer():
+            outcome({"phase": "not_submitted", "reason": "console_acknowledgement_resident_writer_present"})
+        else:
+            packet = cmw.contextual_packet(start, text)
+            # The child keeps the same lease if this collector exits first.
+            outcome(cmw.acknowledge(profile, env, native, prior, scope, start, coordinates, packet,
+                                    writer_fd=writer_fd))
+        return
     controller = start.get("controller") is True
     command_turn = text.lstrip().startswith("/") and "\n" not in text.strip()
     packet = text.strip() if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
-    unit_active = subprocess.run(["systemctl", "--user", "is-active", console.name], env=systemd_env(),
-                                 capture_output=True, text=True, timeout=10).stdout.strip() == "active"
+    unit_active = console.unit_status().stdout.strip() == "active"
     if console.running_session() != native or not unit_active:
         trust_workspace(config, workspace)
         command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
         console.start(command, workspace, env)
         console.session_file().write_text(native)
         try:
-            console.ready()
+            console.ready(code_mode=profile.get("codeMode") is True)
         except ValueError as error:
             console.stop()
             outcome({"phase": "not_submitted", "reason": "console_" + re.sub(r"\W+", "_", str(error).lower())})
@@ -468,6 +582,9 @@ def main(path):
     accepted_steers = set()
     pending_steers = {}
     last_text = ""
+    final_answer_id = None
+    final_summary_id = None
+    transcript_finished_at = None
     stop_seen_at = None
     interrupted = False
     interrupted_at = 0.0
@@ -513,6 +630,7 @@ def main(path):
                         cmw.send(coordinates, "native_progress",
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
+                    final_answer_id = final_summary_id = transcript_finished_at = None
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
                     body = text_of(row).strip()
                     if body:
@@ -521,6 +639,19 @@ def main(path):
                             cmw.send(coordinates, "native_progress",
                                      progress={"kind": "draft", "text": body[:512]})
                     stop_seen_at = None
+                    final_answer_id = None
+                    message = row.get("message") or {}
+                    if body and row.get("sessionId") == native and message.get("stop_reason") == "end_turn":
+                        final_answer_id = row.get("uuid")
+                    final_summary_id = transcript_finished_at = None
+                if (final_answer_id and row.get("sessionId") == native
+                        and row.get("type") == "system" and not row.get("isSidechain")):
+                    if row.get("subtype") == "stop_hook_summary" and row.get("parentUuid") == final_answer_id:
+                        if row.get("preventedContinuation") is False:
+                            final_summary_id = row.get("uuid")
+                    elif (final_summary_id and row.get("subtype") == "turn_duration"
+                          and row.get("parentUuid") == final_summary_id):
+                        transcript_finished_at = time.monotonic()
                 if root_seen and command_turn:
                     raw_body = row.get("content", "") if row.get("type") == "system" else (prompt or "")
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
@@ -543,11 +674,13 @@ def main(path):
                     stop_seen_at = time.monotonic()
                 elif event.get("hook_event_name") == "UserPromptSubmit" and root_seen:
                     stop_seen_at = None
-            # Turn end comes from the Stop hook and a quiet transcript, not the
-            # screen: side panels can keep a busy marker visible.
-            idle = stop_seen_at is not None or (command_turn and not console.working())
-            if root_seen and (stop_seen_at or command_turn) and idle:
-                settle = (time.monotonic() - stop_seen_at) if stop_seen_at else 3
+            # A native terminal chain can arrive after the separate Stop hook
+            # notification was consumed or missed. Side panels are not a reliable
+            # completion signal for a normal prompt.
+            finished_at = stop_seen_at or transcript_finished_at
+            idle = finished_at is not None or (command_turn and not console.working())
+            if root_seen and idle:
+                settle = (time.monotonic() - finished_at) if finished_at else 3
                 if settle >= 3 and last_text:
                     if interrupted:
                         return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
@@ -575,9 +708,19 @@ def main(path):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt"}:
             raise ValueError("Select an owner console profile")
-        if sys.argv[1] == "--check-profile":
+        if sys.argv[1] == "--terminal-receipt":
+            profile, _ = load_profile(sys.argv[2])
+            request = cmw.frame(5)
+            known = {"inputId", "sessionId", "workspace"}
+            if set(request) != known or not all(cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")) \
+                    or request.get("workspace") != profile["workspace"]:
+                raise ValueError("Terminal receipt does not match the selected console")
+            cfg = profile.get("configurationDirectory", str(Path(profile["home"]) / ".claude"))
+            path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
+            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"])))
+        elif sys.argv[1] == "--check-profile":
             profile, _ = load_profile(sys.argv[2])
             cfg = profile.get("configurationDirectory")
             env = dict(cmw.launcher.environment(False, cfg), HOME=profile["home"])

@@ -279,7 +279,10 @@ def parallel_and_corrections(binary):
         amended = j.packets['native-topic-7'][1]['input'][0]['text']
         assert initial.count('Analyze a complex task') == 1
         assert len(initial) < 2200, len(initial)
-        assert 'Analyze a complex task' not in amended, 'Prior source was replayed into an already-retained native context'
+        # The linked request's root is attributed evidence, never a replayed current input.
+        current, _, antecedents = amended.partition('Exact antecedents selected by Gateway')
+        assert 'Analyze a complex task' not in current, 'Prior source was replayed into an already-retained native context'
+        assert 'Analyze a complex task' in antecedents and 'not a new instruction' in antecedents
         assert amended.count('Change the Alpha requirement now') == 1
         assert len(j.packets['native-topic-7']) == 2, j.packets
         assert len(j.packets['native-topic-8']) == 1, j.packets

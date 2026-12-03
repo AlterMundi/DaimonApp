@@ -25,6 +25,15 @@ pub(super) async fn telegram_command(
         || args.starts_with("input retry-human ")
         || args.starts_with("input handoff-recover ")
         || args.starts_with("input recover-retained-telegram ")
+        || args.starts_with("input recover-legacy-forward ")
+        || args.starts_with("input retain-codex-final ")
+        || args.starts_with("input recover-claude-console ")
+        || args.starts_with("input reconcile-claude-console ")
+        || args.starts_with("input reconcile-claude-console-interrupt ")
+        || args.starts_with("input reconcile-claude-sdk-abort ")
+        || args.starts_with("input reconcile-claude-sdk-quota ")
+        || args.starts_with("input recover-claude-console-correction ")
+        || args.starts_with("input recover-unreleased-claude-console ")
         || args.starts_with("input topic-projects ")
     {
         bail!("Paired Conversation input controls require the local owner socket");
@@ -39,7 +48,7 @@ pub(super) async fn telegram_command(
     if args.starts_with("creation empty ") {
         bail!("Empty topic controls require the local owner socket");
     }
-    if args.starts_with("topics workspace ") {
+    if args.starts_with("topics workspace ") || args.starts_with("topics renew-claude ") {
         bail!("Topic workspace controls require the local owner socket");
     }
     if let Some(selected) = args.strip_prefix("matrix ")
@@ -107,6 +116,59 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
+    }
+    if let Some(raw) = args.strip_prefix("topics renew-claude ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Renewal {
+            topic: i64,
+            predecessor: Uuid,
+            original: Uuid,
+            handoff: Uuid,
+        }
+        let request: Renewal = serde_json::from_str(raw)?;
+        let cfg = routing::profile(&app.shared)?;
+        let key = crate::models::SessionKey::new(cfg.chat_id, Some(request.topic));
+        anyhow::ensure!(
+            cfg.human_id == human
+                && key != cfg.entry()
+                && routing::portable_topic(&app.shared, key).is_some_and(
+                    |(engine, _)| engine == crate::interaction::ForegroundEngine::Claude
+                ),
+            "Expected an owned Claude work topic"
+        );
+        let store = &app.shared.store;
+        let id = request.original.to_string();
+        let original = store
+            .interaction_instruction(&id, human)?
+            .context("Human original missing")?;
+        anyhow::ensure!(
+            original.phase == crate::interaction::TransportPhase::Accepted
+                && store.interaction_author(&id, human)?.is_none()
+                && store.interaction_session_parent_eligible(&id, human)?,
+            "Expected an accepted human authorization"
+        );
+        let handoff = store.session_hold(human, &request.handoff.to_string())?;
+        let target = store
+            .interaction_instruction(&handoff.target_instruction, human)?
+            .context("Held handoff input missing")?;
+        anyhow::ensure!(
+            handoff.phase == "requested"
+                && handoff.hold.is_some_and(|hold| hold.phase
+                    == crate::interaction::session_hold::HoldPhase::Held
+                    && hold.spec.expires_at > chrono::Utc::now())
+                && handoff.parent_instruction == id
+                && target.target == key
+                && target.phase == crate::interaction::TransportPhase::RetainedUnsent
+                && target.local_turn.is_none()
+                && !target.native_input_accepted,
+            "Expected the exact held handoff to the selected topic"
+        );
+        let renewed =
+            store.renew_claude_native(key, human, request.predecessor, request.original)?;
+        return Ok(
+            json!({"topic":request.topic,"predecessor":request.predecessor,"renewed":renewed}),
+        );
     }
     if let Some(selected) = args.strip_prefix("topics console-output ") {
         use base64::Engine as _;
@@ -181,11 +243,148 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("requests ") {
         return conversation_requests::command(app, human, selected).await;
     }
+    if let Some(raw) = args.strip_prefix("input retain-codex-final ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selection {
+            local_turn: i64,
+            native_thread: Uuid,
+            native_turn: Uuid,
+        }
+        let selected: Selection = serde_json::from_str(raw)?;
+        let native = selected.native_thread.to_string();
+        let physical = selected.native_turn.to_string();
+        app.shared.store.check_completed_codex_boundary(
+            human,
+            selected.local_turn,
+            &native,
+            &physical,
+        )?;
+        let observed = app
+            .shared
+            .codex
+            .workflow_return_history(&native, &physical)
+            .await?;
+        let (inserted, settled) = app.shared.store.retain_completed_codex_final(
+            human,
+            selected.local_turn,
+            &native,
+            &physical,
+            &observed,
+        )?;
+        return Ok(
+            json!({"local_turn":selected.local_turn,"native_turn":physical,
+            "new_canonical_finals":inserted,"settled_inputs":settled,"telegram_publication":false}),
+        );
+    }
+    if let Some(raw) = args.strip_prefix("input recover-legacy-forward ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Recovery {
+            chat_id: i64,
+            thread_id: i64,
+            message_id: i64,
+            update_id: i64,
+            native_session: Uuid,
+        }
+        let selected: Recovery = serde_json::from_str(raw)?;
+        let key = SessionKey::new(selected.chat_id, Some(selected.thread_id));
+        let (_, worker) = routing::portable_topic(&app.shared, key)
+            .filter(|(engine, _)| *engine == crate::interaction::ForegroundEngine::Claude)
+            .context("Selected topic has no current Claude route")?;
+        let (instruction, fresh) = app.shared.store.recover_legacy_forward(
+            human,
+            key,
+            selected.update_id,
+            selected.message_id,
+            selected.native_session,
+            &worker.transport.source,
+        )?;
+        if fresh {
+            routing::dispatch(app, &instruction.id, human).await?;
+        }
+        let current = app
+            .shared
+            .store
+            .interaction_instruction(&instruction.id, human)?
+            .context("Recovery receipt unavailable")?;
+        return Ok(
+            json!({"instruction":current.id,"admitted":fresh,"phase":current.phase,
+            "native_session":current.native_thread,"local_turn":current.local_turn}),
+        );
+    }
     if let Some(selected) = args.strip_prefix("input recover-retained-telegram ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
         let (recovered, phase) = routing::recover_retained_telegram(app, human, &id).await?;
         return Ok(json!({"instruction": id, "recovered": recovered, "phase": phase}));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-terminal-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_unreleased_claude_console(app, human, &id).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-claude-console-correction ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-correction-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-unanswered-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console-interrupt ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-interrupt-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((selected, receipt)) = args
+        .strip_prefix("input reconcile-claude-sdk-abort ")
+        .map(|selected| (selected, "--sdk-topic-receipt"))
+        .or_else(|| {
+            args.strip_prefix("input reconcile-claude-sdk-quota ")
+                .map(|selected| (selected, "--sdk-quota-receipt"))
+        })
+    {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(app, human, &id, receipt).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
         return conversation_inputs::command(app, human, selected).await;

@@ -340,7 +340,8 @@ async fn create_selected(
     if let Some(selection) = &args.empty_profile {
         context["empty_profile"] = serde_json::to_value(selection)?;
         context["empty_workspace"] = json!(empty_workspace(&cfg, selection)?);
-    } else if let Some(retained) =
+    }
+    if let Some(retained) =
         shared
             .store
             .interaction_find_creation_for_input(key, human, args.input_ref.clone())?
@@ -352,7 +353,9 @@ async fn create_selected(
         }
     } else if let Some(root) = &cfg.topic_workspace_root {
         context["topic_workspace_root"] = json!(App::validate_independent_topic_workspace(root)?);
-    } else if let Some(workspace) = &cfg.independent_topic_workspace {
+    } else if args.empty_profile.is_none()
+        && let Some(workspace) = &cfg.independent_topic_workspace
+    {
         let path = App::validate_independent_topic_workspace(workspace)?;
         context["independent_workspace"] = json!(path);
     }
@@ -894,14 +897,72 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         .as_ref()
         .context("Interaction is unavailable")?;
     anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
-    let parts: Vec<_> = args.split_whitespace().collect();
-    let (topic, expected) = match parts.as_slice() {
-        ["status", topic] => (topic.parse::<i64>()?, None),
-        ["adopt", topic, session] => (topic.parse::<i64>()?, Some(session.parse::<i64>()?)),
-        _ => bail!("Expected topics workspace status TOPIC or adopt TOPIC SESSION_ID"),
-    };
+    let parts: Vec<_> = args.splitn(4, ' ').collect();
+    let topic = parts
+        .get(1)
+        .context("A specific topic is required")?
+        .parse::<i64>()?;
     anyhow::ensure!(topic > 0, "A specific topic is required");
     let key = SessionKey::new(cfg.chat_id, Some(topic));
+    match parts.as_slice() {
+        ["status", _] => workspace_for_topic(app, key, human, None),
+        ["adopt", _, session] => workspace_for_topic(app, key, human, Some(session.parse()?)),
+        ["set-cwd", _, session, path] => set_topic_cwd(app, key, human, session.parse()?, path),
+        _ => bail!(
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID or set-cwd TOPIC SESSION_ID PATH"
+        ),
+    }
+}
+
+pub(super) fn set_topic_cwd(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+    path: &str,
+) -> Result<Value> {
+    let binding = workspace_for_topic(app, key, human, None)?;
+    anyhow::ensure!(binding["session_id"] == session, "Topic session changed");
+    let cwd = App::validate_independent_topic_workspace(Path::new(path))?;
+    let cfg = super::routing::profile(&app.shared)?;
+    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
+        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+            || worker.agy_cli
+            || worker.goose_topic_store_id.is_some()
+    });
+    let pinned_empty_worker = app
+        .shared
+        .store
+        .empty_topic_profile(key, human)?
+        .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
+    if fixed_worker || pinned_empty_worker {
+        anyhow::ensure!(
+            binding["working_directory"] == json!(cwd),
+            "The selected worker requires its configured directory"
+        );
+    }
+    app.shared
+        .store
+        .set_owned_topic_cwd(key, human, session, &cwd)?;
+    workspace_for_topic(app, key, human, None)
+}
+
+pub(super) fn workspace_for_topic(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    expected: Option<i64>,
+) -> Result<Value> {
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(
+        cfg.human_id == human && cfg.chat_id == key.chat_id && key.thread_id > 0,
+        "Topic workspace owner mismatch"
+    );
     let store = &app.shared.store;
     store.conversation_request_binding(human, key)?;
     let current = store
@@ -926,7 +987,7 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
     let folder_ready = claim.as_ref().is_some_and(|(path, marker)| {
         workspace_marker_matches(path, marker).is_ok_and(|matches| matches)
     });
-    Ok(json!({"topic":topic,"session_id":session.id,
+    Ok(json!({"topic":key.thread_id,"session_id":session.id,
         "conversation_folder":claim.map(|(path,_)| path),
         "folder_ready":folder_ready,"working_directory":session.cwd}))
 }

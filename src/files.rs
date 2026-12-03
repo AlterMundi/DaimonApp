@@ -3,7 +3,11 @@ use crate::models::{AttachmentKind, LocalAttachment};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs::OpenOptions, io::Read, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::Read,
+    path::Path,
+};
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_FILES: usize = 8;
 pub(crate) const MAX_TELEGRAM_ALBUM_FILES: usize = 10;
@@ -296,6 +300,54 @@ pub(crate) fn workspace_marker_matches(folder: &Path, claim: &str) -> Result<boo
         "Workspace marker belongs to another allocation"
     );
     Ok(true)
+}
+
+/// Traverse held directory FDs, refusing symlinks in every component.
+#[cfg(unix)]
+pub(crate) fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    anyhow::ensure!(path.is_absolute(), "Projection input must be absolute");
+    let mut directory = fs::File::open("/")?;
+    let components: Vec<_> = path.components().skip(1).collect();
+    anyhow::ensure!(!components.is_empty(), "Projection file required");
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            bail!("Canonical projection path required")
+        };
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let last = index + 1 == components.len();
+        #[cfg(target_os = "linux")]
+        const DIRECTORY_OPEN: i32 = libc::O_PATH;
+        #[cfg(not(target_os = "linux"))]
+        const DIRECTORY_OPEN: i32 = libc::O_RDONLY;
+        let flags = libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if last {
+                libc::O_RDONLY | libc::O_NONBLOCK
+            } else {
+                DIRECTORY_OPEN | libc::O_DIRECTORY
+            };
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // Each owned FD is closed before advancing; renamed ancestors cannot retarget it.
+        directory = unsafe { fs::File::from_raw_fd(fd) };
+    }
+    anyhow::ensure!(
+        directory.metadata()?.is_file() && directory.metadata()?.len() <= maximum,
+        "Bounded regular projection input required"
+    );
+    let mut bytes = Vec::new();
+    directory.take(maximum + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= maximum,
+        "Projection input grew beyond bound"
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]

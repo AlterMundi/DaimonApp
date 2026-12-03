@@ -1105,6 +1105,15 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         request.files,
         private_host_access,
     )?;
+    if fresh
+        && input.phase == "answered"
+        && input
+            .reply
+            .as_ref()
+            .is_some_and(|reply| reply.source.starts_with("handoff-ack:"))
+    {
+        app.shared.handoff_ready.notify_one();
+    }
     if fresh && input.phase == "retained" {
         if let Err(error) = super::voice::INTERRUPT_TARGETS
             .scope(interruption_targets, deliver(app, input.clone(), None))

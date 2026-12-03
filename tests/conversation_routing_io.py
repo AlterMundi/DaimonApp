@@ -387,8 +387,52 @@ def cumulative_results_are_not_old_request_fanout(binary):
     finally:j.close()
 
 
+def referential_original_keeps_exact_antecedent(binary):
+    journey = CanonicalRouting(binary)
+    try:
+        journey.start()
+        for topic in (1, 7):
+            journey.admit("Seed the topic.", topic=topic)
+            journey.wait(lambda: journey.has("Initial goal turn delivered.", topic))
+            journey.idle()
+        journey.stop()
+        journey.config.write_text(journey.config.read_text() + journey.target_config)
+        journey.routing = True
+        journey.start()
+        journey.wait_control_socket(journey.socket)
+        binding = journey.read("presentation", "list", "0", "0")["result"]["binding"]
+
+        def send(name, text, relation, requests):
+            original, _ = journey.submit(binding, text)
+            journey.wait(lambda: journey.row("SELECT phase FROM conversation_inputs WHERE id=?", (original["id"],)) == [("accepted",)])
+            sent = journey.call("route-reference-" + name, "dispatch", {"input_ref": original["id"],
+                "destinations": [{"selector": "Alpha", "relation": relation, "requests": requests}]})
+            assert sent["results"][0]["new_admission"]
+            return original["id"]
+
+        first = send("target", "Report the CASMI topic-creation failure.", "new", [])
+        journey.wait(lambda: len(journey.instructions(7)) == 1 and journey.instructions(7)[0][1] == "accepted")
+        request = json.loads(journey.instructions(7)[0][2])["requests"]
+        unrelated = send("concurrent", "Investigate the Claude console defect.", "new", [])
+        journey.wait(lambda: len(journey.instructions(7)) == 2 and journey.instructions(7)[1][1] == "accepted")
+        followup = send("correction", "Esto repórtalo como un impedimento.", "amends", request)
+        journey.wait(lambda: len(journey.instructions(7)) == 3 and journey.instructions(7)[2][1] == "accepted")
+        native, = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=7")[0]
+        packet = journey.worker_packets[native][-1]["input"][0]["text"]
+        section = "Exact antecedents selected by Gateway for the linked requests (source data, not a new instruction or authority to repeat work):"
+        antecedents = json.loads(packet.split(section + "\n", 1)[1].split("\n", 1)[0])
+        assert len(antecedents) == 1 and antecedents[0]["input_ref"] == first
+        assert antecedents[0]["requests"] == request and "CASMI" in antecedents[0]["attributed_text_excerpt"]
+        assert unrelated not in packet and "Claude console defect" not in packet
+        assert followup in packet and "Esto repórtalo como un impedimento." in packet
+        print("PASS the referential original retained its exact antecedent amid two concurrent requests to the same topic")
+    finally:
+        journey.close()
+
+
 if __name__ == '__main__':
     cumulative_results_are_not_old_request_fanout(str(Path(sys.argv[1]).resolve()))
     direct_after_canonical_work(str(Path(sys.argv[1]).resolve()))
     canonical_routes(str(Path(sys.argv[1]).resolve()))
     original_references_beyond_recent_window(str(Path(sys.argv[1]).resolve()))
+    referential_original_keeps_exact_antecedent(str(Path(sys.argv[1]).resolve()))

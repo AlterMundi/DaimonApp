@@ -322,19 +322,21 @@ impl Store {
     ) -> Result<Option<ClaudeContinuation>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let target = input.portable.as_ref().context("Portable target missing")?;
+        let cutoff = crate::store::claude_renewal_cutoff_on(&conn, local)?;
         let prior: Option<PreviousExecution>=conn.query_row(
             "SELECT p.rowid,t.status,t.native_thread_id,t.execution_native_scope,t.execution_body FROM turns t
              JOIN conversation_inputs p ON p.local_turn=t.id
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
-             WHERE t.id<current.id AND t.from_user_id=?2 AND t.execution_harness=?3
-               AND t.execution_generation=current.execution_generation AND
-                  (t.native_thread_id IS NOT NULL OR t.execution_native_scope='resume_unavailable')
+             WHERE t.id<current.id AND t.id>?4 AND t.from_user_id=?2 AND t.execution_harness=?3
+               AND t.execution_generation=current.execution_generation AND t.native_thread_id IS NOT NULL
                AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
-             ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name()],
+             ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name(),cutoff],
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
                 scope:r.get(3)?,body:r.get(4)?})).optional()?;
         let after = prior.as_ref().map_or(0, |prior| prior.input_row);
-        if let Some(signed) = signed_predecessor(&conn, input, target, body, after)? {
+        if cutoff == 0
+            && let Some(signed) = signed_predecessor(&conn, input, target, body, after)?
+        {
             return Ok(signed);
         }
         if let Some(PreviousExecution {
@@ -379,6 +381,11 @@ impl Store {
         if current.phase != "queued"
             || current.local_turn != Some(local)
             || !admitted_on(&tx, &current, &self.instance_id)?
+        {
+            return Ok(false);
+        }
+        if crate::store::topic_native_predecessor_on(&tx, local)?
+            .is_some_and(|previous| previous != session)
         {
             return Ok(false);
         }

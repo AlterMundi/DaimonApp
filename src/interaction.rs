@@ -56,6 +56,9 @@ pub struct InteractionConfig {
     /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
     #[serde(default)]
     pub claude_quota_resume_topics: Vec<i64>,
+    /// Owned topics that require a read-only acknowledgement before handoff work.
+    #[serde(default)]
+    pub handoff_acknowledgement_topics: Vec<i64>,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -225,6 +228,14 @@ pub struct ForegroundConfig {
     pub interaction_origin: Option<MatrixTransportConfig>,
 }
 
+impl ForegroundConfig {
+    pub(crate) fn supports_attributed_handoffs(&self, engine: ForegroundEngine) -> bool {
+        engine.attributed_handoff_text_limit(self.agy_cli).is_some()
+            && (engine != ForegroundEngine::Goose
+                || (cfg!(target_os = "linux") && self.goose_topic_store_id.is_some()))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidentWorkerConfig {
@@ -281,8 +292,8 @@ impl ForegroundEngine {
         match self {
             Self::Claude => Some(8192),
             Self::Antigravity if agy_cli => Some(8192),
-            Self::Muse | Self::Qwen | Self::MiniMax => Some(8192),
-            Self::Goose | Self::Antigravity => None,
+            Self::Muse | Self::Goose | Self::Qwen | Self::MiniMax => Some(8192),
+            Self::Antigravity => None,
         }
     }
 }
@@ -302,6 +313,8 @@ pub struct NativeHostRestrictions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_limits: Option<NativeProcessLimits>,
     pub permissions: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_hooks: bool,
     pub tools: Vec<NativeHostTool>,
     pub environment: std::collections::HashMap<String, String>,
     pub code_mode_limits: NativeCodeModeLimits,
@@ -799,13 +812,25 @@ impl InteractionConfig {
         Some((engine, config))
     }
 
+    pub(crate) fn requires_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        key.chat_id == self.chat_id && self.handoff_acknowledgement_topics.contains(&key.thread_id)
+    }
+
+    pub(crate) fn supports_handoff_acknowledgement(&self, key: SessionKey) -> bool {
+        if key.chat_id != self.chat_id {
+            return false;
+        }
+        self.portable_route(key).map_or_else(
+            || cfg!(unix) && self.codex_visible_handoff(key),
+            |(engine, worker)| worker.supports_attributed_handoffs(engine),
+        )
+    }
+
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.codex_visible_handoff(key)
             || self.portable_route(key).is_some_and(|(engine, config)| {
-                engine != ForegroundEngine::Muse
-                    && engine
-                        .attributed_handoff_text_limit(config.agy_cli)
-                        .is_some()
+                (engine != ForegroundEngine::Muse || self.requires_handoff_acknowledgement(key))
+                    && config.supports_attributed_handoffs(engine)
             })
     }
 
@@ -871,6 +896,60 @@ pub(crate) fn native_claude_goal_control(text: &str) -> bool {
                 .iter()
                 .any(|alias| command.eq_ignore_ascii_case(alias))
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeGoalClear {
+    Clear,
+    Pause,
+}
+
+impl ClaudeGoalClear {
+    pub(crate) fn from_command(text: &str) -> Option<Self> {
+        let argument = text.trim_end().strip_prefix("/goal ")?.trim();
+        if argument.eq_ignore_ascii_case("pause") {
+            Some(Self::Pause)
+        } else if native_claude_goal_control(text) {
+            Some(Self::Clear)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn claude_goal_resume(text: &str) -> bool {
+    text.trim_end()
+        .strip_prefix("/goal ")
+        .is_some_and(|argument| argument.trim().eq_ignore_ascii_case("resume"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClaudeGoalResume {
+    pub pause: String,
+    pub receipt: String,
+    pub condition: String,
+    pub native: String,
+    pub scope: String,
+}
+
+pub(crate) fn claude_live_goal_condition(text: &str) -> Option<String> {
+    if native_claude_goal_control(text) || ClaudeGoalClear::from_command(text).is_some() {
+        return None;
+    }
+    let argument = text.trim_end().strip_prefix("/goal ")?;
+    let condition = argument
+        .split([
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}',
+            '\u{2028}', '\u{2029}',
+        ])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!condition.is_empty()
+        && !condition.eq_ignore_ascii_case("resume")
+        && condition.chars().count() <= 4000)
+        .then_some(condition)
 }
 
 /// A selector is deliberate only at the beginning of the human's message.
@@ -1148,6 +1227,10 @@ pub struct Instruction {
     pub context_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_control_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_goal_control: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_goal_resume: Option<ClaudeGoalResume>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_tool_declined: bool,
     /// Captured for this dispatch attempt; async continuations must not adopt a
@@ -1168,6 +1251,15 @@ pub struct Instruction {
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
+}
+
+impl Instruction {
+    pub(crate) fn active_claude_goal_condition(&self) -> Option<String> {
+        self.claude_goal_resume
+            .as_ref()
+            .map(|resume| resume.condition.clone())
+            .or_else(|| claude_live_goal_condition(&self.text))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1296,6 +1388,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_goal_controls_distinguish_commands_from_goal_conditions() {
+        assert!(matches!(
+            ClaudeGoalClear::from_command("/goal pause"),
+            Some(ClaudeGoalClear::Pause)
+        ));
+        assert!(matches!(
+            ClaudeGoalClear::from_command("/goal CANCEL"),
+            Some(ClaudeGoalClear::Clear)
+        ));
+        assert!(ClaudeGoalClear::from_command("/goal pause after review").is_none());
+        assert!(ClaudeGoalClear::from_command("/goal").is_none());
+        assert!(claude_live_goal_condition("/goal resume").is_none());
+        assert_eq!(
+            claude_live_goal_condition("/goal First line\r\n second line").as_deref(),
+            Some("First line second line")
+        );
+    }
+
+    #[test]
     fn native_claude_goal_inspection_and_clear_use_the_selected_session() {
         for text in [
             "/goal",
@@ -1368,6 +1479,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,

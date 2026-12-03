@@ -88,6 +88,7 @@ pub(super) async fn process_turn(
         queued.request.session_key,
         queued.request.from_user_id,
     )?;
+    let mut acknowledged_codex_work = false;
     if let Some(id) = queued.interaction.as_deref() {
         let instruction = shared
             .store
@@ -98,6 +99,26 @@ pub(super) async fn process_turn(
         }
         if !super::routing::dispatch_allowed(&shared, &instruction)? {
             return Ok(());
+        }
+        acknowledged_codex_work = shared
+            .store
+            .handoff_acknowledgement_work_pin(id, instruction.human_id)?
+            .is_some()
+            && instruction
+                .target_execution
+                .as_ref()
+                .is_some_and(|binding| !binding.harness.is_portable());
+        #[cfg(unix)]
+        if !acknowledged_codex_work
+            && super::handoff_acknowledgement::codex_selected(&shared, &instruction)?
+        {
+            return super::handoff_acknowledgement::run_codex(
+                &app,
+                &queued.request,
+                &instruction,
+                cancel_slot,
+            )
+            .await;
         }
         if instruction
             .target_execution
@@ -112,6 +133,9 @@ pub(super) async fn process_turn(
             )
             .await;
         }
+    }
+    if acknowledged_codex_work {
+        queued.request.prompt = super::handoff_acknowledgement::work_prompt(&queued.request.prompt);
     }
     anyhow::ensure!(!profiled, "This topic uses its retained routed worker");
     if shared
@@ -475,6 +499,7 @@ pub(super) async fn process_turn(
             harness: crate::execution::Harness::Codex,
             turn_id,
             attributed_root,
+            claude_goal_clear: Default::default(),
             physical_turn: physical_turn.clone(),
             sender: steer_tx,
             attachments: steered_files.clone(),
@@ -917,6 +942,7 @@ pub(super) async fn process_turn(
             .push_str(&hint);
     }
     let historical_context = if !attaching
+        && !acknowledged_codex_work
         && queued.goal.is_none()
         && queued.nexus.is_none()
         && queued.merge.is_none()
@@ -1588,7 +1614,15 @@ pub(super) async fn process_turn(
             false
         };
         if !adopted {
-            shared.store.record_turn_finished(turn_id, status, text)?;
+            if let Ok(summary) = &run_result {
+                shared.store.record_collected_codex_finish(
+                    turn_id,
+                    &summary.assistant_text,
+                    summary.collected_terminal.as_deref(),
+                )?;
+            } else {
+                shared.store.record_turn_finished(turn_id, status, text)?;
+            }
         }
         shared.store.set_session_busy(session.key, false)?;
         // A visible handoff may have settled with a non-success state.
@@ -1865,10 +1899,10 @@ where
         finish_success()
             .await
             .context("failed to finalize Telegram turn message")?;
-        context.store.record_turn_finished(
+        context.store.record_collected_codex_finish(
             context.turn_id,
-            "completed",
-            Some(&context.summary.assistant_text),
+            &context.summary.assistant_text,
+            context.summary.collected_terminal.as_deref(),
         )?;
         Ok(())
     }
@@ -1876,10 +1910,10 @@ where
 
     if let Err(error) = success_result {
         if error.is::<crate::telegram::PublicationRetired>() {
-            context.store.record_turn_finished(
+            context.store.record_collected_codex_finish(
                 context.turn_id,
-                "completed",
-                Some(&context.summary.assistant_text),
+                &context.summary.assistant_text,
+                context.summary.collected_terminal.as_deref(),
             )?;
             return Ok(());
         }
@@ -2609,11 +2643,28 @@ pub(super) fn prepare_turn_workspace(
     session: &crate::models::SessionRecord,
     turn_id: i64,
 ) -> Result<TurnWorkspace> {
-    let root = session
+    create_turn_workspace(session.cwd.join(".telecodex/turns"), turn_id)
+}
+
+pub(super) fn prepare_topic_turn_workspace(
+    session: &crate::models::SessionRecord,
+    turn_id: i64,
+) -> Result<TurnWorkspace> {
+    let base = session
         .cwd
-        .join(".telecodex")
-        .join("turns")
-        .join(format!("{turn_id}-{}", Uuid::now_v7()));
+        .join(".telecodex/topic-turns")
+        .join(session.id.to_string());
+    fs::create_dir_all(&base)?;
+    anyhow::ensure!(
+        fs::symlink_metadata(&base)?.is_dir()
+            && fs::symlink_metadata(base.parent().context("Missing topic turn base")?)?.is_dir(),
+        "Topic turn directory cannot be an alias"
+    );
+    create_turn_workspace(base, turn_id)
+}
+
+fn create_turn_workspace(base: PathBuf, turn_id: i64) -> Result<TurnWorkspace> {
+    let root = base.join(format!("{turn_id}-{}", Uuid::now_v7()));
     let out_dir = root.join("out");
     fs::create_dir_all(&out_dir)?;
     let out_anchor = super::artifact_outputs::anchor(&out_dir)?;

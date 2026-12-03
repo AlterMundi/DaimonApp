@@ -210,6 +210,43 @@ fn artifact_snapshot_retains_actual_bytes_with_partial_failure_and_no_path_autho
 
 #[cfg(unix)]
 #[test]
+fn claude_topics_with_the_same_workspace_have_distinct_output_namespaces() {
+    let (app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let mut defaults = sample_defaults();
+    defaults.cwd = root.path().to_path_buf();
+    let topic = |thread| {
+        app.shared
+            .store
+            .ensure_session(SessionKey::new(100, Some(thread)), 100, &defaults)
+            .unwrap()
+    };
+    let first = topic(7);
+    let second = topic(8);
+    let first_output = turns::prepare_topic_turn_workspace(&first, 5).unwrap();
+    let second_output = turns::prepare_topic_turn_workspace(&second, 6).unwrap();
+    assert_eq!(
+        first_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(first.id.to_string())
+    );
+    assert_eq!(
+        second_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(second.id.to_string())
+    );
+    let legacy = turns::prepare_turn_workspace(&first, 7).unwrap();
+    assert_eq!(
+        fs::read_dir(legacy.root.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert!(first_output.out_dir.is_dir() && second_output.out_dir.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
 fn artifact_snapshot_rejects_replaced_output_directory() {
     use serde_json::json;
     use std::os::unix::fs::symlink;
@@ -406,6 +443,7 @@ fn sample_app() -> (App, NamedTempFile) {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
         store,
@@ -1218,8 +1256,15 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     let turn = store
         .record_turn_started(stored.id, &sample_turn_request(key))
         .unwrap();
+    let project = checkout.path().join("Project Checkout");
+    std::fs::create_dir(&project).unwrap();
+    let set_cwd = format!("set-cwd 13 {} {}", stored.id, project.display());
+    let stale_cwd = format!("set-cwd 13 1000 {}", project.display());
+    assert!(creation::workspace_owner_command(&app, 101, &set_cwd).is_err());
+    assert!(creation::workspace_owner_command(&app, 100, &stale_cwd).is_err());
     let hold = "native_writer_hold:100:13";
     store.save_bot_state(hold, "fixture-hold").unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &set_cwd).is_err());
     assert!(creation::workspace_owner_command(&app, 100, &selected).is_err());
     assert!(store.topic_folder(key, 100).unwrap().is_none());
     store.take_bot_state(hold).unwrap();
@@ -1253,6 +1298,26 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     assert_eq!(
         creation::workspace_owner_command(&app, 100, &selected).unwrap(),
         adopted
+    );
+
+    let selected_cwd = creation::workspace_owner_command(&app, 100, &set_cwd).unwrap();
+    assert_eq!(
+        selected_cwd["working_directory"],
+        serde_json::json!(project.canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_cwd["conversation_folder"],
+        adopted["conversation_folder"]
+    );
+    assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
+    assert_eq!(
+        store
+            .get_session(key)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("older-native-thread")
     );
 
     let interrupted = SessionKey::new(100, Some(14));
@@ -1326,6 +1391,7 @@ async fn sends_plain_text_to_the_active_turn() {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
                 attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
@@ -1375,6 +1441,7 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
                 attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
@@ -1411,6 +1478,7 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
                 attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
@@ -2732,6 +2800,7 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
         assistant_text: "answer".to_string(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     let failure_messages = Arc::new(StdMutex::new(Vec::<String>::new()));
     let failure_messages_sink = failure_messages.clone();
@@ -2817,6 +2886,7 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
         store,
@@ -2952,6 +3022,7 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
         store,

@@ -157,6 +157,10 @@ def standalone_destination(binary,mixed=False):
         j.stop()
         j.socket = j.root / 'owner.sock'
         text = j.config.read_text().replace('[telegram]\n', '[telegram]\nenabled=false\n')
+        workspace_root = j.root / 'conversation-folders'
+        workspace_root.mkdir(mode=0o700)
+        text = text.replace('[interaction]\n',
+                            '[interaction]\ntopic_workspace_root=' + json.dumps(str(workspace_root)) + '\n', 1)
         text = '\n'.join(line for line in text.splitlines() if not line.startswith('bot_token_file='))
         j.config.write_text(text + '\n[[interaction.targets]]\nname="Existing"\ntopic_id=76\n'
                             + '\n[session_control]\nhuman_id=100\nsocket_path=' + json.dumps(str(j.socket)) + '\n')
@@ -177,6 +181,12 @@ def standalone_destination(binary,mixed=False):
         assert j.row('SELECT count(*) FROM sessions WHERE thread_id=76') == [(0,)]
         assert j.row('SELECT count(*) FROM interaction_enrollments') == [(1,)]
         assert json.loads(j.instructions(77)[0][2])['text'] == j.source_text
+        workspace = owner('topics', 'workspace', 'status', '77')
+        assert workspace['folder_ready']
+        folder = pathlib.Path(workspace['conversation_folder'])
+        assert folder.parent == workspace_root.resolve() and folder.is_dir()
+        assert workspace['working_directory'] == str(folder)
+        assert j.row('SELECT count(*) FROM sessions WHERE cwd=?', (str(folder),)) == [(1,)]
         if mixed:
             j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
             assert j.instructions(7)[0][0]==j.prior_instruction
@@ -285,7 +295,7 @@ def retired_before_send(binary):
     finally:j.close()
 
 
-def first_hop_creation(binary, *, unknown=False, withdrawn=False):
+def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False):
     from warm_controller_io import Warm
 
     class RelayCreation(Warm):
@@ -318,6 +328,21 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False):
         j.answer(7, 'Relayed the human request.')
         j.wait(lambda: j.row("""SELECT t.status FROM turns t JOIN sessions s ON s.id=t.session_id
                                  WHERE s.thread_id=7 ORDER BY t.id DESC LIMIT 1""") == [('completed',)])
+        if portable:
+            import sqlite3
+            # Reproduce the portable receipt emitted after an ordinary Claude
+            # submission: no Codex receipt or synthetic direct-parent row.
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                turn, = db.execute("SELECT turn_id FROM incoming_updates WHERE update_id=?", (original,)).fetchone()
+                db.execute("DELETE FROM interaction_direct_parents WHERE instruction=?", (parent["instruction"],))
+                db.execute("DELETE FROM native_input_receipts WHERE update_id=?", (original,))
+                db.execute("UPDATE incoming_updates SET status='handled',turn_id=NULL WHERE update_id=?", (original,))
+                db.execute("UPDATE turns SET execution_harness='claude' WHERE id=?", (turn,))
+                db.execute("""UPDATE interaction_instructions SET doc=json_set(doc,
+                    '$.target_execution.harness','claude','$.target_execution.body',json(?),
+                    '$.native_input_accepted',json('true')) WHERE id=?""",
+                    (json.dumps({"kind":"body","being_ref":"dm:being:v1:"+"A"*43,"embodiment_id":"embodiment:fixture"}), parent["instruction"]))
+            assert not j.row("SELECT 1 FROM native_input_receipts WHERE update_id=?", (original,))
         refs = {'input_ref': original}
         args = {**refs, 'name': 'Independent Work', 'reason': 'The original explicitly requests a separate topic.',
                 'context_selectors': []}
@@ -472,6 +497,10 @@ def empty_profile_creation(binary, harness='antigravity', *, real_antigravity=No
                 config += '\n[interaction.artifact_store]\ndirectory=' + json.dumps(str(retained)) + '\n'
                 self.config.write_text(config)
             if self.routed and f'[{section}]' not in config:
+                workspace_root = self.root / 'conversation-folders'
+                workspace_root.mkdir(mode=0o700)
+                config = config.replace('[interaction]\n',
+                            '[interaction]\ntopic_workspace_root=' + json.dumps(str(workspace_root)) + '\n', 1)
                 profile = self.root / 'empty-profile.json'
                 selected_profile = {'adapter': 'agy', 'model': 'gemini-4-neon',
                                     'effort': 'medium', 'cwd': str(self.root)}
@@ -517,7 +546,18 @@ session = resume or first['sessionId']
 if harness == 'claude':
     assert first['subscriptionRequired'] is True
     session = resume['sessionId'] if resume else first['freshNativeSessionId']
-    if first['text'] in ('Fable first', 'Fable last', 'Standing profile'):
+    if first['text'] == 'Continue the missing session.':
+        assert resume and resume['sessionId'] == session
+        print(json.dumps({**correlation,'type':'outcome','outcome':{
+            'phase':'not_submitted','reason':'claude_resume_session_missing',
+            'resumeUnavailable':{'sessionId':session,'scope':resume['scope']},
+        }}), flush=True)
+        sys.exit(0)
+    if first['text'] == 'Handoff for the fresh session.':
+        assert resume is None
+        completion = 'Fresh session received the handoff.'
+        (Path(first['workspace']) / 'fresh-native-session').write_text(session)
+    elif first['text'] in ('Fable first', 'Fable last', 'Standing profile'):
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
         completion = f'Fixture ran {expected_model} for {first["text"]}'
@@ -891,6 +931,10 @@ timeout_seconds=5
         assert created['operation']['instructions'] == []
         binding = created['binding']
         assert {k: binding[k] for k in selected} == selected and binding['native_session'] is None
+        workspace = j.read('topics', 'workspace', 'status', '77')['result']
+        assert workspace['folder_ready']
+        assert pathlib.Path(workspace['conversation_folder']).parent == j.root / 'conversation-folders'
+        assert pathlib.Path(workspace['working_directory']) == j.root
         assert j.row('SELECT id,codex_thread_id,force_fresh_thread FROM sessions WHERE thread_id=77') == [
             (binding['conversation_id'], None, 1)]
         assert j.row('SELECT count(*) FROM turns WHERE session_id=?', (binding['conversation_id'],)) == [(0,)]
@@ -926,6 +970,40 @@ timeout_seconds=5
                 ) == [(3, 1)]
                 assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
                 assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+                from select import select
+                [(old_native, old_generation)] = j.row(
+                    "SELECT native_thread_id,execution_generation FROM turns WHERE session_id=? AND status='completed' ORDER BY id DESC LIMIT 1",
+                    (binding['conversation_id'],),
+                )
+                missing = j.admit('Continue the missing session.', topic=77)
+                # Product copy since eeab6b58 is the paired human's Spanish notice.
+                j.wait(lambda: j.has("La sesión anterior no está disponible", 77) and j.has("/new en este topic", 77))
+                pending = (
+                    "SELECT i.phase,json_extract(i.doc,'$.preparation_failure'),t.native_thread_id "
+                    "FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id "
+                    "JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') WHERE s.update_id=?"
+                )
+                assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
+                assert not (j.root / 'fresh-native-session').exists()
+                ready, _, _ = select([j.process.stdout, j.process.stderr], [], [], 1)
+                assert ready, 'Missing operator diagnostic'
+                logs = b''.join(os.read(stream.fileno(), 16384) for stream in ready).decode(errors='replace')
+                assert 'claude_resume_session_missing' in logs and 'input was not submitted' in logs, logs
+
+                j.admit('/new', topic=77)
+                j.wait(lambda: j.has('The next message will start a fresh session', 77))
+                assert not (j.root / 'fresh-native-session').exists()
+                j.admit('Handoff for the fresh session.', topic=77)
+                j.wait(lambda: j.has('Fresh session received the handoff.', 77))
+                [(new_native, new_generation)] = j.row(
+                    "SELECT native_thread_id,execution_generation FROM turns "
+                    "WHERE session_id=? AND status='completed' AND native_thread_id<>?",
+                    (binding['conversation_id'], old_native),
+                )
+                assert new_native and new_native == (j.root / 'fresh-native-session').read_text()
+                assert new_generation != old_generation
+                assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
+                print('PASS missing Claude session retains the original, explains /new, logs the reason, and starts fresh only on the later handoff')
                 print('PASS Claude Code creates empty and restores Opus medium after two Fable turns on one native thread')
                 return
             prompt = first_prompt + ' Hold the final for Telegram ingress projection.'
@@ -1369,6 +1447,7 @@ if __name__=='__main__':
     uncertain_topic(binary)
     retired_before_send(binary)
     first_hop_creation(binary)
+    first_hop_creation(binary, portable=True)
     first_hop_creation(binary, unknown=True)
     first_hop_creation(binary, withdrawn=True)
     for harness in ("antigravity", "claude", "qwen", "minimax"):

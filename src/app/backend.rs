@@ -38,7 +38,7 @@ impl Maintenance for App {
                 if self.shared.config.codex.shared_app_server
                     && native_recovery::tick(self).await.is_err()
                 {
-                    tracing::warn!("Native output recovery remains pending; no input replayed");
+                    tracing::debug!("Native collection scan temporarily unavailable");
                 }
             }
             Recovery::CanonicalAttention => {
@@ -61,6 +61,7 @@ impl Maintenance for App {
                     tracing::warn!("Known-unsent workflow return recovery remains pending");
                 }
             }
+            Recovery::HandoffReady => recover_acknowledged_handoffs(self).await,
             Recovery::Artifacts => {
                 if artifact_outputs::recover(self.shared.clone()).is_err() {
                     tracing::warn!("Retained file recovery unconfirmed");
@@ -74,6 +75,7 @@ pub(super) async fn recover_rollout_originals(app: &App) {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return;
     };
+    recover_acknowledged_handoffs(app).await;
     match app.shared.store.requeue_rollout_originals(cfg.human_id, 16) {
         Ok(inputs) => {
             for input in inputs {
@@ -90,5 +92,27 @@ pub(super) async fn recover_rollout_originals(app: &App) {
             }
         }
         Err(_) => tracing::warn!("Portable rollout recovery remains pending"),
+    }
+}
+
+async fn recover_acknowledged_handoffs(app: &App) {
+    let Some(cfg) = app.shared.config.interaction.as_ref() else {
+        return;
+    };
+    if cfg.handoff_acknowledgement_topics.is_empty() {
+        return;
+    }
+    match routing::acknowledged_handoffs(&app.shared, cfg.chat_id, cfg.human_id) {
+        Ok(inputs) => {
+            for input in inputs {
+                if routing::dispatch(app, &input.id, cfg.human_id)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("Acknowledged handoff remains pending");
+                }
+            }
+        }
+        Err(_) => tracing::warn!("Acknowledged handoff recovery remains pending"),
     }
 }

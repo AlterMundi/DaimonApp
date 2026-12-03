@@ -83,6 +83,7 @@ pub struct CodexRunner {
     tool_output: Option<NativeToolOutput>,
     historical_context: Option<String>,
     idle_only: bool,
+    single_native_turn: bool,
     rollout_reads: Arc<tokio::sync::Semaphore>,
     dynamic_tools: Vec<Value>,
     session_profiles: Vec<SessionModelProfile>,
@@ -202,6 +203,7 @@ pub struct RunSummary {
     pub assistant_text: String,
     pub stderr_text: String,
     pub(crate) draft_item: Option<(String, String, String)>,
+    pub(crate) collected_terminal: Option<String>,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct AvailableModel {
@@ -944,7 +946,9 @@ impl CodexRunner {
                 let mut boundary_seen = false;
                 let mut anchor_seen = false;
                 process.initialize().await?;
-                for _ in 0..6 {
+                // Search metadata only. The exact returned turn and its items
+                // are still bounded independently of this scan.
+                for _ in 0..24 {
                     let id = process.send_request("thread/turns/list", json!({
                         "threadId":native,"limit":100,"sortDirection":"desc","itemsView":"notLoaded","cursor":cursor
                     })).await?;
@@ -982,7 +986,8 @@ impl CodexRunner {
 
                 let mut output = Vec::new();
                 let mut pages = 0;
-                let mut bytes = 0;
+                let mut received_bytes = 0;
+                let mut message_bytes = 0;
                 for (physical, status, error) in turns {
                     let mut items = Vec::new();
                     if stop_before != Some(physical.as_str()) && !(stop_before.is_none() && status == "inProgress") {
@@ -990,7 +995,7 @@ impl CodexRunner {
                         let mut seen = HashSet::new();
                         loop {
                             pages += 1;
-                            anyhow::ensure!(pages <= 32,"Native recovery item page limit reached");
+                            anyhow::ensure!(pages <= 192,"Native recovery item page limit reached");
                             let id = process.send_request("thread/items/list", json!({
                                 "threadId":native,"turnId":physical,"limit":20,"sortDirection":"asc","cursor":cursor
                             })).await?;
@@ -999,12 +1004,17 @@ impl CodexRunner {
                                 Err(error) if method_unavailable(&error) => return Ok(None),
                                 Err(error) => return Err(error),
                             };
-                            bytes += serde_json::to_vec(&page)?.len();
-                            anyhow::ensure!(bytes <= 8 * 1024 * 1024,"Selected native recovery items exceed byte limit");
+                            // Tool output may dominate an old turn. Keep a bounded
+                            // transport budget and count only retained conversational
+                            // items against the separate snapshot budget.
+                            received_bytes += serde_json::to_vec(&page)?.len();
+                            anyhow::ensure!(received_bytes <= 96 * 1024 * 1024,"Native recovery transport byte limit reached");
                             for entry in page["data"].as_array().context("Native recovery item page missing")? {
                                 anyhow::ensure!(entry["turnId"] == physical,"Native recovery item belongs to another turn");
                                 let item = entry["item"].as_object().context("Native recovery item malformed")?;
                                 if matches!(item.get("type").and_then(Value::as_str),Some("userMessage" | "agentMessage")) {
+                                    message_bytes += serde_json::to_vec(item)?.len();
+                                    anyhow::ensure!(message_bytes <= 8 * 1024 * 1024,"Selected native recovery messages exceed byte limit");
                                     items.push(entry["item"].clone());
                                 }
                             }
@@ -1088,6 +1098,7 @@ impl CodexRunner {
             tool_output: None,
             historical_context: None,
             idle_only: false,
+            single_native_turn: false,
             rollout_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             dynamic_tools: vec![],
             session_profiles: vec![],
@@ -1654,6 +1665,11 @@ impl CodexRunner {
         runner.tool_output = Some(output);
         runner
     }
+    /// Collect through the exact terminal receipt of this ordinary turn.
+    pub(crate) fn with_single_native_turn(mut self) -> Self {
+        self.single_native_turn = true;
+        self
+    }
     pub(crate) fn with_historical_context(mut self, context: String) -> Self {
         self.historical_context = Some(context);
         self
@@ -1716,6 +1732,7 @@ impl CodexRunner {
             self.tool_output.as_ref(),
             self.historical_context.as_deref(),
             self.idle_only,
+            self.single_native_turn,
             &self.dynamic_tools,
             profile.as_ref(),
             session,
@@ -1827,6 +1844,7 @@ async fn run_app_server_turn<F, Fut>(
     tool_output: Option<&NativeToolOutput>,
     historical_context: Option<&str>,
     idle_only: bool,
+    single_native_turn: bool,
     dynamic_tools: &[Value],
     profile: Option<&NativeModelProfile>,
     session: &SessionRecord,
@@ -1952,6 +1970,7 @@ where
         assistant_text: String::new(),
         stderr_text: String::new(),
             draft_item: None,
+        collected_terminal: None,
     };
     if cold_project {
         steer_rx.close();
@@ -2277,7 +2296,7 @@ where
         // A heartbeat allowance owns one physical execution. An unrelated active
         // ordinary goal must not keep its completed collector open for the next
         // automatic continuation. This releases collection only, never the goal.
-        if idle_only && turn_completed {
+        if (idle_only || single_native_turn) && turn_completed {
             goal_active = false;
             goal_snapshot_request_id = None;
             goal_gap = None;
@@ -2515,9 +2534,9 @@ where
                 if cold_project && method == "thread/started" {
                     continue;
                 }
-                // Current Core can announce idle before the exact terminal receipt.
-                // Owned heartbeat and cold adoption need that receipt.
-                if (idle_only || cold_project) && method == "thread/status/changed" && params["status"]["type"]=="idle" {
+                // Shared Core can announce idle before the exact terminal.
+                // Keep the live collector attached through that ordered receipt.
+                if (shared_app_server || idle_only || single_native_turn || cold_project) && method == "thread/status/changed" && params["status"]["type"]=="idle" {
                     continue;
                 }
                 if method == "thread/goal/updated" {
@@ -2689,6 +2708,7 @@ where
                 if matches!(on_event(CodexEvent::NativeGoalIdle).await?,CodexEventOutcome::YieldGoalCollector) {
                     // Local collection ends at an acknowledged physical terminal;
                     // no native goal state, input or continuation is changed.
+                    summary.collected_terminal = None;
                     goal_active=false;goal_gap=None;goal_snapshot_request_id=None;
                 }
             }
@@ -2990,6 +3010,7 @@ where
             {
                 *active_turn_id = Some(turn_id.to_string());
                 summary.draft_item = None;
+                summary.collected_terminal = None;
                 let _ = on_event(CodexEvent::NativeTurnStarted(turn_id.to_string())).await?;
                 *assistant_message_completed = false;
             }
@@ -3017,6 +3038,9 @@ where
                     .await?;
                 }
                 if let Some(id) = turn.get("id").and_then(Value::as_str) {
+                    if turn["status"] == "completed" {
+                        summary.collected_terminal = Some(id.to_string());
+                    }
                     let _ = on_event(CodexEvent::NativeTurnTerminal {
                         id: id.to_string(),
                         status: status.to_string(),
@@ -3279,6 +3303,7 @@ where
         assistant_text: String::new(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     loop {
         tokio::select! {
@@ -4066,6 +4091,12 @@ impl AppServerProcess {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("app-server `{method}` response missing thread id"))?;
+        if method == "thread/resume" {
+            anyhow::ensure!(
+                session.codex_thread_id.as_deref() == Some(thread_id.as_str()),
+                "Native Codex returned a different session; the input was not submitted"
+            );
+        }
         let model = response
             .get("model")
             .and_then(Value::as_str)
@@ -5063,6 +5094,8 @@ mod tests {
                             socket.send(WsMessage::Text(json!({"id":request["id"],"result":{"turn":{"id":"owned-turn"}}}).to_string().into())).await.unwrap();
                             finished.await.unwrap();
                             socket.send(WsMessage::Text(json!({"method":"item/completed","params":{"threadId":"owned-thread","turnId":"owned-turn","item":{"type":"agentMessage","id":"answer","phase":"final_answer","text":"Original work preserved"}}}).to_string().into())).await.unwrap();
+                            socket.send(WsMessage::Text(json!({"method":"thread/status/changed","params":{"threadId":"owned-thread","status":{"type":"idle"}}}).to_string().into())).await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(20)).await;
                             socket.send(WsMessage::Text(json!({"method":"turn/completed","params":{"threadId":"owned-thread","turn":{"id":"owned-turn","status":"completed"}}}).to_string().into())).await.unwrap();
                             break;
                         }
@@ -5132,6 +5165,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(result.assistant_text, "Original work preserved");
+            assert_eq!(result.collected_terminal.as_deref(), Some("owned-turn"));
             server.await.unwrap();
         }
     }
@@ -5527,6 +5561,9 @@ mod tests {
             "processLimits":{"memoryBytes":536870912,"cpuPercent":50,"tasks":128},
             "codeModeLimits":{"maxHeapSizeBytes":33554432,"maxYieldTimeMs":1000}
         });
+        if mode == "unfunded-restricted" {
+            restrictions["suppressHooks"] = json!(true);
+        }
         if storage {
             restrictions["processLimits"]["writableStorage"] = json!({
                 "root":"/run/operator-workspace", "maxBytes":33554432
@@ -6338,6 +6375,7 @@ model = "ignored-tui-field"
             None,
             None,
             false,
+            false,
             &[],
             Some(&profile),
             &session,
@@ -6558,6 +6596,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active = Some("turn".into());
         let mut error = None;
@@ -6599,6 +6638,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active = Some("turn".into());
         let mut error = None;
@@ -6632,6 +6672,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active = Some("turn".into());
         let mut error = None;
@@ -6838,6 +6879,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -6896,6 +6938,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -6931,6 +6974,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -6971,6 +7015,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;
@@ -7030,6 +7075,7 @@ model = "ignored-tui-field"
             assistant_text: String::new(),
             stderr_text: String::new(),
             draft_item: None,
+            collected_terminal: None,
         };
         let mut active_turn_id = Some("turn-1".to_string());
         let mut turn_error = None;

@@ -19,6 +19,25 @@ const VERSION = 'daimon-gateway.claude-turn/v2';
 const HOST_TOOLS = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'NotebookEdit'];
 const exec = promisify(execFile);
 
+const SCOPE_HASH = /^[a-f0-9]{64}$/;
+
+function validSkillContinuity(value) {
+  const fields = ['layoutRevision'];
+  if (Object.hasOwn(value ?? {}, 'previousRevision')) fields.push('previousRevision');
+  if (Object.hasOwn(value ?? {}, 'layoutMembers')) fields.push('layoutMembers');
+  if (!closed(value, fields) || typeof value.layoutRevision !== 'string'
+    || !SCOPE_HASH.test(value.layoutRevision)
+    || (fields.includes('previousRevision') && (typeof value.previousRevision !== 'string'
+      || !SCOPE_HASH.test(value.previousRevision)))) return false;
+  if (!fields.includes('layoutMembers')) return true;
+  const members = value.layoutMembers;
+  return members && typeof members === 'object' && !Array.isArray(members)
+    && Object.keys(members).length >= 1 && Object.keys(members).length <= 128
+    && Object.entries(members).every(([name, hash]) =>
+      /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name)
+      && typeof hash === 'string' && SCOPE_HASH.test(hash));
+}
+
 function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, controller, sessionInstructions, messaging) {
   const selector = profile.sharedDmk;
   return createHash('sha256')
@@ -107,10 +126,7 @@ async function ownerProfile(path) {
         || value.skillResumeAnchor.length < 2 || value.skillResumeAnchor.length > 16
         || new Set(value.skillResumeAnchor).size !== value.skillResumeAnchor.length
         || !value.skillResumeAnchor.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
-      || (skillContinuity.length > 0 && (!skills.length
-        || !closed(value.skillContinuity, ['layoutRevision',
-          ...(Object.hasOwn(value.skillContinuity ?? {}, 'previousRevision') ? ['previousRevision'] : [])])
-        || !Object.values(value.skillContinuity).every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
+      || (skillContinuity.length > 0 && (!skills.length || !validSkillContinuity(value.skillContinuity)))
       || (messaging.length > 0 && !(typeof value.matrixMessaging === 'string'
         ? isAbsolute(value.matrixMessaging)
         : closed(value.matrixMessaging, ['connection', 'objectToolSchemas'])
@@ -361,6 +377,7 @@ async function sharedSkillInventory(root) {
   const names = [];
   const revision = createHash('sha256');
   const layout = createHash('sha256');
+  const layoutMembers = Object.create(null);
   for (const name of (await readdir(root)).sort()) {
     if (name.startsWith('.')) continue;
     const file = join(root, name, 'SKILL.md');
@@ -373,17 +390,21 @@ async function sharedSkillInventory(root) {
     const bytes = await readFile(path);
     const digest = createHash('sha256').update(bytes).digest('hex');
     revision.update(JSON.stringify([name, path, digest]));
-    layout.update(JSON.stringify([name, path, skillFrontmatter(bytes, digest)]));
+    const member = JSON.stringify([name, path, skillFrontmatter(bytes, digest)]);
+    layout.update(member);
+    layoutMembers[name] = createHash('sha256').update(member).digest('hex');
     names.push(`${SKILL_NAMESPACE}:${name}`);
   }
   if (!names.length) throw new Error('Selected shared skills directory is empty');
-  return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex') };
+  return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex'), layoutMembers };
 }
 
 function skillScopeRevision(profile, inventory) {
   const continuity = profile.skillContinuity;
-  if (continuity && continuity.layoutRevision === inventory.layoutRevision) {
-    return continuity.previousRevision ?? 'skill-layout/v1:' + inventory.layoutRevision;
+  if (continuity && (continuity.layoutRevision === inventory.layoutRevision
+    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
+      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)))) {
+    return continuity.previousRevision ?? 'skill-layout/v1:' + continuity.layoutRevision;
   }
   const anchor = profile.skillResumeAnchor;
   return anchor?.includes(inventory.revision) ? anchor[0] : inventory.revision;
@@ -583,6 +604,25 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
+  if (flag === '--console-terminal-receipt' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
+        || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
+        || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)) {
+      throw new Error('Invalid console receipt coordinates');
+    }
+    const profile = await consoleSelection(request.topicId);
+    if (!profile) throw new Error('No owner-selected console for this receipt');
+    const { topicId, ...coordinates } = request;
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'),
+      '--terminal-receipt', profile], { stdio: ['pipe', 'inherit', 'inherit'] });
+    const finished = once(child, 'exit');
+    child.stdin.end(JSON.stringify(coordinates) + '\n');
+    const [code] = await finished;
+    process.exitCode = code ?? 1;
+    return;
+  }
   if (flag === '--check-profile' && extra.length === 0) {
     const profile = await ownerProfile(path);
     await access(profile.binary, constants.X_OK);
@@ -607,11 +647,13 @@ async function main() {
     process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0])) + '\n');
     return;
   }
-  if (flag === '--skill-resume-anchor' && extra.length === 0) {
+  if (flag === '--skill-resume-anchor'
+    && (extra.length === 0 || (extra.length === 1 && extra[0] === '--layout-members'))) {
     const profile = await ownerProfile(path);
     if (!profile.sharedSkillsDirectory) throw new Error('Shared skill selection required');
-    const { revision, layoutRevision } = await sharedSkillInventory(profile.sharedSkillsDirectory);
-    process.stdout.write(JSON.stringify({ revision, layoutRevision }) + '\n');
+    const { revision, layoutRevision, layoutMembers } = await sharedSkillInventory(profile.sharedSkillsDirectory);
+    process.stdout.write(JSON.stringify({ revision, layoutRevision,
+      ...(extra.length ? { layoutMembers } : {}) }) + '\n');
     return;
   }
   const declared = new Set(extra);
@@ -679,6 +721,7 @@ async function main() {
     const routedHuman = first?.routedHuman === true;
     const routedHostAccess = first?.routedHostAccess === true;
     const fullAccess = first?.humanOriginal === true || routedHostAccess;
+    const handoffAcknowledgement = first?.handoffAcknowledgement === true;
     const progressOffered = fullAccess && first?.progressStream === true;
     const alternates = Object.hasOwn(first ?? {}, 'resumeAlternates') ? first.resumeAlternates : [];
     const validResume = prior => closed(prior, ['sessionId', 'scope',
@@ -691,6 +734,7 @@ async function main() {
       ...(subscriptionRequired ? ['subscriptionRequired'] : []),
       ...(controllerSelected ? ['controller'] : []), ...(routedHuman ? ['routedHuman'] : []), ...(routedHostAccess ? ['routedHostAccess'] : []),
       ...(nativeGoalCommand ? ['nativeGoalCommand'] : []),
+      ...(handoffAcknowledgement ? ['handoffAcknowledgement'] : []),
       ...(progressOffered ? ['progressStream'] : []),
       ...(attachments === undefined ? [] : ['attachments']),
       ...(sessionInstructions === undefined ? [] : ['sessionInstructions']),
@@ -703,6 +747,9 @@ async function main() {
       ...(historySeed === undefined ? [] : ['historySeed']),
       ...(interruption === undefined ? [] : ['interruption']),
       ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
+      || (handoffAcknowledgement && (!routedHostAccess
+        || nativeGoalCommand || progressOffered || attachments !== undefined
+        || outputDirectory !== undefined))
       || (subscriptionRequired && !profile.subscriptionEmail)
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
@@ -716,7 +763,9 @@ async function main() {
       || (outputDirectory !== undefined && (!fullAccess || nativeGoalCommand
         || typeof workspace !== 'string' || typeof outputDirectory !== 'string'
         || outputDirectory.includes('\0') || Buffer.byteLength(outputDirectory) > 4096
-        || dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'turns')
+        || (dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'turns')
+          && (namedTopic === undefined
+            || dirname(dirname(outputDirectory)) !== join(workspace, '.telecodex', 'topic-turns', namedTopic)))
         || basename(outputDirectory) !== 'out'))
       || (historySeed !== undefined && (!fullAccess
         || (!exactQuote && !singleExchange && !multipleExchanges && !referencedExchanges
@@ -812,14 +861,23 @@ async function main() {
       const executable = await access(command, constants.X_OK).then(() => true, () => false);
       if (executable) sharedDmkWriter = command;
     }
+    // The acknowledgement presents no controller to the SDK. Use the
+    // ordinary routed worker's scope so the two turns share native history.
+    const scopeController = controllerSelected || handoffAcknowledgement;
     const scopeInputs = [profile, binding ?? '', skillScopeRevision(profile, skills), foundation,
-      hostTools, fullAccess, controllerSelected, sessionInstructions];
+      hostTools, fullAccess, scopeController, sessionInstructions];
     const continuityScope = turnScope(...scopeInputs);
     const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
     const previous = [first.resume, ...alternates].find(prior =>
       prior?.scope === continuityScope || prior?.scope === activeScope);
+    if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
+        phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
+      } }, stop.signal);
+      return;
+    }
     const scope = previous?.scope ?? continuityScope;
     const resume = previous !== undefined;
     const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
@@ -840,7 +898,7 @@ async function main() {
       return current.bodyGuidanceFile === profile.bodyGuidanceFile && currentGuidance === guidance
         && inventory.revision === skills.revision
         && currentMessaging?.objectToolSchemas === messaging?.objectToolSchemas
-        && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, controllerSelected, sessionInstructions, currentMessaging) === activeScope
+        && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, scopeController, sessionInstructions, currentMessaging) === activeScope
         && (!currentFoundation || await probeFoundation(currentFoundation.server, expectedBody, current.cwd, stop.signal));
     }
     const broker = createMatrixStatusBroker({
@@ -861,7 +919,7 @@ async function main() {
     let wakeSteering;
     const steers = [];
     const seenSteers = new Set();
-    const steering = fullAccess ? {
+    const steering = fullAccess && !handoffAcknowledgement ? {
       async *messages() {
         while (!steerClosed) {
           if (steers.length) yield steers.shift();
@@ -934,7 +992,7 @@ async function main() {
       }
     }
     let controller;
-    if (controllerSelected) {
+    if (controllerSelected && !handoffAcknowledgement) {
       const { z } = createRequire(profile.sdk)('zod');
       const controllerTool = tool('interaction_controller',
         'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
@@ -983,6 +1041,7 @@ async function main() {
         }
       },
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
+        handoffAcknowledgement,
         historySeed: recoveredHistory,
         interruption: resume ? undefined : interruption,
         quotaBoundary: previous?.quotaBoundary === true,
@@ -1007,16 +1066,19 @@ async function main() {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
           inputAcceptance: true, workAcceptance: true,
+          ...(handoffAcknowledgement ? { handoffAcknowledgement: true } : {}),
           ...(progressOffered ? { progressStream: true } : {}),
           ...(workspace === undefined ? {} : { workspace }),
-          ...(steering ? { steering: true, targetedInterrupt: true } : {}) }, stop.signal);
+          ...(steering && !handoffAcknowledgement ? { steering: true, targetedInterrupt: true } : {}) }, stop.signal);
         const decision = (await input.next()).value;
+        if (handoffAcknowledgement && decision?.handoffAcknowledgement !== true) return false;
         steeringSelected = !!steering && decision?.steering === true;
         progressSelected = progressOffered && decision?.progressStream === true;
         interruptSelected = !!steering && decision?.targetedInterrupt === true;
         observeAcceptance = decision?.observeAcceptance === true;
         requireWork = observeAcceptance && decision.requireWork === true;
         if (!closed(decision, ['schema', 'type', 'inputId', 'sessionId', 'committed',
+          ...(handoffAcknowledgement ? ['handoffAcknowledgement'] : []),
           ...(steeringSelected ? ['steering'] : []), ...(progressSelected ? ['progressStream'] : []), ...(observeAcceptance ? ['observeAcceptance'] : []),
           ...(requireWork ? ['requireWork'] : []), ...(interruptSelected ? ['targetedInterrupt'] : [])])
           || decision.schema !== VERSION || decision.type !== 'submission_decision'
@@ -1024,7 +1086,7 @@ async function main() {
           || decision.committed !== true) return false;
         void receiveGatewayInput().catch(() => stop.abort());
         committed = await scopeStillActive();
-        if (committed && fullAccess && profile.maxBudgetUsd === undefined) clearTimeout(timeout);
+        if (committed && fullAccess && !handoffAcknowledgement && profile.maxBudgetUsd === undefined) clearTimeout(timeout);
         return committed;
       },
     });
