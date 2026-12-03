@@ -215,12 +215,13 @@ struct ActiveTurnSteerHandle {
     harness: crate::execution::Harness,
     turn_id: i64,
     attributed_root: bool,
-    live_attributed_reply: bool,
     claude_goal_clear: Arc<StdMutex<Option<String>>>,
     physical_turn: Arc<StdMutex<Option<String>>>,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
     attachments: Arc<SteeredFiles>,
     controller_hint: Option<String>,
+    /// Shared by every clone of this turn's handle.
+    steer_gate: Arc<StdMutex<routing::SteerGate>>,
 }
 
 impl ActiveTurnSteerHandle {

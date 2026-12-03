@@ -499,12 +499,12 @@ pub(super) async fn process_turn(
             harness: crate::execution::Harness::Codex,
             turn_id,
             attributed_root,
-            live_attributed_reply: false,
             claude_goal_clear: Default::default(),
             physical_turn: physical_turn.clone(),
             sender: steer_tx,
             attachments: steered_files.clone(),
             controller_hint: controller_hint.clone(),
+            steer_gate: Default::default(),
         };
         *steer_slot.lock().expect("steer mutex poisoned") = Some(active.clone());
         if let Some(id) = registration.as_deref() {

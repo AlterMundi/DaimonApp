@@ -1150,6 +1150,8 @@ paired originals from Telegram and Conversation are considered before
 attributed session requests and returns. Each priority keeps its existing
 queue order. An already submitted native operation keeps its own receipt
 and may still need to reach a native tool boundary before accepting a steer.
+Inside the running turn, an attributed steer also waits for earlier steers
+of that turn, as described under session requests.
 
 During a native Claude Code Mode goal, a correction can receive its own
 reply before the goal finishes. Gateway accepts the reply only for the exact
@@ -1820,13 +1822,26 @@ without echoing the submitted text. If it is waiting behind an active turn,
 `waiting_for` describes the observed reason. A visible caller notice can
 include that reason before the notice is sent.
 
-An active Claude worker that negotiated native steering may receive a paired
-canonical dependency result through that same channel. With native live reply
-receipts, it may also receive a local detail request when the topic does not
-require a preliminary acknowledgement. A live answer is tied to the one
-accepted request ID and native reply receipt. Its coverage cannot complete
-another request in the same turn. Attachments, holds and work that requires
-its own acknowledgement keep their existing admission paths.
+A request from one owned topic to another enters the target's running turn as
+an attributed steer instead of waiting for that turn to end. This applies to
+Codex turns and to Claude workers that negotiated native steering, for both
+local requests and their canonical results, when the target topic does not
+require a preliminary acknowledgement. Its packet keeps the requesting
+session, parent instruction and local request ID. Each request keeps its own
+result: a declared answer covers only the request IDs it names, and a Claude
+live answer is tied to the one accepted request ID and native reply receipt.
+A Claude request incorporated into the turn's final answer is answered by that
+final result. Attachments, holds, Qwen and MiniMax turns, and work that
+requires its own acknowledgement keep their existing admission paths.
+
+Attributed steers have lower priority than the paired human. Within one
+running turn, a session-authored input is submitted only after every earlier
+steer of that turn has a native outcome; a Claude steer settles when the
+native turn reports incorporating it. Until then the request stays queued and
+`waiting_for` reports that it waits for earlier input. Human inputs are never
+held, so a human input that arrives meanwhile reaches the turn before the held
+request. If the turn ends first, held requests start the next turn in the same
+priority order.
 
 A handoff
 retained before its first local turn after a writer rollover is no longer in

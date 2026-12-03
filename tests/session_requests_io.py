@@ -14,9 +14,20 @@ import time
 from routing_io import Routing
 
 
+def steer_text(params):
+    return '\n'.join(part.get('text','') for part in params['input'])
+
+
+def provenance_of(text):
+    return json.loads(next(line.removeprefix('Transport provenance: ')
+                           for line in text.splitlines() if line.startswith('Transport provenance: ')))
+
+
 class Sessions(Routing):
     def __init__(self,binary,*,control=False):
         self.outputs={};self.calls=0
+        # A selected native steer receipt can be withheld to keep it outstanding.
+        self.defer_steer=None;self.deferred_steer=None;self.steer_deferred=threading.Event()
         super().__init__(binary)
         self.audience_checks=control
         if not control:return
@@ -61,7 +72,18 @@ class Sessions(Routing):
     def handle_extra_rpc(self,m,send):
         if not m.get('method') and str(m.get('id','')).startswith('local-call-'):
             self.outputs[m['id']]=m['result'];return True
+        if (self.routed and self.defer_steer and m.get('method')=='turn/steer'
+                and self.defer_steer in steer_text(m['params'])):
+            self.defer_steer=None
+            self.packets.setdefault(m['params']['threadId'],[]).append(m['params'])
+            self.deferred_steer=(m,send);self.steer_deferred.set()
+            return True
         return super().handle_extra_rpc(m,send)
+
+    def steers(self,thread):
+        with self.lock:
+            return [steer_text(r['params']) for r in self.rpc
+                    if r.get('method')=='turn/steer' and r['params']['threadId']==thread]
 
     def tool(self,topic,operation,arguments):
         self.calls+=1;ident=f'local-call-{self.calls}'
@@ -151,6 +173,73 @@ def live_return(binary):
         print('PASS attributed local request, immutable retry, self/recursive refusal, live context return, original request correlation and committed human returns')
     finally:j.close()
 
+
+
+def attributed_steers_yield_to_human(binary):
+    j=Sessions(binary,control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work and send Beta two scoped requests.',topic=1)
+        j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
+        j.admit('#Beta Run the long synthetic task.',topic=1)
+        j.wait(lambda:j.instructions(8) and j.instructions(8)[0][1]=='accepted')
+        thread='native-topic-8';turn=j.runs[thread];root=j.instructions(8)[0][0]
+        starts=len([r for r in j.rpc if r.get('method')=='turn/start' and r['params']['threadId']==thread])
+        parent=j.instructions(7)[0][0]
+        first_text='First attributed request for the running Beta turn.'
+        second_text='Second attributed request for the running Beta turn.'
+        human_text='Human correction arriving meanwhile.'
+        # Keep the first request's native receipt outstanding: the turn has
+        # not yet reached the point where it incorporates that input.
+        j.defer_steer=first_text
+        first={'parent_instruction':parent,'request_id':'first-steer','selector':'/self#Beta','text':first_text}
+        ok,a=j.tool(7,'session_request',first);assert ok and a['new_admission'],a
+        j.wait(j.steer_deferred.is_set)
+        ok,b=j.tool(7,'session_request',{**first,'request_id':'second-steer','text':second_text})
+        assert ok and b['new_admission'],b
+        assert b['instruction']['phase']=='queued',b
+        assert b['waiting_for']=='waiting for earlier input to reach the active turn',b
+        j.admit('#Beta '+human_text,topic=1)
+        j.wait(lambda:any(human_text in text for text in j.steers(thread)))
+        assert not any(second_text in text for text in j.steers(thread))
+        m,send=j.deferred_steer
+        send({'id':m['id'],'result':{'turnId':turn}})
+        j.wait(lambda:any(second_text in text for text in j.steers(thread)))
+        steers=j.steers(thread)
+        order=[next(i for i,text in enumerate(steers) if marker in text) for marker in (first_text,human_text,second_text)]
+        assert order==sorted(order) and len(steers)==3,steers
+        assert len([r for r in j.rpc if r.get('method')=='turn/start' and r['params']['threadId']==thread])==starts
+        assert j.runs[thread]==turn
+        first_source,human_source,second_source=(provenance_of(steers[i]) for i in order)
+        assert human_source['original_human_author']==100 and human_source.get('author') is None
+        for source in (first_source,second_source):
+            assert source['original_human_author'] is None and source['author']['kind']=='session_request'
+            assert source['author']['session']['thread_id']==7
+        assert first_source['author']['parent_instruction']==second_source['author']['parent_instruction']==parent
+        assert first_source['author']!=second_source['author']
+        rows={json.loads(doc)['text']:(ident,json.loads(doc)['requests']) for ident,phase,doc in j.instructions(8)}
+        assert all(phase=='accepted' for _,phase,_ in j.instructions(8))
+        # Each attributed request receives its own declared result inside the
+        # same running turn, and each returns to its caller separately.
+        for marker,answer in ((second_text,'Second scoped answer.'),(first_text,'First scoped answer.')):
+            ident,requests=next(value for text,value in rows.items() if marker in text)
+            claim={'requests':requests,'covered':[ident],'completed':requests}
+            j.broadcast(thread,'item/completed',{'turnId':turn,'item':{'id':'answer-'+ident,'type':'agentMessage',
+                'phase':'final_answer','text':answer+'\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
+        j.wait(lambda:j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='returned'")==[(2,)])
+        j.internal_delivery('First scoped answer.');j.internal_delivery('Second scoped answer.')
+        for answer in ('First scoped answer.','Second scoped answer.'):
+            j.wait(lambda:any(answer in text for text in j.steers('native-topic-7')))
+        human_id,human_requests=next(value for text,value in rows.items() if human_text in text)
+        requests=sorted(set(rows[next(t for t in rows if 'long synthetic task' in t)][1])|set(human_requests))
+        claim={'requests':requests,'covered':[root,human_id],'completed':requests}
+        j.broadcast(thread,'item/completed',{'turnId':turn,'item':{'id':'human-final','type':'agentMessage','phase':'final_answer',
+            'text':'Beta finished the long task with the correction.\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
+        j.broadcast(thread,'turn/completed',{'turn':{'id':turn,'status':'completed'}})
+        j.wait(lambda:j.has('Beta finished the long task with the correction.',1),seconds=25)
+        assert not j.has('First scoped answer.',1) and not j.has('Second scoped answer.',1)
+        print('PASS two attributed requests steer one running turn after a later human input, each with its own returned result')
+    finally:j.close()
 
 
 def scheduled_local_hold(binary, seconds):
@@ -772,6 +861,7 @@ def cancelled_caller(binary):
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     live_return(binary)
+    attributed_steers_yield_to_human(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)

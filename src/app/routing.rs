@@ -12,6 +12,100 @@ pub(super) struct Run {
     native_turn: Option<String>,
 }
 
+/// Steering order inside one running turn. A session-authored input is
+/// submitted only when no earlier steer of the same turn still awaits its
+/// native outcome. The paired human's inputs are never held, so a human input
+/// that arrives meanwhile reaches the turn before held attributed work.
+#[derive(Default)]
+pub(super) struct SteerGate {
+    outstanding: Vec<String>,
+    held: Vec<String>,
+}
+
+/// Returns true when `input` was retained in the run queue behind earlier steers.
+fn hold_attributed_steer(
+    shared: &AppShared,
+    target: SessionKey,
+    input: &str,
+    active: &ActiveTurnSteerHandle,
+    attributed: bool,
+) -> bool {
+    let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    let mut gate = active.steer_gate.lock().expect("steer gate mutex poisoned");
+    let current = runs.get_mut(&target).filter(|run| {
+        run.active
+            .as_ref()
+            .is_some_and(|owner| owner.turn_id == active.turn_id)
+    });
+    if attributed
+        && let Some(run) = current
+        && gate.outstanding.iter().any(|id| id != input)
+    {
+        if !gate.held.iter().any(|id| id == input) {
+            gate.held.push(input.to_owned());
+        }
+        if !run.pending.iter().any(|id| id == input) {
+            run.pending.push(input.to_owned());
+        }
+        return true;
+    }
+    gate.held.retain(|id| id != input);
+    if !gate.outstanding.iter().any(|id| id == input) {
+        gate.outstanding.push(input.to_owned());
+    }
+    false
+}
+
+/// Record steers that reached native incorporation or another outcome. When
+/// none remains outstanding, offer held attributed inputs to the same turn in
+/// their retained order; each one again waits for the previous one.
+pub(super) fn steers_settled(
+    app: &App,
+    target: SessionKey,
+    active: &ActiveTurnSteerHandle,
+    ids: &[&str],
+) {
+    let released = {
+        let mut runs = app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned");
+        let mut gate = active.steer_gate.lock().expect("steer gate mutex poisoned");
+        gate.outstanding.retain(|id| !ids.contains(&id.as_str()));
+        if !gate.outstanding.is_empty() || gate.held.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut gate.held);
+        // After the turn ends, its owner dispatches the retained queue.
+        let Some(run) = runs.get_mut(&target).filter(|run| {
+            run.active
+                .as_ref()
+                .is_some_and(|owner| owner.turn_id == active.turn_id)
+        }) else {
+            return;
+        };
+        run.pending.retain(|id| !held.contains(id));
+        held
+    };
+    let Some(human) = app.shared.config.interaction.as_ref().map(|c| c.human_id) else {
+        return;
+    };
+    for id in app
+        .shared
+        .store
+        .interaction_priority_order(&released, human)
+        .unwrap_or(released)
+    {
+        if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
+            && i.phase == P::Queued
+            && let Err(error) = steer(app.clone(), i, active.clone())
+        {
+            tracing::warn!(instruction = %id, %error, "Held attributed steer remains retained");
+        }
+    }
+}
+
 /// Reserve every enrolled owner execution before asynchronous preparation. A
 /// native control keeps its original return path; this marker is not human text
 /// or a fabricated application request.
@@ -1634,14 +1728,28 @@ pub(super) fn handoff_wait_reason(shared: &AppShared, i: &Instruction) -> Option
     if i.phase != P::Queued {
         return None;
     }
-    let waiting = shared
+    let (waiting, held) = shared
         .routing_runs
         .lock()
         .expect("routing mutex poisoned")
         .get(&i.target)
-        .is_some_and(|run| run.pending.contains(&i.id));
+        .map_or((false, false), |run| {
+            (
+                run.pending.contains(&i.id),
+                run.active.as_ref().is_some_and(|active| {
+                    active
+                        .steer_gate
+                        .lock()
+                        .expect("steer gate mutex poisoned")
+                        .held
+                        .contains(&i.id)
+                }),
+            )
+        });
     waiting.then(|| {
-        if requires_fresh_acknowledgement(shared, i) {
+        if held {
+            "waiting for earlier input to reach the active turn"
+        } else if requires_fresh_acknowledgement(shared, i) {
             "waiting for the active turn to finish before acknowledgement"
         } else {
             "waiting for the active turn to finish because live delivery is unavailable"
@@ -2048,8 +2156,10 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
             || (attributed
                 && !live_claude_goal_clear
                 && !(claude
-                    && (source.channel == "local-session-result"
-                        || (source.channel == "local-session" && active.live_attributed_reply))))
+                    && matches!(
+                        source.channel.as_str(),
+                        "local-session" | "local-session-result"
+                    )))
             || forwarded
             || app
                 .shared
@@ -2132,25 +2242,41 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         .expect("routing mutex poisoned")
         .get(&i.target)
         .and_then(|r| r.native_turn.clone());
-    app.shared
-        .store
-        .interaction_transport(&i.id, i.human_id, active.turn_id, P::Steering, None)?;
+    let images = crate::visual::attachments(
+        &app.shared.config.db_path,
+        app.shared
+            .store
+            .interaction_visual(&i.id, i.human_id)?
+            .as_ref(),
+    )?
+    .into_iter()
+    .map(|a| a.path)
+    .collect();
+    // Session-authored work yields to the paired human inside a running turn.
+    if hold_attributed_steer(
+        &app.shared,
+        i.target,
+        &i.id,
+        &active,
+        attributed && !live_claude_goal_clear,
+    ) {
+        return Ok(());
+    }
+    if let Err(error) =
+        app.shared
+            .store
+            .interaction_transport(&i.id, i.human_id, active.turn_id, P::Steering, None)
+    {
+        steers_settled(&app, i.target, &active, &[i.id.as_str()]);
+        return Err(error);
+    }
     let (tx, rx) = oneshot::channel();
     let sent = active
         .sender
         .send(CodexSteerRequest {
             tool_output: None,
             observation: None,
-            images: crate::visual::attachments(
-                &app.shared.config.db_path,
-                app.shared
-                    .store
-                    .interaction_visual(&i.id, i.human_id)?
-                    .as_ref(),
-            )?
-            .into_iter()
-            .map(|a| a.path)
-            .collect(),
+            images,
             admission_check: Some({
                 let shared = app.shared.clone();
                 let epoch = i.admission_epoch.clone();
@@ -2228,6 +2354,9 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 "Owner channel closed before submission".into(),
             )))
         };
+        // Any outcome ends this steer's claim on the turn's ordering. A
+        // requeued retry below registers again through `steer`.
+        steers_settled(&app, i.target, &active, &[i.id.as_str()]);
         match result {
             Some(Ok(Some(native))) => {
                 let _ = app.shared.store.interaction_transport(
@@ -2948,5 +3077,126 @@ mod heartbeat_routing_tests {
         assert!(runs[&target].active.is_none());
         assert!(runs[&target].native_turn.is_none());
         assert!(runs[&target].pending.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod steer_gate_tests {
+    use super::*;
+
+    fn handle(turn_id: i64) -> ActiveTurnSteerHandle {
+        ActiveTurnSteerHandle {
+            harness: crate::execution::Harness::Claude,
+            turn_id,
+            attributed_root: false,
+            claude_goal_clear: Default::default(),
+            physical_turn: Default::default(),
+            sender: mpsc::unbounded_channel().0,
+            attachments: Default::default(),
+            controller_hint: None,
+            steer_gate: Default::default(),
+        }
+    }
+
+    #[test]
+    fn attributed_steers_wait_behind_earlier_steers_of_the_same_turn() {
+        let (app, _db) = super::super::tests::sample_app();
+        let target = SessionKey::new(100, Some(8));
+        let active = handle(17);
+        app.shared.routing_runs.lock().unwrap().insert(
+            target,
+            Run {
+                root: "long-root".into(),
+                pending: vec![],
+                active: Some(active.clone()),
+                native_turn: None,
+            },
+        );
+        let hold = |id: &str, owner: &ActiveTurnSteerHandle, attributed: bool| {
+            hold_attributed_steer(&app.shared, target, id, owner, attributed)
+        };
+        let held = |owner: &ActiveTurnSteerHandle| owner.steer_gate.lock().unwrap().held.clone();
+        let pending = || {
+            app.shared.routing_runs.lock().unwrap()[&target]
+                .pending
+                .clone()
+        };
+        // The first request enters at once; the second waits behind it.
+        assert!(!hold("first", &active, true));
+        assert!(hold("second", &active, true));
+        assert_eq!(held(&active), ["second"]);
+        assert_eq!(pending(), ["second"]);
+        // Reconsidering the same submitted input never holds it behind itself.
+        assert!(!hold("first", &active, true));
+        // The paired human is never held and is now ahead of the held request.
+        assert!(!hold("human", &active, false));
+        steers_settled(&app, target, &active, &["first"]);
+        assert_eq!(held(&active), ["second"]);
+        assert_eq!(pending(), ["second"]);
+        // A handle of another turn cannot hold or release this turn's queue.
+        let stale = handle(16);
+        stale
+            .steer_gate
+            .lock()
+            .unwrap()
+            .outstanding
+            .push("old".into());
+        assert!(!hold("late", &stale, true));
+        steers_settled(&app, target, &stale, &["old", "late"]);
+        assert_eq!(pending(), ["second"]);
+        // Once the human input reached the turn the held request is offered
+        // again; an input that is no longer retained is not submitted.
+        steers_settled(&app, target, &active, &["human"]);
+        assert!(held(&active).is_empty());
+        assert!(pending().is_empty());
+        assert!(active.steer_gate.lock().unwrap().outstanding.is_empty());
+    }
+
+    #[test]
+    fn held_attributed_steers_stay_queued_after_their_turn_ends() {
+        let (app, _db) = super::super::tests::sample_app();
+        let target = SessionKey::new(100, Some(8));
+        let active = handle(17);
+        app.shared.routing_runs.lock().unwrap().insert(
+            target,
+            Run {
+                root: "long-root".into(),
+                pending: vec![],
+                active: Some(active.clone()),
+                native_turn: None,
+            },
+        );
+        assert!(!hold_attributed_steer(
+            &app.shared,
+            target,
+            "first",
+            &active,
+            true
+        ));
+        assert!(hold_attributed_steer(
+            &app.shared,
+            target,
+            "second",
+            &active,
+            true
+        ));
+        // The turn owner removes its run and dispatches the retained queue.
+        let run = app
+            .shared
+            .routing_runs
+            .lock()
+            .unwrap()
+            .remove(&target)
+            .unwrap();
+        assert_eq!(run.pending, ["second"]);
+        steers_settled(&app, target, &active, &["first"]);
+        assert!(
+            app.shared
+                .routing_runs
+                .lock()
+                .unwrap()
+                .get(&target)
+                .is_none()
+        );
     }
 }
