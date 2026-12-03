@@ -117,7 +117,9 @@ pub(crate) struct Item {
     coordination: Value,
     text: Option<String>,
     state: String,
-    #[serde(default)]
+    /// Omitted unless set, so a retained group original stays byte-identical
+    /// to the operator's projection (the reply path compares them exactly).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     mailbox: bool,
 }
 #[derive(Deserialize)]
@@ -1313,6 +1315,17 @@ mod mailbox_tests {
             0,
             "Reading and admission start no model"
         );
+    }
+
+    #[test]
+    fn retained_originals_keep_the_operator_projection_exactly() {
+        let mut group = Fixture::mail(1, &Uuid::now_v7().to_string());
+        group.as_object_mut().unwrap().remove("mailbox");
+        let item: Item = serde_json::from_value(group.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&item).unwrap(), group);
+        let mail = Fixture::mail(2, &Uuid::now_v7().to_string());
+        let item: Item = serde_json::from_value(mail.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&item).unwrap(), mail);
     }
 
     #[test]
