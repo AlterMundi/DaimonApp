@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AlterMundi/DaimonApp/dashboard/contracts/gateway-client-v1.json",
+  "title": "Gateway client API v1",
+  "description": "One schema for web Conversation, Holodeck and TeleDaimon clients and for the scoped Home publisher. Paths are versioned under /api/gateway/v1.",
+  "$defs": {
+    "topic": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{24}$"
+    },
+    "cursor": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}:[0-9]{1,19}:[01]$"
+    },
+    "operation": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/api/gateway/v1/"
+        }
+      },
+      "required": [
+        "method",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "descriptor": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-client/v1"
+        },
+        "api": {
+          "const": 1
+        },
+        "client": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "browser",
+                "device"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        "operations": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "topic.history",
+              "topic.events",
+              "original.submit",
+              "original.receipt"
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/operation"
+          }
+        },
+        "home_publisher": {
+          "type": "object",
+          "properties": {
+            "credential": {
+              "const": "HomePublisher"
+            },
+            "operations": {
+              "type": "object",
+              "propertyNames": {
+                "enum": [
+                  "home.read",
+                  "home.publish",
+                  "home.set-visibility"
+                ]
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/operation"
+              }
+            },
+            "surfaces": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/surface"
+              }
+            }
+          },
+          "required": [
+            "credential",
+            "operations",
+            "surfaces"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schema",
+        "api",
+        "client",
+        "operations",
+        "home_publisher"
+      ],
+      "additionalProperties": false
+    },
+    "historyPage": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-history/v1"
+        },
+        "items": {
+          "type": "array"
+        },
+        "pending_items": {
+          "type": "array"
+        },
+        "earlier": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resume": {
+          "$ref": "#/$defs/cursor"
+        },
+        "more": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "items",
+        "pending_items",
+        "earlier",
+        "resume",
+        "more"
+      ],
+      "additionalProperties": false
+    },
+    "surface": {
+      "enum": [
+        "web",
+        "holodeck"
+      ]
+    },
+    "homeToolInput": {
+      "description": "Body of home.publish and home.set-visibility. args is Home's own action input; Home validates it and makes the access decision.",
+      "type": "object",
+      "properties": {
+        "expectedRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "hiddenOn": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/surface"
+              },
+              "uniqueItems": true
+            }
+          }
+        }
+      },
+      "required": [
+        "expectedRevision",
+        "idempotencyKey",
+        "args"
+      ],
+      "additionalProperties": false
+    },
+    "homeResult": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-client/v1"
+        },
+        "ok": {
+          "const": true
+        },
+        "topic": {
+          "$ref": "#/$defs/topic"
+        },
+        "home": {
+          "type": "object"
+        },
+        "action": {
+          "enum": [
+            "home.publish",
+            "home.set-visibility"
+          ]
+        },
+        "result": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "ok",
+        "topic"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "home"
+          ]
+        },
+        {
+          "required": [
+            "action",
+            "result"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "refusal": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-client/v1"
+        },
+        "ok": {
+          "const": false
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,80}$"
+        }
+      },
+      "required": [
+        "schema",
+        "ok",
+        "reason"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -107,22 +107,45 @@ topic_id=8
         response=self.client.get(url,headers=self.owner)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['items'][0]['text'],'Retained worker result')
+        api='/api/gateway/v1/topics/'+worker['id']
+        self.assertEqual(self.client.get(api+'/history').status_code,401)
+        first=self.client.get(api+'/history',headers=self.owner).json()
+        self.assertEqual(first['items'],response.json()['items'])
+        with history.open('a') as stream:
+            stream.write(json.dumps({'type':'response_item','payload':{'type':'message','role':'assistant',
+                'content':[{'type':'output_text','text':'The next result'}]}})+'\n')
+
+        async def one_change(_paths):
+            yield {'conversation'}
+
+        with patch('dashboard.gateway_client.changes',one_change):
+            initial=self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':first['resume']})
+            self.assertEqual(initial.status_code,200,initial.text)
+            self.assertIn('The next result',initial.text)
+            self.assertNotIn('Retained worker result',initial.text)
+            event_id=next(line.removeprefix('id: ') for line in initial.text.splitlines() if line.startswith('id: '))
+            repeated=self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':event_id})
+            self.assertNotIn('event: history',repeated.text)
         self.assertIsNone(self.provider.native,'Reading a selected history must not open native processes')
         for failure in (ConnectionResetError(),sqlite3.OperationalError('database is locked')):
             with self.subTest(failure=type(failure).__name__), patch.object(self.provider,'session_view',side_effect=failure):
                 self.assertEqual(self.client.get(url,headers=self.owner).status_code,503)
-        self.assertEqual(self.client.get(url,headers=self.owner).json()['items'],response.json()['items'])
+        self.assertEqual(self.client.get(url,headers=self.owner).json()['items'][0],response.json()['items'][0])
         self.assertEqual(self.client.get('/api/interaction/sessions/'+'f'*24,headers=self.owner).status_code,409)
         grants=Grants(self.config,self.provider);output=self.root/'history-device.json'
         enrolled=grants.enroll('History device',output,3600)
         device=json.loads(output.read_text());headers={'authorization':device['authorization']}
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,403)
         grants.workspace(enrolled['grant_id'],True)
         self.assertEqual(self.client.get(url,headers=headers).status_code,200)
+        self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,200)
         grants.workspace(enrolled['grant_id'],False)
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        self.assertEqual(self.client.get(api+'/events',headers={**headers,'Last-Event-ID':event_id}).status_code,403)
         history.write_text(json.dumps({'type':'session_meta','payload':{'id':'foreign'}})+'\n')
         self.assertEqual(self.client.get(url,headers=self.owner).status_code,409)
+        self.assertEqual(self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':event_id}).status_code,409)
         history.unlink();history.symlink_to(self.root/'outside.jsonl')
         history.resolve().write_text(json.dumps({'type':'session_meta','payload':{'id':'worker'}})+'\n')
         self.assertEqual(self.client.get(url,headers=self.owner).status_code,409)
@@ -140,6 +163,7 @@ topic_id=8
         reply={'source':'session:2','revision':'b'*64}
         body={'id':str(uuid.uuid4()),'binding':'a'*64,'text':'Frozen original','reply':reply}
         self.assertEqual(self.client.post('/api/interaction/inputs',json=body,headers=headers).status_code,403)
+        self.assertEqual(self.client.post('/api/gateway/v1/originals',json=body,headers=headers).status_code,403)
         voice={**headers,'content-type':'audio/wav','x-input-id':str(uuid.uuid4()),'x-input-binding':'a'*64,'x-audio-sha256':'c'*64,'x-reply-source':reply['source'],'x-reply-revision':reply['revision']}
         self.assertEqual(self.client.post('/api/interaction/voice',content=b'RIFF',headers=voice).status_code,403)
         self.assertFalse(permitted('GET','/api/interaction/sessions','monitor_readonly',workspace_access=True))

@@ -194,7 +194,10 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 return JSONResponse({'detail':exc.detail}, status_code=exc.status_code)
         if request.method == 'POST':
             allowed = launcher_origins if request.url.path == '/api/alerts/attention' else [origin, *additional_origins]
-            if request.headers.get('origin') not in allowed:
+            # A worker's scoped Home publisher call is not a browser request: it
+            # carries only its per-topic credential and no ambient session.
+            from .gateway_client import home_publisher_request
+            if request.headers.get('origin') not in allowed and not home_publisher_request(request):
                 return JSONResponse({'detail': 'Wrong request origin'}, status_code=403)
             # Bound chunked bodies as well as Content-Length before parsing them.
             if request.url.path in ('/api/interaction/voice','/api/interaction/voice/limited','/api/interaction/voice/openai','/api/interaction/voice/openai/limited','/api/interaction/voice/previous','/api/interaction/voice/previous/limited','/api/interaction/voice/openai-live','/api/interaction/voice/openai-live/limited','/api/interaction/voice/openai-live/interrupt','/api/interaction/voice/previous-live','/api/interaction/voice/previous-live/limited','/api/interaction/voice/recover','/api/interaction/visual','/api/interaction/files'):
@@ -207,7 +210,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 bound = 2*1024*1024 if request.url.path.endswith('/visual') else 20*1024*1024
             else:
                 bound = (1048576 if request.url.path=='/api/interaction/avatars' else
-                    262144 if (request.url.path in ('/api/interaction/inputs','/api/interaction/draft') or re.fullmatch(r'/api/interaction/(?:internal/)?requests/[a-f0-9]{32}',request.url.path)) else 16384)
+                    262144 if (request.url.path in ('/api/interaction/inputs','/api/interaction/draft','/api/gateway/v1/originals') or re.fullmatch(r'/api/interaction/(?:internal/)?requests/[a-f0-9]{32}',request.url.path)) else 16384)
             # Native capture-only uploads own their fresh-auth/CSRF checks,
             # two upload slots and bounded streaming body. Do not
             # buffer them before that admission in the general JSON middleware.
@@ -807,6 +810,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.get('/api/interaction/inputs/{ident}')
+    @app.get('/api/gateway/v1/originals/{ident}')
     async def conversation_input_status(request: Request, ident: str):
         await authorize_async(request)
         try:
@@ -846,6 +850,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.post('/api/interaction/inputs')
+    @app.post('/api/gateway/v1/originals')
     async def conversation_input_submit(request: Request):
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
@@ -1142,6 +1147,11 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if not workspace_granted(session):
             raise HTTPException(403,'Session workspace grant changed')
         return result
+
+    from .gateway_client import install as install_gateway_client
+    from .home_publisher import HomePublisher
+    install_gateway_client(app, conversation_selected_session, lambda: Path(provider.receiver['db_path']),
+                           authorize_async, HomePublisher(config, provider))
 
     @app.get('/api/interaction/sonic')
     async def conversation_sonic_state(request: Request):

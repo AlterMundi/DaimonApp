@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Gateway client API v1 descriptor and the scoped Home publisher against a real Home DAC."""
+from contextlib import closing
+from io import BytesIO
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+from threading import Thread
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+HOME_SOURCE = os.environ.get('DAIMON_HOME_SOURCE')
+if HOME_SOURCE:
+    sys.path.insert(0, str(Path(HOME_SOURCE).resolve()))
+from fastapi.testclient import TestClient
+import jsonschema
+from dashboard.app import create_app
+from dashboard.companion import Grants
+from dashboard.provider import Provider
+
+SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
+spec = importlib.util.spec_from_file_location('home_publisher_mcp', ROOT / 'adapters/home/home_publisher_mcp.py')
+mcp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mcp)
+
+
+def valid(definition, value):
+    jsonschema.validate(value, {**SCHEMA, '$ref': '#/$defs/' + definition})
+    return value
+
+
+@unittest.skipUnless(HOME_SOURCE, 'Set DAIMON_HOME_SOURCE to a daimon-home checkout')
+class GatewayHomePublisher(unittest.TestCase):
+    def setUp(self):
+        from daimon_home.registry import Registry, token_digest
+        from daimon_home.server import serve
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db = self.root / 'state.sqlite'
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE users(tg_user_id INTEGER,allowed INTEGER);
+                INSERT INTO users VALUES(100,1),(101,1);
+                CREATE TABLE sessions(id INTEGER,chat_id INTEGER,thread_id INTEGER,creator_user_id INTEGER,
+                    codex_thread_id TEXT,force_fresh_thread INTEGER,session_title TEXT,busy INTEGER,updated_at TEXT);
+                INSERT INTO sessions VALUES(1,100,1,100,'entry',0,'Entry',0,''),(2,100,7,100,'worker',0,'Worker',0,''),
+                    (3,100,8,101,'foreign',0,'Foreign',0,'');
+                CREATE TABLE turns(session_id INTEGER,from_user_id INTEGER,started_at TEXT);
+                CREATE TABLE bot_state(key TEXT,value TEXT);''')
+        receiver = self.root / 'receiver.toml'
+        receiver.write_text(f'''db_path={json.dumps(str(self.db))}
+[codex]
+binary="MUST-NOT-START-A-NATIVE-PROCESS"
+[session_control]
+human_id=100
+socket_path={json.dumps(str(self.root / 'no-socket'))}
+''')
+        # Synthetic Home pair: the paired human, the being (daimon) and a reader.
+        self.tokens = {name: 'synthetic-' + name.lower() + '-' + 'x' * 32 for name in ('Ada', 'Muse', 'Guest')}
+        self.registry = Registry(self.root / 'home.sqlite3', {'home': 'pair-home', 'actors': {
+            name: {'role': role, 'sha256': token_digest(self.tokens[name])}
+            for name, role in (('Ada', 'human'), ('Muse', 'daimon'), ('Guest', 'reader'))}})
+        self.home = serve(self.registry)
+        self.thread = Thread(target=self.home.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = 'http://127.0.0.1:' + str(self.home.server_port)
+        self.binding = self.root / 'binding.json'
+        self.bind('Muse')
+        self.config = {'receiver_config': str(receiver), 'state_dir': str(self.root / 'dashboard'),
+                       'origin': 'https://example.test', 'bot_id': 123,
+                       'companion': {'enabled': True, 'grants_dir': str(self.root / 'grants')},
+                       'home_publisher': {'enabled': True, 'binding': str(self.binding),
+                                          'grants_dir': str(self.root / 'publisher-grants')}}
+        self.provider = Provider(self.config)
+        self.client = TestClient(create_app(self.config, self.provider, lambda raw, bot: int(raw)),
+                                 base_url=self.config['origin'])
+        login = self.client.post('/api/session', json={'init_data': '100'}, headers={'origin': self.config['origin']})
+        self.owner = {'authorization': 'Bearer ' + login.json()['session_token']}
+        rows = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
+        self.entry, self.worker = rows[1], rows[2]
+        from dashboard.home_publisher import HomePublisher
+        self.publisher = HomePublisher(self.config, self.provider)
+
+    def tearDown(self):
+        self.client.close()
+        self.provider.close()
+        self.home.shutdown()
+        self.thread.join(4)
+        self.home.server_close()
+        self.temp.cleanup()
+
+    def bind(self, actor):
+        self.binding.write_text(json.dumps({'schema': 'dm.home-dac-publisher/v1', 'base': self.base,
+                                            'home': 'pair-home', 'actor': actor, 'token': self.tokens[actor]}))
+        self.binding.chmod(0o600)
+
+    def enroll(self, topic, name='worker.json'):
+        output = self.root / 'worker' / name
+        grant = self.publisher.enroll(topic, output, 3600)
+        return grant, output, {'authorization': json.loads(output.read_text())['authorization']}
+
+    def home_get(self, path, who='Guest'):
+        request = Request(self.base + path, headers={'Authorization': 'Bearer ' + self.tokens[who]})
+        with urlopen(request, timeout=4) as response:
+            return json.load(response)
+
+    def surface(self, name):
+        from daimon_home.surface import CATALOG
+        value = self.home_get('/surfaces/' + name + '?' + urlencode({'ref': 'pair-home', 'catalog': CATALOG}))
+        return json.dumps(value)
+
+    def revision(self):
+        return self.home_get('/resources/pair-home', 'Ada')['revision']
+
+    def opener(self, request, timeout=None):
+        """Route the worker MCP adapter's HTTP request into the receiving app."""
+        path = request.full_url.removeprefix(self.config['origin'])
+        response = self.client.request(request.get_method(), path, content=request.data,
+                                       headers=dict(request.header_items()))
+        if response.status_code != 200:
+            raise HTTPError(request.full_url, response.status_code, 'refused', {}, BytesIO(response.content))
+        return BytesIO(response.content)
+
+    def test_descriptor_reports_each_client_credential_with_one_schema(self):
+        self.assertEqual(self.client.get('/api/gateway/v1').status_code, 401)
+        owner = valid('descriptor', self.client.get('/api/gateway/v1', headers=self.owner).json())
+        self.assertEqual(owner['client'], {'kind': 'browser'})
+        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'original.submit', 'original.receipt'})
+        self.assertEqual(owner['home_publisher']['surfaces'], ['web', 'holodeck'])
+        grants = Grants(self.config, self.provider)
+        output = self.root / 'device.json'
+        # Enrollment reads the owned entry through the receiving controller.
+        with patch.object(self.provider, 'presentation', return_value={'binding': 'a' * 64, 'items': []}):
+            enrolled = grants.enroll('Device', output, 3600)
+        device = {'authorization': json.loads(output.read_text())['authorization']}
+        limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
+        self.assertEqual(limited['client'], {'kind': 'device'})
+        self.assertEqual(set(limited['operations']), {'original.submit', 'original.receipt'})
+        grants.workspace(enrolled['grant_id'], True)
+        widened = self.client.get('/api/gateway/v1', headers=device).json()
+        self.assertIn('topic.history', widened['operations'])
+        _, _, publisher = self.enroll(self.worker)
+        self.assertEqual(self.client.get('/api/gateway/v1', headers=publisher).status_code, 401)
+        # A client credential never reaches the being's publisher.
+        self.assertEqual(self.client.get('/api/gateway/v1/topics/' + self.worker + '/home', headers=device).status_code, 403)
+        refused = self.client.get('/api/gateway/v1/topics/' + self.worker + '/home', headers=self.owner)
+        self.assertEqual(valid('refusal', refused.json())['reason'], 'publisher_credential_required')
+
+    def test_topic_being_publishes_through_gateway_with_surface_filters(self):
+        _, output, headers = self.enroll(self.worker)
+        api = '/api/gateway/v1/topics/' + self.worker + '/home'
+        read = valid('homeResult', self.client.get(api, headers=headers).json())
+        body = valid('homeToolInput', {'expectedRevision': read['home']['revision'], 'idempotencyKey': 'topic-note',
+                'args': {'kind': 'note', 'title': 'Topic note', 'content': 'Published by the topic being',
+                         'readers': ['Guest'], 'hiddenOn': ['holodeck']}})
+        # No browser Origin: the worker's scoped credential is not a browser session.
+        first = self.client.post(api + '/publications', json=body, headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        saved = valid('homeResult', first.json())
+        self.assertEqual(saved['action'], 'home.publish')
+        retry = self.client.post(api + '/publications', json=body, headers=headers)
+        self.assertEqual(retry.json()['result'], saved['result'])
+        entries = self.home_get('/resources/pair-home', 'Ada')['data']['publications']
+        entry, = [e for e in entries if e['title'] == 'Topic note']
+        self.assertEqual((entry['author'], entry['hiddenOn']), ('Muse', ['holodeck']))
+        # Home's one DAC decision admits the reader; the surface filter only hides.
+        self.assertIn('Topic note', self.surface('publications'))
+        self.assertNotIn('Topic note', self.surface('house-publications'))
+        for text in (first.text, retry.text):
+            self.assertNotIn(self.tokens['Muse'], text)
+        # The same being changes the filter through the worker MCP tool.
+        packet = {'method': 'tools/call', 'params': {'name': 'set-visibility', 'arguments': {
+            'expectedRevision': self.revision(), 'idempotencyKey': 'topic-visibility',
+            'args': {'publication': entry['ref'], 'hiddenOn': ['web']}}}}
+        result = mcp.dispatch(self.config['origin'], output, packet, self.opener)
+        self.assertNotIn('isError', result, result)
+        self.assertNotIn(self.tokens['Muse'], json.dumps(result))
+        self.assertNotIn(json.loads(output.read_text())['authorization'], json.dumps(result))
+        self.assertNotIn('Topic note', self.surface('publications'))
+        self.assertIn('Topic note', self.surface('house-publications'))
+        listed = mcp.dispatch(self.config['origin'], output, {'method': 'tools/list'}, self.opener)
+        self.assertEqual([tool['name'] for tool in listed['tools']], ['read', 'publish', 'set-visibility'])
+
+    def test_refusals_write_nothing(self):
+        grant, output, headers = self.enroll(self.worker)
+        api = '/api/gateway/v1/topics/{}/home/publications'
+
+        def attempt(topic, credential, key, args=None, status=None, reason=None):
+            body = {'expectedRevision': self.revision(), 'idempotencyKey': key,
+                    'args': args or {'kind': 'note', 'title': key, 'content': 'Refused', 'readers': []}}
+            before = self.revision()
+            response = self.client.post(api.format(topic), json=body, headers=credential)
+            self.assertEqual(response.status_code, status, response.text)
+            if reason:
+                self.assertEqual(valid('refusal', response.json())['reason'], reason)
+            self.assertEqual(self.revision(), before)
+
+        attempt(self.entry, headers, 'wrong-topic', status=403, reason='wrong_topic')
+        attempt(self.worker, {**self.owner, 'origin': self.config['origin']}, 'browser', status=401,
+                reason='publisher_credential_required')
+        attempt(self.worker, headers, 'surface', {'kind': 'note', 'title': 'x', 'content': 'x', 'readers': [],
+                                                 'hiddenOn': ['television']}, 400, 'invalid_surface_filter')
+        attempt(self.worker, headers, 'unknown-reader', {'kind': 'note', 'title': 'x', 'content': 'x',
+                                                        'readers': ['Stranger']}, 400, 'home_invalid')
+        self.bind('Ada')  # A binding for the paired human is not the being's publisher.
+        attempt(self.worker, headers, 'human-binding', status=409, reason='publisher_binding_mismatch')
+        self.bind('Muse')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE sessions SET codex_thread_id='replacement' WHERE id=2")
+        attempt(self.worker, headers, 'changed-generation', status=409, reason='topic_changed')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE sessions SET codex_thread_id='worker' WHERE id=2")
+        self.publisher.revoke(grant['grant_id'])
+        attempt(self.worker, headers, 'revoked', status=401, reason='publisher_credential_unavailable')
+        # The publisher credential reaches no other route, with or without Origin.
+        self.assertEqual(self.client.post('/api/gateway/v1/originals', json={}, headers=headers).status_code, 403)
+        self.assertEqual(self.client.get('/api/gateway/v1/topics/' + self.worker + '/history',
+                                         headers=headers).status_code, 401)
+        entries = self.home_get('/resources/pair-home', 'Ada')['data']['publications']
+        self.assertEqual(entries, [])
+
+    def test_foreign_topic_is_never_enrolled(self):
+        foreign = next(self.provider.identity(row) for row in [
+            {'id': 3, 'chat_id': 100, 'thread_id': 8, 'codex_thread_id': 'foreign'}])
+        from dashboard.home_publisher import Refusal
+        with self.assertRaises(Refusal):
+            self.publisher.enroll(foreign, self.root / 'foreign.json', 3600)
+        self.assertFalse((self.root / 'foreign.json').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

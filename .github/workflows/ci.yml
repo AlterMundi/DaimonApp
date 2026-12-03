@@ -427,6 +427,15 @@ jobs:
           ref: 8a7d66977d2efdfc954f8a7fad2d499e01da6973
           path: .alerts-core
       - run: cargo build --locked --manifest-path .alerts-core/Cargo.toml
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: AlterMundi/daimon-home
+          ref: 612fa9b768ff97fa5acff01ba1de8b175c5cf58b
+          path: .home-core
+      - run: python -m pip install jsonschema==4.26.0
+      - run: python -B tests/dashboard_gateway_home_io.py
+        env:
+          DAIMON_HOME_SOURCE: .home-core
       - run: python -B tests/dashboard_alerts_io.py
         env:
           ALERTS_CORE_SOURCE: .alerts-core

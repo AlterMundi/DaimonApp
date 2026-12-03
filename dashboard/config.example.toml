@@ -65,6 +65,16 @@ Development = "/your-development-mount"
 
 # presentation_profile = "simple" # simple or explorer; appearance only, never permissions
 
+# Optional scoped Home publisher for this receiving being. The binding is the
+# being's private dm.home-dac-publisher/v1 file (loopback Home DAC base, home,
+# daimon actor, token); it never leaves this process. Topics publish only with
+# an owner-enrolled per-topic grant:
+#   python -m dashboard.home_publisher --config CONFIG enroll TOPIC OUTPUT
+# [home_publisher]
+# enabled = true
+# binding = "/private/receiving/home-dac-publisher.json"
+# grants_dir = "/private/receiving/home-publisher-grants"
+
 # Optional trusted same-origin browser application using the existing shared auth.
 # The home gateway must provide /access/identity and /access-client.js.
 # Mount this sidecar at entry_path, preserving Host/cookies and setting
