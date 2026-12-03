@@ -886,7 +886,8 @@ mod tests {
             store.native_collection_next().unwrap().unwrap().local,
             local
         );
-        store.native_collection_failed(local).unwrap();
+        assert!(store.native_collection_failed(local).unwrap());
+        assert!(!store.native_collection_failed(local).unwrap());
         assert!(store.native_collection_next().unwrap().is_none());
         {
             let conn = store.conn.lock().unwrap();
