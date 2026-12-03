@@ -83,6 +83,8 @@ def load_profile(path):
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
+    if not isinstance(profile["topicId"], str) or not re.fullmatch(r"[1-9][0-9]{0,18}", profile["topicId"]):
+        raise ValueError("Console profile topicId must be a decimal ID string")
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
             raise ValueError("Console profile paths must be absolute")

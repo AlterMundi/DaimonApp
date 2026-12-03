@@ -904,7 +904,8 @@ async function main() {
     // Gateway supplies the eligible native binding and verifies it again
     // before exposure. Keep the native directory so the SDK finds its history.
     const restrictedScopes = new Set();
-    if (!previous && first.humanOriginal === true && fullAccess && !nativeGoalCommand) {
+    if (!previous && first.humanOriginal === true && workspace !== undefined
+      && workspace !== profileCwd && !nativeGoalCommand) {
       const legacyProfile = { ...profile, cwd: profileCwd };
       restrictedScopes.add(turnScope(legacyProfile, binding ?? '', selectedSkillRevision,
         foundation, [], false, false, sessionInstructions, undefined));
@@ -916,6 +917,13 @@ async function main() {
       }
     }
     const legacy = candidates.find(prior => restrictedScopes.has(prior?.scope));
+    const legacyDirectory = legacy ? await directoryIdentity(profileCwd).catch(() => undefined) : undefined;
+    if (legacy && !legacyDirectory) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+        outcome: { phase: 'not_submitted', reason: 'claude_workspace_unavailable' },
+      }, stop.signal);
+      return;
+    }
     const retained = previous ?? legacy;
     const scope = retained?.scope ?? continuityScope;
     const resume = retained !== undefined;
@@ -928,6 +936,7 @@ async function main() {
           || await directoryIdentity(workspace).catch(() => undefined) !== selectedDirectory) return false;
         current = { ...current, cwd: workspace };
       }
+      if (legacy && await directoryIdentity(profileCwd).catch(() => undefined) !== legacyDirectory) return false;
       if (!Object.keys(expectedBody).every(key => current.body[key] === expectedBody[key])) return false;
       const [bytes, inventory, currentFoundation, currentGuidance, currentMessaging] = await Promise.all([
         sharedDmkBinding(current), sharedSkillInventory(current.sharedSkillsDirectory), matrixFoundation(current),
