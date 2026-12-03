@@ -845,7 +845,9 @@ pub(super) fn recover_on(
                                  WHERE i.session_id=t.session_id
                                  AND json_extract(i.doc,'$.local_turn')=t.id
                                  AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
-                                 AND (i.phase='accepted' OR (i.phase='uncertain'
+                                 AND (i.phase='accepted'
+                                    OR (i.phase='cancelled' AND json_extract(i.doc,'$.native_interrupt_confirmed')=1)
+                                    OR (i.phase='uncertain'
                                       AND json_extract(i.doc,'$.native_input_accepted')=1
                                       AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
                                       AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
