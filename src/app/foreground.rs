@@ -845,10 +845,28 @@ pub(in crate::app) async fn execute_worker(
                         .as_str()
                         .filter(|value| valid_claude_scope(value))
                         .context("Claude preparation omitted its authorization scope")?;
-                    let expected = resume
-                        .iter()
-                        .find(|prior| prior.scope == scope)
-                        .map_or(fresh_native.as_str(), |prior| prior.session_id.as_str());
+                    // The owner-selected worker can attest a new account scope
+                    // for a previously offered native session. The predecessor
+                    // must be one of this attempt's verified continuations.
+                    let prior_scope = frame.get("previousSessionScope");
+                    let expected = if let Some(previous) = prior_scope {
+                        resume
+                            .iter()
+                            .find(|prior| {
+                                previous.as_str() == Some(prior.scope.as_str())
+                                    && prior.scope != scope
+                            })
+                            .context(
+                                "Claude account transition did not match an offered native scope",
+                            )?
+                            .session_id
+                            .as_str()
+                    } else {
+                        resume
+                            .iter()
+                            .find(|prior| prior.scope == scope)
+                            .map_or(fresh_native.as_str(), |prior| prior.session_id.as_str())
+                    };
                     anyhow::ensure!(
                         observed.and_then(Value::as_str) == Some(expected),
                         "Claude preparation returned another native session"
