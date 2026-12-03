@@ -233,17 +233,20 @@ async def bind_voice_actor(provider, authorize, socket, meta, *, require_voice=T
     binding_command = 'input voice capabilities' if require_voice else f'input list {2**63-1} after'
 
     async def check_binding():
-        try:
-            value = await asyncio.to_thread(provider.presentation, binding_command)
-        except (ConnectionError, OwnerControlReplyUnavailable):
-            if not require_voice:
-                raise
-            # A lost reply to this read does not mean the grant changed.
-            # Reconnect once to read live state without replaying capture or Send.
+        # Space fresh reads across a short owner-control outage. The capture
+        # stays in its current session and waits for a verified binding.
+        retry_delays = iter((0.15, 0.35) if require_voice else ())
+        while True:
             try:
                 value = await asyncio.to_thread(provider.presentation, binding_command)
-            except OwnerControlReplyUnavailable as error:
-                raise OSError('Conversation binding temporarily unavailable') from error
+                break
+            except (ConnectionError, OwnerControlReplyUnavailable) as error:
+                delay = next(retry_delays, None)
+                if delay is None:
+                    if isinstance(error, OwnerControlReplyUnavailable) and require_voice:
+                        raise OSError('Conversation binding temporarily unavailable') from error
+                    raise
+                await asyncio.sleep(delay)
         if value['binding'] != meta['binding']:
             raise ValueError('Conversation binding changed')
 

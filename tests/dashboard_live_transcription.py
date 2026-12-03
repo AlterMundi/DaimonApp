@@ -82,13 +82,14 @@ class LiveTranscription(unittest.TestCase):
     def meta(self,**extra):return {'id':self.ident,'binding':self.binding,'csrf':self.csrf,**extra}
     def open(self,origin='https://example.test'):
         return self.client.websocket_connect('/api/interaction/voice/live',headers={'origin':origin})
-    def test_partial_binding_reply_reset_recovers_on_same_capture(self):
+    def test_partial_binding_reply_resets_recover_on_same_capture(self):
         with self.open() as ws:
             ws.send_json(self.meta())
             self.assertEqual(ws.receive_json()['type'], 'ready')
             pcm = b'\x00\x01' * 1600
             with patch.object(self.provider, 'presentation', side_effect=[
-                    ConnectionResetError('Synthetic lost owner read'), {'binding':self.binding},
+                    ConnectionResetError('Synthetic lost owner read'),
+                    ConnectionResetError('Synthetic owner still restarting'), {'binding':self.binding},
                     {'binding':self.binding}, {'binding':self.binding}]) as read_binding:
                 ws.send_bytes(pcm)
                 self.assertEqual(ws.receive_json()['type'], 'partial')
@@ -97,8 +98,22 @@ class LiveTranscription(unittest.TestCase):
             self.assertEqual(prepared['type'], 'prepared')
             self.assertEqual(prepared['id'], self.ident)
             self.assertEqual(prepared['source_sha256'], hashlib.sha256(wav_bytes(pcm)).hexdigest())
-            self.assertEqual(read_binding.call_count, 4)
+            self.assertEqual(read_binding.call_count, 5)
         self.assertEqual(len(Stream.opened), 1)
+
+    def test_partial_binding_change_after_reset_withholds_text(self):
+        with self.open() as ws:
+            ws.send_json(self.meta())
+            self.assertEqual(ws.receive_json()['type'], 'ready')
+            with patch.object(self.provider, 'presentation', side_effect=[
+                    ConnectionResetError('Synthetic lost owner read'),
+                    {'binding': 'c' * 64}]) as read_binding:
+                ws.send_bytes(b'\0\1' * 1600)
+                self.assertEqual(ws.receive_json()['type'], 'unavailable')
+            self.assertEqual(read_binding.call_count, 2)
+        self.assertEqual(len(Stream.opened), 1)
+        self.assertFalse(Stream.opened[0].finished)
+        self.assertFalse(list((self.root/'prepared').glob('*.json')))
 
     def test_reset_after_partial_logs_failed_boundary_without_audio_or_text(self):
         with self.assertLogs('dashboard.live_transcription', level='WARNING') as logged:

@@ -1,5 +1,11 @@
 # Committed voice input
 
+During live dictation, a connection loss on the read-only owner binding check
+gets up to two fresh reads after 150 ms and 350 ms. A changed binding or refused
+access ends the preview. The retry keeps the same recognizer and capture; it
+does not replay audio or submit a message.
+
+
 Voice preparation is opt-in on the selected human's integrating entry. A finalized
 Telegram voice clip is transcribed before entering a native turn or selecting a
 worker. Text controls and other topics continue while ASR runs. This is the first
