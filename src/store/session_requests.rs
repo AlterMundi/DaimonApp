@@ -3680,7 +3680,19 @@ mod tests {
         Instruction,
         crate::interaction::InteractionConfig,
     ) {
-        let caller = setup(store, 7);
+        paired_codex_handoff_from(store, 7)
+    }
+
+    fn paired_codex_handoff_from(
+        store: &Store,
+        caller_topic: i64,
+    ) -> (
+        SessionRecord,
+        SessionRecord,
+        Instruction,
+        crate::interaction::InteractionConfig,
+    ) {
+        let caller = setup(store, caller_topic);
         let target = setup(store, 8);
         let event = Uuid::now_v7().to_string();
         let binding = store
@@ -3717,7 +3729,7 @@ mod tests {
                     target_sessions: vec![caller.id],
                     origin: ReturnRoute {
                         chat_id: 100,
-                        thread_id: 7,
+                        thread_id: caller_topic,
                         message_id: None,
                     },
                     text: "Human task".into(),
@@ -3802,6 +3814,172 @@ mod tests {
             sent.push((p.kind, p.body));
         }
         sent
+    }
+
+    #[test]
+    fn claude_live_reply_returns_only_its_accepted_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let (second_caller, _, second_parent, _) = paired_codex_handoff_from(&store, 9);
+        let target = SessionKey::new(100, Some(10));
+        let target_session = store
+            .ensure_session(target, 100, &super::super::tests::defaults())
+            .unwrap();
+        let send = |caller: &SessionRecord, parent: &Instruction, id: &str, visible: bool| {
+            store
+                .interaction_session_request_scoped(
+                    caller.key,
+                    100,
+                    caller.codex_thread_id.as_deref().unwrap(),
+                    "parent-turn",
+                    &parent.id,
+                    id,
+                    target,
+                    "Scoped detail",
+                    &Default::default(),
+                    None,
+                    Some(&profile),
+                    Some(visible),
+                    None,
+                    false,
+                )
+                .unwrap()
+        };
+        let (_, root, _) = send(&caller, &parent, "long-running", true);
+        let (call, detail, _) = send(&caller, &parent, "detail", false);
+        let (other_call, other, _) = send(&second_caller, &second_parent, "other-detail", false);
+        let (local, _) = store
+            .begin_routed_portable(
+                &root,
+                &TurnRequest {
+                    session_key: target,
+                    from_user_id: 100,
+                    prompt: root.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &root, local,
+            &json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"}),
+            &json!({"native_session_id":Uuid::now_v7(),"native_session_scope":"a".repeat(64)}),
+            true, Default::default(),
+        ).unwrap());
+        for input in [&detail, &other] {
+            store
+                .interaction_transport(&input.id, 100, local, P::Steering, None)
+                .unwrap();
+            assert!(
+                store
+                    .routed_worker_steer_allowed(
+                        &root,
+                        local,
+                        &input.id,
+                        &target_session.cwd,
+                        false,
+                    )
+                    .unwrap()
+            );
+        }
+        store
+            .acknowledge_claude_steer(&root, local, &[&detail.id, &other.id], None, false)
+            .unwrap();
+        for (selected, request, origin) in [
+            (detail, call, caller.key),
+            (other, other_call, second_caller.key),
+        ] {
+            let reply = format!(
+                "The detail.\n<daimon-result>{}</daimon-result>",
+                json!({"requests":selected.requests,"covered":[selected.id],
+                    "completed":selected.requests,"deferred":[]})
+            );
+            let correction = Uuid::parse_str(&selected.id).unwrap();
+            let reply_id = Uuid::now_v7();
+            let results = store
+                .record_live_claude_correction(&root, local, correction, reply_id, &reply)
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].completed);
+            assert!(results[0].internal == Some(true));
+            assert_eq!(results[0].request_id, request.target_instruction);
+            let returned = store
+                .interaction_session_return_scoped(&results[0].id, 100, &profile)
+                .unwrap()
+                .unwrap();
+            assert_eq!(returned.target, origin);
+            assert!(
+                store
+                    .record_live_claude_correction(&root, local, correction, reply_id, &reply,)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store.turn_status(local).unwrap().as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM interaction_native_messages WHERE local_turn=?1
+                 AND item_id LIKE 'claude-correction:%' AND internal_handoff=1",
+                    [local],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn visible_handoff_explains_wait_to_its_caller_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let (call, _, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "waiting-handoff",
+                target.key,
+                "Keep this exact request text",
+                &Default::default(),
+                None,
+                Some(&profile),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .describe_queued_handoff(&call, "waiting for the active turn to finish")
+                .unwrap();
+        }
+        let notices = handoff_notices(&store);
+        assert_eq!(notices.len(), 2);
+        assert!(
+            notices
+                .iter()
+                .all(|(_, _, body)| { body.ends_with("\n\nKeep this exact request text") })
+        );
+        assert!(notices.iter().any(|(topic, _, body)| {
+            *topic == caller.key.thread_id && body.contains("waiting for the active turn to finish")
+        }));
+        assert!(notices.iter().any(|(topic, _, body)| {
+            *topic == target.key.thread_id && body.contains(" · queued\n")
+        }));
     }
 
     #[test]

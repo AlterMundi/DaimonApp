@@ -1816,7 +1816,19 @@ returns only the recent count and a latest ID. Use `list: true` for the
 latest sixteen dependencies. `session_receive` returns the selected record
 and canonical evidence, with the recent list available via
 `include_requests: true`. `session_request` acknowledges the admission
-without echoing the submitted text. A handoff
+without echoing the submitted text. If it is waiting behind an active turn,
+`waiting_for` describes the observed reason. A visible caller notice can
+include that reason before the notice is sent.
+
+An active Claude worker that negotiated native steering may receive a paired
+canonical dependency result through that same channel. With native live reply
+receipts, it may also receive a local detail request when the topic does not
+require a preliminary acknowledgement. A live answer is tied to the one
+accepted request ID and native reply receipt. Its coverage cannot complete
+another request in the same turn. Attachments, holds and work that requires
+its own acknowledgement keep their existing admission paths.
+
+A handoff
 retained before its first local turn after a writer rollover is no longer in
 the active queue. Under the existing owner authority, recover its frozen request
 with `daimon-gateway --control CONFIG input handoff-recover LOCAL_REQUEST_ID`.

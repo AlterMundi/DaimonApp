@@ -174,7 +174,23 @@ pub(super) fn result_on(
     };
     let (body, claim) = worker_result(text);
     let live_correction = item.starts_with("claude-correction:");
-    let claim = if live_correction { None } else { claim };
+    let claim = if live_correction {
+        let attributed_request = super::session_requests::author_on(tx, &root.input_id)?
+            .is_some_and(|author| {
+                author["kind"] == "session_request" && author["claude_goal"] != true
+            });
+        claim.filter(|selected| {
+            attributed_request
+                && selected.requests == root.requests
+                && selected
+                    .covered
+                    .iter()
+                    .chain(&selected.deferred)
+                    .all(|id| id == &root.id)
+        })
+    } else {
+        claim
+    };
     if capture {
         super::interaction::record_native_message_on(
             tx,

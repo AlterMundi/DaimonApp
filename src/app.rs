@@ -215,6 +215,7 @@ struct ActiveTurnSteerHandle {
     harness: crate::execution::Harness,
     turn_id: i64,
     attributed_root: bool,
+    live_attributed_reply: bool,
     claude_goal_clear: Arc<StdMutex<Option<String>>>,
     physical_turn: Arc<StdMutex<Option<String>>>,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,

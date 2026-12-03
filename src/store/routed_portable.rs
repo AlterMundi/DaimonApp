@@ -3022,8 +3022,23 @@ impl Store {
                 crate::interaction::ClaudeGoalClear::from_command(&next.text).is_some()
                     && live_claude_goal_clear_allowed_on(&conn, &next)?
             } else {
-                super::session_requests::author_on(&conn, &next.input_id)?.is_none()
-                    && paired_host_access_on(&conn, &next)?
+                match super::session_requests::author_on(&conn, &next.input_id)? {
+                    None => paired_host_access_on(&conn, &next)?,
+                    Some(author)
+                        if active
+                            .target_execution
+                            .as_ref()
+                            .is_some_and(|binding| binding.harness == Harness::Claude)
+                            && matches!(
+                                author["kind"].as_str(),
+                                Some("session_request" | "session_result")
+                            )
+                            && author["claude_goal"] != true =>
+                    {
+                        paired_host_access_on(&conn, &next)?
+                    }
+                    Some(_) => false,
+                }
             })
             && current_on(&conn, &active, &self.instance_id)?
             && current_on(&conn, &next, &self.instance_id)?)
@@ -3127,7 +3142,9 @@ impl Store {
             || next.target_execution != active.target_execution
             || !paired_host_access_on(&tx, &next)?
             || !current_on(&tx, &next, &self.instance_id)?
-            || super::session_requests::author_on(&tx, &next.input_id)?.is_some()
+            || super::session_requests::author_on(&tx, &next.input_id)?.is_some_and(|author| {
+                author["kind"] != "session_request" || author["claude_goal"] == true
+            })
         {
             return Ok(Vec::new());
         }

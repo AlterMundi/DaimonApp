@@ -1008,7 +1008,10 @@ pub(in crate::app) async fn execute_worker(
                     adapter.app,
                     adapter.root.target,
                     id,
-                    adapter.active.clone(),
+                    super::ActiveTurnSteerHandle {
+                        live_attributed_reply: live_correction_replies,
+                        ..adapter.active.clone()
+                    },
                 )?;
                 frame = Value::Null;
                 continue;
@@ -2232,6 +2235,7 @@ pub(super) async fn recover_resident_turn(
                     harness: engine.harness(),
                     turn_id: local,
                     attributed_root,
+                    live_attributed_reply: false,
                     claude_goal_clear: Default::default(),
                     physical_turn: Default::default(),
                     sender,
@@ -2832,6 +2836,7 @@ pub(super) async fn run_routed_portable(
                     },
                     turn_id: local,
                     attributed_root: attributed_steer_root,
+                    live_attributed_reply: false,
                     claude_goal_clear: Default::default(),
                     physical_turn: Default::default(),
                     sender,

@@ -499,6 +499,7 @@ pub(super) async fn process_turn(
             harness: crate::execution::Harness::Codex,
             turn_id,
             attributed_root,
+            live_attributed_reply: false,
             claude_goal_clear: Default::default(),
             physical_turn: physical_turn.clone(),
             sender: steer_tx,
