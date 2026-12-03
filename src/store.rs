@@ -2189,6 +2189,26 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn owned_topic_turn_running(
+        &self,
+        key: SessionKey,
+        human: i64,
+        turn: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t
+               JOIN sessions s ON s.id=t.session_id
+               JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+               WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+                 AND t.id=?4 AND t.status='running'
+                 AND NOT EXISTS(SELECT 1 FROM turns other
+                   WHERE other.session_id=s.id AND other.status='running' AND other.id<>t.id))",
+            params![key.chat_id, key.thread_id, human, turn],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn turn_status(&self, turn_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
