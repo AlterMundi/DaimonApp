@@ -2205,6 +2205,7 @@ in the local Gateway profile:
 being_ref = "dm:being:v1:example"
 file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
 claude_topics = [123] # Gateway session record IDs
+claude_all_topics = false # true opts in all owned Claude topics, including future ones
 claude_identity_first_topics = [123] # optional subset, custom SDK prompt
 claude_matrix = false
 ```
@@ -2224,9 +2225,14 @@ custom SDK system prompt. The standing identity opens the Gateway-supplied
 text, followed by Gateway's Claude operating guidance. The installed SDK still
 prepends its own short platform banner on the provider request. Remove the
 session ID from this subset to restore preset plus append, or remove it from
-both lists to withdraw the standing file entirely. The Matrix route remains
+both lists to withdraw the standing file when all-topic selection is disabled. The Matrix route remains
 preset plus append. Changing this selection does not change the native session
 scope or tool inventory.
+
+A paired Qwen profile can select an owner-controlled `standingIdentityFile`
+for its native ACP system identity slot. Supply the harness identity sentence
+and the standing identity in that one file. Qwen continues to compose its native
+operating rules and tools around this slot.
 
 Before advancing a selected Claude Code version, run the loopback probes with
 the selected SDK and executable. They use a synthetic provider and no account:

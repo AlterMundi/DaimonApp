@@ -37,10 +37,11 @@ async function requireCleanProviderSettings(cwd, home) {
 
 async function ownerProfile(path) {
   const profile = JSON.parse(await privateBytes(path, 32 * 1024));
+  const identity = Object.hasOwn(profile, 'standingIdentityFile') ? ['standingIdentityFile'] : [];
   if (!validBoundedProfileTools(profile, ['body', 'binary', 'cwd', 'stateRoot', 'model', 'providerKeyFile',
-    'bodyGuidanceFile', 'matrixStatusCommand'])
+    'bodyGuidanceFile', 'matrixStatusCommand', ...identity])
       || ![profile.binary, profile.cwd, profile.stateRoot, profile.providerKeyFile,
-        profile.bodyGuidanceFile].every(value => typeof value === 'string' && isAbsolute(value))
+        profile.bodyGuidanceFile, ...identity.map(key => profile[key])].every(value => typeof value === 'string' && isAbsolute(value))
       || !validObservationCommand(profile.matrixStatusCommand)
       || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(profile.model)
       || !closed(profile.body, BODY)
@@ -58,6 +59,7 @@ async function prepareProfile(profile, signal) {
   await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
   if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
   const document = await readBodyGuidance(profile.bodyGuidanceFile);
+  if (profile.standingIdentityFile) await readBodyGuidance(profile.standingIdentityFile);
   await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
   const credential = (await privateBytes(profile.providerKeyFile, 4096)).toString('utf8').trim();
   if (!/^[!-~]+$/.test(credential)) throw new Error('Invalid Qwen subscription credential');
@@ -74,6 +76,7 @@ async function run(profile) {
       XDG_CACHE_HOME: join(profile.stateRoot, 'cache'),
       PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
       LANG: 'C.UTF-8',
+      ...(profile.standingIdentityFile ? { QWEN_SYSTEM_IDENTITY_MD: profile.standingIdentityFile } : {}),
       QWEN_CODE_SYSTEM_SETTINGS_PATH: SETTINGS,
       QWEN_CODE_SYSTEM_DEFAULTS_PATH: SETTINGS,
       OPENAI_API_KEY: credential,

@@ -21,6 +21,8 @@ pub(crate) struct IdentityPromptConfig {
     #[serde(default)]
     claude_topics: Vec<i64>,
     #[serde(default)]
+    claude_all_topics: bool,
+    #[serde(default)]
     claude_identity_first_topics: Vec<i64>,
     #[serde(default)]
     claude_matrix: bool,
@@ -45,10 +47,9 @@ impl IdentityPromptConfig {
             self.being_ref.starts_with("dm:being:v1:")
                 && self.file.is_absolute()
                 && self.claude_topics.iter().all(|id| *id > 0)
-                && self
-                    .claude_identity_first_topics
-                    .iter()
-                    .all(|id| self.claude_topics.contains(id)),
+                && self.claude_identity_first_topics.iter().all(
+                    |id| *id > 0 && (self.claude_all_topics || self.claude_topics.contains(id))
+                ),
             "Invalid standing identity selection"
         );
         Ok(())
@@ -56,7 +57,7 @@ impl IdentityPromptConfig {
 
     fn selects_claude(&self, topic: Option<i64>) -> bool {
         match topic {
-            Some(id) => self.claude_topics.contains(&id),
+            Some(id) => id > 0 && (self.claude_all_topics || self.claude_topics.contains(&id)),
             None => self.claude_matrix,
         }
     }
@@ -133,10 +134,11 @@ mod tests {
     fn same_owner_text_is_used_for_selected_topic_and_matrix_only() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("standing.md");
-        let config = IdentityPromptConfig {
+        let mut config = IdentityPromptConfig {
             being_ref: "dm:being:v1:fixture".into(),
             file,
             claude_topics: vec![7],
+            claude_all_topics: false,
             claude_identity_first_topics: vec![7],
             claude_matrix: true,
         };
@@ -162,6 +164,17 @@ mod tests {
         }
         assert!(config.for_claude(Some(8), &foreign).unwrap().is_none());
         assert!(config.preview_claude(Some(8)).unwrap().is_none());
+        config.claude_all_topics = true;
+        config.claude_matrix = false;
+        assert!(
+            !config
+                .for_claude(Some(8), &body)
+                .unwrap()
+                .unwrap()
+                .identity_first
+        );
+        assert!(config.for_claude(Some(8), &foreign).is_err());
+        assert!(config.for_claude(None, &body).unwrap().is_none());
 
         let prior = config.preview_claude(Some(7)).unwrap().unwrap();
         std::fs::write(&config.file, "Updated line.\n").unwrap();
