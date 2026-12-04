@@ -2503,6 +2503,7 @@ mod tests {
                     None,
                     None,
                     vec![],
+                    None,
                     paired,
                 )
                 .unwrap();
@@ -3357,6 +3358,7 @@ mod tests {
                     None,
                     None,
                     vec![],
+                    None,
                     true,
                 )
                 .unwrap();
@@ -3885,6 +3887,7 @@ mod tests {
                 None,
                 None,
                 vec![],
+                None,
                 true,
             )
             .unwrap();
@@ -3968,6 +3971,7 @@ mod tests {
                 None,
                 None,
                 vec![],
+                None,
                 true,
             )
             .unwrap();

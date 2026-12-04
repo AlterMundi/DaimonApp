@@ -2027,6 +2027,7 @@ mod tests {
                 None,
                 None,
                 vec![],
+                None,
                 true,
             )
             .unwrap();
@@ -2193,6 +2194,7 @@ mod tests {
                     None,
                     None,
                     vec![],
+                    None,
                     true,
                 )
                 .unwrap();

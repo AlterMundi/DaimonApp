@@ -249,6 +249,7 @@ impl Store {
             Vec::new(),
             None,
             None,
+            None,
             Some(SelectedRoute::Portable(Selection {
                 harness: Harness::Claude,
                 body: body.clone(),
