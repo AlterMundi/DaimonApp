@@ -66,7 +66,7 @@ print(json.dumps({'text':item['text'],'final':True}))
         token=client.post('/api/session',json={'init_data':'100'},headers=headers).json()['session_token'];headers['authorization']='Bearer '+token
         page=client.get('/api/interaction',headers=headers).json();assert page['can_speak'];headers['x-dashboard-csrf']=page['csrf']
         transcripts={};machine_receipts={}
-        def offer_context(ident,label,x=0.0,room="matter"):
+        def offer_context(ident,label,x=0.0,room="matter",part=None):
             observation_id=str(uuid.uuid4());speaker='human:telegram:100'
             observation={'schema':'holodeck.situation/v1','id':observation_id,'observer':speaker,
                 'inputAssociation':{'humanInputId':ident},'fixtureLabel':label}
@@ -74,6 +74,8 @@ print(json.dumps({'text':item['text'],'final':True}))
                 observation.update(run='fixture-world',edition='torus-v1',scope='structured-interior-room',
                     place={'id':room,'title':room},capturedAt=int(time.time()*1000),
                     clientReportedView={'value':{'connectionId':ident,'local':{'position':{'x':x,'y':0,'z':0}}}})
+            if part:
+                observation['referredWorktable']={'fixture':'worktable','part':part,'partLabel':part}
             data=json.dumps({'schema':'holodeck.native-situation-source/v1','human_input_id':ident,
                 'speaker':speaker,'observation':observation}).encode()
             ref={'file_id':str(uuid.uuid4()),'name':'holodeck-situation.json','mime':'application/json',
@@ -109,7 +111,7 @@ print(json.dumps({'text':item['text'],'final':True}))
         original=str(uuid.uuid4())
         if machine_source:
             assert provider.conversation_machine_source_capabilities()['machine_source']=='owner-journal/v1'
-            offer_context(original,'Voice observation from Holodeck')
+            offer_context(original,'Voice observation from Holodeck',part='Voice fixture screw')
         original,response=upload(data,original,stop=stop_reason);assert response.status_code==200,response.text
         assert response.json()['phase']=='preparing' and response.json()['text']==''
         j.wait(lambda:digest in calls());assert not j.packets,'Partial ASR admitted work'
@@ -125,7 +127,7 @@ print(json.dumps({'text':item['text'],'final':True}))
         if default:assert 'transcription_profile' not in status(original)['voice'],'A classic capture cannot change route when the default changes'
         assert calls().count(digest)==1
         later=str(uuid.uuid4());later_input={'binding':binding,'id':later,'text':'Later correction: requirement17.'}
-        if machine_source:later_input['machine_source']=offer_context(later,'Text observation from Holodeck')
+        if machine_source:later_input['machine_source']=offer_context(later,'Text observation from Holodeck',part='Text fixture bracket')
         later_response=client.post('/api/interaction/inputs',json=later_input,headers=headers)
         assert later_response.status_code==200,later_response.text
         j.wait(lambda:status(later)['phase']=='accepted');assert len(j.packets)==1
@@ -149,6 +151,13 @@ print(json.dumps({'text':item['text'],'final':True}))
             assert 'Voice observation from Holodeck' in j.packets[1][1]['input'][0]['text']
             assert 'Voice observation from Holodeck' in worker_packet
             assert 'Text observation from Holodeck' not in worker_packet
+            def selected_part(packet):
+                block=packet.split('[Holodeck machine source]\n',1)[1]
+                evidence=json.loads(next(line for line in block.splitlines() if line.startswith('{')))
+                return evidence['observation']['referredWorktable']['part']
+            assert selected_part(j.packets[0][1]['input'][0]['text'])=='Text fixture bracket'
+            assert selected_part(j.packets[1][1]['input'][0]['text'])=='Voice fixture screw'
+            assert selected_part(worker_packet)=='Voice fixture screw'
             for ident in (original,later):
                 sealed=provider.read_conversation_machine_source(binding=binding,ident=ident)
                 assert sealed['receipt']==machine_receipts[ident] and sealed['retained_original'] is True

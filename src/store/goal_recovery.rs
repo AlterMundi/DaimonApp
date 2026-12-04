@@ -208,6 +208,11 @@ impl Store {
                 let error: Option<Value> =
                     error.as_deref().map(serde_json::from_str).transpose()?;
                 let linked_capacity = goal.is_some() && error.as_ref().is_some_and(capacity_error);
+                let cause = match error.as_ref().and_then(|value| value["codexErrorInfo"].as_str()) {
+                    Some("usageLimitExceeded") => "subscription_quota",
+                    _ if linked_capacity => "server_overloaded",
+                    _ => "unqualified",
+                };
                 let goal_view=goal.as_ref().map(|g|json!({"threadId":g.thread_id,
                     "objective_preview":g.objective.chars().take(240).collect::<String>(),
                     "objective_truncated":g.objective.chars().count()>240,"status":g.status,
@@ -222,7 +227,7 @@ impl Store {
                 Ok(
                     json!({"native_turn":turn,"goal_at_failure":goal_view,"terminal_error":error_view,
                 "observed_at":observed,"linked_capacity_failure":linked_capacity,
-                "cause":if linked_capacity {"server_overloaded"}else{"unqualified"},
+                "cause":cause,
                 "current_goal_revision":null,"delegation":null,"next_attempt_at":null,
                 "historical":true}),
                 )
@@ -326,6 +331,47 @@ mod tests {
             &json!({"codexErrorInfo":"serverOverloaded"})
         ));
     }
+    #[test]
+    fn retained_subscription_quota_is_distinct_from_throttling_and_never_arms_recovery() {
+        let file = NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &defaults()).unwrap();
+        let key = owned(&store);
+        for (turn, code) in [
+            ("quota", json!("usageLimitExceeded")),
+            (
+                "throttle",
+                json!({"responseTooManyFailedAttempts":{"httpStatusCode":429}}),
+            ),
+        ] {
+            store
+                .goal_recovery_block_observed(key, 100, "native", turn, &goal())
+                .unwrap();
+            store
+                .goal_recovery_failure_observed(
+                    key,
+                    100,
+                    "native",
+                    turn,
+                    &json!({
+                        "codexErrorInfo": code, "message": "Identical synthetic error text",
+                    }),
+                )
+                .unwrap();
+        }
+        let evidence = store.goal_recovery_evidence(100, key, None).unwrap();
+        let observations = evidence["items"].as_array().unwrap();
+        assert_eq!(observations.len(), 2);
+        for (turn, cause) in [("quota", "subscription_quota"), ("throttle", "unqualified")] {
+            let item = observations
+                .iter()
+                .find(|item| item["native_turn"] == turn)
+                .unwrap();
+            assert_eq!(item["cause"], cause);
+            assert_eq!(item["linked_capacity_failure"], false);
+            assert!(item["next_attempt_at"].is_null());
+        }
+    }
+
     #[test]
     fn ordered_or_reordered_duplicates_join_only_same_native_turn() {
         let file = NamedTempFile::new().unwrap();

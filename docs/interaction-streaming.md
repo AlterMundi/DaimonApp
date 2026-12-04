@@ -1172,7 +1172,7 @@ record. The full stages2/3/required4 outcome remains incomplete.
 
 ## Current-stack digital latency observations —31 October2026
 
-Three new generated voice originals on ITACA used actual Gemini prepared ASR,
+Three new generated voice originals on the primary receiving host used actual Gemini prepared ASR,
 CPU endpointing, Sol6.1/openai/medium and Qwen/longanlufeng. Each has its own
 native local turn and an exact canonical response with positive digital output.
 The first two response projections completed playback; the third has only its

@@ -1,5 +1,16 @@
 # Integration requirements
 
+Shared conversation features must work in DaimonApp with Telegram disabled.
+Keep ownership, admission and durable state in the Gateway. Telegram-specific
+rendering and receipts belong in TeleDaimon or its projection adapter. Qualify
+shared changes through the native Conversation entry and through Telegram when
+the Telegram presentation changes.
+
+When a change applies to Claude, qualify it in ordinary Claude and Code Mode
+where both can use it. Exercise the real entry point and record receipt and
+visible delivery per mode for conversation changes. State the scope of a
+mode-specific change and check its effect on shared behavior.
+
 Hosted Conversation surfaces reuse the canonical shell/composer and one original
 writer. Follow docs/conversation-surface.md: exact configured parent/frame/actor/
 binding/visit/channel, no private payload in postMessage, same ID allocated before
@@ -15,11 +26,9 @@ for another conversation or review to authorize it again. Preserve existing
 authentication, tokens, session bindings, grants and private-state contracts;
 qualify the exact own/foreign/anonymous and changed-selection boundaries through
 the actual receiving writer. Reuse valid review evidence for unchanged code.
-Independent review remains required for new token handling, changed ingress or
-session semantics, migrations and changes to an existing authority contract.
-A routine same-actor composition with those contracts unchanged uses its concrete
-source/receiving checks without an additional external approval gate. Record
-actual reviews, checks and receiving adoption separately; never invent a review.
+The author can review the final diff and publish after the relevant checks pass.
+Delegate a focused subagent review when it adds value. Record the actual review,
+checks and receiving adoption separately.
 
 Voice-first public-native entry initializes an empty owned native context only on
 explicit authenticated Avatar entry, through `input voice native initialize`.
@@ -272,18 +281,13 @@ speech qualification. Their prompt changes do not repeat unchanged Rust/native
 fixtures. Unknown template paths, mixed native/dependency edits and changed owning
 jobs keep their existing broader checks. See tests/ci_matrix_host_scope.py.
 
-Shared avatar workshop integration continues under the SAME full App goal.
-Read docs/interaction-avatar-workshop.md and the pinned module provenance before
-changing the adapter. Existing App authentication/CSRF own the account scope;
-imports never select a human or grant. Edit/save and explicit active-avatar use
-have separate generation-fenced pointers. Preserve previous versions and exact
-lost-ACK outcomes. The original MIT validator/renderer is reused; Node runs only
-on bounded save/import, never per frame. Editor/renderer and authenticated storage
-journeys are implemented and synthetically qualified; receiving acceptance is
-still open. Do not
-activate peer avatars, voice/provider/default/heartbeat flags or publish school
-media as a side effect. Fixed workshop cues are artistic choices, not emotion or
-agent/microphone measurements. Full original voice/client/UX scope remains open.
+Avatar Workshop and the Conversation ASCII avatar are deprecated. Suspend feature
+work on both until Nicolas explicitly resumes it. Keep the renderer, Workshop
+adapter, stored revisions, active pointers and upstream provenance intact.
+Conversation uses a neutral placeholder by default. The receiving dashboard can
+restore the previous presentation with `conversation_legacy_avatar = true`.
+See docs/interaction-avatar-workshop.md for retained work and docs/interaction-avatar.md
+for the future Holodeck render proposal.
 
 Opt-in `openai_live.continuous_renewal` separates a native logical foreground
 capture from its finite physical calls. Keep the exact server-side confirmed

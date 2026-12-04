@@ -230,16 +230,18 @@ impl TelegramClient {
         if self.capture_message_reactions {
             allowed_updates.push("message_reaction");
         }
-        self.post_with_timeout(
-            "getUpdates",
-            Some(&Payload {
-                offset,
-                timeout,
-                allowed_updates,
-            }),
-            Duration::from_secs(timeout as u64).saturating_add(TELEGRAM_GET_UPDATES_GRACE),
-        )
-        .await
+        let updates: Vec<serde_json::Value> = self
+            .post_with_timeout(
+                "getUpdates",
+                Some(&Payload {
+                    offset,
+                    timeout,
+                    allowed_updates,
+                }),
+                Duration::from_secs(timeout as u64).saturating_add(TELEGRAM_GET_UPDATES_GRACE),
+            )
+            .await?;
+        updates.into_iter().map(Update::from_poll).collect()
     }
 
     pub async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<()> {
@@ -1475,12 +1477,88 @@ pub struct Update {
     /// Raw JSON keeps actor and future reaction types without narrowing receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_reaction: Option<serde_json::Value>,
+    /// Set at authenticated Bot API ingress before narrowing the raw message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) direct_human_text: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) direct_human_attachment: bool,
+    /// Evidence from authenticated Bot API polling. This describes copied
+    /// context and cannot supply direct human authorisation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forwarded_origin: Option<serde_json::Value>,
+}
+
+impl Update {
+    pub(crate) fn from_journal(payload: &str, media_group_id: Option<String>) -> Result<Self> {
+        let mut input: Self = serde_json::from_str(payload)?;
+        if let Some(message) = input.message.as_mut() {
+            message.media_group_id = media_group_id;
+        }
+        Ok(input)
+    }
+
+    fn from_poll(raw: serde_json::Value) -> Result<Self> {
+        let human_origin = raw.get("message").is_some_and(|message| {
+            [
+                "forward_origin",
+                "forward_date",
+                "forward_from",
+                "forward_from_chat",
+                "forward_sender_name",
+                "sender_chat",
+                "via_bot",
+                "sender_business_bot",
+                "is_automatic_forward",
+                "is_from_offline",
+            ]
+            .iter()
+            .all(|field| message.get(field).is_none_or(serde_json::Value::is_null))
+        });
+        let selected_forward = raw.get("message").and_then(|message| {
+            let origin = message.get("forward_origin")?.as_object()?;
+            let manual = [
+                "sender_chat",
+                "via_bot",
+                "sender_business_bot",
+                "is_automatic_forward",
+                "is_from_offline",
+            ]
+            .iter()
+            .all(|field| message.get(field).is_none_or(serde_json::Value::is_null));
+            manual.then(|| serde_json::Value::Object(origin.clone()))
+        });
+        let mut update: Self = serde_json::from_value(raw)?;
+        update.forwarded_origin = selected_forward.filter(|_| {
+            update
+                .message
+                .as_ref()
+                .is_some_and(|message| message.from.as_ref().is_some_and(|sender| !sender.is_bot))
+        });
+        update.direct_human_text = human_origin
+            && update.message.as_ref().is_some_and(|message| {
+                message.from.as_ref().is_some_and(|sender| !sender.is_bot)
+                    && message
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                    && message.is_text_only()
+            });
+        update.direct_human_attachment = human_origin
+            && update.message.as_ref().is_some_and(|message| {
+                message.from.as_ref().is_some_and(|sender| !sender.is_bot)
+                    && message.has_own_attachment()
+            });
+        Ok(update)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub message_id: i64,
     pub message_thread_id: Option<i64>,
+    /// Group identifier scoped to this chat; each member keeps its own update ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_group_id: Option<String>,
     pub from: Option<User>,
     pub chat: Chat,
     pub text: Option<String>,
@@ -1500,6 +1578,32 @@ pub struct Message {
     pub forum_topic_closed: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forum_topic_reopened: Option<serde_json::Value>,
+}
+
+impl Message {
+    pub(crate) fn has_own_attachment(&self) -> bool {
+        !self.photo.is_empty()
+            || self.document.is_some()
+            || self.audio.is_some()
+            || self.voice.is_some()
+            || self.video.is_some()
+            || self.sticker.is_some()
+    }
+
+    pub(crate) fn attachment_caption(&self) -> &str {
+        self.caption
+            .as_deref()
+            .or(self.text.as_deref())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn is_text_only(&self) -> bool {
+        !self.has_own_attachment()
+            && self
+                .reply_to_message
+                .as_ref()
+                .is_none_or(|reply| reply.sticker.is_none())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2440,6 +2544,42 @@ pub(crate) mod tests {
             Some("telecodex_bot")
         ));
         assert!(!is_foreign_bot_command("/status", Some("telecodex_bot")));
+    }
+}
+
+#[cfg(test)]
+mod forwarded_update_tests {
+    use super::*;
+
+    #[test]
+    fn bot_api_forward_provenance_survives_journaling_without_human_authority() {
+        let origin = serde_json::json!({
+            "type":"hidden_user", "date":1, "sender_user_name":"Original author"
+        });
+        let mut raw = serde_json::json!({
+            "update_id":42,
+            "message":{
+                "message_id":143, "message_thread_id":7,
+                "chat":{"id":100,"type":"private"},
+                "from":{"id":100,"is_bot":false,"first_name":"Topic owner"},
+                "text":"/goal clear",
+                "forward_origin":origin,
+            }
+        });
+        let input = Update::from_poll(raw.clone()).unwrap();
+        assert!(!input.direct_human_text && !input.direct_human_attachment);
+        let restored = Update::from_journal(&serde_json::to_string(&input).unwrap(), None).unwrap();
+        assert_eq!(restored.forwarded_origin, Some(origin));
+        assert_eq!(
+            restored.message.unwrap().text.as_deref(),
+            Some("/goal clear")
+        );
+        assert!(!restored.direct_human_text && !restored.direct_human_attachment);
+
+        raw["message"]["is_automatic_forward"] = serde_json::json!(true);
+        let automatic = Update::from_poll(raw).unwrap();
+        assert!(automatic.forwarded_origin.is_none());
+        assert!(!automatic.direct_human_text);
     }
 }
 

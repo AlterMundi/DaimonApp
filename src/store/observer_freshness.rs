@@ -663,6 +663,8 @@ mod tests {
         let admitted = store
             .interaction_admit(
                 &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
                     tribu_source: None,
                     transcription: None,
                     channel: "fixture".into(),

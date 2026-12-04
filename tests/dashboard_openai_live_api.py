@@ -18,11 +18,12 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 from dashboard.companion import permitted
 from dashboard.live_transcription import wav_bytes
 from dashboard.openai_live import LiveCall, LiveUnavailable, session_spec
 from dashboard.openai_live_api import install
+from dashboard.openai_live_native_backend import return_next_native_part
 from dashboard.openai_live_visits import LiveCreations
 from dashboard.provider import Provider, ProviderUnavailable
 from dashboard.native_history import NativeHistory
@@ -448,6 +449,48 @@ class Mounted(unittest.TestCase):
         self.assertEqual([v['type'] for v in native.sent],['session.close'])
         self.assertTrue(self.read()['finalization']['voice_usage_confirmed'])
 
+    def test_browser_departure_after_close_keeps_the_trusted_final_receipt(self):
+        disconnected=threading.Event()
+        sent=threading.Event()
+        detached=threading.Event()
+        receive=WebSocket.receive_text
+
+        async def receive_close(socket):
+            try:
+                return await receive(socket)
+            except WebSocketDisconnect:
+                disconnected.set()
+                raise
+
+        def send(client,event):
+            client.sent.append(event)
+            sent.set()
+
+        def detach(client):
+            client.detached=True
+            detached.set()
+
+        with patch.object(WebSocket,'receive_text',receive_close), patch.object(Client,'send',send), patch.object(Client,'detach',detach):
+            with self.socket() as socket:
+                native=self.start(socket)
+                socket.send_json({'type':'close','reason':'explicit_stop'})
+                self.assertEqual(socket.receive_json()['type'],'finishing')
+                self.assertTrue(sent.wait(2))
+                socket.close()
+                self.assertTrue(disconnected.wait(2))
+                native.events.put({'type':'session.closed','event_id':'late-closed','reason':'close_requested',
+                    'session':{'id':native.session_id},'usage':{'seconds':12}})
+                self.assertTrue(detached.wait(2))
+        self.assertEqual([v['type'] for v in native.sent],['session.close'])
+        self.assertEqual(self.read()['finalization']['usage_seconds'],12)
+
+    def test_browser_departure_before_close_does_not_submit_a_close(self):
+        with self.socket() as socket:
+            native=self.start(socket)
+            socket.close()
+        self.assertEqual(native.sent,[])
+        self.assertFalse(self.read().get('close_intent'))
+
     def test_optional_close_diagnostic_write_failure_cannot_block_stop(self):
         with patch.object(LiveCreations,'record_close_reason',side_effect=OSError('Synthetic diagnostic write failure')):
             with self.socket() as socket:
@@ -487,6 +530,26 @@ class Mounted(unittest.TestCase):
         history.record_close_reason(self.ident,100,self.owner.public_live_binding('a'*64),'source_owner_changed')
         self.assertEqual(self.read(),value,'A later diagnostic cannot replace the original observation')
 
+    def test_configured_model_reaches_creation_and_deprecated_model_is_explicit_until_shutdown(self):
+        with self.socket() as socket:
+            created=self.start(socket);self.assertEqual(created.spec['model'],'gpt-live-1.1');self.close(socket)
+        app=self.app_with_history()
+        async def authorize(request):return {'human':100,'csrf':'fresh'}
+        config={**self.config,'openai_live':{**self.config['openai_live'],'model':'gpt-live-1'}}
+        self.assertTrue(install(app,config,self.owner,authorize,['https://example.test']))
+        self.ident=str(uuid.uuid4());self.meta={'id':self.ident,'binding':'a'*64,'csrf':'fresh'}
+        with TestClient(app,base_url='https://example.test') as client,patch.object(self,'client',client):
+            with self.socket() as socket:
+                explicit=self.start(socket);self.assertEqual(explicit.spec['model'],'gpt-live-1');self.close(socket)
+        self.assertEqual(self.read()['model'],'gpt-live-1')
+        for model in ('gpt-live-2','gpt-realtime-2.1',1):
+            with self.assertRaises(ValueError):
+                install(self.app_with_history(),{**self.config,'openai_live':{**self.config['openai_live'],'model':model}},
+                        self.owner,authorize,['https://example.test'])
+        with patch('scripts.speech_render.time.strftime',return_value='2027-06-01'):
+            with self.assertRaisesRegex(ValueError,'shut down'):install(self.app_with_history(),config,self.owner,authorize,['https://example.test'])
+            self.assertTrue(install(self.app_with_history(),self.config,self.owner,authorize,['https://example.test']))
+
     def test_studio_choice_reaches_provider_and_reconnect_keeps_frozen_delivery(self):
         from dashboard.avatar_workshop import AvatarWorkshop
         store=AvatarWorkshop(self.state)
@@ -501,6 +564,9 @@ class Mounted(unittest.TestCase):
             self.meta['voice_start']='new'
             with self.socket() as socket:
                 first=self.start(socket);self.assertTrue(first.spec['instructions'].endswith('Warm.'))
+                # A revision saved for gpt-live-1 serves the current model unchanged.
+                self.assertEqual((first.spec['model'],first.spec['audio']['output']['voice']),('gpt-live-1.1','cedar'))
+                self.assertEqual(self.read()['model'],'gpt-live-1.1')
                 store.voice_save(100,b,profile,'Neutral.',a,2);store.voice_select(100,b,3,[profile])
                 self.assertTrue(first.spec['instructions'].endswith('Warm.'))
                 self.close(socket)
@@ -882,7 +948,7 @@ class Mounted(unittest.TestCase):
         self.assertEqual(Client.instances,[])
         self.assertFalse((self.state/'public-live-visits'/(self.ident+'.json')).exists())
 
-    def _native_backend_flow(self,slow_result=False,renew=False,automatic=False,unconfirmed_work=False):
+    def _native_backend_flow(self,slow_result=False,renew=False,automatic=False,unconfirmed_work=False,prior_visit_context=True):
         app=self.app_with_history();saved={};calls={'asr':0,'work':0}
         entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
         owner=self.owner;frozen=owner.public_live_binding('a'*64)
@@ -936,7 +1002,7 @@ class Mounted(unittest.TestCase):
                     'client_event_id':event['event_id']})
         async def authorize(request):return {'human':100,'csrf':'fresh'}
         config={**self.config,'openai_live':{**self.config['openai_live'],'backend_mode':'native',
-            **({'continuous_renewal':True} if automatic else {})}}
+            'prior_visit_context':prior_visit_context, **({'continuous_renewal':True} if automatic else {})}}
         install(app,config,owner,authorize,['https://example.test'])
         with patch.object(Client,'send',acknowledge):
             with TestClient(app,base_url='https://example.test') as client:
@@ -1051,6 +1117,17 @@ class Mounted(unittest.TestCase):
 
     def test_native_backend_whole_mounted_source_work_and_result_flow(self):
         self._native_backend_flow()
+
+    def test_current_visit_result_reader_starts_after_observed_native_work(self):
+        observed=[]
+        def returning(history,visit,human,owner,*args,**kwargs):
+            work=history.read(visit,human,owner)['delegations']
+            observed.append(work.get('native-task',{}).get('native_work',{}).get('state'))
+            return return_next_native_part(history,visit,human,owner,*args,**kwargs)
+        with patch('dashboard.openai_live_api.return_next_native_part',side_effect=returning):
+            self._native_backend_flow(prior_visit_context=False)
+        self.assertTrue(observed,'The current result still returns during the open visit')
+        self.assertEqual(set(observed),{'observed'},'No reader runs before an exact native receipt')
 
     def test_uncertain_native_handoff_keeps_current_speech_until_explicit_stop_without_replay(self):
         self._native_backend_flow(unconfirmed_work=True)

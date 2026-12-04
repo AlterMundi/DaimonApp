@@ -16,14 +16,14 @@ function boot(readOnly=false,standalone=false,options={}) {
     for(const [id,timer] of selected){gaps.delete(id);timer.fn();}
   }};
   const timeout=(fn,ms)=>{
-    if(options.clock && [180,450,1200].includes(ms)){const id={};gaps.set(id,{fn,ms});return id;}
+    if(options.clock && [60,180,450,1200].includes(ms)){const id={};gaps.set(id,{fn,ms});return id;}
     return setTimeout(fn,ms);
   };
   const cancelTimeout=id=>{if(gaps.has(id))gaps.delete(id);else clearTimeout(id);};
   let capture,intersection,pageFailure,continuousHooks,continuousMode,continuousSession,nativeHooks,nativeSession;const continuousCalls=[],microphoneConfigs=[];const replyTexts=new Map(),partReads=[],replyHolds=new Map();
   function element() {
     return {
-      children: [], dataset: {}, handlers: {}, classList: {toggle() {}},
+      children: [], dataset: {}, handlers: {}, classList: {toggle() {}, contains() {return false;}},
       textContent: "", value:"", paused: true,
       setAttribute(name, value) { this[name] = value; },
       removeAttribute(name) { delete this[name]; },
@@ -39,6 +39,7 @@ function boot(readOnly=false,standalone=false,options={}) {
         this.children.splice(at < 0 ? this.children.length : at, 0, child);
       },
       requestSubmit() {return this.handlers.submit?.({preventDefault(){}});},
+      dispatchEvent(event) {return this.handlers[event.type]?.(event);},
       click() {this.clicked=true;},remove() {this.removed=true;if(this.parentNode){const at=this.parentNode.children.indexOf(this);if(at>=0)this.parentNode.children.splice(at,1);this.parentNode=undefined;}},
       before(...nodes) {this.beforeNodes=nodes;}, pause() { this.paused = true; }, play() {this.paused=false;this.ended=false;return Promise.resolve();}, load() {},
     };
@@ -58,6 +59,10 @@ function boot(readOnly=false,standalone=false,options={}) {
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
   const api = async (route, body) => {
     const url = new URL(route, "https://fixture.invalid/");
+    if(url.pathname==="/interaction/commands"){
+      requests.push({commands:url.searchParams.get("source"),body});
+      return options.commandCatalog;
+    }
     if(url.pathname==="/interaction/coordination"){requests.push({budget:true,body});return options.budgetReport;}
     if(url.pathname==="/interaction/coordination/control"){
       requests.push({budgetControl:true,body});
@@ -71,6 +76,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       return budgetControlReceipts.get(body.nonce);
     }
     if(pageFailure && url.pathname==="/interaction"){const value=typeof pageFailure==='string'?{name:pageFailure}:pageFailure;pageFailure=false;throw Object.assign(Error("Synthetic network suspension"),value);}
+    if(url.pathname==="/interaction" && options.beforeTimeline)await options.beforeTimeline();
     if(url.pathname==='/interaction/telegram-inputs'){
       if(options.telegramDenied)throw Object.assign(Error('Telegram observation denied'),{status:403});
       const before=Number(url.searchParams.get('before')),after=url.searchParams.get('direction')==='after';
@@ -169,9 +175,9 @@ function boot(readOnly=false,standalone=false,options={}) {
       items:selected.map(source), cursor:{delivery:0,native:selected.at(-1) || cursor},
       newest:{delivery:0,native:Math.max(0,...selected)}, more:numbers.length > 8};
   };
-  const context = vm.createContext({crypto:require("node:crypto").webcrypto,Date:optionsForFixture.confirmNow===undefined?Date:class extends Date{static now(){return optionsForFixture.confirmNow;}},window:{navigator:{mediaSession,clipboard:options.copyRich?{write:async items=>{copied.push(await (await items[0].data['text/plain']).text());}}:{writeText:async text=>{if(options.copyDenied)throw Error("Clipboard permission denied");copied.push(text);}}},ClipboardItem:options.copyRich?class{constructor(data){this.data=data;}}:undefined,localStorage:options.followStorage?{getItem:key=>options.followStorage.get(key)??null,setItem:(key,value)=>options.followStorage.set(key,value)}:undefined,addEventListener(name,fn) {subscribe(windowEvents,name,fn);}}, document,
+  const context = vm.createContext({performance:options.monotonic?{now:options.monotonic}:performance,crypto:require("node:crypto").webcrypto,Date:optionsForFixture.confirmNow===undefined?Date:class extends Date{static now(){return optionsForFixture.confirmNow;}},window:{navigator:{mediaSession,clipboard:options.copyRich?{write:async items=>{copied.push(await (await items[0].data['text/plain']).text());}}:{writeText:async text=>{if(options.copyDenied)throw Error("Clipboard permission denied");copied.push(text);}}},ClipboardItem:options.copyRich?class{constructor(data){this.data=data;}}:undefined,localStorage:options.followStorage?{getItem:key=>options.followStorage.get(key)??null,setItem:(key,value)=>options.followStorage.set(key,value)}:undefined,addEventListener(name,fn) {subscribe(windowEvents,name,fn);}}, document,
     location:{href:"https://fixture.invalid/?view=conversation"}, history:{replaceState() {}},
-    URL, URLSearchParams, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
+    URL, URLSearchParams, Event, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
     fetch:(_route, options) => {
       if(_route.startsWith('api/interaction/artifacts/'))return Promise.resolve(new Response(artifactPayload,{headers:{'Content-Type':artifactMime,'X-Artifact-Sha256':require('node:crypto').createHash('sha256').update(artifactPayload).digest('hex')}}));
       audioCalls.push(JSON.parse(options.body));
@@ -187,7 +193,13 @@ function boot(readOnly=false,standalone=false,options={}) {
         if(optionsForFixture.incremental){
           const chars=Array.from(replyTexts.get(selected.source)||'Selected reply'),end=Math.min(chars.length,selected.offset+(selected.offset===0?120:300));
           const text=chars.slice(selected.offset,end).join(''),sha=require('node:crypto').createHash('sha256').update(text).digest('hex');
-          const response=new Response(data,{headers:{...(optionsForFixture.progressive?{'content-type':'application/x-ndjson','x-audio-encoding':optionsForFixture.audioEncoding||'mp3'}:{}),'x-presentation-source':selected.source,'x-presentation-revision':selected.revision,'x-presentation-offset':String(selected.offset),'x-presentation-next-offset':end<chars.length?String(end):'',...(optionsForFixture.liveLookahead && end<chars.length && end+300<chars.length?{'x-presentation-lookahead-offset':String(end+300)}:{}),'x-presentation-end-offset':String(end),'x-presentation-text-sha256':sha,'x-presentation-prefetch':'true','x-audio-sha256':hash}});
+          const body=optionsForFixture.holdFirstBody && selected.offset===0 ? new ReadableStream({
+            start(controller){
+              optionsForFixture.holdFirstBody.release=()=>{controller.enqueue(data);controller.close();};
+              options.signal.addEventListener('abort',()=>controller.error(new Error('Synthetic download cancelled')),{once:true});
+            }
+          }) : data;
+          const response=new Response(body,{headers:{...(optionsForFixture.progressive?{'content-type':'application/x-ndjson','x-audio-encoding':optionsForFixture.audioEncoding||'mp3'}:{}),'x-presentation-source':selected.source,'x-presentation-revision':selected.revision,'x-presentation-offset':String(selected.offset),'x-presentation-next-offset':end<chars.length?String(end):'',...(optionsForFixture.liveLookahead && end<chars.length && end+300<chars.length?{'x-presentation-lookahead-offset':String(end+300)}:{}),'x-presentation-end-offset':String(end),'x-presentation-text-sha256':sha,'x-presentation-prefetch':'true','x-audio-sha256':hash}});
           if(optionsForFixture.futureReleases && selected.offset>0)return new Promise((resolve,reject)=>{optionsForFixture.futureReleases.set(selected.offset,()=>resolve(response));options.signal.addEventListener('abort',()=>reject(new Error('Synthetic preparation cancelled')),{once:true});});
           return Promise.resolve(response);
         }
@@ -264,6 +276,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
   if(options.replyActivity){
     const activity=options.replyActivity;activity.levels=[];activity.clears=0;
+    context.document.documentElement={dataset:{conversationLegacyAvatar:'true'}};
     context.window.AvatarWorkshopUI={mount:()=>({bind(){},reset(){},speechLevel:v=>activity.levels.push(v)})};
     context.window.WebRtcNativeAudio={watchElement(element,hooks){activity.element=element;activity.hooks=hooks;
       return {clear(){activity.clears++;hooks.onActivity(0);}};}};
@@ -277,8 +290,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   if(standalone){
     assert.equal(document.querySelector("#conversation-visual summary").textContent,"","Mount must preserve the authored paperclip, not overwrite it with text");
     assert.equal(document.querySelector("#conversation-message").rows,1);
-    assert(document.querySelector("header .header-tools").children.includes(document.querySelector("#conversation-sound-toggle")));
-    assert(document.querySelector("#conversation-sound").children.includes(document.querySelector("#conversation-sound-controls")));
+    assert(!nodes.has("#conversation-sound-toggle"));
   }
   ui.authenticated();
   return {ui, copied,statusReads, nodes, requests, originals,replyTexts,partReads,humanTasks,streamedTransports,
@@ -554,13 +566,8 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.equal(replacement.nodes.get('#conversation-timeline').children.find(c=>c.dataset.sourceId==='native:8').children[2].textContent,'New answer '.repeat(250),'late text from an earlier revision must not overwrite its replacement');
   const profile=boot(false,true);
   profile.profile("explorer");await profile.ui.refresh();
-  assert.equal(profile.nodes.get("#conversation-diagnostics").open,true);
-  profile.nodes.get("#conversation-diagnostics").open=false;await profile.ui.refresh();
-  assert.equal(profile.nodes.get("#conversation-diagnostics").open,false,"polling cannot override a person's read-only panel choice");
-  profile.profile("simple");await profile.ui.refresh();
-  assert.equal(profile.nodes.get("#conversation-diagnostics").open,false);
-  profile.nodes.get("#conversation-diagnostics").open=true;await profile.ui.refresh();
-  assert.equal(profile.nodes.get("#conversation-diagnostics").open,true,"simple still permits looking under the hood");
+  assert(!profile.nodes.has("#conversation-diagnostics"),"Presentation profiles cannot revive the retired inspector");
+  assert.equal(profile.nodes.get("#conversation-settings-open").hidden,false,"Conversation preferences have their own entry");
   const single=boot(false,true);
   single.originals.set('between',{id:'between',text:'A direction while work continues',sequence:1,phase:'accepted',received_at:'2024-01-01T00:00:04.500Z'});
   await single.ui.refresh();
@@ -605,16 +612,15 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.equal(order().at(-2),'input:reply-earlier','A different source revision is not silently used as the reply parent');
   threaded.ui.stop();
   const stream=single.nodes.get('#conversation-timeline');
-  const diagnosticHistoryPanel=single.nodes.get('#conversation-diagnostics .conversation-diagnostics-content').children.find(c=>c.className==='voice-history-controls');
-  assert(diagnosticHistoryPanel?.children.some(c=>c.dataset.timelineKey==='voice-history'),'Engine-specific retrieval stays available under diagnostics');
-  assert(!stream.children.some(c=>c.dataset.timelineKey?.startsWith('voice-history')),'History retrieval controls do not occupy the ordinary conversation');
-  const messageCards=()=>stream.children.filter(c=>c.dataset.timelineKey&&!c.dataset.timelineKey.startsWith('voice-history'));
+  assert(!single.nodes.get('#conversation-observation')?.children.some(c=>c.id==='conversation-history-menu'));
+  assert.equal(single.nodes.get('#conversation-refresh').hidden,true);
+  const messageCards=()=>stream.children.filter(c=>c.dataset.timelineKey);
   assert.deepEqual(messageCards().map(c=>c.dataset.timelineKey),['native:1','native:2','native:3','native:4','input:between','native:5','native:6','native:7','native:8']);
   assert.equal(stream.children.find(c=>c.dataset.timelineKey==='native:1').children[1].textContent,'Progress update.');
   assert.equal(stream.children.find(c=>c.dataset.timelineKey==='input:between').children[0].textContent,'You');
   await single.ui.refresh();
   assert.equal(messageCards().length,9,'Refreshing keeps one card per saved input or native item');
-  assert.equal(single.nodes.get('#conversation-replies').hidden,false,'raw session updates remain available inside collapsed inspection');
+  assert.equal(single.nodes.get('#conversation-history').hidden,true,'The legacy layout does not appear beside the standalone timeline');
   // Real browser review exposed lost follow mode when an existing voice card
   // grows from a placeholder into its transcript. Measure before DOM mutation.
   const follow=boot(false,true,{capture:true});await follow.ui.refresh();
@@ -795,6 +801,28 @@ function boot(readOnly=false,standalone=false,options={}) {
     options.requestFailure=true;await offline.ui.refresh();offline.capture();offline.finishCapture();
     await new Promise(resolve=>setImmediate(resolve));assert.equal(offline.audioCalls.length,0,'Failed question observation cannot unlock new automatic speech');
     options.requestFailure=false;await offline.ui.refresh();await until(()=>offline.audioCalls.length===1);offline.ui.stop();
+  }
+  for(const pendingQuestion of [false,true]){
+    const early=boot(false,true,{clock:true});early.audio();await early.ui.refresh();
+    early.nodes.get('#conversation-voice-replies').handlers.click();
+    const player=early.nodes.get('#conversation-audio');
+    if(pendingQuestion)early.nativeRequest();
+    early.addReplies(1);
+    const questions=early.holdRequests(),refresh=early.ui.refresh();
+    await questions.entered;
+    try{
+      assert.deepEqual(early.audioCalls.map(call=>call.source),['native:9'],'Confirmed reply synthesis starts before the question read settles');
+      assert(player.paused,'Early preparation cannot play or take the floor');
+    }finally{questions.release();await refresh;}
+    await until(()=>!player.paused && !player.muted);
+    assert.equal(early.nodes.get('#conversation-playing').textContent,pendingQuestion?'Conversation · Scope':'Conversation reply');
+    if(pendingQuestion){
+      player.ended=true;await player.handlers.ended();early.clock.fire(1200);
+      await until(()=>early.nodes.get('#conversation-playing').textContent==='Conversation reply' && !player.paused && !player.muted);
+    }
+    assert.deepEqual(early.audioCalls.map(call=>call.source),pendingQuestion
+      ?['native:9','request:native-request']:['native:9'],'The prepared reply is consumed without a second synthesis call');
+    early.ui.stop();
   }
   for(const finishHashWhileReading of [false,true]){
     const hold={active:true,releases:[]},options={liveSpeech:true,hashHold:hold,responseDraft:{provisional:true,native_turn:'priority-physical',native_item:'priority-item',text:'An early sentence. More',observed_at:'2100-01-01T00:00:00Z'}};
@@ -1159,9 +1187,54 @@ function boot(readOnly=false,standalone=false,options={}) {
   const early=incremental.nodes.get('#conversation-audio');await until(()=>incremental.audioCalls.length===2&&!early.paused).catch(error=>{throw Error(JSON.stringify({stage:'initial_incremental_playback',calls:incremental.audioCalls,state:incremental.nodes.get('#conversation-audio-state').textContent,paused:early.paused,muted:early.muted}));});
   assert.deepEqual(incremental.audioCalls.map(x=>x.offset),[0,120],'Exactly one future segment prepares during current playback');
   incremental.ui.pause();early.beforeNodes[0].handlers.click();await until(()=>!early.paused&&!early.muted);assert.equal(incremental.audioCalls.length,2,'Resume reuses the owned future attempt');
-  early.ended=true;const continuing=early.handlers.ended();incremental.clock.fire(180);await continuing;await until(()=>incremental.audioCalls.length===3&&!early.paused).catch(e=>{throw Error(JSON.stringify({calls:incremental.audioCalls,state:incremental.nodes.get('#conversation-state').textContent,audioState:incremental.nodes.get('#conversation-audio-state').textContent,paused:early.paused,muted:early.muted}));});
+  early.ended=true;const continuing=early.handlers.ended();assert.deepEqual(incremental.clock.pending(),[60]);incremental.clock.fire(60);await continuing;await until(()=>incremental.audioCalls.length===3&&!early.paused).catch(e=>{throw Error(JSON.stringify({calls:incremental.audioCalls,state:incremental.nodes.get('#conversation-state').textContent,audioState:incremental.nodes.get('#conversation-audio-state').textContent,paused:early.paused,muted:early.muted}));});
   assert.deepEqual(incremental.audioCalls.map(x=>x.offset),[0,120,420],'Continuation consumes its exact cached attempt and prepares only the next segment');
-  incremental.ui.stop();const stoppedCalls=incremental.audioCalls.length;incremental.clock.fire(180);await new Promise(r=>setImmediate(r));assert.equal(incremental.audioCalls.length,stoppedCalls,'Stop cannot revive prefetched speech');
+  incremental.ui.stop();const stoppedCalls=incremental.audioCalls.length;incremental.clock.fire(60);await new Promise(r=>setImmediate(r));assert.equal(incremental.audioCalls.length,stoppedCalls,'Stop cannot revive prefetched speech');
+  for (const audio of [
+    {expiry:1000},{expiry:3000},
+    {expiry:1000,progressive:true,audioEncoding:'pcm_s16le'},{expiry:3000,progressive:true,audioEncoding:'pcm_s16le'},
+  ]) {
+    const {expiry,...transport}=audio;
+    let now=0;
+    const continued=boot(false,true,{clock:true,incremental:true,monotonic:()=>now,...transport});
+    continued.audio();continued.replyTexts.set('native:9','Measured sentence. '.repeat(80));await continued.ui.refresh();
+    continued.nodes.get('#conversation-voice-replies').handlers.click();continued.addReplies(1);await continued.ui.refresh();
+    const boundaryPlayer=continued.nodes.get('#conversation-audio');
+    await until(()=>continued.audioCalls.length===2 && !boundaryPlayer.paused && !boundaryPlayer.muted);
+    const reads=()=>continued.partReads.filter(read=>read.source==='native:9' && read.offset===120).length;
+    assert.equal(reads(),0);
+    boundaryPlayer.duration=4;boundaryPlayer.currentTime=2.5;
+    await until(()=>{boundaryPlayer.handlers.timeupdate();return reads()===1;});
+    assert(!boundaryPlayer.muted,'The first segment remains audible during the next exact read');
+    await new Promise(resolve=>setImmediate(resolve));
+    now=expiry;
+    boundaryPlayer.ended=true;const handoff=boundaryPlayer.handlers.ended();
+    continued.clock.fire(60);await handoff;
+    await until(()=>!boundaryPlayer.paused && !boundaryPlayer.muted);
+    assert.equal(reads(),expiry>2400?2:1,'Only a fresh verification from this handoff avoids a second read');
+    assert.equal(continued.audioCalls.filter(call=>call.offset===120).length,1);
+    continued.ui.stop();
+  }
+  const firstBody={},heldSignals=[],heldFuture=new Map();
+  const earlyAudio=boot(false,true,{clock:true,incremental:true,holdFirstBody:firstBody,preparationSignals:heldSignals,futureReleases:heldFuture});
+  earlyAudio.audio();earlyAudio.replyTexts.set('native:9','Measured sentence. '.repeat(80));await earlyAudio.ui.refresh();
+  earlyAudio.nodes.get('#conversation-voice-replies').handlers.click();earlyAudio.addReplies(1);await earlyAudio.ui.refresh();
+  const earlyAudioPlayer=earlyAudio.nodes.get('#conversation-audio');
+  await until(()=>heldFuture.has(120));
+  assert(earlyAudioPlayer.paused,'A validated boundary may prepare the successor but cannot play an incomplete first body');
+  assert.deepEqual(earlyAudio.audioCalls.map(call=>call.offset),[0,120],'Start one exact successor while the first body is held');
+  firstBody.release();
+  await until(()=>!earlyAudioPlayer.paused&&!earlyAudioPlayer.muted);
+  assert.deepEqual(earlyAudio.audioCalls.map(call=>call.offset),[0,120],'Playback reuses the successor already in flight');
+  earlyAudioPlayer.ended=true;
+  const handoff=earlyAudioPlayer.handlers.ended();
+  assert.deepEqual(earlyAudio.clock.pending(),[60],'The verified buffered boundary has a shorter cancelable handoff');
+  earlyAudio.ui.stop();
+  await handoff;
+  earlyAudio.clock.fire(60);
+  assert.equal(heldSignals[1].aborted,true,'Stop cancels the exact successor during the handoff');
+  assert.deepEqual(earlyAudio.audioCalls.map(call=>call.offset),[0,120],'The cancelled handoff cannot replay the successor');
+
   // Slow finalized-WAV voices use two exact future segments concurrently.
   const preparationSignals=[],futureReleases=new Map();
   const buffered=boot(false,true,{clock:true,incremental:true,liveLookahead:true,preparationSignals,futureReleases});buffered.audio();buffered.replyTexts.set('native:9','Measured sentence. '.repeat(120));await buffered.ui.refresh();
@@ -1170,13 +1243,13 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.deepEqual(buffered.audioCalls.map(x=>x.offset),[0,120,420],'Two future exact parts start before the current part ends');
   assert.deepEqual([...futureReleases.keys()],[120,420],'Both futures are in flight without waiting for either response');
   futureReleases.get(120)();
-  const originalMedia=bufferedPlayer.src;bufferedPlayer.ended=true;const bufferedContinue=bufferedPlayer.handlers.ended();buffered.clock.fire(180);await bufferedContinue;
+  const originalMedia=bufferedPlayer.src;bufferedPlayer.ended=true;const bufferedContinue=bufferedPlayer.handlers.ended();buffered.clock.fire(60);await bufferedContinue;
   await until(()=>buffered.audioCalls.length===4&&!bufferedPlayer.paused&&!bufferedPlayer.muted);
   assert.notEqual(bufferedPlayer.src,originalMedia);
   assert.deepEqual(buffered.audioCalls.map(x=>x.offset),[0,120,420,720],'Promotion consumes existing parts once and fills only one free future slot');
   assert.equal(preparationSignals[2].aborted,false,'Promoting its predecessor does not cancel the owned next part');
   buffered.ui.stop();assert(preparationSignals[2].aborted&&preparationSignals[3].aborted,'Stop cancels both future preparations');
-  const bufferedCount=buffered.audioCalls.length;buffered.clock.fire(180);await new Promise(r=>setImmediate(r));assert.equal(buffered.audioCalls.length,bufferedCount);assert.equal(buffered.nativePosts.length,0);
+  const bufferedCount=buffered.audioCalls.length;buffered.clock.fire(60);await new Promise(r=>setImmediate(r));assert.equal(buffered.audioCalls.length,bufferedCount);assert.equal(buffered.nativePosts.length,0);
 
   // Barge-in pauses the existing media immediately without canceling its
   // stream or any native work. Reload can restart the interrupted segment,
@@ -1217,7 +1290,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   const futureFailure=boot(false,true,{clock:true,incremental:true,failOffset:120});futureFailure.audio();futureFailure.replyTexts.set('native:9','Actual canonical text. '.repeat(40));await futureFailure.ui.refresh();
   futureFailure.nodes.get('#conversation-voice-replies').handlers.click();futureFailure.addReplies(1);await futureFailure.ui.refresh();
   const futurePlayer=futureFailure.nodes.get('#conversation-audio');await until(()=>futureFailure.audioCalls.length===2&&!futurePlayer.paused);
-  futurePlayer.ended=true;const futureEnd=futurePlayer.handlers.ended();futureFailure.clock.fire(180);await futureEnd;
+  futurePlayer.ended=true;const futureEnd=futurePlayer.handlers.ended();futureFailure.clock.fire(60);await futureEnd;
   assert.equal(futureFailure.audioCalls.filter(x=>x.offset===120).length,1,'Consuming a failed/uncertain future preparation never repeats its provider attempt');futureFailure.ui.stop();
 
   const nextBackground=boot(false,true,{clock:true});nextBackground.audio();await nextBackground.ui.refresh();
@@ -1296,7 +1369,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   const outage=boot(false,false,{clock:true});outage.audio();await outage.ui.refresh();
   outage.nodes.get('#conversation-voice-replies').handlers.click();outage.failAudio();outage.addReplies(2);await outage.ui.refresh();
   await until(()=>outage.clock.pending().includes(450));
-  assert.match(outage.nodes.get('#conversation-state').textContent,/Synthetic TTS outage|replies available/);
+  assert.match(outage.nodes.get('#conversation-state').textContent,/^(?:.*Synthetic TTS outage.*)?$/);
   outage.clock.fire(450);await until(()=>outage.audioCalls.length===2&&!outage.nodes.get('#conversation-audio').paused);
   assert.equal(outage.audioCalls[1].source,'native:10','A failed TTS segment cannot strand the next independent reply');outage.ui.stop();
 
@@ -1553,13 +1626,26 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
 
   const telegramChat=boot(false,true);
-  telegramChat.telegramOriginals.set('telegram:42',{id:'telegram:42',preview:'A human Telegram message',phase:'completed',sequence:42,capture_order:500,received_at:'2024-01-01T00:00:05.500Z',origin_kind:'telegram',read_only:true});
+  telegramChat.telegramOriginals.set('telegram:42',{id:'telegram:42',preview:'A human Telegram message',phase:'completed',portable_phase:'steering',sequence:42,capture_order:500,received_at:'2024-01-01T00:00:05.500Z',origin_kind:'telegram',read_only:true});
   await telegramChat.ui.refresh();
   const telegramLane=telegramChat.nodes.get('#conversation-timeline'),telegramBubble=telegramLane.children.find(card=>card.dataset.timelineKey==='input:telegram:42');
   assert(telegramBubble,'Standalone chat includes Telegram input without opening diagnostics');
   assert.equal(telegramBubble.children[0].textContent,'You');
   assert.equal(telegramBubble.dataset.timelineTime,String(Date.parse('2024-01-01T00:00:05.500Z')));
+  assert.match(telegramBubble.children[2].textContent,/Waiting for the session to pick up this message/);
+  telegramChat.telegramOriginals.get('telegram:42').portable_phase='accepted';
   const telegramCount=telegramLane.children.length;await telegramChat.ui.refresh();assert.equal(telegramLane.children.length,telegramCount,'Refresh does not duplicate Telegram originals');
+  assert.match(telegramBubble.children[2].textContent,/Received by the session/);
+  Object.assign(telegramChat.telegramOriginals.get('telegram:42'),{portable_phase:'uncertain',native_tool_declined:true});
+  await telegramChat.ui.refresh();
+  assert.equal(telegramLane.children.length,telegramCount);
+  assert.match(telegramBubble.children[2].textContent,/session ended without a reply/);
+  Object.assign(telegramChat.telegramOriginals.get('telegram:42'),{
+    portable_phase:'rejected',native_tool_declined:false,subscription_limit:{window:null,resets_at:null},
+  });
+  await telegramChat.ui.refresh();
+  assert.equal(telegramLane.children.length,telegramCount);
+  assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
   assert(telegramChat.requests.filter(r=>r.telegram).every(r=>r.body===undefined),'Cross-surface observation never resubmits an original');telegramChat.ui.stop();
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
@@ -2245,19 +2331,18 @@ function boot(readOnly=false,standalone=false,options={}) {
   await paginated.ui.refresh();assert.equal(longPath.children[2].children[0].children[1].textContent,'Complete immutable original','Read-only refresh preserves expanded immutable text');
   const mixed=boot();
   mixed.originals.set('app-order',{id:'app-order',text:'App between Telegram captures',phase:'accepted',sequence:1,capture_order:2});
-  for(let n=1;n<=10;n++)mixed.telegramOriginals.set(`telegram:${n}`,{id:`telegram:${n}`,text:`Telegram original ${n}`,preview:`Telegram original ${n}`,phase:'completed',sequence:n,capture_order:n===1?1:n+1,voice:n===2?{phase:'committed'}:null,origin_kind:'telegram',read_only:true});
+  for(let n=1;n<=10;n++)mixed.telegramOriginals.set(`telegram:${n}`,{id:`telegram:${n}`,text:`Telegram original ${n}`,preview:`Telegram original ${n}`,phase:'completed',sequence:n,capture_order:n===1?1:n+1,voice:n===3?{phase:'committed'}:null,origin_kind:'telegram',read_only:true});
   mixed.nodes.get('#conversation-sent').open=true;await mixed.ui.refresh();
   assert.equal(mixed.nodes.get('#conversation-inputs').children.length,9);
-  await mixed.nodes.get('#conversation-telegram-older').handlers.click();
   const mixedCards=mixed.nodes.get('#conversation-inputs').children;
-  assert.equal(mixedCards.length,11);
-  assert.deepEqual(mixedCards.map(card=>Number(card.dataset.sequence)),[11,10,9,8,7,6,5,4,3,2,1]);
-  const telegramCard=mixedCards.find(card=>card.children[0].textContent.includes('Telegram original 2'));
+  assert.equal(mixedCards.length,9);
+  assert.deepEqual(mixedCards.map(card=>Number(card.dataset.sequence)),[11,10,9,8,7,6,5,4,2]);
+  const telegramCard=mixedCards.find(card=>card.children[0].textContent.includes('Telegram original 3'));
   assert.match(telegramCard.children[0].textContent,/Automatic voice transcript/);
   assert.equal(telegramCard.children[2].children[0].hidden,true,'Telegram originals expose no UUID status action');
   assert.equal(telegramCard.children[3].hidden,true,'Inspection cannot choose another destination for a Telegram original');
   const telegramPath=telegramCard.children[6];telegramPath.open=true;await telegramPath.children[3].handlers.click();
-  assert.equal(telegramPath.children[2].children[0].children[1].textContent,'Telegram original 2');
+  assert.equal(telegramPath.children[2].children[0].children[1].textContent,'Telegram original 3');
   mixed.telegramOriginals.set('telegram:11',{id:'telegram:11',text:'New Telegram ingress',phase:'completed',sequence:11,capture_order:12,origin_kind:'telegram',read_only:true});
   await mixed.ui.refresh();assert.equal(mixed.nodes.get('#conversation-inputs').children[0].children[0].textContent,'New Telegram ingress');
   assert(mixed.requests.filter(r=>r.telegram||r.trace).every(r=>r.body===undefined),'All observation requests remain GET only');
@@ -2401,6 +2486,28 @@ function boot(readOnly=false,standalone=false,options={}) {
   fixture.ui.stop();console.log('Workspace Conversation input: frozen text/voice targets across attachment preparation and stale-pin refusal passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 
+// A slow general timeline must not block the selected-session reader.
+(async()=>{
+  const started=[];
+  const options={workspace:{refresh:binding=>started.push(binding),reset(){},syncAudio(){},pinState(){},capture(){}}};
+  const f=boot(false,true,options);
+  await f.ui.refresh();
+  assert.deepEqual(started,['fixture']);
+  let release,entered;
+  const observing=new Promise(resolve=>{entered=resolve;});
+  options.beforeTimeline=()=>{
+    delete options.beforeTimeline;
+    entered();
+    return new Promise(resolve=>{release=resolve;});
+  };
+  const pending=f.ui.refresh();
+  await observing;
+  assert.deepEqual(started,['fixture','fixture'],'Workspace refresh begins even while the general timeline is blocked');
+  release();await pending;
+  assert.equal(started.length,2,'Each refresh reads the same binding once');
+  f.ui.stop();
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
 // Matrix originals and own response intents remain attributed, refreshable and contextual.
 (async()=>{
   const f=boot(false,true);const id='matrix-inbox:11111111-1111-4111-8111-111111111111';
@@ -2424,7 +2531,15 @@ function boot(readOnly=false,standalone=false,options={}) {
 (async()=>{
   const f=boot(false,true),id='matrix-publication:33333333-3333-4333-8333-333333333333';
   f.overrideSource(8,{id,kind:'matrix_visibility',label:'Communication record',preview:'Eko: An attributed ordinary message.',revision:'e'.repeat(64),text_characters:36,publication_id:'33333333-3333-4333-8333-333333333333',publication_resource:'selected-surface',publication_request_sha256:'f'.repeat(64),part_index:0,part_count:1,verification:'Committed owner-local visibility publication.'});
-  await f.ui.refresh();const card=f.nodes.get('#conversation-timeline').children.find(c=>c.dataset.sourceId===id);
+  const technical='matrix-publication:44444444-4444-4444-8444-444444444444';
+  const raw='dm:being:v1:fixture-origin/embodiment:11111111-1111-4111-8111-111111111111 → dm:identity:v1:fixture-recipient\n\nIntegridad: ok — TEST-29';
+  f.overrideSource(7,{id:technical,kind:'matrix_visibility',label:'Communication record',preview:raw,revision:'d'.repeat(64),text_characters:raw.length,part_index:0,part_count:1});
+  await f.ui.refresh();
+  assert(!f.nodes.get('#conversation-timeline').children.some(c=>c.dataset.sourceId===technical));
+  const saved=f.nodes.get('#conversation-results').children.find(c=>c.dataset.sourceId===technical);
+  assert(saved);assert.equal(saved.children[2].textContent,raw);
+  assert.equal(saved.children[3].children[1].hidden,true);
+  const card=f.nodes.get('#conversation-timeline').children.find(c=>c.dataset.sourceId===id);
   assert(card);assert.equal(card.children[1].textContent,'Communication');
   assert.equal(card.children[2].textContent,'Eko: An attributed ordinary message.');
   assert.doesNotMatch(card.children[1].textContent,/Durable|confirmation|verification|receipt/);
@@ -2432,4 +2547,23 @@ function boot(readOnly=false,standalone=false,options={}) {
   const receipt=JSON.parse(details.children[1].textContent);assert.equal(receipt.publication,id.slice('matrix-publication:'.length));assert.equal(receipt.request_sha256,'f'.repeat(64));assert.match(receipt.diagnostic,/not a human message/);
   assert.equal(f.originals.size,0,'Rendering a publication cannot submit a new human input');
   f.ui.stop();console.log('Matrix visibility: unchanged attributed speech and receipt; diagnostics only in collapsed details passed.');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
+(async()=>{
+  const reference={source:"session:12",revision:"a".repeat(64)};
+  const f=boot(false,true,{
+    workspace:{refresh(){},reset(){},syncAudio(){},pinState(){},canSend(){return true;},capture(){return {reference};}},
+    commandCatalog:{harness:"claude",available:[{name:"commands",description:"Show this topic’s commands"},{name:"goal",description:"Read the goal"}],native:["goal","compact"]},
+  });
+  await f.ui.refresh();
+  f.nodes.get("#conversation-message").value="/commands";
+  await f.nodes.get("#conversation-compose").handlers.submit({preventDefault(){}});
+  assert(f.requests.some(request=>request.commands===reference.source && request.body===undefined));
+  const panel=f.nodes.get("#conversation-commands-list");
+  assert.equal(panel.children[0].textContent,"Available in Conversation");
+  assert.equal(panel.children[1].children[1].textContent,"/goal · Read the goal");
+  assert.equal(panel.children.at(-1).textContent,"/compact");
+  assert.equal(f.originals.size,0,"Command discovery must not submit a native input");
+  f.ui.stop();
+  console.log("Topic commands: selected Claude catalogue, availability and read-only behavior passed.");
 })().catch(error=>{console.error(error);process.exitCode=1;});

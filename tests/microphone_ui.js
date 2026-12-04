@@ -15,7 +15,9 @@ function memoryRecovery(){
 function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,originalEvents={}){
  let now=1000;
  const nodes=new Map(),events={},timers=[],uploads=[],originals=new Map(),received=[],devices=[],activities=[],statusReads=[];
- const document={hidden:false,addEventListener(name,fn){events[name]=fn;},querySelector(name){if(!nodes.has(name))nodes.set(name,{hidden:false,disabled:false,textContent:'',handlers:{},setAttribute(k,v){this[k]=v;},addEventListener(n,f){this.handlers[n]=f;}});return nodes.get(name);}};
+ const splitControls=[];
+ const document={hidden:false,body:{classList:{contains:()=>originalEvents.hosted===true}},
+  createElement:()=>({addEventListener(_name,action){this.click=action;}}),addEventListener(name,fn){events[name]=fn;},querySelector(name){if(!nodes.has(name))nodes.set(name,{parentElement:{append(node){splitControls.push(node);}},hidden:false,disabled:false,textContent:'',handlers:{},setAttribute(k,v){this[k]=v;},addEventListener(n,f){this.handlers[n]=f;}});return nodes.get(name);}};
  let fileReferences,mediaFailure,visual,visualFailure,mediaRequests=0,confirmDiscard=true;const confirmations=[];
  let transcriptionProfile,captureQuestions,playback,selection, binding='original-binding',mode,permission,receiptHold,uploadHold,capturePhase='preparing',captureRetired=false,paused=0,unauthorized=0;
  class Recorder{
@@ -63,9 +65,9 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   setTimeout(fn,ms){const t={fn,ms};timers.push(t);return t;},clearTimeout(t){if(t)t.closed=true;}});
  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),context);
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
- let ui;ui=window.VoiceInput.mount({beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){if(route==='interaction/inputs'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
+ let ui;ui=window.VoiceInput.mount({beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){if(route==='interaction/inputs'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
  ui.configure(true,live);
- return {visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
+ return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
   button:()=>nodes.get('#conversation-talk'),state:()=>nodes.get('#conversation-voice-state').textContent,
   click:()=>nodes.get('#conversation-talk').handlers.click(),cancel:()=>nodes.get('#conversation-voice-discard').handlers.click(),check:()=>nodes.get('#conversation-voice-check').handlers.click(),
@@ -85,12 +87,35 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   const contextHold=deferred();let frozen;
   const surface=boot(live,memoryRecovery(),false,false,async value=>{frozen=value;return contextHold.promise;});
   await until(()=>surface.ui.canStartNative());const starting=surface.click();await until(()=>!!frozen);
-  assert.equal(surface.mediaRequests(),0,'Context is frozen before microphone permission');
+  await starting;
+  assert.equal(surface.mediaRequests(),1,'Context must not block the microphone');
   assert.equal(frozen.modality,'audio');assert.equal(frozen.binding,'original-binding');
-  contextHold.resolve([contextRef]);await starting;assert.equal(surface.devices.at(-1).captureId,frozen.id);
-  surface.ui.hold();await until(()=>surface.nodes.get('#conversation-recording-review').hidden===false);
+  assert.equal(surface.devices.at(-1).captureId,frozen.id);
+  surface.ui.hold();assert.equal(surface.uploads.length,0);
+  contextHold.resolve([contextRef]);await until(()=>surface.nodes.get('#conversation-recording-review').hidden===false);
   await surface.click();await until(()=>surface.received.length===1);
   assert.equal(surface.uploads.at(-1).headers['X-Input-Id'],frozen.id);assert.equal(surface.originals.get(frozen.id).files[0].sha256,contextRef.sha256);
+ }
+ for(const failed of ['refused','timeout']){
+  const context=deferred(),discards=[];let original;
+  const capture=boot(false,memoryRecovery(),false,false,request=>{
+    original=request;
+    return failed==='refused'?Promise.reject(Error('World unavailable')):context.promise;
+  },{discard:value=>discards.push(value)});
+  await until(()=>capture.ui.canStartNative());await capture.click();
+  assert.equal(capture.button()['data-capture-phase'],'recording');
+  capture.click();
+  if(failed==='timeout'){
+   await until(()=>capture.timers.some(timer=>timer.ms===750&&!timer.closed));
+   capture.timers.find(timer=>timer.ms===750&&!timer.closed).fn();
+  }
+  await until(()=>capture.received.length===1);
+  assert.match(capture.state(),/World context was unavailable/);
+  assert.deepEqual(discards.map(value=>value.id),[original.id]);
+  context.resolve([contextRef]);
+  assert.equal(capture.uploads.length,1);
+  assert.equal(capture.received[0].id,original.id);
+  assert.equal(capture.received[0].files,undefined);
  }
  {
  for(const live of [false,true]){
@@ -173,16 +198,19 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  assert.equal(stored.items[0].transcriptionProfile,'openai','Rollback reader must refuse unknown envelope rather than silently use legacy ASR');
  await openai.click();await until(()=>openai.received.length===1);
  assert.equal(openai.uploads[1].route,'api/interaction/voice/openai','Retry retains the same provider despite changed UI choice');
- const preview=boot(true);await preview.click();
+ const frameLevels=[];
+ const preview=boot(true,undefined,false,false,undefined,{levelSink:binding=>value=>frameLevels.push({binding,value})});await preview.click();
  const previewStream=preview.preparation();
  assert.equal(preview.transcripts.length,1);assert.equal(preview.transcripts[0].text,'');
  previewStream.onPCM(new Int16Array([4000,-4000]).buffer);assert(preview.levels.at(-1)>0,'Recording PCM reaches the shared RMS feedback without another microphone request');assert.equal(preview.mediaRequests(),1);
  previewStream.onPartial('Texto de la misma captura');
  assert.equal(preview.transcripts.at(-1).text,'Texto de la misma captura');
  assert.equal(preview.transcripts.at(-1).id,previewStream.id);
+ assert.equal(frameLevels.length,1);assert.equal(frameLevels[0].value,preview.levels.at(-1));
  previewStream.onUnavailable();assert.equal(preview.levels.at(-1),0,'A failed live observer clears its measured feedback');assert.equal(preview.transcripts.at(-1).text,'Texto de la misma captura','Status is never inserted as recognized speech');
  await preview.cancel();assert.equal(preview.transcripts.at(-1).active,false);
  assert.equal(preview.levels.at(-1),0,'Stopping clears measured input feedback');const closedLevels=preview.levels.length;previewStream.onPCM(new Int16Array([4000,-4000]).buffer);assert.equal(preview.levels.length,closedLevels,'Late PCM cannot revive feedback after Stop');
+ assert.equal(frameLevels.length,1,'Late PCM cannot enter the former capture sink');
  const closedPreviewCount=preview.transcripts.length;previewStream.onPartial('Late words');
  assert.equal(preview.transcripts.length,closedPreviewCount);assert.equal(preview.uploads.length,0);
  const openaiCaptions=boot(true);openaiCaptions.profile('openai');openaiCaptions.ui.configure(true,false,'prepared',true);await openaiCaptions.click();
@@ -196,6 +224,14 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  liveOnly.devices.at(-1).preparedText='Same live words';liveOnly.mode('after');await liveOnly.click();await until(()=>liveOnly.uploads.length===1);
  assert.equal(liveOnly.uploads[0].route,'api/interaction/voice/openai-live');
  assert.equal(liveOnlyRecovery.values.get('pending').schema,'telecodex.voice-recovery/v6','Older readers must refuse live-only profiles rather than run file ASR');
+ for(const mark of [true,false]){
+  const result=boot(true,undefined,false,false,undefined,{openaiFile:true});
+  result.profile('openai-live');result.ui.configure(true,false,'prepared',true);
+  await result.click();
+  result.devices.at(-1).canFinalizeFile=mark;
+  await result.click();await until(()=>result.uploads.length===1);
+  assert.equal(result.uploads[0].route,mark?'api/interaction/voice/openai':'api/interaction/voice/openai-live');
+ }
  const prepared=boot(true);await prepared.click();prepared.preparation().onPartial('Live caption without a prior error');
  assert.equal(prepared.nodes.get('#conversation-voice-state')['data-live-caption'],'true');
  prepared.devices[0].preparationTiming={provider_final_ms:123};
@@ -412,6 +448,39 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  const backgroundSend=boot();await backgroundSend.click();const transfer=backgroundSend.holdUpload();backgroundSend.click();await until(()=>backgroundSend.uploads.length===1);
  backgroundSend.visibility(true);assert.equal(backgroundSend.uploads[0].signal.aborted,false,'Switching tabs must not abort an in-flight original');
  transfer.resolve();await until(()=>backgroundSend.received.length===1);assert.equal(backgroundSend.uploads.length,1);
+ const hosted=boot(true,memoryRecovery(),false,false,undefined,{hosted:true});
+ await until(()=>hosted.ui.canStartNative());await hosted.click();
+ const [pause,stop]=hosted.splitControls;
+ assert.equal(pause.hidden,false);assert.equal(stop.hidden,false);
+ hosted.preparation().onPartial('First words');
+ pause.click();await until(()=>hosted.devices.at(-1).state==='paused');
+ hosted.ui.editDraft('Edited words');
+ await hosted.nodes.get('#conversation-voice-continue').handlers.click();
+ await until(()=>hosted.transcripts.at(-1)?.resumed===true);
+ assert.equal(hosted.transcripts.at(-1).text,'Edited words');
+ await hosted.click();assert.equal(hosted.uploads.length,0,'The start control cannot submit');
+ stop.click();await until(()=>hosted.button()['data-capture-phase']==='ready');
+ assert.equal(hosted.uploads.length,0,'Stop and Send are independent');
+ await hosted.nodes.get('#conversation-send').handlers.click();
+ await until(()=>hosted.received.length===1);
+ assert.equal(hosted.received.at(-1).text,'Edited words');
+ const opening=boot(),slowPermission=opening.permission(),openingResult=opening.click();
+ await until(()=>opening.mediaRequests()===1);
+ assert.equal(opening.button()['data-capture-phase'],'permission');
+ opening.timers.find(timer=>timer.ms===20000&&!timer.closed).fn();
+ assert.equal(opening.button()['data-capture-phase'],'idle');
+ assert.equal(opening.button()['data-capture-opening-error'],'timeout');
+ assert.equal(opening.button().disabled,false);
+ const retry=opening.permission(),retryResult=opening.click();
+ assert.equal(opening.button()['data-capture-opening-error'],'');
+ await until(()=>opening.mediaRequests()===2);
+ const obsolete=opening.media();slowPermission.resolve(obsolete);await openingResult;
+ assert.equal(obsolete.stopped,1);
+ assert.equal(opening.button()['data-capture-phase'],'permission');
+ retry.resolve(opening.media());await retryResult;
+ assert.equal(opening.button()['data-capture-phase'],'recording');
+ assert.equal(opening.uploads.length,0);
+ opening.ui.reset();
  const hiddenPermission=boot(),pendingPermission=hiddenPermission.permission(),pendingStart=hiddenPermission.click();
  hiddenPermission.visibility(true);const hiddenMedia=hiddenPermission.media();pendingPermission.resolve(hiddenMedia);await pendingStart;
  assert.equal(hiddenMedia.stopped,1,'A late permission result cannot start capture in a hidden tab');assert.equal(hiddenPermission.devices.length,0);

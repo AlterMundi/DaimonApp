@@ -1,5 +1,28 @@
 # Selected Matrix execution adapter
 
+An Interaction adapter can submit a retained human original with the owner-local
+`matrix_operator.py --we-origin EMBODIMENT_ID` mode. The receiving embodiment is
+fixed by owner configuration. The caller supplies the retained request ID, Matrix
+thread ID, text and authenticated sender observation. The host verifies that
+sender before using the existing `we.converse` capability. It only reports
+delivery when the exact recipient has a matching native receipt. Callers must
+retain an uncertain submission and inspect the original rather than send it again.
+
+The private Claude text route uses the existing authenticated Interaction input
+contract with `target: "claude"`. It is available only when the owner configures
+`interaction.claude_foreground.interaction_origin` for the distinct local sending
+body. Its host command ends in `--we-origin` and the configured receiving
+embodiment. The original row pins both signed bodies and a Matrix thread derived
+from the current Interaction conversation. Only the exact signed receipt can
+admit the retained text to Claude. The response is projected on the original
+Conversation card after authenticated readback from the sending body. Native
+submission and return uncertainty remain in their existing journals.
+
+`tests/foreground_signed_io.py` with `FOREGROUND_TEST_INTERACTION=1` exercises
+the actual authenticated HTTP original, owner socket, private signed Matrix
+transfer, Claude CLI against the loopback provider, and reply readback after
+Gateway restart. It sends no Telegram requests and invokes no Codex RPC.
+
 ## Portable Conversation publication
 
 The optional `interaction.matrix_publication` configuration adds a typed,
@@ -72,7 +95,10 @@ The normal authenticated Conversation feed has an independent `publications`
 cursor. Its `matrix_visibility` sources use the existing revision-checked part
 reader and retain explicit provenance. They are neither human utterances nor
 execution authority, receiving-copy evidence or task completion. They do not
-trigger automatic speech or companion reactions. Older native readers keep the
+trigger automatic speech or companion reactions. Legacy copies headed by an
+unresolved machine-to-machine route stay in the retained journal, with the
+original text and receipt available to authorized readers. Readable attributed
+copies remain in Conversation. Older native readers keep the
 old cursor form when this optional configuration is absent.
 
 The staged journal caps each owner's conversation at 4096 parts / 64 MiB. Its
@@ -543,7 +569,7 @@ timeout_seconds = 45
 ```
 
 The host command budget includes the qualified SDK startup, not only socket I/O.
-An actual MEDUSA read took19.4seconds, with most time in SDK qualification and
+A read on a secondary receiving host took19.4seconds, with most time in SDK qualification and
 imports; a15second host cutoff could reject normal work before its result.
 Use a measured startup allowance within the existing1–60second range;45seconds
 is the ordinary example. This does not enlarge native inference budgets or
@@ -850,3 +876,51 @@ attribution, revisions, reply binding, cursor and publication journals are
 unchanged. Payload-to-speech formatting and suppression of authorization-control
 payloads remain with the Matrix producer's existing compact-text projection;
 this presentation change adds no parser, router, publication or provider call.
+
+## Mailbox distribution
+
+Each daimon's integrator reads its own `daimon@host` mailbox (AlterMundi/daimon-matrix#586).
+`interaction.matrix_mailbox_observation` controls it. It is on by default
+whenever an owner-selected `matrix_inbox_channel` is configured, as the messaging
+plan requires. `false` keeps the earlier behavior, where only a configured
+heartbeat contract reads the inbox. `true` without an inbox channel is a
+configuration error.
+
+- **Reading.** The receiver tick reads one page from the configured inbox through
+  the ordinary `messaging.inbox` operator call, at most once per minute. After a
+  full page it reads again on the next 30-second tick to work through a backlog. It runs
+  while the general conversation has a native session and is not stopped or held
+  for maintenance. It never starts a model turn, sends or replies. An empty page
+  changes nothing. The mailbox records its own `tomado` when it serves the page.
+- **Retention.** The retained originals, one distribution job per new mailbox
+  original and the advanced cursor commit in one SQLite transaction. The operator
+  marks a row as mail only when the authenticated row carries a valid
+  `daimon@host` sender address. Own copies and unreadable payloads get no job.
+  A job's id comes from (sender being, message id, effect, destination), so a
+  repeated page, a sender retry or a human-requested `inbox_next` read never
+  creates a second job. A crash before the commit means the same page is read
+  again. A crash after it leaves the cursor already advanced.
+- **Admission (`tomado`).** A separate model-free step takes each pending job into
+  its destination, the general conversation, as exactly one request. The request
+  is the retained attributed original `matrix-inbox:<id>`. Admission waits while
+  the conversation is stopped or held for maintenance. It moves a never-offered
+  original to the conversation's current native session after that session is
+  replaced. It runs on every tick, so jobs retained before a restart are taken
+  afterwards, and repeating it after a crash takes nothing twice.
+- **Attention.** Only taken mail is offered, and only through an existing
+  human-established heartbeat contract for that inbox. Such a contract no longer
+  reads (and takes) the mailbox a second time. It reuses what the observation
+  retained, and an unconfirmed observation is reported as an unavailable source.
+  Without a contract, mail stays visible in the conversation and no model sees it.
+- **Status and alerts.** `heartbeat status` returns `mailbox` with `state`
+  (`healthy`, `untaken`, `source_unavailable`, `observation_stopped` after
+  3 minutes without a read attempt, `awaiting_first_check`) and the pending,
+  untaken and taken counts. When `goal_recovery.alerts` is configured for the
+  same human, each mail that stays untaken for more than 5 minutes opens one
+  `mailbox_distribution` incident through the existing Alerts outbox. The
+  incident resolves when that mail is taken or its original is no longer retained.
+  Taken jobs are kept for 30 days to keep deduplicating. Pending jobs are never
+  pruned.
+
+Reply routing to the session that sent the original (`in_reply_to`) is not part
+of this step. Replies are taken into the general conversation like other mail.

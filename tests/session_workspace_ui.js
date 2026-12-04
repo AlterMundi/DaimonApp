@@ -13,12 +13,19 @@ class Element{
   focus(){this.focused=true;}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText}={}){
   const document={createElement:tag=>new Element(tag)},window={localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
+  let observer;
+  window.IntersectionObserver=class{
+    constructor(callback){this.callback=callback;this.nodes=new Set();observer=this;}
+    observe(box){this.nodes.add(box);}
+    unobserve(box){this.nodes.delete(box);}
+    disconnect(){this.nodes.clear();}
+  };
   const reference=(n,revision='a')=>({source:`session:${n}`,revision:revision.repeat(64)});
   const observedAt=Date.now()/1000;
   const row=(id,title,n)=>({id,title,audio_key:`100:${n}`,destination:reference(n),latest_reply:{...reference(n),source:`session:${n}/42`},fresh:true,execution:'idle',goal_state:'absent',last_activity_at:observedAt});
-  let sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,now=Date.now();
+  let pendingItems, completedItems, acknowledgementItems, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
   const timers=new Map();let timerId=0;const noticePanel=noticeHost?new Element('aside'):undefined;if(noticePanel)root.append(noticePanel);
   const reads=[],targets=[],replies=[],focuses=[],audioCalls=[],mutes=new Set(),solos=new Set();
   async function api(route){
@@ -30,10 +37,10 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     if(held){const hold=held;held=undefined;return hold;}
     if(historyFailures.length)throw Object.assign(Error('Synthetic replaced history'),{status:historyFailures.shift()});
     if(failHistory)throw Object.assign(Error('Synthetic history connection lost'),{status:typeof failHistory==='number'?failHistory:undefined});
-    return {schema:'daimon.session-view/v1',revision:'f'.repeat(64),items:[{kind:'message',role:'assistant',text:'Retained answer',id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage};
+    return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,handoff_acknowledgements:acknowledgementItems,links_input_ids:true};
   }
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  const control=window.SessionWorkspace.mount({timeline,api,daimonName,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
+  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
     onAudio:(action,row)=>{audioCalls.push([action,row?.id]);if(action==='mute'){if(mutes.has(row.id))mutes.delete(row.id);else mutes.add(row.id);}if(action==='solo'){if(solos.has(row.id))solos.delete(row.id);else solos.add(row.id);}if(action==='reset'){mutes.clear();solos.clear();}control.syncAudio();}});
   const all=()=>{const result=[];const visit=n=>{result.push(n);n.children.forEach(visit);};visit(root);return result;};
@@ -42,9 +49,66 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const rows=()=>all().filter(n=>n.className==='session-row');
   return {storage,root,timeline,control,noticePanel,reads,targets,replies,focuses,audioCalls,rows,all,byText,byLabel,reference,
     failHistory:value=>{failHistory=value;},failOnce:status=>historyFailures.push(status),advance:ms=>{now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}},scanPage:value=>{scanPage=value;},failWorkspace:value=>{failWorkspace=value;},setSessions:value=>{sessions=value;},setTruncated:value=>{truncated=value;},getSessions:()=>sessions,deny:()=>{deny=true;},
+    resultHistory:value=>{resultRevision=value;},pending:value=>{pendingItems=value;},completed:value=>{completedItems=value;},acknowledgements:value=>{acknowledgementItems=value;},
+    showResult(visible=true){observer.callback([...observer.nodes].map(target=>({
+      target,isIntersecting:visible,intersectionRatio:visible?1:0
+    })));},
     holdHistory(){let release;held=new Promise(resolve=>{release=resolve;});return release;}};
 }
 (async()=>{
+  const readOnly=boot(),portableId='7'.repeat(24);
+  readOnly.setSessions(readOnly.getSessions().map(row=>row.id==='b'?{
+    ...row,id:portableId,title:'Portable work',destination:null,latest_reply:null,
+    view_available:true,fresh:true,execution:'working',runtime:{harness:'antigravity'}
+  }:row));
+  readOnly.acknowledgements([{id:'ack',kind:'message',role:'assistant',text:'I can work on it.',
+    timestamp:'2026-11-05T00:00:00Z',handoff_acknowledgement:true,reply:{source:'handoff-ack:12',revision:'c'.repeat(64)}}]);
+  await readOnly.control.refresh('binding');
+  readOnly.byText('Portable work').click();await tick();
+  assert.equal(readOnly.timeline.hidden,true);
+  assert(readOnly.reads.some(route=>route.startsWith('interaction/sessions/'+portableId+'?')));
+  assert.equal(readOnly.control.audioScope().audio_key,'100:7');
+  assert.equal(readOnly.control.runtime().harness,'antigravity');
+  const acknowledgement=readOnly.all().find(box=>box.dataset.event==='ack');
+  assert.equal(acknowledgement.className,'session-message reply');
+  assert.equal(acknowledgement.dataset.pending,undefined);
+  assert(acknowledgement.textContent.includes('I can work on it.'));
+  readOnly.byLabel('Reply to the request question').click();
+  assert.equal(readOnly.replies.at(-1).ref.source,'handoff-ack:12');
+  assert.equal(readOnly.control.canSend(),false);
+  assert.throws(()=>readOnly.control.capture());
+  readOnly.byLabel('Back to the conversation').click();
+  assert.equal(readOnly.control.canSend(),true);
+  assert.equal(readOnly.timeline.hidden,false);
+
+  const hosted=boot({hosted:true});
+  const topic='e'.repeat(64);
+  hosted.setSessions(hosted.getSessions().map(row=>row.id==='b'?{...row,topic_ref:topic}:row));
+  assert.equal(hosted.control.capture(),undefined);
+  assert.equal((await hosted.control.selectHostedTopic(topic,'owned')).room,topic);
+  assert.equal(hosted.control.capture().reference.source,'session:7');
+  assert.equal(await hosted.control.selectHostedTopic('c'.repeat(64),'owned'),null);
+  assert.equal(hosted.control.capture().reference.source,'session:7');
+  assert.equal(await hosted.control.selectHostedTopic(topic,'owned',()=>false),null);
+  assert.equal((await hosted.control.selectHostedTopic(null,'owned')).room,null);
+  assert.equal(hosted.control.capture(),undefined);
+  assert.equal(hosted.storage.has('interaction.followed-session.v1'),false);
+  const resultTopic=boot({hosted:true}),revision='d'.repeat(64),session='7'.repeat(24);
+  resultTopic.setSessions(resultTopic.getSessions().map(row=>row.id==='b'?{
+    ...row,id:session,topic_ref:topic,result_available:true,result_revision:revision
+  }:row));
+  resultTopic.resultHistory(revision);
+  let current=true;
+  const openedResult=await resultTopic.control.readHostedResult(topic,'owned',()=>current);
+  assert.equal(openedResult.item.text,'Retained answer');
+  assert.equal(resultTopic.control.capture(),undefined,'Opening a result leaves General as recipient');
+  assert.equal(await resultTopic.control.readHostedResult('c'.repeat(64),'owned',()=>true),null);
+  resultTopic.resultHistory('a'.repeat(64));
+  assert.equal(await resultTopic.control.readHostedResult(topic,'owned',()=>true),null,'Old canonical result is refused');
+  current=false;
+  assert.equal(await openedResult.part(0),null,'Leaving the room fences later reads');
+
+
   // Returning to a suspended view may fail one metadata read. Keep that normal
   // recovery quiet; a persistent failure uses the existing compact notice panel.
   const quiet=boot({noticeHost:true});await quiet.control.refresh('binding');
@@ -66,12 +130,69 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   quiet.failWorkspace(true);await quiet.control.refresh('binding');quiet.control.reset();quiet.advance(9000);
   assert.equal(quiet.byLabel('Retry session status').hidden,true,'Old binding notices cannot reappear after reset');
 
+  const saved=boot({portableDeliveryText:phase=>({steering:'Waiting to enter',accepted:'Received by the session'})[phase]});await saved.control.refresh('binding');
+  saved.byText('Busy work').click();await tick();
+  const inputId='a1111111-1111-4111-8111-111111111111';
+  const original={kind:'message',role:'user',id:'pending-original',input_id:inputId,text:'Please start the selected work',pending:true};
+  const start=saved.reads.length;
+  saved.control.previewSubmission(saved.reference(7,'b'),inputId,original.text);
+  assert.equal(saved.all().filter(node=>node.dataset.inputId===inputId).length,0,'Another revision cannot acquire the local text');
+  saved.control.previewSubmission(saved.reference(7),inputId,original.text);
+  assert.equal(saved.reads.length,start,'Local display precedes the network');
+  const visible=()=>saved.all().filter(node=>node.dataset.inputId===inputId);
+  assert.equal(visible().length,1);
+  assert.match(visible()[0].textContent,/Sending/);
+  saved.control.settlePreview(inputId,'Message saved.');
+  assert.match(visible()[0].textContent,/Message saved/);
+  saved.pending([{...original,portable_phase:"steering"}]);
+  saved.control.observeSubmission(saved.reference(7,'b'));await tick();
+  assert.equal(saved.reads.length,start,'A change to the selected revision fences the immediate refresh');
+  saved.control.observeSubmission(saved.reference(7));await tick();
+  assert.equal(saved.reads.length,start+1,'Admission refreshes only the selected history');
+  assert.match(saved.reads.at(-1),/^interaction\/sessions\/b\?/);
+  assert.equal(visible().length,1);
+  assert.equal(visible()[0].dataset.event,'pending-original','The retained input replaces the local preview');
+  assert.match(visible()[0].textContent,/Waiting to enter/);
+  const pendingCard=visible()[0];
+  saved.pending([{...original,portable_phase:"accepted"}]);
+  saved.control.observeSubmission(saved.reference(7));await tick();
+  assert.equal(visible().length,1);
+  assert.equal(visible()[0],pendingCard,'A receipt updates the existing input card');
+  assert.match(visible()[0].textContent,/Received by the session/);
+  saved.pending([]);saved.completed([{...original,id:'completed-original',pending:false,position:150,next_position:160}]);
+  saved.control.observeSubmission(saved.reference(7));await tick();
+  assert.equal(visible().length,1);
+  assert.equal(visible()[0].dataset.event,'completed-original','The final history supersedes the pending input');
   const general=boot({daimonName:'CompAII'}),entry=general.getSessions().find(row=>row.is_entry);
   entry.title='Daimon Interaction';entry.last_activity_at=1;
   general.getSessions()[0].execution='working';await general.control.refresh('binding');
   assert.equal(general.rows()[0].children[0].textContent,'CompAII','General conversation is always first, including when idle and old');
   general.byText('CompAII').click();assert.equal(general.control.capture().reference,undefined,'Display naming preserves the integrating destination');
   assert.equal(entry.title,'Daimon Interaction','The retained native title is not rewritten');
+  const reviews=boot(),work=reviews.getSessions()[0],result='a'.repeat(64),next='b'.repeat(64);
+  Object.assign(work,{id:'7'.repeat(24),result_available:true,result_revision:result});
+  reviews.resultHistory(result);
+  await reviews.control.refresh('binding');
+  const state=fixture=>fixture.rows().find(row=>row.children[0].textContent==='Busy work').children[1].textContent;
+  assert.match(state(reviews),/Result available/);
+  reviews.failHistory(true);
+  reviews.byText('Busy work').click();await tick();
+  reviews.showResult();assert.match(state(reviews),/Result available/,'A failed history read cannot mark the result');
+  reviews.failHistory(false);
+  await reviews.byLabel('Retry reading this conversation').click();await tick();
+  reviews.showResult(false);assert.match(state(reviews),/Result available/,'Off-screen results stay unread');
+  reviews.showResult();assert.equal(state(reviews),'○ Idle');
+  work.execution='working';work.latest_reply={...work.latest_reply,source:'session:7/43'};
+  await reviews.control.refresh('binding');
+  assert.equal(state(reviews),'⚙ Working','Later commentary does not reopen the reviewed result');
+  const reopened=boot({storage:reviews.storage});
+  reopened.setSessions(reviews.getSessions());await reopened.control.refresh('binding');
+  assert.equal(state(reopened),'⚙ Working','Review survives a reload in the same binding');
+  work.result_revision=next;await reviews.control.refresh('binding');
+  reviews.showResult();assert.match(state(reviews),/Result available/,'Old visible history cannot clear a new result');
+  work.result_revision=result;await reviews.control.refresh('different binding');
+  assert.match(state(reviews),/Result available/,'A different binding never inherits a local review');
+
   const storage=new Map(),profile=boot({storage});
   const inventory=profile.getSessions().map((row,i)=>({...row,id:String(i+1).repeat(24)}));
   inventory[1].last_activity_at=Date.now()/1000-172800;
@@ -173,6 +294,12 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   automatic.advance(5001);await automatic.control.refresh('binding');await tick();
   assert(automatic.root.textContent.includes('Retained answer'),'An existing metadata event recovers a failed initial read without a timer or click');
   assert.equal(automatic.control.capture().reference.source,'session:7');
+  const interruptedRead=boot();await interruptedRead.control.refresh('binding');
+  interruptedRead.byText('Busy work').click();await tick();
+  interruptedRead.failHistory(503);await interruptedRead.control.refresh('binding');await tick();
+  assert(interruptedRead.root.textContent.includes('Retained answer'),'A temporary read outage keeps the visible history');
+  assert.equal(interruptedRead.byLabel('Retry reading this conversation').hidden,false);
+  assert.equal(interruptedRead.control.capture().reference.source,'session:7');
   const replaced=boot();await replaced.control.refresh('binding');replaced.failOnce(409);
   replaced.byText('Busy work').click();await tick();await tick();
   assert(replaced.root.textContent.includes('Retained answer'),'A changed file gets one fresh read automatically');

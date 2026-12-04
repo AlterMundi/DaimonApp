@@ -13,7 +13,8 @@ from unittest.mock import patch
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dashboard.openai_live import LiveUnavailable, OpenAILive, LiveSideband, session_spec
+from dashboard.openai_live import LiveUnavailable, OpenAILive, LiveSideband, creation_request, session_spec
+from scripts.speech_render import admit_live_model, live_model
 from dashboard.openai_live_visits import LiveCreations
 
 
@@ -44,7 +45,7 @@ class Creation(unittest.TestCase):
         request = self.calls[0]
         self.assertEqual(str(request.url), 'https://api.openai.com/v1/live/sessions')
         value = json.loads(request.content)
-        self.assertEqual(value['session']['model'], 'gpt-live-1')
+        self.assertEqual(value['session']['model'], 'gpt-live-1.1')
         self.assertEqual(value['session']['instructions'], self.spec['instructions'])
         self.assertEqual(value['session']['delegation']['type'], 'responses')
         self.assertEqual(value['session']['delegation']['responses']['tools'], [{'type': 'web_search'}])
@@ -70,6 +71,38 @@ class Creation(unittest.TestCase):
         self.assertEqual(json.loads(self.calls[0].content)['session']['delegation'], {'type': 'client'})
         with self.assertRaises(ValueError):
             session_spec('Owner voice context', client_delegation=True, backend_model='other')
+
+    def test_new_sessions_default_to_gpt_live_1_1_and_deprecated_model_is_explicit_only(self):
+        self.assertEqual(self.spec['model'], 'gpt-live-1.1')
+        self.assertEqual(session_spec('Owner', client_delegation=True)['model'], 'gpt-live-1.1')
+        explicit = session_spec('Owner', client_delegation=True, model='gpt-live-1')
+        self.assertEqual(explicit['model'], 'gpt-live-1')
+        for model in ('gpt-live-2', 'gpt-realtime-2.1', '', None, ['gpt-live-1.1']):
+            with self.assertRaises(ValueError):
+                session_spec('Owner', client_delegation=True, model=model)
+        self.assertEqual(live_model(), 'gpt-live-1.1')
+        self.assertEqual(admit_live_model(None, today='2027-06-01'), 'gpt-live-1.1')
+        self.assertEqual(admit_live_model('gpt-live-1.1', today='2030-01-01'), 'gpt-live-1.1')
+        self.assertEqual(admit_live_model('gpt-live-1', today='2027-05-31'), 'gpt-live-1')
+        for today in ('2027-06-01', '2027-06-02'):
+            with self.assertRaises(ValueError):
+                admit_live_model('gpt-live-1', today=today)
+        for model in ('gpt-live-2', 1, ''):
+            with self.assertRaises(ValueError):
+                admit_live_model(model, today='2026-12-03')
+
+    def test_recorded_gpt_live_1_intent_freezes_unchanged_and_model_is_never_substituted(self):
+        for model in ('gpt-live-1', 'gpt-live-1.1'):
+            spec = session_spec('Owner', client_delegation=True, model=model)
+            self.assertEqual(creation_request('v=0 offer', spec)['session'], spec)
+            responses = {**self.spec, 'model': model}
+            self.assertEqual(creation_request('v=0 offer', responses)['session']['model'], model)
+        for model in ('gpt-live-2', None):
+            with self.assertRaisesRegex(ValueError, 'Select the requested GPT-Live model without overrides'):
+                creation_request('v=0 offer', {**self.spec, 'model': model})
+        call = self.client(self.success()).create('v=0\r\noffer', {**self.spec, 'model': 'gpt-live-1'})
+        self.assertEqual(json.loads(self.calls[0].content)['session']['model'], 'gpt-live-1')
+        self.assertEqual(call.session_id, 'opaque:live/example')
 
     def test_invalid_offer_model_and_tools_never_submit(self):
         client = self.client(self.success())
@@ -179,6 +212,22 @@ class DurableCreation(unittest.TestCase):
         return self.visits.create(ident or self.ident, human, owner or self.owner,
                                  'v=0 offer', self.spec, client or self.client(self.success()))
 
+    def test_creation_record_retains_its_model_and_legacy_records_remain_readable(self):
+        self.create()
+        self.assertEqual(self.visits._read(self.ident)['model'], 'gpt-live-1.1')
+        legacy = self.visits._read(self.ident)
+        legacy.pop('model')
+        self.visits._write(legacy)
+        self.assertNotIn('model', LiveCreations(self.root)._read(self.ident))
+        self.assertEqual(LiveCreations(self.root).create(self.ident, 100, self.owner, 'v=0 offer', self.spec,
+            self.client(self.success())).session_id, 'opaque:live/example')
+        self.assertEqual(len(self.calls), 1, 'An exact retry only reads the retained receipt')
+        unknown = self.visits._read(self.ident)
+        unknown['model'] = 'gpt-live-2'
+        self.visits._write(unknown)
+        with self.assertRaises(ValueError):
+            LiveCreations(self.root)._read(self.ident)
+
     def test_native_close_preserves_pending_application_work_and_is_once_only(self):
         self.spec=session_spec('Native voice',client_delegation=True)
         self.visits.prepare(self.ident,100,self.owner,backend_mode='native')
@@ -237,6 +286,37 @@ class DurableCreation(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.visits.prepare(str(uuid.uuid4()),100,self.owner,backend_mode='native',replacement=offer)
         self.assertEqual(len(self.calls),1)
+
+    def test_replaced_transport_releases_only_future_source_space(self):
+        self.visits.max_total_bytes = 13 * 512 * 1024
+        self.visits.prepare(self.ident, 100, self.owner, backend_mode='native')
+        self.create()
+        heard = {'type': 'session.output_transcript.delta', 'event_id': 'old-avatar-output',
+                 'delta': 'Retained test fragment', 'start_ms': 0, 'end_ms': 1}
+        self.visits.event(self.ident, 100, self.owner, heard)
+        source = self.root / (self.ident + '.events')
+        before = source.read_bytes()
+        self.visits.end_capture(self.ident, 100, self.owner['binding'])
+        successor = str(uuid.uuid4())
+        self.visits.prepare(successor, 100, self.owner, backend_mode='native',
+                            replacement=self.visits.replacement_offer(100, self.owner))
+        records, other = self.visits._records()
+        self.assertEqual(self.visits._charged(records, other), 2 * 2359296)
+        self.create(ident=successor)
+        records, other = self.visits._records()
+        self.assertEqual(self.visits._charged(records, other), 2359296 + 262144 + len(before))
+        old = self.visits.read(self.ident, 100, self.owner)
+        self.assertEqual(old['state'], 'created')
+        self.assertNotIn('finalization', old)
+        with self.assertRaisesRegex(ValueError, 'no longer accepts source events'):
+            self.visits.event(self.ident, 100, self.owner, {**heard, 'event_id': 'late-output'})
+        self.assertEqual(source.read_bytes(), before)
+        self.visits.end_capture(successor, 100, self.owner['binding'])
+        self.visits.prepare(str(uuid.uuid4()), 100, self.owner, backend_mode='native',
+                            replacement=self.visits.replacement_offer(100, self.owner))
+        self.assertEqual(len(self.calls), 2)
+        self.closed(usage=21)
+        self.assertEqual(self.visits.read(self.ident, 100, self.owner)['finalization']['usage_seconds'], 21)
 
     def test_review_never_waives_live_capture_unknown_creation_other_owner_or_changed_snapshot(self):
         self.visits.prepare(self.ident,100,self.owner,backend_mode='native');self.create()

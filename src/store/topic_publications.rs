@@ -40,6 +40,667 @@ const ENTRY_PROGRESS_SCOPE: &str = r#"(p.kind='entry_progress' AND s.force_fresh
         AND c.session_id=p.session_id AND c.native_thread=s.codex_thread_id
         AND w.codex_thread_id=m.native_thread AND w.force_fresh_thread=0))"#;
 
+const REPORT_PARENT_SCOPE: &str = r#"((src.channel='conversation' AND EXISTS(SELECT 1 FROM conversation_inputs original
+            WHERE original.id=src.event_id AND original.human_id=call.human_id
+              AND original.retired=0 AND json_extract(original.doc,'$.paired_actor')=1))
+          OR (src.channel LIKE 'telegram:%' AND EXISTS(
+            SELECT 1 FROM incoming_updates original
+            JOIN bot_state captured ON captured.key='stop_input_epoch:'||original.update_id
+            JOIN bot_state bot ON bot.key='telegram_identity'
+            LEFT JOIN bot_state current ON current.key='stop_admission_epoch:'||call.human_id
+            JOIN turns caller_turn ON caller_turn.id=json_extract(parent.doc,'$.local_turn')
+              AND caller_turn.session_id=parent.session_id AND caller_turn.from_user_id=call.human_id
+            JOIN sessions caller ON caller.id=caller_turn.session_id AND caller.creator_user_id=call.human_id
+              AND caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+            JOIN conversation_entry_generations caller_generation ON caller_generation.session_id=caller.id
+            WHERE original.update_id=src.update_id AND src.event_id=cast(original.update_id AS TEXT)
+              AND src.channel='telegram:'||json_extract(bot.value,'$.id')
+              AND captured.value=json_extract(call.doc,'$.epoch')
+              AND captured.value=coalesce(current.value,'initial')
+              AND caller_turn.execution_generation=caller_generation.generation
+              AND caller_turn.native_thread_id=json_extract(call.doc,'$.caller_native')
+              AND caller_turn.native_thread_id=json_extract(parent.doc,'$.native_thread')
+              AND ((parent.phase='accepted' AND caller_turn.status IN ('running','completed'))
+                OR (parent.phase='submitting' AND caller_turn.status='running' AND original.status='handled'
+                  AND parent.id=json_extract(call.doc,'$.caller_turn')))
+          )))"#;
+
+// Selected portable reports belong to the exact completed topic turn and result.
+const PORTABLE_REPORT_SCOPE: &str = r#"(p.kind IN ('portable_report','portable_report_request') AND t.status='completed'
+    AND t.session_id=s.id
+    AND EXISTS(SELECT 1 FROM conversation_entry_generations g
+      WHERE g.session_id=s.id AND g.generation=t.execution_generation)
+    AND EXISTS(SELECT 1 FROM interaction_results r JOIN interaction_instructions i
+      ON r.local_turn=json_extract(i.doc,'$.local_turn') AND r.native_turn=json_extract(i.doc,'$.native_turn')
+      JOIN interaction_session_requests call ON call.target_instruction=i.id
+      JOIN interaction_instructions parent ON parent.id=call.parent_instruction
+      JOIN interaction_sources src ON src.id=parent.input_id AND src.human_id=call.human_id
+      WHERE r.id=p.source AND r.local_turn=p.local_turn AND r.native_thread=t.native_thread_id
+        AND i.session_id=s.id AND i.phase='accepted'
+        AND call.human_id=p.human_id AND json_extract(call.doc,'$.report_to_topic')=1
+        AND call.phase IN ('requested','returned')
+        AND {REPORT_PARENT_SCOPE}))"#;
+
+const REPORT_PARENT_CURRENT: &str = r#"NOT EXISTS (SELECT 1 FROM interaction_request_links old
+        JOIN interaction_request_links newer ON newer.request_id=old.request_id
+        JOIN interaction_instructions i ON i.id=newer.instruction_id
+        JOIN interaction_sources x ON x.id=i.input_id
+        JOIN original_ingress_order ingress ON ingress.event_id=x.event_id
+          AND ingress.channel=CASE WHEN x.update_id IS NOT NULL THEN 'telegram' ELSE 'conversation' END
+        WHERE old.instruction_id=parent.id AND ingress.id>original.id AND x.human_id=p.human_id
+          AND i.phase NOT IN ('cancelled','rejected') AND json_extract(i.doc,'$.relation.kind')='amends'
+          AND NOT EXISTS (SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id))"#;
+
+// Web reads are independent of Telegram delivery, but must apply the same
+// retained permission and correction fences before disclosing a request.
+const REPORT_REQUEST_CURRENT: &str = r#"EXISTS (
+    SELECT 1 FROM interaction_deliveries d
+    JOIN interaction_session_requests call ON call.target_instruction=d.request_id
+    JOIN interaction_instructions parent ON parent.id=call.parent_instruction
+    JOIN interaction_sources root ON root.id=parent.input_id
+    JOIN original_ingress_order original ON original.event_id=root.event_id
+      AND original.channel=CASE WHEN root.update_id IS NOT NULL THEN 'telegram' ELSE 'conversation' END
+    WHERE d.result_id=p.source AND d.human_id=p.human_id AND call.human_id=p.human_id
+      AND json_extract(call.doc,'$.report_to_topic')=1 AND call.phase IN ('requested','returned')
+      AND json_extract(d.doc,'$.declared')=1 AND json_extract(d.doc,'$.completed')=1
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(coalesce(json_extract(d.doc,'$.request_ids'),json_array(d.request_id))) needed
+        WHERE NOT EXISTS (SELECT 1 FROM interaction_request_links l
+          JOIN interaction_instructions i ON i.id=l.instruction_id
+          WHERE l.request_id=needed.value AND i.phase NOT IN ('cancelled','rejected'))
+        OR EXISTS (SELECT 1 FROM interaction_request_links l
+          JOIN interaction_instructions i ON i.id=l.instruction_id
+          WHERE l.request_id=needed.value AND i.phase NOT IN ('cancelled','rejected')
+          AND (i.phase<>'accepted' OR NOT EXISTS (SELECT 1 FROM json_each(d.doc,'$.covered') c WHERE c.value=i.id)))
+      )
+      AND {REPORT_PARENT_CURRENT}
+  )"#;
+
+// A visible handoff is announced in the caller topic and, for a Codex-served
+// destination, in the destination topic: the request with its state at
+// admission, the start of its native turn, and the canonical completed result
+// or a terminal non-success state. Portable destinations already show the
+// request and result through their own report, so only the caller side and
+// non-success states are added there. Native progress stays private. Each
+// notice revalidates the retained request, both owners, the admission
+// generation and withdrawal before any send.
+const CODEX_HANDOFF_SCOPE: &str = r#"(p.kind IN ('handoff_request','handoff_running','handoff_result','handoff_outcome')
+    AND EXISTS(SELECT 1 FROM interaction_session_requests call
+      JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+        AND caller.creator_user_id=call.human_id
+      JOIN interaction_instructions i ON i.id=call.target_instruction
+      JOIN sessions target ON target.id=i.session_id AND target.creator_user_id=call.human_id
+        AND target.chat_id=caller.chat_id
+      LEFT JOIN bot_state epoch ON epoch.key='stop_admission_epoch:'||call.human_id
+      WHERE call.id=CASE WHEN p.kind='handoff_outcome'
+          THEN substr(p.source,1,instr(p.source,':')-1) ELSE p.source END
+        AND call.human_id=p.human_id AND caller.id<>target.id
+        AND s.id IN (caller.id,target.id)
+        AND json_extract(call.doc,'$.report_to_topic')=1
+        AND json_extract(call.doc,'$.epoch')=coalesce(epoch.value,'initial')
+        AND call.phase IN ('requested','returned')
+        AND (p.kind<>'handoff_result' OR call.phase='returned')
+        AND (p.kind<>'handoff_outcome' OR (
+          coalesce(json_extract(call.doc,'$.hold.phase'),'')<>'held'
+          AND (i.phase IN ('rejected','uncertain','cancelled') OR (i.phase='accepted'
+            AND EXISTS(SELECT 1 FROM turns ft WHERE ft.id=json_extract(i.doc,'$.local_turn')
+              AND ft.status NOT IN ('running','completed'))))
+          AND NOT EXISTS(SELECT 1 FROM topic_publications done
+            WHERE done.kind='handoff_result' AND done.source=call.id AND done.session_id=p.session_id)))
+        AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+          WHERE w.parent_instruction=call.parent_instruction)))"#;
+
+// A preliminary answer always belongs in the receiving topic. An opted-in
+// handoff also sends a copy to its retained originating topic.
+const HANDOFF_ACK_SCOPE: &str = r#"(p.kind='handoff_acknowledgement'
+    AND EXISTS(SELECT 1 FROM interaction_handoff_acknowledgements a
+      JOIN interaction_session_requests call ON call.target_instruction=a.instruction
+      JOIN interaction_instructions i ON i.id=a.instruction
+      JOIN sessions target ON target.id=i.session_id AND target.creator_user_id=call.human_id
+      JOIN conversation_entry_generations g ON g.session_id=target.id
+      LEFT JOIN bot_state epoch ON epoch.key='stop_admission_epoch:'||call.human_id
+      WHERE call.id=p.source AND call.human_id=p.human_id
+        AND a.phase='answered' AND a.local_turn=t.id AND t.session_id=target.id
+        AND t.status='completed' AND t.native_thread_id=a.native_session
+        AND t.execution_generation=g.generation AND target.chat_id=call.caller_chat
+        AND EXISTS(SELECT 1 FROM interaction_handoff_acknowledgement_audience audience
+          JOIN conversation_entry_generations destination ON destination.session_id=s.id
+          WHERE audience.publication=p.id AND audience.generation=destination.generation)
+        AND (s.id=target.id OR (json_extract(call.doc,'$.report_to_topic')=1
+          AND s.chat_id=call.caller_chat AND s.thread_id=call.caller_topic))
+        AND json_extract(call.doc,'$.epoch')=coalesce(epoch.value,'initial')
+        AND call.phase IN ('requested','returned')
+        AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+          WHERE w.parent_instruction=call.parent_instruction)))"#;
+
+pub(super) fn handoff_acknowledgement_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    wait_for_telegram: bool,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT a.local_turn,s.id,call.human_id,'handoff_acknowledgement',call.id,
+               CASE WHEN s.id=target.id THEN '← Response to request from '||{CALLER_LABEL}
+                 ELSE '→ Response from '||{TARGET_LABEL} END
+               ||char(10)||char(10)||a.message
+               ||CASE WHEN a.question IS NULL THEN '' ELSE char(10)||char(10)||a.question END,
+               'ready',''
+             FROM interaction_handoff_acknowledgements a
+             JOIN interaction_session_requests call ON call.target_instruction=a.instruction
+             JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+               AND caller.creator_user_id=call.human_id
+             JOIN sessions target ON target.id=?4 AND target.creator_user_id=call.human_id
+               AND target.chat_id=caller.chat_id
+             JOIN sessions s ON s.id=target.id OR
+               (s.id=caller.id AND json_extract(call.doc,'$.report_to_topic')=1)
+             WHERE a.instruction=?1 AND call.human_id=?2 AND a.local_turn=?3 AND a.phase='answered'
+             ORDER BY s.id<>target.id"
+        ),
+        params![input.id, input.human_id, local, input.target_session],
+    )?;
+    conn.execute(
+        "INSERT INTO interaction_handoff_acknowledgement_audience(publication,generation,wait_for_telegram)
+         SELECT p.id,g.generation,?4 FROM topic_publications p
+         JOIN interaction_session_requests call ON call.id=p.source
+         JOIN conversation_entry_generations g ON g.session_id=p.session_id
+         WHERE p.kind='handoff_acknowledgement' AND call.target_instruction=?1
+           AND p.human_id=?2 AND p.local_turn=?3
+         ON CONFLICT(publication) DO NOTHING",
+        params![input.id, input.human_id, local, wait_for_telegram],
+    )?;
+    Ok(())
+}
+
+// Shared selection for the handoff notices of one retained request.
+const CODEX_HANDOFF_ROWS: &str = "FROM interaction_session_requests call
+    JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+      AND caller.creator_user_id=call.human_id
+    JOIN interaction_instructions i ON i.id=call.target_instruction
+    JOIN interaction_sources src ON src.id=i.input_id AND src.channel='local-session'
+      AND src.human_id=call.human_id
+    JOIN sessions target ON target.id=i.session_id AND target.creator_user_id=call.human_id
+      AND target.chat_id=caller.chat_id
+    JOIN users u ON u.tg_user_id=call.human_id AND u.allowed=1
+    JOIN sessions s ON s.id IN (caller.id,target.id)
+    WHERE call.id=?1 AND caller.id<>target.id AND json_extract(call.doc,'$.report_to_topic')=1";
+
+const PARENT_TURN_JOIN: &str =
+    "JOIN interaction_instructions parent ON parent.id=call.parent_instruction
+             JOIN turns parent_turn ON parent_turn.id=json_extract(parent.doc,'$.local_turn')
+               AND parent_turn.from_user_id=call.human_id
+             JOIN sessions s ON";
+
+const CALLER_LABEL: &str =
+    "'#'||coalesce(nullif(trim(caller.session_title),''),'t'||caller.thread_id)";
+const TARGET_LABEL: &str =
+    "'#'||coalesce(nullif(trim(target.session_title),''),'t'||target.thread_id)";
+
+/// Announce an admitted visible handoff in the caller topic and, when the
+/// destination has no portable report of its own, in the destination topic.
+pub(super) fn handoff_admitted_on(
+    conn: &Connection,
+    call: &super::session_requests::SessionRequest,
+    destination: bool,
+) -> Result<()> {
+    let state = if call.hold.is_some() {
+        "held until its start condition"
+    } else {
+        "queued"
+    };
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT parent_turn.id,s.id,call.human_id,'handoff_request',call.id,
+               CASE WHEN s.id=caller.id THEN '→ Request to '||{TARGET_LABEL}
+                 ELSE '← Request from '||{CALLER_LABEL} END
+               ||' · '||?2||char(10)||char(10)||json_extract(src.doc,'$.text'),'ready',''
+             {CODEX_HANDOFF_ROWS}
+               AND (s.id=caller.id OR ?3)
+               AND length(trim(json_extract(src.doc,'$.text')))>0
+             ORDER BY s.id=target.id"
+        )
+        .replace("JOIN sessions s ON", PARENT_TURN_JOIN),
+        params![call.id, state, destination],
+    )?;
+    Ok(())
+}
+
+fn handoff_request_id(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM interaction_session_requests WHERE target_instruction=?1 AND human_id=?2",
+            params![input.id, input.human_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+/// The destination accepted the handoff into its native turn. A portable
+/// destination announces only after its adapter proves early incorporation,
+/// and only in the caller topic; its own report shows the destination side.
+pub(super) fn handoff_running_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+) -> Result<()> {
+    let Some(call) = handoff_request_id(conn, input)? else {
+        return Ok(());
+    };
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT ht.id,s.id,call.human_id,'handoff_running',call.id,
+               CASE WHEN s.id=caller.id THEN '▶ '||{TARGET_LABEL}||' started the request · running'
+                 ELSE '▶ Working on the request from '||{CALLER_LABEL}||' · running' END,'ready',''
+             {CODEX_HANDOFF_ROWS}
+               AND i.id=?2 AND call.phase='requested'
+               AND ht.from_user_id=call.human_id AND ht.session_id=target.id
+               AND (ht.execution_harness='codex'
+                 OR (s.id=caller.id AND json_extract(i.doc,'$.native_input_accepted')=1))
+             ORDER BY s.id=target.id"
+        )
+        .replace("JOIN sessions s ON", "JOIN turns ht ON ht.id=?3 JOIN sessions s ON"),
+        params![call, input.id, local],
+    )?;
+    Ok(())
+}
+
+/// Publish the canonical completed result of a visible handoff. A portable
+/// destination already shows it through its report, so only the caller gets it.
+pub(super) fn handoff_result_on(
+    conn: &Connection,
+    call: &super::session_requests::SessionRequest,
+    result: &str,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT r.local_turn,s.id,call.human_id,'handoff_result',call.id,
+               CASE WHEN s.id=caller.id THEN '← Result from '||{TARGET_LABEL}
+                 ELSE '→ Result for '||{CALLER_LABEL} END
+               ||char(10)||char(10)||r.body,'ready',''
+             {CODEX_HANDOFF_ROWS}
+               AND r.id=?2 AND ht.from_user_id=call.human_id
+               AND ht.session_id=target.id AND length(trim(r.body))>0
+               AND (s.id=caller.id OR ht.execution_harness='codex')
+             ORDER BY s.id=target.id"
+        )
+        .replace(
+            "JOIN sessions s ON",
+            "JOIN interaction_results r ON r.id=?2
+               AND r.local_turn=json_extract(i.doc,'$.local_turn')
+             JOIN turns ht ON ht.id=r.local_turn
+             JOIN sessions s ON",
+        ),
+        params![call.id, result],
+    )?;
+    Ok(())
+}
+
+/// A visible handoff ended without a completed result. Both topics receive
+/// only its state; no helper text, draft or private payload is copied.
+pub(super) fn handoff_outcome_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    state: &str,
+) -> Result<()> {
+    debug_assert!(matches!(
+        state,
+        "failed" | "uncertain" | "canceled" | "expired"
+    ));
+    let Some(call) = handoff_request_id(conn, input)? else {
+        return Ok(());
+    };
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT parent_turn.id,s.id,call.human_id,'handoff_outcome',call.id||':'||?2,
+               CASE WHEN s.id=caller.id THEN '✕ Request to '||{TARGET_LABEL}
+                 ELSE '✕ Request from '||{CALLER_LABEL} END
+               ||' · '||?3,'ready',''
+             {CODEX_HANDOFF_ROWS}
+             ORDER BY s.id=target.id"
+        )
+        .replace("JOIN sessions s ON", PARENT_TURN_JOIN),
+        params![
+            call,
+            state,
+            match state {
+                "failed" => "failed without a completed result",
+                "uncertain" => "outcome uncertain; it will not be replayed automatically",
+                "canceled" => "canceled before it started",
+                _ => "expired before it started",
+            }
+        ],
+    )?;
+    Ok(())
+}
+
+/// A destination turn ended without completing after it accepted a visible
+/// handoff. Accepted inputs cannot become rejected, so the turn status decides.
+pub(super) fn handoff_turn_failed_on(conn: &Connection, local: i64) -> Result<()> {
+    let accepted: Vec<(String, i64)> = {
+        let mut query = conn.prepare(
+            "SELECT i.id,src.human_id FROM interaction_instructions i
+             JOIN interaction_sources src ON src.id=i.input_id AND src.channel='local-session'
+             JOIN interaction_session_requests call ON call.target_instruction=i.id
+               AND call.phase='requested' AND json_extract(call.doc,'$.report_to_topic')=1
+             JOIN turns t ON t.id=?1 AND t.status NOT IN ('running','completed')
+             WHERE json_extract(i.doc,'$.local_turn')=?1 AND i.phase='accepted'",
+        )?;
+        query
+            .query_map([local], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, human) in accepted {
+        if let Some(input) = super::interaction::instruction_on(conn, &id, human)? {
+            handoff_outcome_on(conn, &input, "failed")?;
+        }
+    }
+    Ok(())
+}
+
+// A subscription notice is status attached to an original owned Telegram
+// topic. The retained failed turn and current binding give it its audience.
+const PORTABLE_CONSOLE_NOTICE_SCOPE: &str = r#"(p.kind='notice' AND p.source LIKE 'console:%'
+    AND t.execution_harness='claude' AND t.session_id=s.id AND t.native_thread_id IS NOT NULL
+    AND EXISTS(SELECT 1 FROM conversation_entry_generations g
+        WHERE g.session_id=s.id AND g.generation=t.execution_generation
+          AND t.native_thread_id=(SELECT latest.native_thread_id FROM turns latest
+            WHERE latest.session_id=s.id AND latest.execution_harness='claude'
+              AND latest.execution_generation=g.generation AND latest.native_thread_id IS NOT NULL
+            ORDER BY latest.id DESC LIMIT 1)))"#;
+
+const CLAUDE_QUOTA_SCOPE: &str = r#"(p.kind='claude_quota_notice'
+    AND t.status='failed' AND t.execution_harness='claude'
+    AND EXISTS(
+      SELECT 1 FROM interaction_instructions i
+      JOIN interaction_sources x ON x.id=i.input_id AND x.human_id=p.human_id
+      JOIN conversation_entry_generations g ON g.session_id=s.id
+        AND g.generation=t.execution_generation
+      WHERE i.session_id=s.id AND json_extract(i.doc,'$.local_turn')=t.id
+        AND i.phase IN ('rejected','uncertain') AND x.channel LIKE 'telegram:%'
+        AND x.origin_chat=s.chat_id AND x.origin_thread=s.thread_id AND x.origin_message IS NOT NULL
+        AND json_extract(i.doc,'$.subscription_limit.window')||':'||
+            json_extract(i.doc,'$.subscription_limit.resets_at')=p.source
+        AND json_type(x.doc,'$.tribu_source') IS NOT 'object'
+        AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)))"#;
+
+pub(super) fn claude_quota_notice_on(
+    conn: &Connection,
+    instruction: &str,
+    local: i64,
+    limit: &crate::interaction::SubscriptionLimit,
+) -> Result<()> {
+    let (Some(window), Some(reset)) = (limit.window.as_deref(), limit.resets_at) else {
+        return Ok(());
+    };
+    if reset <= Utc::now().timestamp() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO topic_publications
+         (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+         SELECT ?1,i.session_id,x.human_id,'claude_quota_notice',?3,?4,'ready',''
+         FROM interaction_instructions i
+         JOIN interaction_sources x ON x.id=i.input_id
+         JOIN sessions s ON s.id=i.session_id AND s.creator_user_id=x.human_id
+         JOIN users u ON u.tg_user_id=x.human_id AND u.allowed=1
+         JOIN turns t ON t.id=?1 AND t.session_id=i.session_id AND t.execution_harness='claude'
+         WHERE i.id=?2 AND i.phase IN ('rejected','uncertain')
+           AND json_extract(i.doc,'$.local_turn')=t.id AND x.channel LIKE 'telegram:%'
+           AND x.origin_chat=s.chat_id AND x.origin_thread=s.thread_id AND x.origin_message IS NOT NULL
+           AND json_type(x.doc,'$.tribu_source') IS NOT 'object'
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)",
+        params![
+            local,
+            instruction,
+            format!("{window}:{reset}"),
+            limit.message()
+        ],
+    )?;
+    Ok(())
+}
+
+// A paired Conversation original may be projected as soon as the selected
+// portable worker confirms incorporation. The original's receipt survives a
+// later failed answer, but retirement and generation changes fence delivery.
+const PORTABLE_ACCEPTED_ORIGINAL_SCOPE: &str = r#"(p.kind='portable_topic_original'
+    AND t.execution_harness<>'codex' AND t.private_handoff=0 AND t.session_id=s.id
+    AND EXISTS(
+      SELECT 1 FROM interaction_instructions i
+      JOIN interaction_sources x ON x.id=i.input_id AND x.human_id=p.human_id
+      JOIN conversation_inputs c ON c.id=x.event_id AND c.human_id=p.human_id
+      JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+      WHERE i.id=p.source AND i.session_id=s.id
+        AND i.phase IN ('submitting','accepted','uncertain')
+        AND json_extract(i.doc,'$.local_turn')=t.id
+        AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+        AND (json_extract(i.doc,'$.native_input_accepted')=1 OR i.phase='accepted')
+        AND x.channel='conversation' AND x.origin_chat=s.chat_id
+        AND c.retired=0 AND json_extract(c.doc,'$.paired_actor')=1
+        AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
+        AND json_type(x.doc,'$.tribu_source') IS NOT 'object'))"#;
+
+pub(super) fn accepted_portable_original_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    entry: SessionKey,
+) -> Result<()> {
+    if input.target == entry {
+        return Ok(());
+    }
+    let source = super::routing::source_on(conn, &input.id, input.human_id)?;
+    if source.channel != "conversation" || source.text.trim().is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+         SELECT t.id,s.id,?1,'portable_topic_original',i.id,'You · Conversation'||char(10)||?2,'ready',''
+         FROM turns t JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=?1
+         JOIN interaction_instructions i ON i.id=?3 AND i.session_id=s.id
+         JOIN interaction_sources x ON x.id=i.input_id AND x.human_id=?1
+         JOIN conversation_inputs c ON c.id=x.event_id AND c.human_id=?1
+         WHERE t.id=?4 AND t.from_user_id=?1 AND t.private_handoff=0 AND t.execution_harness<>'codex'
+           AND s.chat_id=x.origin_chat AND x.channel='conversation'
+           AND c.retired=0 AND json_extract(c.doc,'$.paired_actor')=1
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
+           AND json_type(x.doc,'$.tribu_source') IS NOT 'object'",
+        params![input.human_id, source.text, input.id, local],
+    )?;
+    Ok(())
+}
+
+// The transport receives one derived view of an ordinary completed exchange.
+const PORTABLE_EXCHANGE_SCOPE: &str = r#"(p.kind IN ('portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original')
+    AND t.status='completed' AND t.execution_harness<>'codex' AND t.private_handoff=0
+    AND EXISTS(
+      SELECT 1 FROM interaction_results r
+      JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
+        AND json_extract(i.doc,'$.native_turn')=r.native_turn AND i.phase='accepted'
+      JOIN interaction_sources x ON x.id=i.input_id AND x.human_id=p.human_id
+      JOIN sessions w ON w.id=t.session_id AND w.id=i.session_id AND w.creator_user_id=p.human_id
+      JOIN conversation_entry_generations g ON g.session_id=w.id AND g.generation=t.execution_generation
+      WHERE r.id=p.source AND r.local_turn=t.id AND r.native_thread=t.native_thread_id
+        AND r.item_id='final' AND w.chat_id=s.chat_id AND x.origin_chat=w.chat_id
+        AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
+        AND json_type(x.doc,'$.tribu_source') IS NOT 'object'
+        AND ((p.kind IN ('portable_topic_exchange','portable_topic_original') AND s.id=w.id AND x.channel='conversation'
+              AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=x.event_id
+                AND c.human_id=p.human_id AND c.retired=0 AND json_extract(c.doc,'$.paired_actor')=1))
+          OR (p.kind IN ('portable_entry_exchange','portable_entry_original') AND s.id<>w.id AND x.channel LIKE 'telegram:%'
+              AND x.origin_thread=w.thread_id))))"#;
+
+pub(super) fn portable_exchange_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    entry: SessionKey,
+) -> Result<()> {
+    let source = super::routing::source_on(conn, &input.id, input.human_id)?;
+    if source.tribu_source.is_some()
+        || super::session_requests::author_on(conn, &input.input_id)?.is_some()
+        || input.target == entry
+    {
+        return Ok(());
+    }
+    let (target, kind, label) = match source.channel.as_str() {
+        "conversation" => (input.target, "portable_topic_exchange", "Conversation"),
+        channel
+            if channel.starts_with("telegram:")
+                && source.origin.thread_id == input.target.thread_id =>
+        {
+            (entry, "portable_entry_exchange", "Telegram")
+        }
+        _ => return Ok(()),
+    };
+    conn.execute(
+        "WITH projection(position,kind) AS (VALUES (0,replace(?2,'_exchange','_original')),(1,?2))
+         INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+         SELECT t.id,s.id,?1,projection.kind,r.id,
+           CASE WHEN ?2='portable_entry_exchange' THEN '#'||coalesce(nullif(trim(w.session_title),''),'t'||w.thread_id)||' · update'||char(10)||char(10) ELSE '' END
+           ||CASE WHEN projection.position=0 THEN 'You · '||?3||char(10)||?4 ELSE r.body END,'ready',''
+         FROM projection CROSS JOIN turns t JOIN sessions s ON s.chat_id=?7 AND s.thread_id=?8 AND s.creator_user_id=?1
+         JOIN interaction_results r ON r.local_turn=t.id
+         JOIN interaction_instructions current ON current.id=?5 AND json_extract(current.doc,'$.native_turn')=r.native_turn
+         JOIN sessions w ON w.id=t.session_id
+         WHERE t.id=?6 AND t.from_user_id=?1 AND t.private_handoff=0 AND r.item_id='final' AND length(trim(r.body))>0
+           AND EXISTS(SELECT 1 FROM users u WHERE u.tg_user_id=?1 AND u.allowed=1)
+           AND (projection.position<>0 OR (length(trim(?4))>0
+             AND NOT EXISTS(SELECT 1 FROM topic_publications original
+               WHERE original.local_turn=t.id AND original.session_id=s.id
+                 AND original.kind=projection.kind AND original.source=current.id)))
+           AND NOT EXISTS(SELECT 1 FROM interaction_public_deliveries d WHERE d.result_id=r.id AND d.human_id=?1
+             AND json_extract(d.doc,'$.origin.chat_id')=s.chat_id AND json_extract(d.doc,'$.origin.thread_id')=s.thread_id
+             AND (?2='portable_entry_exchange' OR json_type(d.doc,'$.origin.message_id')='integer'))
+         ORDER BY projection.position",
+        params![input.human_id, kind, label, source.text, input.id, local, target.chat_id, target.thread_id],
+    )?;
+    Ok(())
+}
+
+fn portable_report_delivery_current(
+    conn: &Connection,
+    delivery: &crate::interaction::Delivery,
+    parent: &str,
+    human: i64,
+) -> Result<bool> {
+    let (current, correction) = super::routing::delivery_freshness(conn, delivery)?;
+    if !delivery.completed || !current || correction {
+        return Ok(false);
+    }
+    let source = super::routing::source_on(conn, parent, human)?;
+    let Some(capture) = super::dialogue::original_order_on(conn, &source)? else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM interaction_request_links old
+           JOIN interaction_request_links newer ON newer.request_id=old.request_id
+           JOIN interaction_instructions i ON i.id=newer.instruction_id
+           JOIN interaction_sources s ON s.id=i.input_id
+           JOIN original_ingress_order o ON o.event_id=s.event_id
+              AND o.channel=CASE WHEN s.update_id IS NOT NULL THEN 'telegram' ELSE 'conversation' END
+           WHERE old.instruction_id=?1 AND o.id>?2 AND s.human_id=?3
+             AND i.phase NOT IN ('cancelled','rejected')
+             AND json_extract(i.doc,'$.relation.kind')='amends'
+             AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id))",
+        params![parent,capture,human], |r| r.get(0)
+    ).map_err(Into::into)
+}
+
+pub(super) fn accepted_handoff_projection_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+         SELECT ?1,i.session_id,call.human_id,'portable_handoff_input',i.id,'Handoff from #'||
+           coalesce(nullif(trim(caller.session_title),''),'t'||caller.thread_id)||char(10)||char(10)||
+           json_extract(source.doc,'$.text'),'ready',''
+         FROM interaction_session_requests call
+         JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+           AND caller.creator_user_id=call.human_id
+         JOIN interaction_instructions i ON i.id=call.target_instruction
+         JOIN interaction_sources source ON source.id=i.input_id AND source.channel='local-session'
+         WHERE i.id=?2 AND call.human_id=?3 AND call.phase='requested'
+           AND json_extract(call.doc,'$.report_to_topic')=1
+           AND length(trim(json_extract(source.doc,'$.text')))>0",
+        params![local, input.id, input.human_id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn completed_handoff_projection_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    deliveries: &[crate::interaction::Delivery],
+) -> Result<()> {
+    let Some(delivery) = deliveries.iter().find(|d| d.requests().contains(&input.id)) else {
+        return Ok(());
+    };
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests
+         WHERE target_instruction=?1 AND human_id=?2 AND phase='requested'
+           AND json_extract(doc,'$.report_to_topic')=1",
+            params![input.id, input.human_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    if !super::session_requests::paired_request_parent_on(conn, input)?
+        || !portable_report_delivery_current(conn, delivery, &parent, input.human_id)?
+    {
+        return Ok(());
+    }
+    // Fence the early lease if no part reached Telegram. The completion
+    // format can then drain it, including after a rollback.
+    conn.execute(
+        "UPDATE topic_publications SET phase='retired'
+         WHERE kind='portable_handoff_input' AND source=?2 AND local_turn=?1 AND human_id=?3
+           AND NOT EXISTS (SELECT 1 FROM topic_publication_parts part
+             WHERE part.publication=topic_publications.id AND part.phase<>'ready')",
+        params![local, input.id, input.human_id],
+    )?;
+    conn.execute(
+        "WITH projection(position,kind) AS (VALUES (0,'portable_report_request'),(1,'portable_report'))
+         INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+         SELECT ?1,i.session_id,call.human_id,projection.kind,r.id,
+           CASE WHEN projection.position=0 THEN 'Handoff from #'||
+             coalesce(nullif(trim(caller.session_title),''),'t'||caller.thread_id)||char(10)||char(10)||
+             json_extract(source.doc,'$.text') ELSE r.body END,
+           CASE WHEN projection.position=0 AND EXISTS(SELECT 1 FROM topic_publications early
+             JOIN topic_publication_parts part ON part.publication=early.id AND part.phase<>'ready'
+             WHERE early.kind='portable_handoff_input' AND early.source=i.id AND early.local_turn=?1)
+             THEN 'not_selected' ELSE 'ready' END,''
+         FROM projection CROSS JOIN interaction_session_requests call
+         JOIN sessions caller ON caller.chat_id=call.caller_chat AND caller.thread_id=call.caller_topic
+           AND caller.creator_user_id=call.human_id
+         JOIN interaction_instructions i ON i.id=call.target_instruction
+         JOIN interaction_sources source ON source.id=i.input_id AND source.channel='local-session'
+         JOIN interaction_deliveries d ON d.id=?4 AND d.request_id=i.id AND d.human_id=call.human_id
+         JOIN interaction_results r ON r.id=d.result_id AND r.local_turn=?1
+           AND r.native_turn=json_extract(i.doc,'$.native_turn')
+         WHERE i.id=?2 AND call.human_id=?3 AND call.phase='requested'
+           AND json_extract(call.doc,'$.report_to_topic')=1
+           AND length(trim(r.body))>0
+         ORDER BY projection.position",
+        params![local,input.id,input.human_id,delivery.id],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct TopicPublication {
     pub id: i64,
@@ -166,7 +827,13 @@ pub(super) fn native_on(
         return Ok(());
     }
     let legacy:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM native_recovery_baseline WHERE native_thread=?1 AND native_turn=?2 AND item_id=?3)",params![thread,turn,item],|r|r.get(0))?;
-    if legacy {
+    let internal: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_native_messages
+         WHERE native_thread=?1 AND native_turn=?2 AND item_id=?3 AND internal_handoff=1)",
+        params![thread, turn, item],
+        |row| row.get(0),
+    )?;
+    if legacy || internal {
         return Ok(());
     }
     enqueue_on(
@@ -238,6 +905,9 @@ pub(super) fn accepted_on(
     input: &crate::interaction::Instruction,
 ) -> Result<()> {
     if super::session_requests::author_on(conn, &input.input_id)?.is_some() {
+        if let Some(local) = input.local_turn {
+            handoff_running_on(conn, input, local)?;
+        }
         return Ok(());
     }
     if input.origin.chat_id == input.target.chat_id
@@ -279,6 +949,31 @@ pub(super) fn accepted_on(
 }
 
 impl Store {
+    pub(crate) fn describe_queued_handoff(
+        &self,
+        call: &super::session_requests::SessionRequest,
+        reason: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE topic_publications AS p
+             SET body=substr(body,1,instr(body,char(10))-1-length('queued'))
+                      ||?3||substr(body,instr(body,char(10)))
+             WHERE p.kind='handoff_request' AND p.source=?1 AND p.human_id=?2
+               AND p.phase='ready' AND instr(body,char(10))>0
+               AND substr(body,instr(body,char(10))-length(' · queued'),length(' · queued'))=' · queued'
+               AND NOT EXISTS(SELECT 1 FROM topic_publication_parts r WHERE r.publication=p.id)
+               AND EXISTS(SELECT 1 FROM interaction_session_requests call
+                 JOIN interaction_instructions i ON i.id=call.target_instruction
+                 JOIN sessions s ON s.id=p.session_id AND s.creator_user_id=call.human_id
+                   AND s.chat_id=call.caller_chat AND s.thread_id=call.caller_topic
+                 WHERE call.id=p.source AND call.human_id=p.human_id
+                   AND call.phase='requested' AND i.phase='queued')",
+            params![call.id, call.human, reason],
+        )?;
+        Ok(())
+    }
+
     pub fn topic_projection_entry_selection(
         &self,
         config: Option<&crate::interaction::InteractionConfig>,
@@ -345,10 +1040,100 @@ impl Store {
             CREATE TABLE IF NOT EXISTS topic_publications(id INTEGER PRIMARY KEY AUTOINCREMENT,local_turn INTEGER NOT NULL REFERENCES turns(id),session_id INTEGER NOT NULL REFERENCES sessions(id),human_id INTEGER NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,instance_id TEXT NOT NULL,UNIQUE(kind,source,session_id));
             CREATE INDEX IF NOT EXISTS topic_publications_pending ON topic_publications(session_id,phase,id);
             CREATE TABLE IF NOT EXISTS topic_publication_parts(publication INTEGER NOT NULL REFERENCES topic_publications(id),part INTEGER NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,message_id INTEGER,PRIMARY KEY(publication,part));")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS interaction_handoff_acknowledgement_audience (
+                publication INTEGER PRIMARY KEY REFERENCES topic_publications(id) ON DELETE CASCADE,
+                generation TEXT NOT NULL,
+                wait_for_telegram INTEGER NOT NULL CHECK(wait_for_telegram IN (0,1))
+            );",
+        )?;
         conn.execute_batch("CREATE INDEX IF NOT EXISTS topic_publication_control_feed ON topic_publications(session_id,id) WHERE kind IN ('control','task_control');")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS direct_topic_turns(local_turn INTEGER PRIMARY KEY REFERENCES topic_projection_turns(local_turn));")?;
         conn.execute("UPDATE topic_publications SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts p WHERE p.publication=topic_publications.id AND p.phase IN ('sending','uncertain')) THEN 'uncertain' ELSE 'ready' END WHERE phase='publishing' AND instance_id!=?",[&self.instance_id])?;
         conn.execute("UPDATE topic_publication_parts SET phase='uncertain' WHERE phase='sending' AND publication IN (SELECT id FROM topic_publications WHERE phase='uncertain')",[])?;
+        Ok(())
+    }
+
+    pub(super) fn init_report_request_view(&self) -> Result<()> {
+        let report_scope =
+            PORTABLE_REPORT_SCOPE.replace("{REPORT_PARENT_SCOPE}", REPORT_PARENT_SCOPE);
+        let request_current =
+            REPORT_REQUEST_CURRENT.replace("{REPORT_PARENT_CURRENT}", REPORT_PARENT_CURRENT);
+        let definition = format!(
+            "CREATE VIEW visible_portable_report_requests AS
+             SELECT p.id,p.source,p.session_id,p.local_turn,p.human_id,p.body
+             FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id
+             JOIN users u ON u.tg_user_id=p.human_id
+             WHERE p.kind='portable_report_request'
+               AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id
+               AND {report_scope} AND {request_current}"
+        );
+        let early = format!(
+            "CREATE VIEW visible_portable_handoff_inputs AS
+             SELECT p.id,p.source,p.session_id,p.local_turn,p.human_id,p.body
+             FROM topic_publications p JOIN turns t ON t.id=p.local_turn
+             JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+             JOIN interaction_instructions i ON i.id=p.source AND i.session_id=s.id
+               AND json_extract(i.doc,'$.local_turn')=t.id
+               AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+             JOIN interaction_session_requests call ON call.target_instruction=i.id AND call.human_id=p.human_id
+             LEFT JOIN bot_state epoch ON epoch.key='stop_admission_epoch:'||p.human_id
+             JOIN interaction_instructions parent ON parent.id=call.parent_instruction
+             JOIN interaction_sources src ON src.id=parent.input_id AND src.human_id=call.human_id
+             JOIN original_ingress_order original ON original.event_id=src.event_id
+               AND original.channel=CASE WHEN src.update_id IS NOT NULL THEN 'telegram' ELSE 'conversation' END
+             WHERE p.kind='portable_handoff_input' AND t.session_id=s.id
+               AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id
+               AND i.phase IN ('submitting','accepted','uncertain')
+               AND t.status IN ('running','completed','failed')
+               AND NOT EXISTS(SELECT 1 FROM bot_state stop WHERE stop.key='stopped_turn:'||t.id)
+               AND json_extract(i.doc,'$.native_input_accepted')=1
+               AND json_extract(call.doc,'$.epoch')=coalesce(epoch.value,'initial')
+               AND json_extract(call.doc,'$.report_to_topic')=1 AND call.phase IN ('requested','returned')
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=parent.id)
+               AND {REPORT_PARENT_SCOPE} AND {REPORT_PARENT_CURRENT}",
+        );
+        let acknowledgements = format!(
+            "CREATE VIEW visible_handoff_acknowledgements AS
+             SELECT p.id,p.source,p.session_id,p.human_id,p.body,t.completed_at,
+               audience.generation,audience.wait_for_telegram,p.phase,
+               EXISTS(SELECT 1 FROM interaction_session_requests call
+                 JOIN interaction_handoff_acknowledgements a ON a.instruction=call.target_instruction
+                 JOIN interaction_instructions i ON i.id=a.instruction
+                 WHERE call.id=p.source AND i.session_id=p.session_id
+                   AND a.question IS NOT NULL AND i.phase='retained_unsent'
+                   AND NOT EXISTS(SELECT 1 FROM interaction_handoff_clarifications answer
+                     WHERE answer.instruction=a.instruction)) AS clarification_pending
+             FROM topic_publications p
+             JOIN turns t ON t.id=p.local_turn
+             JOIN sessions s ON s.id=p.session_id
+             JOIN users u ON u.tg_user_id=p.human_id
+             JOIN interaction_handoff_acknowledgement_audience audience ON audience.publication=p.id
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=audience.generation
+             WHERE u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id
+               AND {HANDOFF_ACK_SCOPE}"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        for (name, definition) in [
+            ("visible_handoff_acknowledgements", acknowledgements),
+            ("visible_portable_report_requests", definition),
+            ("visible_portable_handoff_inputs", early),
+        ] {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type='view' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() != Some(definition.as_str()) {
+                tx.execute_batch(&format!("DROP VIEW IF EXISTS {name}"))?;
+                tx.execute_batch(&definition)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -379,6 +1164,49 @@ impl Store {
         Ok(conn.query_row("SELECT s.creator_user_id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND u.allowed=1",params![key.chat_id,key.thread_id],|r|r.get(0)).optional()?)
     }
 
+    /// Publish output a persistent Claude console produced outside any Gateway
+    /// turn (a finished background agent, a goal iteration) in its topic.
+    /// Anchored to the topic's latest projected turn; `source` dedups retries.
+    pub fn topic_console_output(
+        &self,
+        key: crate::models::SessionKey,
+        human: i64,
+        source: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let local: Option<i64> = conn
+            .query_row(
+                "SELECT p.local_turn FROM topic_projection_turns p JOIN turns t ON t.id=p.local_turn
+                 JOIN sessions s ON s.id=t.session_id
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3
+                  AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+                 ORDER BY p.local_turn DESC LIMIT 1",
+                params![key.chat_id, key.thread_id, human],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(local) = local {
+            enqueue_on(&conn, local, "notice", &format!("console:{source}"), text)?;
+            return Ok(true);
+        }
+        // Topics whose turns are never projected (session requests, results)
+        // anchor the notice to their latest turn directly.
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT t.id,t.session_id,?3,'notice',?4,?5,'ready',''
+             FROM turns t JOIN sessions s ON s.id=t.session_id
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND t.from_user_id=?3
+                AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+             ORDER BY t.id DESC LIMIT 1",
+            params![key.chat_id, key.thread_id, human, format!("console:{source}"), text],
+        )?;
+        Ok(inserted > 0)
+    }
+
     pub fn topic_publication_notice(&self, local: i64, text: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         enqueue_on(&conn, local, "notice", &format!("collector:{local}"), text)
@@ -393,9 +1221,35 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn claude_quota_notice_retained(
+        &self,
+        session: i64,
+        human: i64,
+        limit: &crate::interaction::SubscriptionLimit,
+    ) -> Result<bool> {
+        let (Some(window), Some(reset)) = (limit.window.as_deref(), limit.resets_at) else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topic_publications
+             WHERE session_id=?1 AND human_id=?2 AND kind='claude_quota_notice' AND source=?3)",
+            params![session, human, format!("{window}:{reset}")],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn topic_publication_targets(&self) -> Result<Vec<SessionKey>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' LIMIT 512")?;
+        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) LIMIT 512")?;
+        Ok(query
+            .query_map([], |r| Ok(SessionKey::new(r.get(0)?, Some(r.get(1)?))))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn topic_handoff_targets(&self) -> Result<Vec<SessionKey>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query=conn.prepare("SELECT DISTINCT s.chat_id,s.thread_id FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE p.phase='ready' AND p.kind IN ('handoff_request','handoff_running','handoff_result','handoff_outcome','handoff_acknowledgement') LIMIT 512")?;
         Ok(query
             .query_map([], |r| Ok(SessionKey::new(r.get(0)?, Some(r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()?)
@@ -424,12 +1278,14 @@ impl Store {
     ) -> Result<Option<TopicPublication>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let report_scope =
+            PORTABLE_REPORT_SCOPE.replace("{REPORT_PARENT_SCOPE}", REPORT_PARENT_SCOPE);
         let busy: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM topic_publications p JOIN sessions s ON s.id=p.session_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.phase='publishing' AND (p.kind='artifact')=?3)",params![key.chat_id,key.thread_id,files],|r|r.get(0))?;
         if busy {
             return Ok(None);
         }
         loop {
-            let row:Option<(i64,String,bool,String,String,i64,bool)>=tx.query_row(&format!("SELECT p.id,p.body,COALESCE((u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))))),0),p.kind,p.source,p.local_turn,(p.kind NOT IN ('control','task_control','entry_progress','entry_input') AND EXISTS(SELECT 1 FROM direct_topic_turns pt WHERE pt.local_turn=p.local_turn)) FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN turns t ON t.id=p.local_turn JOIN users u ON u.tg_user_id=p.human_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3 AND p.phase='ready' AND (p.kind='artifact')=?4 ORDER BY p.id LIMIT 1"),params![key.chat_id,key.thread_id,human,files],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+            let row:Option<(i64,String,bool,String,String,i64,bool)>=tx.query_row(&format!("SELECT p.id,p.body,COALESCE((u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original','claude_quota_notice','handoff_request','handoff_running','handoff_result','handoff_outcome','handoff_acknowledgement') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR {CODEX_HANDOFF_SCOPE} OR {HANDOFF_ACK_SCOPE} OR {PORTABLE_ACCEPTED_ORIGINAL_SCOPE} OR {CLAUDE_QUOTA_SCOPE} OR {PORTABLE_CONSOLE_NOTICE_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))))),0),p.kind,p.source,p.local_turn,(p.kind='claude_quota_notice' OR (p.kind NOT IN ('control','task_control','entry_progress','entry_input') AND EXISTS(SELECT 1 FROM direct_topic_turns pt WHERE pt.local_turn=p.local_turn))) FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN turns t ON t.id=p.local_turn JOIN users u ON u.tg_user_id=p.human_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND p.human_id=?3 AND p.phase='ready' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND (p.kind='artifact')=?4 ORDER BY p.id LIMIT 1"),params![key.chat_id,key.thread_id,human,files],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
             let Some((id, body, valid, kind, source, local_turn, direct)) = row else {
                 tx.commit()?;
                 return Ok(None);
@@ -459,15 +1315,15 @@ impl Store {
 
     pub fn topic_file_caption(&self, id: i64) -> Result<String> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let (name,text):(String,String)=conn.query_row("SELECT a.name,m.text FROM topic_publications p JOIN interaction_artifacts a ON a.id=p.source JOIN interaction_native_messages m ON m.local_turn=a.source_local AND m.native_thread=a.native_thread AND m.native_turn=a.native_turn AND m.item_id=a.native_item WHERE p.id=?1 AND p.kind='artifact'",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        Ok(format!(
-            "File · {}\n{}",
-            name,
-            crate::interaction::visible_answer(&text)
-                .chars()
-                .take(240)
-                .collect::<String>()
-        ))
+        let name: String = conn.query_row(
+            "SELECT a.name FROM topic_publications p
+             JOIN interaction_artifacts a ON a.id=p.source
+             JOIN interaction_native_messages m ON m.local_turn=a.source_local
+               AND m.native_thread=a.native_thread AND m.native_turn=a.native_turn AND m.item_id=a.native_item
+             WHERE p.id=?1 AND p.kind='artifact'",
+            [id], |row| row.get(0),
+        )?;
+        Ok(format!("File · {name}"))
     }
 
     pub fn topic_publication_parts(
@@ -521,8 +1377,62 @@ impl Store {
 
     /// Called after Telegram cooldown, immediately before one network attempt.
     pub fn topic_publication_reserve(&self, id: i64, part: i64) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.execute(&format!("UPDATE topic_publication_parts SET phase='sending' WHERE publication=?1 AND part=?2 AND phase='ready' AND EXISTS(SELECT 1 FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.id=?1 AND p.phase='publishing' AND p.instance_id=?3 AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now')))))"),params![id,part,&self.instance_id])?==1)
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let report: Option<(String, Option<String>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT p.kind,d.doc,call.parent_instruction,p.human_id
+             FROM topic_publications p
+             LEFT JOIN interaction_deliveries d ON p.kind='portable_report'
+                  AND d.result_id=p.source AND d.human_id=p.human_id
+             LEFT JOIN interaction_session_requests call ON call.target_instruction=d.request_id
+             WHERE p.id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((kind, raw, parent, human)) = report
+            && kind == "portable_report"
+        {
+            let Some((raw, parent)) = raw.zip(parent) else {
+                return Ok(false);
+            };
+            let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+            if !portable_report_delivery_current(&tx, &delivery, &parent, human)? {
+                return Ok(false);
+            }
+        }
+        let exchange: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT source,human_id FROM topic_publications
+             WHERE id=?1 AND kind IN ('portable_topic_exchange','portable_entry_exchange')",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((result, human)) = exchange {
+            let mut query = tx.prepare(
+                "SELECT doc FROM interaction_public_deliveries WHERE result_id=?1 AND human_id=?2",
+            )?;
+            let mut rows = query.query(params![result, human])?;
+            let mut eligible = false;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+                if super::routing::delivery_freshness(&tx, &delivery)?.1 {
+                    return Ok(false);
+                }
+                eligible = true;
+            }
+            if !eligible {
+                return Ok(false);
+            }
+        }
+        let report_scope =
+            PORTABLE_REPORT_SCOPE.replace("{REPORT_PARENT_SCOPE}", REPORT_PARENT_SCOPE);
+        let changed = tx.execute(&format!("UPDATE topic_publication_parts SET phase='sending' WHERE publication=?1 AND part=?2 AND phase='ready' AND EXISTS(SELECT 1 FROM topic_publications p JOIN turns t ON t.id=p.local_turn JOIN sessions s ON s.id=p.session_id JOIN users u ON u.tg_user_id=p.human_id WHERE p.id=?1 AND p.phase='publishing' AND NOT (p.kind='foundation' OR (p.kind='notice' AND p.source LIKE 'foundation:%')) AND p.instance_id=?3 AND u.allowed=1 AND s.creator_user_id=p.human_id AND t.from_user_id=p.human_id AND (((p.kind NOT IN ('artifact','control','task_control','portable_report','portable_report_request','portable_handoff_input','portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original','claude_quota_notice','handoff_request','handoff_running','handoff_result','handoff_outcome','handoff_acknowledgement') AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0) OR {CONTROL_NOTICE_SCOPE} OR {ENTRY_PROGRESS_SCOPE} OR {ENTRY_INPUT_SCOPE} OR (p.kind='portable_handoff_input' AND EXISTS(SELECT 1 FROM visible_portable_handoff_inputs h WHERE h.id=p.id)) OR ({report_scope} AND (p.kind='portable_report' OR EXISTS(SELECT 1 FROM visible_portable_report_requests h WHERE h.id=p.id))) OR {PORTABLE_EXCHANGE_SCOPE} OR {CODEX_HANDOFF_SCOPE} OR {HANDOFF_ACK_SCOPE} OR {PORTABLE_ACCEPTED_ORIGINAL_SCOPE} OR {CLAUDE_QUOTA_SCOPE} OR {PORTABLE_CONSOLE_NOTICE_SCOPE} OR (p.kind='notice' AND t.native_thread_id IS NULL)) OR (p.kind='artifact' AND EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.id=p.source AND a.source_local=p.local_turn AND a.source_session=p.session_id AND a.human_id=p.human_id AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now')))))"),params![id,part,&self.instance_id])?==1;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn topic_publication_receipt(
@@ -539,6 +1449,41 @@ impl Store {
             return Err(anyhow!("Topic publication receipt ownership changed"));
         }
         if let Some(message) = message {
+            let exchange: Option<(String, i64, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT p.source,p.human_id,t.session_id,s.chat_id,s.thread_id
+                 FROM topic_publications p JOIN turns t ON t.id=p.local_turn
+                 JOIN sessions s ON s.id=p.session_id WHERE p.id=?1
+                   AND p.kind IN ('portable_topic_exchange','portable_entry_exchange')",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            if let Some((result, human, session, chat, topic)) = exchange {
+                let mut query = tx.prepare(
+                    "SELECT request_id FROM interaction_public_deliveries
+                     WHERE result_id=?1 AND human_id=?2
+                     UNION SELECT member.request_id FROM interaction_public_deliveries d
+                     JOIN interaction_delivery_requests member ON member.delivery_id=d.id
+                     WHERE d.result_id=?1 AND d.human_id=?2 ORDER BY request_id",
+                )?;
+                let requests = query
+                    .query_map(params![result, human], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                if !requests.is_empty() {
+                    super::routing::bind_message(
+                        &tx,
+                        &crate::interaction::ReturnRoute {
+                            chat_id: chat,
+                            thread_id: topic,
+                            message_id: Some(message),
+                        },
+                        human,
+                        session,
+                        &requests,
+                    )?;
+                }
+            }
             tx.execute("INSERT OR IGNORE INTO handoff_messages(chat_id,thread_id,message_id,turn_id,text) SELECT s.chat_id,s.thread_id,?3,p.local_turn,x.body FROM topic_publications p JOIN sessions s ON s.id=p.session_id JOIN topic_publication_parts x ON x.publication=p.id WHERE p.id=?1 AND x.part=?2",params![id,part,message])?;
         }
         tx.commit()?;
@@ -564,9 +1509,29 @@ impl Store {
         if changed != 1 {
             return Err(anyhow!("Topic retry lease changed"));
         }
+        // A cooldown proves this attempt was not sent. If the answer settled
+        // during the attempt, switch back to its compatible request row only
+        // when there is no acknowledged or uncertain prefix.
+        let fallback = tx.execute(
+            "UPDATE topic_publications AS final SET phase='ready'
+             WHERE final.kind='portable_report_request' AND final.phase='not_selected'
+               AND EXISTS (SELECT 1 FROM topic_publications early
+                 JOIN interaction_deliveries d ON d.request_id=early.source
+                   AND d.result_id=final.source AND d.human_id=final.human_id
+                 WHERE early.id=?1 AND early.kind='portable_handoff_input'
+                   AND early.local_turn=final.local_turn AND early.session_id=final.session_id
+                   AND early.human_id=final.human_id)
+               AND NOT EXISTS(SELECT 1 FROM topic_publication_parts part
+                 WHERE part.publication=?1 AND part.phase<>'ready')",
+            [id],
+        )?;
         tx.execute(
-            "UPDATE topic_publications SET phase='ready' WHERE id=?1 AND instance_id=?2",
-            params![id, &self.instance_id],
+            "UPDATE topic_publications SET phase=?3 WHERE id=?1 AND instance_id=?2",
+            params![
+                id,
+                &self.instance_id,
+                if fallback == 1 { "retired" } else { "ready" }
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -642,6 +1607,37 @@ mod tests {
             params![target.chat_id,target.thread_id,doc.to_string(),store.instance_id]).unwrap();
         local
     }
+    #[test]
+    fn retired_foundation_notes_stay_inert_in_the_existing_journal() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = store(file.path());
+        let (local, key) = execution(&s);
+        s.topic_direct_register(local, 100, key).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            for (kind, source) in [
+                ("foundation", "foundation:new"),
+                ("notice", "foundation:legacy"),
+            ] {
+                enqueue_on(&conn, local, kind, source, "An archived reading.").unwrap();
+            }
+        }
+        assert!(s.topic_publication_targets().unwrap().is_empty());
+        assert!(s.topic_publication_claim(key, 100).unwrap().is_none());
+        assert!(
+            s.thread_control_notices(100, "native", None).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        s.topic_publication_notice(local, "An ordinary operational note.")
+            .unwrap();
+        assert_eq!(
+            s.topic_publication_claim(key, 100).unwrap().unwrap().body,
+            "An ordinary operational note."
+        );
+    }
+
     #[test]
     fn control_receipt_projects_once_without_target_turn_or_input() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -940,6 +1936,42 @@ mod tests {
         assert_eq!(second["items"][0]["sequence"], 33);
     }
     #[test]
+    fn console_notice_stays_with_its_owned_claude_topic_and_generation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = store(file.path());
+        let (local, key) = execution(&s);
+        let conn = s.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET codex_thread_id=NULL,force_fresh_thread=1 WHERE thread_id=7",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE turns SET execution_harness='claude',execution_generation=
+              (SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+             WHERE id=?1",
+            [local],
+        ).unwrap();
+        drop(conn);
+        assert!(
+            s.topic_console_output(key, 100, "selected", "Recovered viewer")
+                .unwrap()
+        );
+        assert!(s.topic_publication_claim(key, 101).unwrap().is_none());
+        let p = s.topic_publication_claim(key, 100).unwrap().unwrap();
+        s.topic_publication_parts(p.id, &[p.body]).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET execution_generation='old' WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+        assert!(!s.topic_publication_reserve(p.id, 0).unwrap());
+    }
+
+    #[test]
     fn pre_native_failure_notice_needs_owner_scope_but_no_native_receipt() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let s = store(file.path());
@@ -1128,6 +2160,8 @@ mod tests {
         let (source, _) = s
             .interaction_admit(
                 &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
                     tribu_source: None,
                     transcription: None,
                     channel: "telegram:bot".into(),

@@ -68,10 +68,26 @@ pub(super) async fn project(app: &App, request: Request) -> Result<Value> {
         Operation::TopicName { name } => Some(Receipt::Marker(name.clone())),
         Operation::Send { .. } => None,
     };
+    let portable_card = !matches!(&request.operation, Operation::TopicName { .. });
+    let retiring = match &request.operation {
+        Operation::Delete { .. } => true,
+        Operation::Edit { text, .. } => text == "◻️ Activity monitoring ended",
+        _ => false,
+    };
     let authorize = || {
-        shared
+        let codex = shared
             .store
-            .validate_owned_binding(key, human, &request.native_thread)?;
+            .validate_owned_binding(key, human, &request.native_thread);
+        if portable_card && codex.is_err() {
+            shared.store.validate_portable_activity(
+                key,
+                human,
+                &request.native_thread,
+                retiring,
+            )?;
+        } else {
+            codex?;
+        }
         if let Some(proof) = &proof {
             proof.validate(state, request.chat, request.topic, &request.native_thread)?;
         }

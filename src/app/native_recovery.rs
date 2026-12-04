@@ -41,10 +41,28 @@ pub(super) fn attach_foreground(
 }
 
 pub(super) async fn tick(app: &App) -> Result<()> {
+    collect(app, false).await
+}
+
+pub(super) async fn startup(app: &App) -> Result<()> {
+    if !app.shared.config.codex.shared_app_server {
+        return Ok(());
+    }
+    // Nexus has its own exact-turn summary recovery. The startup pass only
+    // accelerates already-bound output owned by the generic collector.
+    collect(app, true).await
+}
+
+async fn collect(app: &App, startup: bool) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     let mut selected = Vec::new();
     for _ in 0..4 {
-        let Some(row) = app.shared.store.native_collection_next()? else {
+        let next = if startup {
+            app.shared.store.startup_native_collection_next()?
+        } else {
+            app.shared.store.native_collection_next()?
+        };
+        let Some(row) = next else {
             break;
         };
         if !seen.insert(row.local) {
@@ -56,6 +74,7 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     }
     let outcomes =
         futures_util::future::join_all(selected.into_iter().map(|selected| async move {
+            let result: Result<()> = async {
             let exact=app.shared.store.workflow_native_collection(selected.local)?;
             if exact.as_ref().is_some_and(|v|!v.live) {return Ok(());}
             if exact.is_none() {
@@ -79,24 +98,32 @@ pub(super) async fn tick(app: &App) -> Result<()> {
                     }
                 }
             }
+            if exact.is_none() && !selected.anchor.is_empty() && selected.stop_before.as_deref()==Some(selected.anchor.as_str()) {
+                app.shared.store.native_collection_observed(&selected,&[],false)?;
+                return Ok(());
+            }
             let history=if let Some(exact)=&exact {
                 if app.shared.config.telegram.enabled && app.shared.config.interaction.as_ref().is_some_and(|c|c.human_id==selected.human && c.entry()==selected.key && c.telegram_projection) {
                     app.shared.store.topic_projection_register(selected.local,selected.human,selected.key)?;
                 }
                 app.shared.codex.workflow_return_history(&selected.native,&exact.physical).await.map(|turn|(vec![turn],false))
-            } else {app.shared.codex.recovery_history(
-                    &selected.native,
-                    &selected.anchor,
-                    selected.client_id.as_deref(),
-                )
-                .await};
+            } else {
+                let scoped = if !selected.anchor.is_empty() && selected.next_local.is_some() {
+                    app.shared.codex.scoped_recovery_history(&selected.native,&selected.anchor,selected.stop_before.as_deref()).await
+                } else {Ok(None)};
+                match scoped {
+                    Ok(Some(history)) => Ok(history),
+                    Ok(None) => app.shared.codex.recovery_history(&selected.native,&selected.anchor,selected.client_id.as_deref()).await,
+                    Err(error) => Err(error),
+                }
+            };
             match history {
                 Ok((turns, goal_active)) => {
                     let observed = app.shared.store.native_collection_observed(
                         &selected,
                         &turns,
                         goal_active,
-                    ).inspect_err(|_| {let _=app.shared.store.native_collection_failed(selected.local);})?;
+                    )?;
                     super::topic_publications::wake(app.shared.clone(), selected.key);
                     if let Some(turn) = observed.as_ref().filter(|t| exact.is_none() && {
                         matches!(
@@ -178,11 +205,16 @@ pub(super) async fn tick(app: &App) -> Result<()> {
                     }
                 }
                 Err(error) => {
-                    app.shared.store.native_collection_failed(selected.local)?;
                     return Err(error);
                 }
             }
             Ok(())
+            }.await;
+            if result.is_err() && app.shared.store.native_collection_failed(selected.local)? {
+                tracing::warn!(topic=selected.key.thread_id, local_turn=selected.local,
+                    "Codex output recovery pending; no input replayed");
+            }
+            Ok::<_, anyhow::Error>(())
         }))
         .await;
     for result in outcomes {

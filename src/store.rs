@@ -14,6 +14,7 @@ pub(crate) use artifacts::ArtifactRecord;
 mod conversation_entry;
 mod conversation_inputs;
 mod conversation_machine_sources;
+pub(crate) use conversation_inputs::PrivateMatrixOrigin;
 pub(crate) use conversation_machine_sources::{
     MachineSourceOffer, MachineSourceStatus, NativeMachineSource,
 };
@@ -23,12 +24,17 @@ pub use conversation_routing::{
 };
 mod conversation_requests;
 pub use conversation_requests::ConversationRequest;
+mod coordination_graph;
+pub(crate) use coordination_graph::OPERATION as COORDINATION_GRAPH;
 mod creation;
+pub(crate) use creation::TelegramUpdateAdmission;
 mod dialogue;
+pub(crate) use dialogue::EntryExecution;
 mod goal_alerts;
 mod goal_controls;
 mod scoped_maintenance;
 pub(crate) use scoped_maintenance::MaintenancePlan;
+mod gateway_goals;
 mod goal_delegations;
 mod goal_recovery;
 mod goal_retries;
@@ -39,9 +45,10 @@ mod heartbeat;
 pub use heartbeat::HeartbeatReportSource;
 pub(crate) use heartbeat::producer::Check as HeartbeatCheck;
 pub use heartbeat::{
-    HeartbeatCommand, HeartbeatInboxSource, HeartbeatProducerContract, HeartbeatPurpose,
-    HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
+    HeartbeatCommand, HeartbeatInboxSource, HeartbeatLane, HeartbeatProducerContract,
+    HeartbeatPurpose, HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
 };
+mod execution;
 mod interaction;
 mod interactions;
 mod live_context;
@@ -55,7 +62,9 @@ pub(crate) use live_context::{
 pub use live_tasks::LiveTaskActor;
 mod matrix;
 mod merging;
-pub(crate) use matrix::foreground::{WeOriginal, WePhase, WeSelection};
+pub(crate) use matrix::foreground::{
+    ClaudeContinuation, WeOriginal, WePhase, WeSelection, valid_claude_scope,
+};
 pub(crate) use matrix::inbox::{
     Page as MatrixInboxPage, ReadFailure as MatrixInboxReadFailure,
     Selection as MatrixInboxSelection,
@@ -65,8 +74,22 @@ pub(crate) use matrix::publication::{
 };
 pub(crate) use matrix::response::Command as MatrixResponseCommand;
 pub use matrix::{MatrixAuthor, MatrixReadPage, MatrixReturn, MatrixSubmission};
+pub(crate) mod model_activation;
+mod portable_rollout;
+mod routed_portable;
+pub(crate) use routed_portable::ClaudeQuotaArm;
+pub(crate) use routed_portable::{
+    ClaudeContextUnavailable, ClaudeGoalResumeUnavailable, RoutedOutputAnchor,
+    RoutedStartupEvidence, album_text,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use routed_portable::{ConsoleTerminalReceipt, ConsoleUnansweredReceipt};
+#[cfg(target_os = "linux")]
+pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
+pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
+pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
 mod workflows;
 pub(crate) use workflows::{
     ReturnDispatch, WORKFLOW_CAPACITY_ERROR, rejection as workflow_rejection,
@@ -78,7 +101,14 @@ fn record_turn_started_on(
     request: &TurnRequest,
     root: Option<&str>,
 ) -> Result<i64> {
-    conn.execute("INSERT INTO turns(session_id,from_user_id,prompt,review_json,status,started_at,completed_at,assistant_text) VALUES(?1,?2,?3,?4,'running',?5,NULL,NULL)",params![session,request.from_user_id,request.prompt,serde_json::to_string(&request.review_mode)?,now_string()])?;
+    if let Some(id) = root {
+        anyhow::ensure!(
+            interaction::queued_root_allowed_on(conn, id, request, session)?,
+            "Selected routed execution changed before the local turn was started"
+        );
+    }
+    conn.execute("INSERT INTO turns(session_id,from_user_id,prompt,review_json,status,started_at,completed_at,assistant_text,execution_generation)
+        VALUES(?1,?2,?3,?4,'running',?5,NULL,NULL,(SELECT generation FROM conversation_entry_generations WHERE session_id=?1))",params![session,request.from_user_id,request.prompt,serde_json::to_string(&request.review_mode)?,now_string()])?;
     let id = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO bot_state(key,value) VALUES(?1,?2)",
@@ -88,6 +118,107 @@ fn record_turn_started_on(
         ],
     )?;
     Ok(id)
+}
+
+fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT max(r.predecessor_turn) FROM turns t JOIN claude_native_renewals r
+         ON r.session_id=t.session_id AND r.generation=t.execution_generation
+         WHERE t.id=?1 AND t.execution_harness='claude'",
+            [local],
+            |row| row.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0))
+}
+
+// A portable topic keeps the latest native session after its explicit renewal.
+fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT prior.native_thread_id FROM turns active JOIN turns prior
+           ON prior.session_id=active.session_id
+          AND prior.execution_generation=active.execution_generation
+          AND prior.execution_harness=active.execution_harness
+         WHERE active.id=?1 AND prior.id<active.id AND prior.id>?2 AND prior.native_thread_id IS NOT NULL
+         ORDER BY prior.id DESC LIMIT 1",
+            params![local, claude_renewal_cutoff_on(conn, local)?],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+impl Store {
+    pub(crate) fn topic_native_predecessor(&self, local: i64) -> Result<Option<String>> {
+        topic_native_predecessor_on(&self.conn.lock().expect("store mutex poisoned"), local)
+    }
+}
+
+fn retain_claude_session_usage_on(
+    tx: &Connection,
+    local: i64,
+    outcome: &serde_json::Value,
+) -> Result<()> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SessionUsage {
+        result_id: Uuid,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+    }
+
+    if !matches!(
+        outcome["phase"].as_str(),
+        Some("completed" | "interrupted" | "uncertain" | "subscription_limited")
+    ) {
+        return Ok(());
+    }
+    let (Some(session), Some(raw)) = (outcome["sessionId"].as_str(), outcome.get("sessionUsage"))
+    else {
+        return Ok(());
+    };
+    let Ok(usage) = serde_json::from_value::<SessionUsage>(raw.clone()) else {
+        return Ok(());
+    };
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    if [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+    ]
+    .into_iter()
+    .any(|count| count > MAX_SAFE_INTEGER)
+    {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE turns SET native_session_usage=?3
+        WHERE id=?1 AND execution_harness='claude' AND native_thread_id=?2
+          AND status='running' AND native_session_usage IS NULL",
+        params![local, session, serde_json::to_string(&usage)?],
+    )?;
+    Ok(())
+}
+
+/// The model the native provider reported for the turn's root reply.
+fn retain_native_model_on(tx: &Connection, local: i64, outcome: &serde_json::Value) -> Result<()> {
+    let (Some(session), Some(model)) = (
+        outcome["sessionId"].as_str(),
+        outcome["nativeModel"]
+            .as_str()
+            .filter(|model| crate::app::valid_model_label(model)),
+    ) else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE turns SET native_model=?3
+        WHERE id=?1 AND native_thread_id=?2 AND status='running' AND native_model IS NULL",
+        params![local, session, model],
+    )?;
+    Ok(())
 }
 mod stopping;
 mod voice;
@@ -99,6 +230,10 @@ mod native_recovery;
 mod nexus;
 mod observer;
 mod observer_cards;
+mod project_checkpoint;
+mod workspace_migration;
+pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
+pub(crate) use workspace_migration::{WorkspaceMigration, WorkspaceRelocation};
 mod observer_freshness;
 mod presentation;
 pub use observer::SessionObservation;
@@ -122,6 +257,7 @@ pub const INSTANCE_LOCK_LOST_ERROR: &str = "Telecodex database instance lock was
 
 pub struct Store {
     conn: Mutex<Connection>,
+    presentation_reader: Mutex<Connection>,
     instance_id: String,
 }
 
@@ -134,6 +270,28 @@ fn maintenance_writer_held_on(conn: &Connection, key: SessionKey) -> Result<bool
         )],
         |r| r.get(0),
     )?)
+}
+
+fn validate_workspace_adoption_on(
+    conn: &Connection,
+    key: SessionKey,
+    human: i64,
+    id: i64,
+) -> Result<()> {
+    let eligible: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+          WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4
+            AND u.allowed=1
+            AND NOT EXISTS(SELECT 1 FROM interaction_creations c WHERE c.topic=?3
+              AND COALESCE(json_extract(c.doc,'$.target_chat'),c.entry_chat)=?2
+              AND (c.phase IN ('topic_known','retained_topic') OR (c.phase='ready' AND c.topic_release_ready=0))))",
+        params![id,key.chat_id,key.thread_id,human], |r|r.get(0),
+    )?;
+    anyhow::ensure!(
+        eligible && !stopping::fenced_on(conn, key)? && !maintenance_writer_held_on(conn, key)?,
+        "Topic changed, is held, or has an unfinished creation"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -164,9 +322,44 @@ impl From<&CodexConfig> for SessionDefaults {
 }
 
 impl Store {
+    /// Check the selected Reports reader without bootstrapping a journal writer.
+    pub(crate) fn preflight_receiving(config: &crate::config::Config) -> Result<bool> {
+        let Some(interaction) = &config.interaction else {
+            return Ok(false);
+        };
+        if !config.db_path.try_exists()? {
+            return Ok(false);
+        }
+        let conn = Connection::open_with_flags(
+            &config.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .context("Could not open the receiving journal read-only")?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let session = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3",
+                params![
+                    interaction.chat_id,
+                    interaction.topic_id,
+                    interaction.human_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session) = session else {
+            return Ok(false);
+        };
+        Ok(
+            heartbeat::producer::load(&conn, interaction.human_id, session)
+                .context("Candidate cannot read the selected Reports record")?
+                .is_some(),
+        )
+    }
+
     #[cfg(test)]
     pub fn open(db_path: &Path, admin_ids: &[i64], defaults: &SessionDefaults) -> Result<Self> {
-        Self::open_with_external_bot(db_path, admin_ids, defaults, None)
+        Self::open_with_external_bot(db_path, admin_ids, defaults, None, false)
     }
 
     pub(crate) fn open_with_external_bot(
@@ -174,25 +367,32 @@ impl Store {
         admin_ids: &[i64],
         defaults: &SessionDefaults,
         external_bot_id: Option<i64>,
+        recover_resident: bool,
     ) -> Result<Self> {
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        let presentation_reader =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .context("Could not open the canonical presentation reader")?;
+        presentation_reader.busy_timeout(std::time::Duration::from_secs(2))?;
         let instance_id = Uuid::now_v7().to_string();
         let stale_cutoff = stale_instance_cutoff();
         Self::claim_instance_lock(&mut conn, &instance_id, &stale_cutoff, external_bot_id)?;
         let store = Self {
             conn: Mutex::new(conn),
+            presentation_reader: Mutex::new(presentation_reader),
             instance_id,
         };
         store.init_schema()?;
         store.init_tribu()?;
         store.init_interactions()?;
-        store.init_interaction()?;
+        store.init_interaction(recover_resident)?;
         store.init_artifacts()?;
         store.init_topic_publications()?;
         store.init_native_recovery()?;
+        store.init_codex_project_lineage()?;
         store.init_voice()?;
         store.init_interaction_creation()?;
         store.init_routing()?;
@@ -214,12 +414,16 @@ impl Store {
         store.init_matrix_publications()?;
         store.init_goal_delegations()?;
         store.init_goal_retries()?;
+        store.init_gateway_goals()?;
         store.init_goal_controls()?;
         store.reconcile_goal_retries()?;
         store.init_goal_recovery()?;
         store.init_goal_alerts()?;
         store.init_observer_cards()?;
+        store.init_project_checkpoints()?;
+        store.init_workspace_migrations()?;
         store.init_observer_freshness()?;
+        store.init_report_request_view()?;
         // A restarted process cannot continue a previous command's activity lease.
         store.conn.lock().expect("store mutex poisoned").execute(
             "DELETE FROM bot_state WHERE key LIKE 'command_activity:%' OR key LIKE 'interaction-response-draft:%'",
@@ -236,7 +440,7 @@ impl Store {
                 params![now_string(), store.instance_id],
             )?;
         }
-        let recovered = store.recover_interrupted_turns(&stale_cutoff)?;
+        let recovered = store.recover_interrupted_turns(recover_resident)?;
         store.seed_admins(admin_ids)?;
         store.audit(
             None,
@@ -356,23 +560,33 @@ impl Store {
         release_instance_lock_for(&conn, &self.instance_id)
     }
 
-    fn recover_interrupted_turns(&self, stale_cutoff: &str) -> Result<InterruptedTurnRecovery> {
+    fn recover_interrupted_turns(&self, recover_resident: bool) -> Result<InterruptedTurnRecovery> {
+        // The instance lock is already exclusively ours. Its stale threshold
+        // selects ownership, not the age of work left by the departed owner.
         let now = now_string();
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let interrupted_turns = conn.execute(
-            "UPDATE turns
-             SET status = 'failed',
-                 assistant_text = COALESCE(assistant_text, 'The listener restarted before local collection finished. Native execution and delivery are unconfirmed. Check the original outcome before retrying.'),
-                 completed_at = ?1
-             WHERE status = 'running' AND started_at < ?2",
-            params![now, stale_cutoff],
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let locals = {
+            let mut q = tx.prepare("SELECT id FROM turns WHERE status='running' AND (NOT ?1 OR resident_attempt IS NULL)")?;
+            q.query_map([recover_resident], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let interrupted_turns = tx.execute(
+            "UPDATE turns SET status='failed',
+             assistant_text=COALESCE(assistant_text, 'Listener restarted before local collection completed. Native execution and delivery remain unconfirmed; inspect the original before retrying.'),
+             completed_at=?1 WHERE status='running' AND (NOT ?2 OR resident_attempt IS NULL)",
+            params![&now, recover_resident],
         )?;
-        let busy_sessions = conn.execute(
-            "UPDATE sessions
-             SET busy = 0, updated_at = ?1
-             WHERE busy != 0 AND updated_at < ?2",
-            params![now, stale_cutoff],
+        let busy_sessions = tx.execute(
+            "UPDATE sessions SET busy=0,updated_at=?1 WHERE busy!=0
+              AND (NOT ?2 OR NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id
+                    AND t.status='running' AND t.resident_attempt IS NOT NULL))",
+            params![&now, recover_resident],
         )?;
+        for local in locals {
+            heartbeat::recover_departed_collection_on(&tx, local)?;
+        }
+        tx.commit()?;
         Ok(InterruptedTurnRecovery {
             interrupted_turns,
             busy_sessions,
@@ -393,30 +607,92 @@ impl Store {
 
     /// Admit input and its Telegram acknowledgement boundary atomically.
     /// A duplicate ID never dispatches the same input a second time.
+    #[cfg(test)]
     pub fn admit_update(&self, update: &crate::telegram::Update) -> Result<bool> {
-        let payload = serde_json::to_string(update)?;
-        if payload.len() > 1_048_576 {
+        Ok(self.admit_telegram_update(update)? != TelegramUpdateAdmission::Duplicate)
+    }
+
+    pub(crate) fn admit_telegram_update(
+        &self,
+        update: &crate::telegram::Update,
+    ) -> Result<TelegramUpdateAdmission> {
+        // Keep the original JSON compatible with the predecessor Gateway.
+        // Album membership belongs only to the top-level original message.
+        let mut journal_update = update.clone();
+        let media_group_id = journal_update
+            .message
+            .as_mut()
+            .and_then(|message| message.media_group_id.take());
+        if let Some(message) = journal_update
+            .callback_query
+            .as_mut()
+            .and_then(|callback| callback.message.as_mut())
+        {
+            message.media_group_id = None;
+        }
+        let forwarded_origin = journal_update
+            .forwarded_origin
+            .take()
+            .map(|origin| serde_json::to_string(&origin))
+            .transpose()?;
+        let payload = serde_json::to_string(&journal_update)?;
+        if payload.len()
+            + media_group_id.as_ref().map_or(0, String::len)
+            + forwarded_origin.as_ref().map_or(0, String::len)
+            > 1_048_576
+        {
             return Err(anyhow!("telegram update exceeds ingress journal bound"));
         }
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let existing: Option<String> = tx
+        let existing: Option<(String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT payload_json FROM incoming_updates WHERE update_id=?1",
+                "SELECT payload_json,media_group_id,forwarded_origin_json FROM incoming_updates WHERE update_id=?1",
                 params![update.update_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some(existing) = existing {
+        if let Some((existing, group, origin)) = existing {
+            anyhow::ensure!(
+                origin
+                    .as_ref()
+                    .zip(forwarded_origin.as_ref())
+                    .is_none_or(|(retained, observed)| retained == observed),
+                "telegram update ID forwarded origin conflict"
+            );
+            anyhow::ensure!(
+                group
+                    .as_ref()
+                    .zip(media_group_id.as_ref())
+                    .is_none_or(|(a, b)| a == b),
+                "telegram update ID media group conflict"
+            );
             if existing != payload {
-                return Err(anyhow!("telegram update ID content conflict"));
+                // Upgrading the poller can attach an origin observation to
+                // a redelivered update. The original retained proof is immutable.
+                let mut previous: serde_json::Value = serde_json::from_str(&existing)?;
+                let mut incoming: serde_json::Value = serde_json::from_str(&payload)?;
+                for field in ["direct_human_text", "direct_human_attachment"] {
+                    previous
+                        .as_object_mut()
+                        .context("Invalid retained Telegram update")?
+                        .remove(field);
+                    incoming
+                        .as_object_mut()
+                        .context("Invalid Telegram update")?
+                        .remove(field);
+                }
+                anyhow::ensure!(previous == incoming, "telegram update ID content conflict");
             }
-            return Ok(false);
+            return Ok(TelegramUpdateAdmission::Duplicate);
         }
+        let (creation_id, control) = creation::creation_scope_for_update(&tx, update)?;
+        let retained = creation_id.is_some() && !control;
         tx.execute(
-            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
-             VALUES(?1,?2,'received',?3,?4)",
-            params![update.update_id, payload, self.instance_id, now_string()],
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at,topic_creation_id,topic_creation_control,media_group_id,forwarded_origin_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![update.update_id, payload, if retained {"retained_creation"} else {"received"},
+                self.instance_id, now_string(), creation_id, control, media_group_id, forwarded_origin],
         )?;
         tx.execute(
             "INSERT INTO original_ingress_order(channel,event_id,captured_at) VALUES('telegram',?1,?2)",
@@ -431,9 +707,14 @@ impl Store {
             params![update.update_id.to_string()],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(if retained {
+            TelegramUpdateAdmission::HeldForTopic
+        } else {
+            TelegramUpdateAdmission::Dispatch
+        })
     }
 
+    #[cfg(test)]
     pub fn begin_update(&self, update_id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let changed = conn.execute(
@@ -765,17 +1046,12 @@ impl Store {
 
     /// Exact owner/native binding for owner-local lifecycle operations.
     pub fn validate_owned_binding(&self, key: SessionKey, human: i64, native: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let valid: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
-             AND s.codex_thread_id=?4 AND s.force_fresh_thread=0)",
-            params![key.chat_id, key.thread_id, human, native],
-            |r| r.get(0),
-        )?;
-        if !valid {
-            anyhow::bail!("Selected session owner or native binding changed");
-        }
+        use crate::execution::Harness;
+        anyhow::ensure!(
+            self.execution_binding(key, human)?
+                .is_some_and(|binding| binding.matches(Harness::Codex, native)),
+            "Selected session owner or native binding changed"
+        );
         Ok(())
     }
 
@@ -888,7 +1164,7 @@ impl Store {
     }
 
     pub fn apply_session_template(&self, key: SessionKey, template: &SessionRecord) -> Result<()> {
-        self.apply_template(key, template, None)
+        self.apply_template(key, template, None, None, None)
     }
     pub fn apply_empty_session_template(
         &self,
@@ -896,17 +1172,115 @@ impl Store {
         template: &SessionRecord,
         human: i64,
     ) -> Result<()> {
-        self.apply_template(key, template, Some(human))
+        self.apply_template(key, template, Some(human), None, None)
     }
+    pub(crate) fn apply_new_topic_folder_template(
+        &self,
+        key: SessionKey,
+        template: &SessionRecord,
+        human: i64,
+        folder: &Path,
+        expected_cwd: &Path,
+        creation: Option<&str>,
+    ) -> Result<()> {
+        self.apply_template(
+            key,
+            template,
+            Some(human),
+            Some((folder, expected_cwd)),
+            creation,
+        )
+    }
+
+    pub(crate) fn topic_folder(&self, key: SessionKey, human: i64) -> Result<Option<PathBuf>> {
+        Ok(self.topic_folder_claim(key, human)?.map(|(path, _)| path))
+    }
+
+    pub(crate) fn topic_folder_claim(
+        &self,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<Option<(PathBuf, String)>> {
+        self.topic_folder_claim_for(key, human, None)
+    }
+
+    pub(crate) fn topic_folder_claim_for(
+        &self,
+        key: SessionKey,
+        human: i64,
+        existing_session: Option<i64>,
+    ) -> Result<Option<(PathBuf, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if let Some(id) = existing_session {
+            validate_workspace_adoption_on(&conn, key, human, id)?;
+        }
+        conn.query_row(
+            "SELECT s.topic_folder, s.topic_folder_claim FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+               AND s.topic_folder_owner=?3 AND u.allowed=1 AND s.topic_folder_claim IS NOT NULL AND (?4 IS NULL OR s.id=?4)",
+            params![key.chat_id,key.thread_id,human,existing_session], |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?)),
+        ).optional().map_err(Into::into)
+    }
+
+    pub(crate) fn reserve_topic_folder(
+        &self,
+        key: SessionKey,
+        human: i64,
+        folder: &Path,
+        existing_session: Option<i64>,
+    ) -> Result<String> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        anyhow::ensure!(
+            !stopping::fenced_on(&tx, key)? && !maintenance_writer_held_on(&tx, key)?,
+            "Topic is held"
+        );
+        if let Some(id) = existing_session {
+            validate_workspace_adoption_on(&tx, key, human, id)?;
+        }
+        let folder = folder.to_str().context("Topic folder is not UTF-8")?;
+        let claim = uuid::Uuid::now_v7().to_string();
+        // Initial allocation needs a pristine topic. Exact owner adoption only
+        // attaches the folder and leaves an existing execution intact.
+        let changed = tx.execute(
+            "UPDATE sessions SET topic_folder=?1, topic_folder_owner=?4, topic_folder_claim=?5
+             WHERE chat_id=?2 AND thread_id=?3 AND creator_user_id=?4
+             AND ((?6 IS NULL AND busy=0 AND codex_thread_id IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM turns WHERE session_id=sessions.id))
+               OR id=?6)
+             AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?4 AND allowed=1)
+             AND topic_folder IS NULL",
+            params![
+                folder,
+                key.chat_id,
+                key.thread_id,
+                human,
+                claim,
+                existing_session
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "Topic folder owner or selection changed");
+        tx.commit()?;
+        Ok(claim)
+    }
+
     fn apply_template(
         &self,
         key: SessionKey,
         template: &SessionRecord,
         empty_owner: Option<i64>,
+        folder: Option<(&Path, &Path)>,
+        creation: Option<&str>,
     ) -> Result<()> {
         let add_dirs = serde_json::to_string(&path_vec_to_strings(&template.add_dirs))?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        let workspace = folder
+            .map(|(path, _)| path.to_str().context("Topic folder is not UTF-8"))
+            .transpose()?;
+        let expected_cwd = folder
+            .map(|(_, path)| path.to_str().context("Topic directory is not UTF-8"))
+            .transpose()?;
         let changed=tx.execute(
             "UPDATE sessions
              SET session_title = ?3,
@@ -924,9 +1298,10 @@ impl Store {
                  collaboration_mode = ?15,
                  updated_at = ?16
              WHERE chat_id = ?1 AND thread_id = ?2
+               AND (?18 IS NULL OR (topic_folder=?18 AND topic_folder_owner=?17 AND cwd=?19))
                AND (?17 IS NULL OR (creator_user_id=?17 AND EXISTS(SELECT 1 FROM users u WHERE u.tg_user_id=?17 AND u.allowed=1) AND busy=0 AND codex_thread_id IS NULL
                  AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id)
-                 AND NOT EXISTS(SELECT 1 FROM incoming_updates i WHERE COALESCE(json_extract(i.payload_json,'$.message.chat.id'),json_extract(i.payload_json,'$.callback_query.message.chat.id'))=sessions.chat_id AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),json_extract(i.payload_json,'$.callback_query.message.message_thread_id'),0)=sessions.thread_id AND COALESCE(json_extract(i.payload_json,'$.message.from.id'),json_extract(i.payload_json,'$.callback_query.from.id'))=?17)))",
+                 AND NOT EXISTS(SELECT 1 FROM incoming_updates i WHERE COALESCE(json_extract(i.payload_json,'$.message.chat.id'),json_extract(i.payload_json,'$.callback_query.message.chat.id'))=sessions.chat_id AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),json_extract(i.payload_json,'$.callback_query.message.message_thread_id'),0)=sessions.thread_id AND COALESCE(json_extract(i.payload_json,'$.message.from.id'),json_extract(i.payload_json,'$.callback_query.from.id'))=?17 AND (?18 IS NULL OR (i.status NOT IN ('received','retained_creation') AND i.topic_creation_control=0)))))",
             params![
                 key.chat_id,
                 key.thread_id,
@@ -945,6 +1320,8 @@ impl Store {
                 template.collaboration_mode.map(CollaborationMode::as_str),
                 now_string(),
                 empty_owner,
+                workspace,
+                expected_cwd,
             ],
         )?;
         if changed == 0 {
@@ -964,18 +1341,69 @@ impl Store {
                 tx.execute("DELETE FROM bot_state WHERE key=?", [owner_key])?;
             }
         }
+        if let Some(id) = creation {
+            self.finish_direct_topic_on(&tx, id, key, empty_owner.context("Missing topic owner")?)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn clear_session_conversation(&self, key: SessionKey) -> Result<()> {
-        self.update_session_field(
-            key,
+        anyhow::ensure!(
+            self.clear_session_conversation_for(key, None)?,
+            "Session not found for conversation reset"
+        );
+        Ok(())
+    }
+
+    pub fn clear_idle_portable_conversation(&self, key: SessionKey, human: i64) -> Result<bool> {
+        self.clear_session_conversation_for(key, Some(human))
+    }
+
+    fn clear_session_conversation_for(&self, key: SessionKey, owner: Option<i64>) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if owner.is_some()
+            && (stopping::fenced_on(&tx, key)? || maintenance_writer_held_on(&tx, key)?)
+        {
+            return Ok(false);
+        }
+        let changed = tx.execute(
             "UPDATE sessions
              SET codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
-             WHERE chat_id = ?1 AND thread_id = ?2",
-            params![key.chat_id, key.thread_id, now_string()],
-        )
+             WHERE chat_id = ?1 AND thread_id = ?2
+               AND (?4 IS NULL OR (creator_user_id = ?4 AND busy = 0
+                 AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?4 AND allowed=1)
+                 AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id AND t.status='running')))",
+            params![key.chat_id, key.thread_id, now_string(), owner],
+        )?;
+        if changed == 1 {
+            session_requests::withdraw_local_requests_on(&tx, key)?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn set_owned_topic_cwd(
+        &self,
+        key: SessionKey,
+        human: i64,
+        session: i64,
+        cwd: &Path,
+    ) -> Result<()> {
+        let cwd = cwd.to_str().context("Topic directory is not UTF-8")?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        validate_workspace_adoption_on(&tx, key, human, session)?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE sessions SET cwd=?2, updated_at=?3 WHERE id=?1",
+                params![session, cwd, now_string()],
+            )? == 1,
+            "Topic session changed"
+        );
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
@@ -1039,6 +1467,128 @@ impl Store {
             "UPDATE sessions SET reasoning_effort = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, reasoning_effort, now_string()],
         )
+    }
+
+    /// Owner-selected model and effort for the next turns of one harness.
+    /// A selection made for another harness is never applied.
+    pub fn set_harness_selection(
+        &self,
+        key: SessionKey,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let model_explicit = model.is_some();
+        let (model, effort) = (model.map(str::to_owned), effort.map(str::to_owned));
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: Option<(Option<String>, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT selection_harness, selection_model, selection_effort FROM sessions
+                 WHERE chat_id=?1 AND thread_id=?2",
+                params![key.chat_id, key.thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((previous_harness, previous_model, previous_effort)) = previous else {
+            anyhow::bail!(
+                "session not found for chat_id={} thread_id={}",
+                key.chat_id,
+                key.thread_id
+            );
+        };
+        let same = previous_harness.as_deref() == Some(harness);
+        let model = model.or(same.then_some(previous_model).flatten());
+        let effort = effort.or(same.then_some(previous_effort).flatten());
+        if harness == "claude" && model_explicit {
+            tx.execute(
+                "DELETE FROM claude_model_activations WHERE session_id=(
+                SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2)",
+                params![key.chat_id, key.thread_id],
+            )?;
+        }
+        let selected = model.is_some() || effort.is_some();
+        tx.execute(
+            "UPDATE sessions SET selection_harness=?3, selection_model=?4, selection_effort=?5, updated_at=?6
+             WHERE chat_id=?1 AND thread_id=?2",
+            params![
+                key.chat_id,
+                key.thread_id,
+                selected.then_some(harness),
+                model,
+                effort,
+                now_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear one part of the selection; `model` true clears the model, false the effort.
+    pub fn clear_harness_selection(
+        &self,
+        key: SessionKey,
+        harness: &str,
+        model: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let column = if model {
+            "selection_model"
+        } else {
+            "selection_effort"
+        };
+        tx.execute(
+            &format!(
+                "UPDATE sessions SET {column}=NULL, updated_at=?4 WHERE chat_id=?1 AND thread_id=?2 AND selection_harness=?3"
+            ),
+            params![key.chat_id, key.thread_id, harness, now_string()],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET selection_harness=NULL WHERE chat_id=?1 AND thread_id=?2
+             AND selection_model IS NULL AND selection_effort IS NULL",
+            params![key.chat_id, key.thread_id],
+        )?;
+        if harness == "claude" && model {
+            tx.execute(
+                "DELETE FROM claude_model_activations WHERE session_id=(
+                SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2)",
+                params![key.chat_id, key.thread_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `(model, effort)` selected for this harness, if any.
+    pub fn harness_selection(
+        &self,
+        key: SessionKey,
+        harness: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT selection_model, selection_effort FROM sessions
+                 WHERE chat_id=?1 AND thread_id=?2 AND selection_harness=?3",
+                params![key.chat_id, key.thread_id, harness],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None)))
+    }
+
+    /// The model reported by the native reply of this session's latest turn that has one.
+    pub fn last_native_model(&self, session_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT native_model FROM turns WHERE session_id=?1 AND native_model IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn set_session_service_tier(
@@ -1143,18 +1693,9 @@ impl Store {
         key: SessionKey,
         human: i64,
     ) -> Result<String> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT t.native_thread_id FROM turns t JOIN sessions s ON s.id=t.session_id
-            JOIN users u ON u.tg_user_id=s.creator_user_id
-            WHERE t.id=?1 AND t.from_user_id=?2 AND t.status='running' AND t.completed_at IS NULL
-            AND s.chat_id=?3 AND s.thread_id=?4 AND s.creator_user_id=?2 AND u.allowed=1
-            AND s.force_fresh_thread=0 AND s.codex_thread_id=t.native_thread_id",
-            params![local, human, key.chat_id, key.thread_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .context("Controller execution or native binding changed")
+        self.controller_execution(local, key, human)?
+            .native_session
+            .context("Controller execution has no native session")
     }
 
     pub fn record_turn_native_thread(&self, turn_id: i64, thread: &str) -> Result<()> {
@@ -1250,7 +1791,11 @@ impl Store {
 
     #[cfg(test)]
     pub fn record_turn_started(&self, session_id: i64, request: &TurnRequest) -> Result<i64> {
-        self.record_turn_started_mode(session_id, request, None)
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let id = record_turn_started_on(&tx, session_id, request, None)?;
+        tx.commit()?;
+        Ok(id)
     }
     /// Restore local collection only after observing the selected native writer.
     /// This changes no goal, ingress acceptance or immutable instruction binding.
@@ -1265,13 +1810,16 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let updated=tx.execute("UPDATE turns SET status='running',completed_at=NULL
-            WHERE id=?1 AND from_user_id=?2 AND native_thread_id=?3 AND status IN ('running','failed')
+            WHERE id=?1 AND from_user_id=?2 AND execution_harness='codex' AND native_thread_id=?3 AND status IN ('running','failed')
             AND session_id IN (SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+              JOIN conversation_entry_generations g ON g.session_id=s.id
               WHERE s.chat_id=?4 AND s.thread_id=?5 AND s.creator_user_id=?2 AND u.allowed=1
-              AND s.codex_thread_id=?3 AND s.force_fresh_thread=0)",params![local,human,native,key.chat_id,key.thread_id])?;
+              AND s.codex_thread_id=?3 AND s.force_fresh_thread=0
+              AND (turns.execution_generation IS NULL OR turns.execution_generation=g.generation))",params![local,human,native,key.chat_id,key.thread_id])?;
         if updated != 1 {
             anyhow::bail!("Collector execution or owner binding changed");
         }
+        execution::pin_codex_turn_on(&tx, local)?;
         let human_publication =
             workflows::native_transfer_collection_on(&tx, local, human, key, native, physical)?;
         let mut receipt = serde_json::json!({"native_thread":native,"native_turn":physical,"observed_at":now_string()});
@@ -1292,6 +1840,10 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let id = record_turn_started_on(&tx, session_id, request, root)?;
+        tx.execute(
+            "UPDATE sessions SET busy=1,updated_at=?2 WHERE id=?1",
+            params![session_id, now_string()],
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -1302,22 +1854,53 @@ impl Store {
         status: &str,
         assistant_text: Option<&str>,
     ) -> Result<()> {
-        let now = now_string();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        tx.execute(
+        self.record_turn_finished_on(&tx, turn_id, status, assistant_text)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn record_collected_codex_finish(
+        &self,
+        local: i64,
+        text: &str,
+        physical: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        self.record_turn_finished_on(&tx, local, "completed", Some(text))?;
+        if let Some(physical) = physical {
+            native_recovery::complete_live_collection_on(&tx, local, physical)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record_turn_finished_on(
+        &self,
+        conn: &Connection,
+        turn_id: i64,
+        status: &str,
+        assistant_text: Option<&str>,
+    ) -> Result<()> {
+        let now = now_string();
+        conn.execute(
             "UPDATE turns
              SET status = ?2, assistant_text = COALESCE(?3, assistant_text), completed_at = ?4
              WHERE id = ?1",
             params![turn_id, status, assistant_text, now],
         )?;
+        if status != "completed" {
+            topic_publications::handoff_turn_failed_on(conn, turn_id)?;
+        }
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
-        tx.execute(
+        conn.execute(
             "UPDATE incoming_updates SET status='undetermined',updated_at=?2 WHERE turn_id=?1 AND status='answering' AND instance_id=?3",
             params![turn_id,now,self.instance_id],
         )?;
-        tx.execute(
+        conn.execute(
             "UPDATE incoming_updates SET status=?2,updated_at=?3
              WHERE turn_id=?1 AND status='started' AND instance_id=?4",
             params![
@@ -1331,7 +1914,9 @@ impl Store {
                 self.instance_id
             ],
         )?;
-        tx.commit()?;
+        if status == "completed" {
+            native_recovery::settle_attached_original_on(conn, turn_id, &now)?;
+        }
         Ok(())
     }
 
@@ -1347,7 +1932,8 @@ impl Store {
                 "SELECT t.prompt, t.review_json, t.status
                  FROM turns t
                  JOIN sessions s ON s.id = t.session_id
-                 WHERE t.id = ?1 AND s.chat_id = ?2 AND s.thread_id = ?3",
+                 WHERE t.id = ?1 AND s.chat_id = ?2 AND s.thread_id = ?3
+                   AND t.execution_harness='codex'",
                 params![turn_id, session_key.chat_id, session_key.thread_id],
                 |row| {
                     Ok((
@@ -1465,6 +2051,15 @@ impl Store {
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS resident_controller_receipts(
+                turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                attempt TEXT NOT NULL,
+                call_id INTEGER NOT NULL,
+                request_digest TEXT NOT NULL,
+                reply TEXT,
+                PRIMARY KEY(turn_id, attempt, call_id)
+            );
+
             CREATE TABLE IF NOT EXISTS handoff_messages(
                 chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL, turn_id INTEGER NOT NULL, text TEXT NOT NULL,
@@ -1497,6 +2092,8 @@ impl Store {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS incoming_updates_by_turn ON incoming_updates(turn_id);
+
             CREATE TABLE IF NOT EXISTS question_answers(
                 update_id INTEGER PRIMARY KEY,
                 turn_id INTEGER NOT NULL,
@@ -1516,12 +2113,55 @@ impl Store {
             ",
         )?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
+        add_column_if_missing(
+            &conn,
+            "turns",
+            "execution_harness",
+            "TEXT NOT NULL DEFAULT 'codex'",
+        )?;
+        add_column_if_missing(&conn, "turns", "execution_native_scope", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "execution_body", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "execution_generation", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "resident_attempt", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "resident_output_cursor", "INTEGER")?;
+        add_column_if_missing(&conn, "turns", "resident_output_anchor", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "native_session_usage", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "native_model", "TEXT")?;
+        add_column_if_missing(&conn, "turns", "model_activation", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS turns_by_owned_history ON turns(session_id,execution_generation,status,id);
+            CREATE TABLE IF NOT EXISTS claude_model_activations(
+            session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            generation TEXT NOT NULL,id TEXT NOT NULL UNIQUE,model TEXT NOT NULL,
+            remaining INTEGER NOT NULL CHECK(remaining>=0))",
+        )?;
+        add_column_if_missing(&conn, "sessions", "selection_harness", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "selection_model", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "selection_effort", "TEXT")?;
         add_column_if_missing(&conn, "original_ingress_order", "captured_at", "TEXT")?;
+        add_column_if_missing(&conn, "incoming_updates", "topic_creation_id", "TEXT")?;
+        add_column_if_missing(&conn, "incoming_updates", "media_group_id", "TEXT")?;
+        add_column_if_missing(&conn, "incoming_updates", "forwarded_origin_json", "TEXT")?;
+        add_column_if_missing(
+            &conn,
+            "incoming_updates",
+            "legacy_forward_context_json",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "incoming_updates",
+            "topic_creation_control",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         add_column_if_missing(&conn, "sessions", "session_title", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "reasoning_effort", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "service_tier", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "collaboration_mode", "TEXT")?;
         add_column_if_missing(&conn, "sessions", "session_prompt", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "topic_folder", "TEXT")?;
+        add_column_if_missing(&conn, "sessions", "topic_folder_owner", "INTEGER")?;
+        add_column_if_missing(&conn, "sessions", "topic_folder_claim", "TEXT")?;
         add_column_if_missing(
             &conn,
             "sessions",
@@ -1554,7 +2194,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn turn_status(&self, turn_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
@@ -1700,6 +2339,70 @@ mod tests {
     use super::*;
     use crate::models::ReviewRequest;
 
+    #[test]
+    fn claude_usage_is_bound_to_the_attempt_and_survives_reopen() {
+        use serde_json::json;
+
+        let file = NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let local;
+        let usage = json!({
+            "resultId": Uuid::new_v4(),
+            "inputTokens": 16, "outputTokens": 8,
+            "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0
+        });
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness,native_thread_id)
+                 VALUES(?1,100,'fixture','running','today','claude','matched')",
+                [session.id],
+            )
+            .unwrap();
+            local = tx.last_insert_rowid();
+            let mut outcome = json!({
+                "phase": "interrupted", "sessionId": "different", "sessionUsage": usage
+            });
+            retain_claude_session_usage_on(&tx, local, &outcome).unwrap();
+            outcome["sessionId"] = json!("matched");
+            outcome["sessionUsage"]["outputTokens"] = json!(-1);
+            retain_claude_session_usage_on(&tx, local, &outcome).unwrap();
+            assert_eq!(
+                tx.query_row(
+                    "SELECT native_session_usage FROM turns WHERE id=?1",
+                    [local],
+                    |r| { r.get::<_, Option<String>>(0) }
+                )
+                .unwrap(),
+                None
+            );
+            outcome["sessionUsage"] = usage.clone();
+            retain_claude_session_usage_on(&tx, local, &outcome).unwrap();
+            outcome["sessionUsage"]["outputTokens"] = json!(9);
+            retain_claude_session_usage_on(&tx, local, &outcome).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+        let store = Store::open(file.path(), &[100], &defaults()).unwrap();
+        let raw: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT native_session_usage FROM turns WHERE id=?1",
+                [local],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            usage
+        );
+    }
+
     fn input(update_id: i64, user_id: i64, text: &str) -> crate::telegram::Update {
         serde_json::from_value(serde_json::json!({
             "update_id":update_id,"message":{
@@ -1709,6 +2412,88 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn harness_selection_is_per_harness_and_clears_part_by_part() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(9));
+        store.ensure_session(key, 100, &defaults()).unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, None)
+        );
+        store
+            .set_harness_selection(key, "claude", Some("claude-fable-5-2"), None)
+            .unwrap();
+        store
+            .set_harness_selection(key, "claude", None, Some("high"))
+            .unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (Some("claude-fable-5-2".into()), Some("high".into()))
+        );
+        // Another harness never sees it; the Codex session fields stay untouched.
+        assert_eq!(store.harness_selection(key, "qwen").unwrap(), (None, None));
+        let session = store.get_session(key).unwrap().unwrap();
+        assert_eq!(session.model, defaults().model);
+        assert_eq!(session.reasoning_effort, defaults().reasoning_effort);
+        store.clear_harness_selection(key, "claude", true).unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, Some("high".into()))
+        );
+        store.clear_harness_selection(key, "claude", false).unwrap();
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, None)
+        );
+        // A selection made under a later harness replaces, never merges with, the old one.
+        store
+            .set_harness_selection(key, "claude", Some("opus"), Some("max"))
+            .unwrap();
+        store
+            .set_harness_selection(key, "goose", Some("x"), None)
+            .unwrap();
+        assert_eq!(
+            store.harness_selection(key, "goose").unwrap(),
+            (Some("x".into()), None)
+        );
+        assert_eq!(
+            store.harness_selection(key, "claude").unwrap(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn native_reply_model_is_recorded_once_for_the_running_turn() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(10));
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO turns(session_id, from_user_id, prompt, status, native_thread_id, started_at) VALUES (?1, 100, 'p', 'running', 'native-1', '2026-11-30T00:00:00Z')",
+            params![session.id],
+        )
+        .unwrap();
+        let local = conn.last_insert_rowid();
+        for (model, session_id) in [
+            ("bad model", "native-1"),
+            ("claude-other", "native-2"),
+            ("claude-opus-5-5", "native-1"),
+            ("claude-later", "native-1"),
+        ] {
+            let outcome =
+                serde_json::json!({"phase":"completed","sessionId":session_id,"nativeModel":model});
+            retain_native_model_on(&conn, local, &outcome).unwrap();
+        }
+        drop(conn);
+        assert_eq!(
+            store.last_native_model(session.id).unwrap().as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 
     #[test]
@@ -1949,6 +2734,127 @@ mod tests {
                 .unwrap(),
             vec![4]
         );
+    }
+
+    #[test]
+    fn telegram_album_members_retain_immutable_group_and_original_ids() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let member = |id, group: Option<&str>| {
+            let mut update = serde_json::to_value(input(id, 100, "Caption")).unwrap();
+            update["message"]["photo"] =
+                serde_json::json!([{ "file_id": format!("photo-{id}"), "width": 1, "height": 1 }]);
+            if let Some(group) = group {
+                update["message"]["media_group_id"] = serde_json::json!(group);
+            }
+            serde_json::from_value::<crate::telegram::Update>(update).unwrap()
+        };
+        // An old poller recorded the first member before it understood albums.
+        assert!(store.admit_update(&member(40, None)).unwrap());
+        assert!(!store.admit_update(&member(40, Some("album"))).unwrap());
+        for id in [41, 42] {
+            assert!(store.admit_update(&member(id, Some("album"))).unwrap());
+            assert!(!store.admit_update(&member(id, Some("album"))).unwrap());
+        }
+        // Rollback to an old poller does not modify retained album metadata.
+        assert!(!store.admit_update(&member(41, None)).unwrap());
+        assert!(store.admit_update(&member(41, Some("different"))).is_err());
+        assert_eq!(store.last_update_id().unwrap(), Some(42));
+        let conn = store.conn.lock().unwrap();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM incoming_updates WHERE update_id=41",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // The old Gateway's deserialized duplicate produces these exact bytes.
+        assert_eq!(payload, serde_json::to_string(&member(41, None)).unwrap());
+        let saved = conn
+            .prepare("SELECT update_id,media_group_id FROM incoming_updates ORDER BY update_id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            saved,
+            vec![
+                (40, None),
+                (41, Some("album".into())),
+                (42, Some("album".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_or_callback_album_metadata_cannot_change_the_original_payload() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let mut quoted = serde_json::to_value(input(40, 100, "Reply")).unwrap();
+        quoted["message"]["reply_to_message"] = serde_json::json!({
+            "message_id": 30, "caption": "Photo", "media_group_id": "album",
+        });
+        let sender = quoted["message"]["from"].clone();
+        let mut callback_message = quoted["message"].clone();
+        callback_message["media_group_id"] = serde_json::json!("album");
+        let callback = serde_json::json!({
+            "update_id": 41,
+            "callback_query": {
+                "id": "callback", "from": sender, "message": callback_message, "data": "fixture",
+            },
+        });
+        for (id, raw) in [(40, quoted), (41, callback)] {
+            let input: crate::telegram::Update = serde_json::from_value(raw).unwrap();
+            assert!(store.admit_update(&input).unwrap());
+            let mut predecessor = input.clone();
+            if let Some(message) = predecessor
+                .callback_query
+                .as_mut()
+                .and_then(|callback| callback.message.as_mut())
+            {
+                message.media_group_id = None;
+            }
+            assert!(!store.admit_update(&predecessor).unwrap());
+            let saved: (String, Option<String>) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT payload_json,media_group_id FROM incoming_updates WHERE update_id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, (serde_json::to_string(&predecessor).unwrap(), None));
+        }
+    }
+
+    #[test]
+    fn forwarded_origin_journal_is_immutable_and_predecessor_compatible() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let predecessor = input(40, 100, "Forwarded data");
+        let mut modern = predecessor.clone();
+        modern.forwarded_origin = Some(serde_json::json!({
+            "type":"hidden_user", "sender_user_name":"Original author", "date":1
+        }));
+        assert!(store.admit_update(&modern).unwrap());
+        assert!(!store.admit_update(&predecessor).unwrap());
+        assert!(!store.admit_update(&modern).unwrap());
+        let saved: (String, String) = store.conn.lock().unwrap().query_row(
+            "SELECT payload_json,forwarded_origin_json FROM incoming_updates WHERE update_id=40",
+            [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert_eq!(saved.0, serde_json::to_string(&predecessor).unwrap());
+        assert_eq!(
+            saved.1,
+            modern.forwarded_origin.as_ref().unwrap().to_string()
+        );
+        modern.forwarded_origin.as_mut().unwrap()["date"] = serde_json::json!(2);
+        assert!(store.admit_update(&modern).is_err());
     }
 
     #[test]
@@ -2266,12 +3172,12 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(notice.contains("Native execution and delivery are unconfirmed."));
-        assert!(notice.contains("Check the original outcome before retrying."));
+        assert!(notice.contains("Native execution and delivery remain unconfirmed"));
+        assert!(notice.contains("inspect the original before retrying"));
     }
 
     #[test]
-    fn keeps_fresh_running_turns_on_startup() {
+    fn recovers_fresh_predecessor_turns_after_exclusive_claim() {
         let tmp = NamedTempFile::new().unwrap();
         let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
         let session = store
@@ -2293,10 +3199,10 @@ mod tests {
         let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
         let session = store.get_session(session.key).unwrap().unwrap();
 
-        assert!(session.busy);
+        assert!(!session.busy);
         assert_eq!(
             store.turn_status(turn_id).unwrap().as_deref(),
-            Some("running")
+            Some("failed")
         );
     }
 
@@ -2381,6 +3287,21 @@ mod tests {
         assert_eq!(retry.from_user_id, 200);
         assert_eq!(retry.prompt, "hello");
         assert!(retry.review_mode.is_none());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                [turn_id],
+            )
+            .unwrap();
+        assert!(
+            store
+                .retry_request_for_turn(turn_id, session.key, 200)
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn human_interactions_recover_tasks_without_resurrecting_native_channels() {

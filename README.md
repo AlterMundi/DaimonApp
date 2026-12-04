@@ -1,84 +1,33 @@
-# <div align="center">🤖 DaimonApp</div>
+# DaimonApp
 
-<div align="center">
-  <strong>The Daimon app: conversation, voice and coordinated native work.</strong>
-</div>
+DaimonApp is a conversation and work surface for a human and their daimon.
+A topic is a durable place for ongoing work. It keeps its own identity and
+history as people move between Conversation, voice, and optionally Telegram.
 
-<div align="center">
-  Web and mobile conversation. Persistent sessions. Voice and attachments. Native work coordination. Optional Telegram access.
-</div>
+- **DaimonApp** provides the user-facing Conversation, voice, attachments, and
+  session controls.
+- **DaimonGateway** retains inputs, topic bindings, and outcomes. It routes
+  work to an enrolled native harness and projects the results back to clients.
+- **TeleDaimon** is the Telegram transport for paired Gateway deployments.
+  Standalone Telecodex deployments and existing configuration names are
+  supported for compatibility.
 
-**DaimonApp** is the project and repository name. The user-facing app and future
-store listing are named **Daimon**. The project grew from Telecodex; existing
-`telecodex` executables, configuration keys and deployment paths remain compatible.
-The [product roadmap](docs/interaction-roadmap.md) retains the pending separation
-of the app/backend from Telegram-specific support. Renaming does not imply that
-this refactor or a store publication has happened.
+Codex supports the original native integration. Selected Claude Code,
+Antigravity, and Goose paths have their own deployment and verification
+requirements. Available controls depend on the selected harness and adapter.
+See the [ACP adapter notes](adapters/acp/README.md) and the operator guide
+for current integration and qualification limits.
 
-<br />
+Start with the [documentation index](docs/README.md), the
+[Interaction operator guide](docs/interaction.md), or the
+[Telegram quick start](#-quick-start) for standalone Codex.
+The qualified source toolchain is [Rust 1.95.0](rust-toolchain.toml).
+DaimonApp is distributed under the [MIT License](LICENSE).
+The project grew from Telecodex. The [Russian legacy guide](README.ru.md)
+describes that original interface.
 
-<div align="center">
-
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-000000?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
-[![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?style=for-the-badge&logo=telegram)](https://core.telegram.org/bots/api)
-[![SQLite](https://img.shields.io/badge/SQLite-Storage-003B57?style=for-the-badge&logo=sqlite)](https://www.sqlite.org/)
-[![Codex CLI](https://img.shields.io/badge/Codex-Local%20CLI-111111?style=for-the-badge)](https://github.com/openai/codex)
-[![License: MIT](https://img.shields.io/badge/License-MIT-EA580C?style=for-the-badge)](./LICENSE)
-
-</div>
-
-<div align="center">
-
-[🇷🇺 Русская версия](./README.ru.md) • [📄 MIT License](./LICENSE)
-
-</div>
-
----
-
-## Maintained tribal fork
-
-AlterMundi maintains this fork for a dedicated human Telegram channel into the existing native Codex harness. See [deployment and continuity](docs/tribal-deployment.md) and [private-topic configuration](tribal.toml.example). Portable setup is distributed through AlterMundi/Skills. The qualified toolchain is Rust1.95.0; text builds use `--locked --no-default-features`.
-
-An optional [compact activity indicator](docs/activity-indicator.md) shows tools,
-agent waits and native activity even for turns already running, without restarting
-the bridge or enabling unfinished answer previews.
-
-An opt-in [reaction capture experiment](docs/reaction-capture.md) preserves
-Telegram reaction events in the private input journal without invoking Codex.
-Native delivery in private bot topics still requires a real controlled exchange.
-
-The opt-in [Nexus Mini App adapter](docs/nexus-conversation.md) brings selected
-human contributions into an existing native topic, retaining source references,
-observed replies and receipt-only recovery without resetting the conversation.
-
-Operator-enrolled [conversation devices](docs/interaction-companion.md) can use the same input/audio APIs with revocable interaction-only credentials. Local button/capture implementation and physical acceptance remain separate.
-
-The opt-in [voice input adapter](docs/interaction-voice.md) commits attributed
-file transcriptions in the integrating conversation while text controls remain
-responsive.
-
-## ✨ What it is
-
-**Telecodex** is a Rust bridge that connects a local `codex` CLI instance to Telegram.
-
-It turns Telegram chats and forum topics into lightweight remote workspaces where you can:
-
-- talk to Codex from your phone or desktop Telegram client,
-- keep separate sessions per chat/topic,
-- switch between existing Codex threads,
-- send files and media into a turn,
-- receive streamed progress and generated artifacts back in Telegram.
-
-No webhook infrastructure. No browser dependency. No cloud relay between Telegram and your local Codex process.
-
-## 🔥 Why it is useful
-
-- **Remote terminal vibe, but usable**: Telegram becomes the UI, Codex stays local.
-- **Topic-aware sessions**: each forum topic can map to its own workspace/session.
-- **Safer multi-user access**: SQLite-backed allowlist with `admin` and `user` roles.
-- **Practical file flow**: attachments go into a turn inbox, output files come back automatically.
-- **Session memory without chaos**: import local Codex Desktop/CLI history by `cwd`.
-- **Codex-first runtime**: Telecodex mirrors Codex sessions and settings instead of running its own local scheduler.
+The sections below document the existing Telegram and Codex setup and commands.
+Use the linked operator guides for paired and multi-harness deployments.
 
 ## 🧠 Core capabilities
 
@@ -334,7 +283,7 @@ existing `$CODEX_HOME/<profile>.config.toml` for an exact chat/topic key:
 
 ```toml
 [[codex.session_profiles]]
-chat_id = 123456789
+# Set chat_id to the enrolled chat's numeric ID.
 topic_id = 12345
 profile = "qwen"
 reasoning_effort = "high"

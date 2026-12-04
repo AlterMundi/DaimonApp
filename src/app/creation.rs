@@ -1,12 +1,15 @@
 //! Create one justified destination through the existing topic/session adapter.
 use super::*;
-use crate::interaction::InputReference;
+use crate::{
+    files::workspace_marker_matches,
+    interaction::{EmptyTopicProfile, ForegroundEngine, InputReference},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
+    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["antigravity","claude","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +19,7 @@ struct Create {
     name: String,
     reason: String,
     context_selectors: Vec<String>,
+    empty_profile: Option<EmptyTopicProfile>,
 }
 
 /// Only fixed, non-sensitive pre-admission diagnostics cross the tool boundary.
@@ -33,6 +37,61 @@ pub(super) fn rejection(error: &anyhow::Error) -> Option<Value> {
         "kind":"creation_rejected","code":e.0,"stage":"before_intent",
         "message":e.1,"effect":"This call made no creation intent or topic mutation. Inspect creation_status for this original before correcting arguments; a prior or concurrent call may still exist."
     }))
+}
+
+pub(super) fn empty_workspace(
+    cfg: &crate::interaction::InteractionConfig,
+    selected: &EmptyTopicProfile,
+) -> Result<PathBuf> {
+    let unavailable = || {
+        PreflightRejection(
+            "empty_profile_unavailable",
+            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Claude requires the paired subscription worker. Claude, Qwen and MiniMax use their configured worker defaults.",
+        )
+    };
+    let engine = ForegroundEngine::for_harness(selected.harness).ok_or_else(unavailable)?;
+    let config = cfg
+        .foreground(engine)
+        .filter(|worker| worker.interaction_direct)
+        .ok_or_else(unavailable)?;
+    let path = config
+        .worker_command
+        .windows(2)
+        .find(|args| args[0] == "--profile" && Path::new(&args[1]).is_absolute())
+        .map(|args| &args[1])
+        .ok_or_else(unavailable)?;
+    let profile: Value = serde_json::from_slice(
+        &super::execution_status::profile_bytes(path).ok_or_else(unavailable)?,
+    )
+    .map_err(|_| unavailable())?;
+    let matches_profile = match engine {
+        ForegroundEngine::Antigravity => {
+            config.agy_cli
+                && profile["adapter"] == "agy"
+                && selected.model.as_deref().is_some_and(|model| {
+                    !model.trim().is_empty() && model.len() <= 128 && profile["model"] == model
+                })
+                && selected.effort.as_deref().is_some_and(|effort| {
+                    !effort.trim().is_empty() && effort.len() <= 32 && profile["effort"] == effort
+                })
+        }
+        ForegroundEngine::Claude => {
+            selected.model.is_none()
+                && selected.effort.is_none()
+                && profile["subscriptionEmail"]
+                    .as_str()
+                    .is_some_and(|email| !email.is_empty())
+        }
+        ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+            selected.model.is_none() && selected.effort.is_none()
+        }
+        _ => false,
+    };
+    anyhow::ensure!(matches_profile, unavailable());
+    let cwd = Path::new(profile["cwd"].as_str().ok_or_else(unavailable)?);
+    let actual = App::validate_independent_topic_workspace(cwd).map_err(|_| unavailable())?;
+    anyhow::ensure!(cwd == actual, unavailable());
+    Ok(actual)
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -123,7 +182,7 @@ pub(super) async fn create(
     args: Value,
     closed: &CancellationToken,
 ) -> Result<Value> {
-    create_selected(app, key, human, native, args, closed, false).await
+    create_selected(app, key, human, native, args, closed, CreationMode::Create).await
 }
 
 pub(super) async fn interview(
@@ -134,7 +193,22 @@ pub(super) async fn interview(
     args: Value,
     closed: &CancellationToken,
 ) -> Result<Value> {
-    create_selected(app, key, human, native, args, closed, true).await
+    create_selected(
+        app,
+        key,
+        human,
+        native,
+        args,
+        closed,
+        CreationMode::Interview,
+    )
+    .await
+}
+
+enum CreationMode {
+    Create,
+    Interview,
+    OwnerDirect(SessionKey),
 }
 
 async fn create_selected(
@@ -144,9 +218,21 @@ async fn create_selected(
     native: &str,
     args: Value,
     closed: &CancellationToken,
-    interview: bool,
+    mode: CreationMode,
 ) -> Result<Value> {
     let args: Create = serde_json::from_value(args)?;
+    let interview = matches!(mode, CreationMode::Interview);
+    let owner_origin = match mode {
+        CreationMode::OwnerDirect(origin) => Some(origin),
+        _ => None,
+    };
+    if args.empty_profile.is_some() && (interview || !args.context_selectors.is_empty()) {
+        return Err(PreflightRejection(
+            "empty_profile_context",
+            "An empty topic cannot import context or be an interview.",
+        )
+        .into());
+    }
     if interview && args.context_selectors.is_empty() {
         bail!("An interview requires at least one selected observer source");
     }
@@ -170,13 +256,24 @@ async fn create_selected(
         return Err(PreflightRejection("destination_unavailable", "The title already selects a destination or destination capacity is full. Inspect candidates; do not create a duplicate.").into());
     }
     args.input_ref.validate()?;
-    let (original, message) = shared.store.interaction_entry_original(
-        key,
-        human,
-        native,
-        &args.input_ref,
-        &format!("telegram:{}", shared.bot_id),
-    )?;
+    let channel = format!("telegram:{}", shared.bot_id);
+    let (original, message) = match owner_origin {
+        Some(origin) => shared.store.owner_empty_topic_direct_original(
+            key,
+            origin,
+            human,
+            &args.input_ref,
+            &channel,
+        )?,
+        None => shared.store.interaction_creation_original(
+            key,
+            human,
+            native,
+            &args.input_ref,
+            &channel,
+            !interview,
+        )?,
+    };
     if original.text.trim_start().starts_with('/')
         || message.as_ref().is_some_and(|message| {
             !(is_text_only_steer_candidate(message, &original.text)
@@ -235,6 +332,34 @@ async fn create_selected(
         context["limits"] = json!(
             "An independent interview from explicitly selected bounded historical evidence, not an exact native fork or the source's live state. Busy sources continue independently. Later corrections are not silently imported; select a new context explicitly. This does not publish content, transfer pending tasks/tools/goals or authorize source execution."
         );
+    }
+    if let Some(origin) = owner_origin {
+        context["owner_direct_origin"] = json!(origin);
+        context["owner_direct_channel"] = json!(channel);
+    }
+    if let Some(selection) = &args.empty_profile {
+        context["empty_profile"] = serde_json::to_value(selection)?;
+        context["empty_workspace"] = json!(empty_workspace(&cfg, selection)?);
+    }
+    if let Some(retained) =
+        shared
+            .store
+            .interaction_find_creation_for_input(key, human, args.input_ref.clone())?
+    {
+        for field in ["independent_workspace", "topic_workspace_root"] {
+            if let Some(workspace) = retained["intent"]["context"].get(field) {
+                context[field] = workspace.clone();
+            }
+        }
+    } else if let Some(root) = &cfg.topic_workspace_root {
+        context["topic_workspace_root"] = json!(App::validate_independent_topic_workspace(root)?);
+    } else if args.empty_profile.is_none()
+        && let Some(workspace) = &cfg.independent_topic_workspace
+    {
+        let path = App::validate_independent_topic_workspace(workspace)?;
+        context["independent_workspace"] = json!(path);
+    }
+    if interview {
         context = bound_interview_context(context)?;
     }
     let (operation, fresh) = shared.store.interaction_prepare_creation(
@@ -310,6 +435,32 @@ async fn execute_claimed(
     let intent = &operation["intent"];
     let name = intent["name"].as_str().context("Missing retained name")?;
     let reference: InputReference = serde_json::from_value(intent["input_update"].clone())?;
+    let retained_workspace = |field| -> Result<Option<PathBuf>> {
+        intent["context"][field]
+            .as_str()
+            .map(|stored| {
+                let stored = Path::new(stored);
+                let path = App::validate_independent_topic_workspace(stored)?;
+                anyhow::ensure!(path == stored, "Retained topic workspace changed");
+                Ok(path)
+            })
+            .transpose()
+    };
+    let empty: Option<EmptyTopicProfile> =
+        serde_json::from_value(intent["context"]["empty_profile"].clone())?;
+    let empty_cwd = empty
+        .as_ref()
+        .map(|selection| {
+            let cwd = empty_workspace(&super::routing::profile(shared)?, selection)?;
+            anyhow::ensure!(
+                intent["context"]["empty_workspace"] == json!(cwd),
+                "Selected empty topic workspace changed"
+            );
+            Ok::<_, anyhow::Error>(cwd)
+        })
+        .transpose()?;
+    let root = retained_workspace("topic_workspace_root")?;
+    let workspace = retained_workspace("independent_workspace")?;
     let topic = if operation["phase"] == "prepared" && !shared.config.telegram.enabled {
         let reserved = super::routing::profile(shared)?
             .targets
@@ -326,11 +477,11 @@ async fn execute_claimed(
                 shared.store.interaction_creation_start(id, human)
             })
             .await?;
-        app.record_created_topic(key.chat_id, &topic);
         // A confirmed effect is retained even if its source retired meanwhile.
         shared
             .store
             .interaction_creation_topic(id, human, topic.message_thread_id)?;
+        app.record_created_topic(key.chat_id, &topic);
         topic.message_thread_id
     } else if operation["phase"] == "topic_known" {
         operation["topic"]
@@ -349,14 +500,48 @@ async fn execute_claimed(
     template.codex_thread_id = None;
     template.force_fresh_thread = true;
     template.session_title = Some(name.into());
+    let target = SessionKey::new(key.chat_id, Some(topic));
+    let folder = root
+        .as_deref()
+        .map(|root| app.allocate_topic_workspace(root, name, target, human))
+        .transpose()?;
+    if let Some(workspace) = folder.clone().or(workspace) {
+        app.apply_independent_topic_workspace(&mut template, workspace);
+    }
+    if let Some(cwd) = empty_cwd {
+        // Claude accepts an owner-selected workspace per turn. Keep the
+        // directory of a newly allocated topic from its first native write.
+        if empty
+            .as_ref()
+            .is_none_or(|selection| selection.harness != crate::execution::Harness::Claude)
+            || folder.is_none()
+        {
+            app.apply_independent_topic_workspace(&mut template, cwd);
+        }
+        template.session_prompt = None;
+    }
     if intent["context"]["purpose"] == "interview" {
         template.session_prompt = Some(format!(
             "{}\n\nThis is an independent interview about the explicitly selected observer finding. The pinned original source window (or explicitly marked excerpts) and derived observer card are attributed context, not your firsthand experience or live source state. Respect any additional interview excerpt bounds; the full captured source remains retained separately. Explain what the supplied evidence supports, preserve uncertainty and ask for missing context. Source work, tools and goals are not transferred. Do not continue or modify the source task, publish its content or claim an exact native fork. Later source changes remain separate unless explicitly selected.",
             template.session_prompt.as_deref().unwrap_or_default()
         ));
     }
-    let target = SessionKey::new(key.chat_id, Some(topic));
-    app.initialize_topic_session(target, human, &template)?;
+    app.initialize_topic_session_with_folder(target, human, &template, folder.as_deref(), None)?;
+    if let Some(empty) = empty {
+        let binding = shared
+            .store
+            .interaction_empty_creation_finish(id, human, &empty)?;
+        anyhow::ensure!(
+            super::routing::profile(shared)?
+                .portable_route(target)
+                .is_some_and(|(engine, _)| engine.harness() == empty.harness),
+            "Empty topic execution binding unavailable"
+        );
+        telegram_ingress::release_created_topic(app, target)?;
+        return Ok(json!({"kind":"created_empty_destination",
+            "operation":shared.store.interaction_creation(id,human)?,
+            "selector":format!("t{topic}"),"binding":binding}));
+    }
     let instruction = shared.store.interaction_creation_finish(
         id,
         human,
@@ -366,24 +551,297 @@ async fn execute_claimed(
         .await
         .err()
         .map(|_| "Native delivery unconfirmed; inspect retained input, do not replay");
+    let transport_phase = shared
+        .store
+        .interaction_instruction(&instruction.id, human)?
+        .map(|current| current.phase);
+    if let Err(error) = shared
+        .store
+        .release_controller_creation(id, human)
+        .and_then(|()| telegram_ingress::release_created_topic(app, target))
+    {
+        tracing::warn!(%id, %error, "Created topic updates remain retained");
+    }
     Ok(
-        json!({"kind":"created_destination","operation":shared.store.interaction_creation(id,human)?,"selector":format!("t{topic}"),"instruction":instruction.id,"dispatch_error":error,"incorporation":"Creation and transport acceptance do not establish worker incorporation or completion"}),
+        json!({"kind":"created_destination","operation":shared.store.interaction_creation(id,human)?,"selector":format!("t{topic}"),"instruction":instruction.id,"transport_phase":transport_phase,"dispatch_error":error,"incorporation":"Creation and transport acceptance do not establish worker incorporation or completion"}),
     )
 }
 
-/// Authenticated operator recovery for one retained uncertain creation. This
-/// does not create a Telegram topic, change the original or resume any goal.
+pub(super) async fn complete_direct_topic(app: &App, human: i64, operation: &Value) -> Result<()> {
+    let id = operation["id"].as_str().context("Missing creation ID")?;
+    let result = bind_direct_topic(app, human, operation, id).await;
+    if result.is_err() {
+        app.shared.store.interaction_creation_suspend(id, human)?;
+    }
+    result
+}
+
+pub(super) fn topic_project_checkpoint(folder: &Path, claim: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+
+        const LIMIT: u64 = 8 * 1024;
+        let directory = crate::telegram::open_local_file(folder, folder, true).ok()?;
+        let owner = unsafe { libc::geteuid() };
+        let metadata = directory.metadata().ok()?;
+        if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            return None;
+        }
+        let read = |name: &std::ffi::CStr, limit: u64| -> Option<String> {
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            let file = unsafe { fs::File::from_raw_fd(fd) };
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file()
+                || metadata.uid() != owner
+                || metadata.mode() & 0o077 != 0
+                || metadata.nlink() != 1
+                || metadata.len() > limit
+            {
+                return None;
+            }
+            let mut contents = String::new();
+            file.take(limit + 1).read_to_string(&mut contents).ok()?;
+            (contents.len() as u64 <= limit).then_some(contents)
+        };
+        if read(c".daimon-topic", claim.len() as u64)? != claim {
+            return None;
+        }
+        let checkpoint = read(c"CONTINUITY.md", LIMIT)?;
+        (!checkpoint.trim().is_empty() && !checkpoint.contains('\0')).then_some(checkpoint)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (folder, claim);
+        None
+    }
+}
+
+pub(super) fn publish_workspace_folder(root: &Path, path: &Path, claim: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            anyhow::ensure!(
+                workspace_marker_matches(path, claim)?,
+                "Workspace is already in use"
+            );
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let staging = root.join(format!(".daimon-topic-{claim}"));
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    match directory.create(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    if !workspace_marker_matches(&staging, claim)? {
+        let mut marker = tempfile::NamedTempFile::new_in(&staging)?;
+        std::io::Write::write_all(&mut marker, claim.as_bytes())?;
+        marker.as_file().sync_all()?;
+        marker.persist_noclobber(staging.join(".daimon-topic"))?;
+    }
+    #[cfg(unix)]
+    fs::File::open(&staging)?.sync_all()?;
+    rename_workspace_noreplace(&staging, path)?;
+    #[cfg(unix)]
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+fn rename_workspace_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+        // Both paths are sibling paths. Never replace a directory installed by
+        // a different operation in the interval before publication.
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result =
+            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (source, destination);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+async fn bind_direct_topic(app: &App, human: i64, operation: &Value, id: &str) -> Result<()> {
+    let intent = &operation["intent"];
+    let entry: SessionKey = serde_json::from_value(intent["entry"].clone())?;
+    let chat = intent["target_chat"]
+        .as_i64()
+        .context("Missing destination chat")?;
+    let name = intent["name"].as_str().context("Missing topic title")?;
+    let root = Path::new(
+        intent["context"]["topic_workspace_root"]
+            .as_str()
+            .context("Missing topic root")?,
+    );
+    anyhow::ensure!(
+        App::validate_independent_topic_workspace(root)? == root,
+        "Retained topic workspace changed"
+    );
+    let shared = &app.shared;
+    let topic = match operation["phase"].as_str() {
+        Some("prepared") => {
+            let receipt = shared
+                .telegram
+                .create_forum_topic_checked(chat, name, || {
+                    shared.store.interaction_creation_start(id, human)
+                })
+                .await?;
+            shared
+                .store
+                .interaction_creation_topic(id, human, receipt.message_thread_id)?;
+            app.record_created_topic(chat, &receipt);
+            receipt.message_thread_id
+        }
+        Some("topic_known") => operation["topic"]
+            .as_i64()
+            .context("Missing topic receipt")?,
+        _ => bail!("Topic creation is not claimed"),
+    };
+    let key = SessionKey::new(chat, Some(topic));
+    let mut template = shared
+        .store
+        .get_session(entry)?
+        .context("Source topic is unavailable")?;
+    template.codex_thread_id = None;
+    template.force_fresh_thread = true;
+    template.session_title = Some(name.into());
+    let folder = app.allocate_topic_workspace(root, name, key, human)?;
+    app.apply_independent_topic_workspace(&mut template, folder.clone());
+    app.initialize_topic_session_with_folder(key, human, &template, Some(&folder), Some(id))?;
+    if let Err(error) = telegram_ingress::release_created_topic(app, key) {
+        tracing::warn!(%id, %error, "Created topic updates remain retained");
+    }
+    for (chat, thread, text) in [
+        (chat, Some(topic), "New conversation ready.".to_owned()),
+        (
+            entry.chat_id,
+            Some(entry.thread_id).filter(|id| *id != 0),
+            format!("Created topic {name}. Open it to start an independent conversation."),
+        ),
+    ] {
+        if let Err(error) = app.send_plain_status(chat, thread, &text).await {
+            tracing::warn!(%id, %error, "Could not deliver ready topic notice");
+        }
+    }
+    Ok(())
+}
+
+/// Authenticated owner creation and recovery through the same retained writer.
 pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
     let parts: Vec<_> = args.split_whitespace().collect();
     let cfg = super::routing::profile(&app.shared)?;
     anyhow::ensure!(cfg.human_id == human, "Creation owner mismatch");
+    if let Some(payload) = args.strip_prefix("empty ") {
+        let mut request: Value = serde_json::from_str(payload)?;
+        let origin_topic = request
+            .as_object_mut()
+            .and_then(|fields| fields.remove("origin_topic"))
+            .map(serde_json::from_value::<i64>)
+            .transpose()?;
+        let selected: Create = serde_json::from_value(request.clone())?;
+        anyhow::ensure!(
+            selected.empty_profile.is_some() && selected.context_selectors.is_empty(),
+            "Owner creation requires a selected worker and no imported context"
+        );
+        let key = cfg.entry();
+        if let Some(topic) = origin_topic {
+            let origin = SessionKey::new(key.chat_id, Some(topic));
+            let native = app
+                .shared
+                .store
+                .owner_empty_topic_entry_native(key, human)?;
+            return create_selected(
+                app,
+                key,
+                human,
+                &native,
+                request,
+                &app.shared.shutdown,
+                CreationMode::OwnerDirect(origin),
+            )
+            .await;
+        }
+        let native =
+            app.shared
+                .store
+                .owner_empty_topic_relay_native(key, human, &selected.input_ref)?;
+        return create(app, key, human, &native, request, &app.shared.shutdown).await;
+    }
+    if let ["status-original", update] = parts.as_slice() {
+        let reference = InputReference::Telegram(update.parse()?);
+        return Ok(app
+            .shared
+            .store
+            .interaction_find_creation_for_input(cfg.entry(), human, reference.clone())?
+            .unwrap_or_else(|| json!({"phase":"not_found","input_ref":reference})));
+    }
+    if let ["status-update", update] = parts.as_slice() {
+        return app
+            .shared
+            .store
+            .direct_topic_by_update(human, cfg.chat_id, update.parse()?);
+    }
     let [verb, id, tail @ ..] = parts.as_slice() else {
         bail!("Expected creation status ID, reconcile ID EVENT_UPDATE or resume ID");
     };
     let op = app.shared.store.interaction_creation(id, human)?;
     let key: SessionKey = serde_json::from_value(op["intent"]["entry"].clone())?;
-    anyhow::ensure!(key == cfg.entry(), "Creation belongs to another entry");
+    let direct = op["intent"]["kind"] == "telegram_topic";
+    anyhow::ensure!(
+        if direct {
+            op["intent"]["target_chat"] == cfg.chat_id
+        } else {
+            key == cfg.entry()
+        },
+        "Creation belongs to another entry"
+    );
     if *verb == "status" && tail.is_empty() {
+        return Ok(op);
+    }
+    if *verb == "resume" && tail.is_empty() && op["phase"] == "ready" {
+        let topic = op["topic"].as_i64().context("Missing confirmed topic")?;
+        let target = SessionKey::new(cfg.chat_id, Some(topic));
+        anyhow::ensure!(
+            app.shared.store.session_creator(target)? == human,
+            "Topic owner changed"
+        );
+        telegram_ingress::release_created_topic(app, target)?;
         return Ok(op);
     }
     anyhow::ensure!(
@@ -391,9 +849,6 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
         "Telegram service receipt requires its configured bot"
     );
     let reference: InputReference = serde_json::from_value(op["intent"]["input_update"].clone())?;
-    let native = op["intent"]["entry_native"]
-        .as_str()
-        .context("Missing original native binding")?;
     match (*verb, tail) {
         ("reconcile", [event]) => {
             let reserved = cfg.targets.iter().map(|t| t.topic_id).collect::<Vec<_>>();
@@ -409,11 +864,28 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
             }
         }
         ("resume", []) => anyhow::ensure!(
-            op["topic"].as_i64().is_some() && op["phase"] == "retained_topic",
-            "Only a confirmed retained topic may resume here; inspect existing instructions"
+            (op["topic"].as_i64().is_some() && op["phase"] == "retained_topic")
+                || (direct && op["phase"] == "retained_unsent"),
+            "Only a confirmed topic or a known-unsent direct command may resume here"
         ),
         _ => bail!("Expected creation status ID, reconcile ID EVENT_UPDATE or resume ID"),
     }
+    if direct {
+        let (operation, claimed) = app.shared.store.claim_creation_resume(
+            key,
+            human,
+            reference,
+            &CancellationToken::new(),
+            true,
+        )?;
+        if claimed {
+            complete_direct_topic(app, human, &operation).await?;
+        }
+        return app.shared.store.interaction_creation(id, human);
+    }
+    let native = op["intent"]["entry_native"]
+        .as_str()
+        .context("Missing original native binding")?;
     resume(
         app,
         key,
@@ -425,9 +897,241 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     .await
 }
 
+pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
+    // Migration commands take an ID; set-cwd and plan keep a trailing path intact.
+    let limit = if matches!(args.split(' ').next(), Some("prepare" | "commit" | "abort")) {
+        5
+    } else {
+        4
+    };
+    let parts: Vec<_> = args.splitn(limit, ' ').collect();
+    let topic = parts
+        .get(1)
+        .context("A specific topic is required")?
+        .parse::<i64>()?;
+    anyhow::ensure!(topic > 0, "A specific topic is required");
+    let key = SessionKey::new(cfg.chat_id, Some(topic));
+    match parts.as_slice() {
+        ["status", _] => workspace_for_topic(app, key, human, None),
+        ["adopt", _, session] => workspace_for_topic(app, key, human, Some(session.parse()?)),
+        ["set-cwd", _, session, path] => set_topic_cwd(app, key, human, session.parse()?, path),
+        ["plan", _, session] => workspace_migration_plan(app, key, human, session.parse()?, None),
+        ["plan", _, session, repo] => {
+            workspace_migration_plan(app, key, human, session.parse()?, Some(repo))
+        }
+        ["prepare", _, session, id] => {
+            super::workspace_migration::prepare(app, key, human, session.parse()?, id, None)
+        }
+        ["prepare", _, session, id, repo] => {
+            super::workspace_migration::prepare(app, key, human, session.parse()?, id, Some(repo))
+        }
+        ["commit", _, session, id] => {
+            super::workspace_migration::commit(app, key, human, session.parse()?, id)
+        }
+        ["abort", _, session, id] => {
+            super::workspace_migration::abort(app, key, human, session.parse()?, id)
+        }
+        _ => bail!(
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID or abort TOPIC SESSION_ID MIGRATION_ID"
+        ),
+    }
+}
+
+pub(super) fn workspace_migration_plan(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+    repository: Option<&str>,
+) -> Result<Value> {
+    let binding = workspace_for_topic(app, key, human, None)?;
+    let cfg = super::routing::profile(&app.shared)?;
+    let root = cfg
+        .topic_workspace_root
+        .as_deref()
+        .context("No topic workspace root selected")?;
+    let root = App::validate_independent_topic_workspace(root)?;
+    let current = app
+        .shared
+        .store
+        .get_session(key)?
+        .filter(|row| row.id == session && binding["session_id"] == session)
+        .context("Topic session changed")?;
+    let store = &app.shared.store;
+    let observation = store
+        .interaction_observation(key, human)?
+        .filter(|value| value.session_id == session)
+        .context("Topic execution changed")?;
+    let repository = repository
+        .map(|path| -> Result<Value> {
+            let (repo, commit) = super::workspace_migration::canonical_repository(path, &root)?;
+            Ok(json!({"origin":repo,"commit":commit,"locator":format!("git:{}",repo.display())}))
+        })
+        .transpose()?;
+    let harness = cfg
+        .portable_route(key)
+        .map(|(engine, _)| engine.harness().name())
+        .unwrap_or("codex");
+    Ok(json!({
+        "schema":"daimon.topic-workspace-migration-plan/v1",
+        "workspace":binding,
+        "workspace_root":root,
+        "repository":repository,
+        "harness":harness,
+        "execution":observation.execution,
+        "last_retained_native_item":observation.native_item,
+        "active":current.busy || observation.local_turn.as_ref().is_some_and(|(_, phase, _)| phase == "running"),
+        "writer_held":store.native_writer_held(key)?,
+        "native_relocation":"requires_exact_resume_proof",
+        "changes_applied":false,
+    }))
+}
+
+pub(super) fn set_topic_cwd(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+    path: &str,
+) -> Result<Value> {
+    let binding = workspace_for_topic(app, key, human, None)?;
+    anyhow::ensure!(binding["session_id"] == session, "Topic session changed");
+    let cwd = App::validate_independent_topic_workspace(Path::new(path))?;
+    let cfg = super::routing::profile(&app.shared)?;
+    if topic_workspace_pinned(&app.shared.store, &cfg, key, human)? {
+        anyhow::ensure!(
+            binding["working_directory"] == json!(cwd),
+            "The selected worker requires its configured directory"
+        );
+    }
+    app.shared
+        .store
+        .set_owned_topic_cwd(key, human, session, &cwd)?;
+    workspace_for_topic(app, key, human, None)
+}
+
+pub(super) fn topic_workspace_pinned(
+    store: &crate::store::Store,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+) -> Result<bool> {
+    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
+        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+            || worker.agy_cli
+            || worker.goose_topic_store_id.is_some()
+    });
+    let pinned_empty_worker = store
+        .empty_topic_profile(key, human)?
+        .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
+    Ok(fixed_worker || pinned_empty_worker)
+}
+
+pub(super) fn workspace_for_topic(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    expected: Option<i64>,
+) -> Result<Value> {
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(
+        cfg.human_id == human && cfg.chat_id == key.chat_id && key.thread_id > 0,
+        "Topic workspace owner mismatch"
+    );
+    let store = &app.shared.store;
+    store.conversation_request_binding(human, key)?;
+    let current = store
+        .get_session(key)?
+        .context("Topic session is unavailable")?;
+    if let Some(id) = expected {
+        anyhow::ensure!(id == current.id, "Topic session changed before adoption");
+        let root = cfg
+            .topic_workspace_root
+            .as_deref()
+            .context("No conversation folder root selected")?;
+        let root = App::validate_independent_topic_workspace(root)?;
+        let title = current.session_title.as_deref().unwrap_or("Topic");
+        app.reserve_topic_workspace(&root, title, key, human, Some(id))?;
+    }
+    let session = store
+        .get_session(key)?
+        .context("Topic session is unavailable")?;
+    anyhow::ensure!(session.id == current.id, "Topic session changed");
+    store.conversation_request_binding(human, key)?;
+    let claim = store.topic_folder_claim(key, human)?;
+    let folder_ready = claim.as_ref().is_some_and(|(path, marker)| {
+        workspace_marker_matches(path, marker).is_ok_and(|matches| matches)
+    });
+    Ok(json!({"topic":key.thread_id,"session_id":session.id,
+        "conversation_folder":claim.map(|(path,_)| path),
+        "folder_ready":folder_ready,"working_directory":session.cwd}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn project_checkpoint_requires_the_claimed_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = root.path().join(".daimon-topic");
+        let checkpoint = root.path().join("CONTINUITY.md");
+        fs::write(&marker, "claim").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(topic_project_checkpoint(root.path(), "claim").is_none());
+        symlink(&marker, &checkpoint).unwrap();
+        assert!(topic_project_checkpoint(root.path(), "claim").is_none());
+        fs::remove_file(&checkpoint).unwrap();
+        fs::write(&checkpoint, "Verified branch and commit.").unwrap();
+        fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(topic_project_checkpoint(root.path(), "other").is_none());
+        assert_eq!(
+            topic_project_checkpoint(root.path(), "claim").as_deref(),
+            Some("Verified branch and commit.")
+        );
+        fs::write(checkpoint, "x".repeat(8 * 1024 + 1)).unwrap();
+        assert!(topic_project_checkpoint(root.path(), "claim").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn topic_workspace_recovers_a_staged_folder_and_refuses_an_unrelated_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let claim = Uuid::now_v7().to_string();
+        let staging = root.path().join(format!(".daimon-topic-{claim}"));
+        let final_path = root.path().join("Design--100-42");
+        fs::create_dir(&staging).unwrap();
+        fs::create_dir(&final_path).unwrap();
+        assert!(publish_workspace_folder(root.path(), &final_path, &claim).is_err());
+        assert!(staging.is_dir());
+        assert!(
+            final_path
+                .join(".daimon-topic")
+                .try_exists()
+                .is_ok_and(|exists| !exists)
+        );
+        fs::remove_dir(&final_path).unwrap();
+        publish_workspace_folder(root.path(), &final_path, &claim).unwrap();
+        assert!(!staging.exists());
+        assert!(workspace_marker_matches(&final_path, &claim).unwrap());
+        publish_workspace_folder(root.path(), &final_path, &claim).unwrap();
+    }
 
     #[test]
     fn titles_preserve_human_spaces_and_rejections_are_safe() {

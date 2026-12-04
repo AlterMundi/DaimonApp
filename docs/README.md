@@ -1,0 +1,14 @@
+# DaimonApp documentation
+
+| If you want to… | Start here |
+| --- | --- |
+| Operate Conversation, enroll a topic, or select a harness | [Interaction operator guide](interaction.md) |
+| Understand which service owns inputs and delivery | [Routing ownership](interaction-routing-ownership.md), [Telegram convergence](telegram-convergence.md) |
+| Install or restore a paired deployment | [Deployment and continuity](tribal-deployment.md), [native delivery recovery](native-delivery-recovery.md) |
+| Find implemented and candidate harness capabilities | [ACP adapter notes](../adapters/acp/README.md), [native settings](native-settings.md) |
+| Follow Telegram activity or control a session | [Activity indicator](activity-indicator.md), [session stop](session-stop.md), [native goals](native-goals.md) |
+| Bind a workspace and recover project context | [Topic workspaces](interaction-session-workspace.md), [project checkpoints](project-checkpoint-shadow.md) |
+| Build a Conversation client or integrate a projection | [Conversation surface](conversation-surface.md), [native clients](interaction-native-clients.md), [topic projections](topic-projections.md) |
+| Use the shared client API or publish to Home from a topic | [Gateway client API v1](gateway-client-api-v1.md) |
+| Work with voice, uploads or generated files | [Voice](interaction-voice.md), [conversation files](conversation-files.md), [retained artifacts](retained-artifacts.md) |
+| Run checks or trace current development | [Contributing](../CONTRIBUTING.md), [qualification](interaction-qualification.md), [roadmap](interaction-roadmap.md), [release records](releases/) |

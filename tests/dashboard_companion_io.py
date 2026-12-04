@@ -75,7 +75,7 @@ class Companion(unittest.TestCase):
         self.web_only()
         self.provider.conversation_inputs=lambda before,direction:{'items':[],'more':False}
         calls=[]
-        self.provider.conversation_input_submit=lambda body:calls.append(body) or {'phase':'queued'}
+        self.provider.conversation_input_submit=lambda body, **grant:calls.append((body, grant)) or {'phase':'queued'}
         identity={'contract':'dm.home-session/v1','origin':self.config['origin'],
                   'expires':int(time.time())+3600,
                   'actor':{'kind':'human','ref':'human:telegram:100'}}
@@ -92,11 +92,35 @@ class Companion(unittest.TestCase):
             self.assertEqual(self.client.post('/api/interaction/inputs',json=payload,headers={**write,'Origin':'https://other.test'}).status_code,403)
             self.assertEqual(calls,[])
             self.assertEqual(self.client.post('/api/interaction/inputs',json=payload,headers=write).status_code,200)
-            self.assertEqual(calls,[payload])
+            self.assertEqual(calls,[(payload,{'private_host_access':True})])
+            claude={**payload, 'id':str(uuid.uuid4()), 'target':'claude'}
+            self.assertEqual(self.client.post('/api/interaction/inputs',json=claude,headers=write).status_code,200)
+            self.assertEqual(calls[-1],(claude,{'private_host_access':True}))
+            self.provider.conversation_input_retry=lambda ident, body, **grant: calls.append((ident, grant)) or {'phase':'queued'}
+            response=self.client.post('/api/interaction/inputs/'+claude['id']+'/retry',json={},headers=write)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(calls[-1],(claude['id'],{'paired':True}))
             identity['actor']['ref']='human:telegram:101'
             self.assertEqual(self.client.get('/api/interaction/access',headers=headers).status_code,403)
         for route in ['/api/session','/api/alerts/attention']:
             self.assertEqual(self.client.post(route,json={'init_data':'100'},headers=headers).status_code,403)
+
+    def test_companion_can_select_claude_without_owning_host_tools(self):
+        calls=[]
+        self.provider.conversation_input_submit=lambda body, **grant:calls.append((body, grant)) or {'phase':'queued'}
+        payload={'id':str(uuid.uuid4()),'text':'Synthetic device original','target':'claude'}
+        response=self.client.post('/api/interaction/inputs',json=payload,headers=self.headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(calls,[(payload,{'private_host_access':False})])
+        plain={k:v for k,v in payload.items() if k!='target'}
+        plain['id']=str(uuid.uuid4())
+        response=self.client.post('/api/interaction/inputs',json=plain,headers=self.headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(calls[-1],(plain,{'private_host_access':False}))
+        self.provider.conversation_input_retry=lambda ident, body, **grant: calls.append((ident, grant)) or {'phase':'queued'}
+        response=self.client.post('/api/interaction/inputs/'+plain['id']+'/retry',json={},headers=self.headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(calls[-1],(plain['id'],{'paired':False}))
 
     def test_web_only_configuration_requires_explicit_scope_and_native_transport_off(self):
         self.web_only()
@@ -211,13 +235,33 @@ class Companion(unittest.TestCase):
     def test_malformed_identity_response_is_unavailable_not_expired(self):
         from dashboard.home_auth import identity_response
         for body in (b'{', b'\xff'):
-            with patch('dashboard.home_auth.http.client.HTTPSConnection') as connection:
-                response=connection.return_value.getresponse.return_value
-                response.status=200;response.read.return_value=body
-                response.headers.get_content_type.return_value='application/json'
+            reply = httpx.Response(200, headers={'Content-Type':'application/json'},
+                                   stream=httpx.ByteStream(body))
+            with patch('dashboard.home_auth._identity_transport.handle_request', return_value=reply):
                 with self.assertRaises(OSError):
                     identity_response('https://home.example.test','h'*43)
-                connection.return_value.close.assert_called_once()
+                self.assertTrue(reply.is_closed)
+
+    def test_identity_transport_sends_current_cookie_without_adopting_response_cookies(self):
+        from dashboard.home_auth import identity_response
+        responses = [
+            httpx.Response(200, headers={'Content-Type':'application/json',
+                                        'Set-Cookie':'__Host-home=not-the-browser-session'},
+                           stream=httpx.ByteStream(b'{}')),
+            httpx.Response(401, headers={'Content-Type':'application/json'},
+                           stream=httpx.ByteStream(b'{"detail":"human_browser_required"}')),
+        ]
+        with patch('dashboard.home_auth._identity_transport.handle_request',
+                   side_effect=responses) as handle:
+            self.assertEqual(identity_response('https://home.example.test', 'h'*43), {})
+            with self.assertRaisesRegex(ValueError, 'Shared sign-in required'):
+                identity_response('https://home.example.test', 'x'*43)
+        requests = [call.args[0] for call in handle.call_args_list]
+        self.assertEqual([(r.method, str(r.url)) for r in requests],
+                         [('GET', 'https://home.example.test/access/identity')]*2)
+        self.assertEqual([r.headers['cookie'] for r in requests],
+                         ['__Host-home='+'h'*43, '__Host-home='+'x'*43])
+        self.assertTrue(all(response.is_closed for response in responses))
 
     def test_shared_access_only_offers_sign_in_for_home_session_refusal(self):
         self.config['shared_auth']={'enabled':True,'home_origin':'https://home.example.test'}
@@ -232,27 +276,22 @@ class Companion(unittest.TestCase):
             (401, 'application/json', b'{"detail":"human_browser_required"}' + b' ' * 8193, 503),
             (503, 'application/json', b'{"detail":"human_browser_required"}', 503),
         ):
+            reply=httpx.Response(raw_status,headers={'Content-Type':media},stream=httpx.ByteStream(payload))
             with self.subTest(raw_status=raw_status, media=media, expected=expected), patch(
-                'dashboard.home_auth.http.client.HTTPSConnection'
-            ) as connection:
-                reply=connection.return_value.getresponse.return_value
-                reply.status=raw_status
-                reply.headers.get_content_type.return_value=media
-                reply.read.return_value=payload
+                'dashboard.home_auth._identity_transport.handle_request',return_value=reply
+            ):
                 response=self.client.get('/api/interaction/access',headers=headers)
                 self.assertEqual(response.status_code,expected,response.text)
                 if expected==503:
                     self.assertEqual(response.json(),{'detail':'Shared authentication unavailable; retry shortly'})
-                connection.return_value.close.assert_called_once()
-        with patch('dashboard.home_auth.http.client.HTTPSConnection') as connection:
-            reply=connection.return_value.getresponse.return_value
-            reply.status=200
-            reply.headers.get_content_type.return_value='application/json'
-            reply.read.return_value=json.dumps({
-                'contract':'dm.home-session/v1','origin':'https://home.example.test',
-                'expires':int(time.time())+3600,
-                'actor':{'ref':'human:telegram:100','kind':'human','name':'Fixture'},
-            }).encode()
+                self.assertTrue(reply.is_closed)
+        payload=json.dumps({
+            'contract':'dm.home-session/v1','origin':'https://home.example.test',
+            'expires':int(time.time())+3600,
+            'actor':{'ref':'human:telegram:100','kind':'human','name':'Fixture'},
+        }).encode()
+        reply=httpx.Response(200,headers={'Content-Type':'application/json'},stream=httpx.ByteStream(payload))
+        with patch('dashboard.home_auth._identity_transport.handle_request',return_value=reply):
             response=self.client.get('/api/interaction/access',headers=headers)
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(response.json()['actor_ref'],'human:telegram:100')
@@ -266,7 +305,7 @@ class Companion(unittest.TestCase):
         self.provider.conversation_telegram_inputs=lambda before,direction: {'items':[], 'read_only':True}
         self.provider.conversation_input_trace=lambda ident: {'id':ident,'read_only':True}
         submitted=[]
-        self.provider.conversation_input_submit=lambda body: submitted.append(body) or {'phase':'queued'}
+        self.provider.conversation_input_submit=lambda body, **grant: submitted.append(body) or {'phase':'queued'}
         token='h'*43
         headers={'Host':'home.example.test','Cookie':'__Host-home='+token,
                  'Origin':'https://home.example.test'}
@@ -653,6 +692,81 @@ class Companion(unittest.TestCase):
         self.assertEqual(self.client.post('/api/interaction/audio',json={**self.body,'text':'unowned words'},headers=self.headers).status_code,409)
         self.assertEqual(len(self.speech.calls),0)
 
+    def test_completed_wav_skips_only_the_generation_authorization(self):
+        self.web_only()
+        identity={'contract':'dm.home-session/v1','origin':self.config['origin'],
+                  'expires':int(time.time())+3600,
+                  'actor':{'kind':'human','ref':'human:telegram:100'}}
+        headers={'Origin':self.config['origin'],'Cookie':'__Host-home='+'h'*43}
+        with patch('dashboard.home_auth.identity_response',return_value=identity):
+            access=self.client.get('/api/interaction/access',headers=headers)
+        self.assertEqual(access.status_code,200)
+        headers['X-Dashboard-CSRF']=access.json()['csrf']
+        def audio():
+            return self.client.post('/api/interaction/audio',json=self.body,headers=headers)
+        with patch('dashboard.home_auth.identity_response',return_value=identity) as current:
+            original=audio()
+            self.assertEqual(original.status_code,200,original.text)
+            self.assertEqual(current.call_count,3)
+            self.assertEqual(len(self.speech.calls),1)
+            current.reset_mock()
+            cached=audio()
+            self.assertEqual(cached.status_code,200,cached.text)
+            self.assertEqual(cached.content,original.content)
+            self.assertEqual(current.call_count,2)
+            self.assertEqual(len(self.speech.calls),1)
+        with patch('dashboard.home_auth.identity_response',side_effect=[identity,ValueError()]) as current:
+            self.assertEqual(audio().status_code,401,'Revocation before buffered delivery withholds the WAV')
+            self.assertEqual(current.call_count,2)
+        self.provider.source['text']='An exact new cold source.'
+        with patch('dashboard.home_auth.identity_response',side_effect=[identity,ValueError()]) as current:
+            self.assertEqual(audio().status_code,401,'Revocation before synthesis prevents the provider call')
+            self.assertEqual(current.call_count,2)
+        self.assertEqual(len(self.speech.calls),1)
+
+    def test_exact_part_socket_close_is_retryable_but_gateway_conflict_is_not(self):
+        import socket
+        from dashboard.provider import control
+
+        path = self.root / 'exact-part.sock'
+        selection = {**self.provider.source, 'offset': 0}
+        responses = (
+            b'{"ok":',  # EOF before the acknowledgement frame is complete
+            b'{"ok":false,"error":"Presentation source revision changed"}\n',
+            (json.dumps({'ok': True, 'result': selection}) + '\n').encode(),
+        )
+        requests = []
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(path))
+            path.chmod(0o600)
+            server.listen()
+            server.settimeout(5)
+
+            def answer_parts():
+                for response in responses:
+                    peer, _ = server.accept()
+                    with peer, peer.makefile('rb') as wire:
+                        requests.append(json.loads(wire.readline())['command'])
+                        peer.sendall(response)
+
+            self.provider.presentation_part = lambda source, revision, offset: control(
+                path, command=f'presentation part {source} {revision} {offset}')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                accepting = executor.submit(answer_parts)
+                for expected in (503, 409, 200):
+                    result = self.client.get('/api/interaction/part', params=self.body, headers=self.headers)
+                    self.assertEqual(result.status_code, expected, result.text)
+                accepting.result(timeout=6)
+        self.assertEqual(result.json(), selection)
+        self.assertEqual(requests, [f"presentation part {self.body['source']} {self.body['revision']} 0"]*3)
+        self.assertEqual(self.speech.calls, [])
+
+    def test_exact_part_connection_reset_is_temporarily_unavailable(self):
+        with patch.object(self.provider, 'presentation_part', side_effect=ConnectionResetError):
+            result = self.client.get('/api/interaction/part', params=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 503)
+        self.assertEqual(self.speech.calls, [])
+
     def test_explicit_speech_profile_has_no_default_fallback_and_reuses_capacity(self):
         from unittest.mock import AsyncMock
         from dashboard.speech import Speech
@@ -667,7 +781,7 @@ class Companion(unittest.TestCase):
         self.config['speech_openai']={'binding':str(binding),'incremental_segments':True}
         self.client.close();self.client=self.client_for()
         engines=[]
-        async def render(engine,source):
+        async def render(engine,source,*,before_synthesis=None):
             engines.append(engine)
             return b'qualified synthetic audio',{'audio_sha256':'c'*64}
         with patch.object(Speech,'render',render):
@@ -761,7 +875,7 @@ class Companion(unittest.TestCase):
         self.assertEqual(caps['voice_services_only'],'openai')
         self.assertFalse(caps['previous_can_stream_speech']);self.assertFalse(caps['can_previous_live_result'])
         engines=[]
-        async def render(engine,source):
+        async def render(engine,source,*,before_synthesis=None):
             engines.append(engine);return b'synthetic audio',{'audio_sha256':'c'*64}
         with patch.object(Speech,'render',render):
             denied=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'current'},headers=self.headers)
@@ -788,7 +902,7 @@ class Companion(unittest.TestCase):
         engines=[]
         self.provider.source['text']='A complete sentence with Unicode 🙂. '*50
         rendered_parts=[]
-        async def render(engine,source):
+        async def render(engine,source,*,before_synthesis=None):
             engines.append(engine);rendered_parts.append(source);return b'synthetic audio',{'audio_sha256':'c'*64}
         with patch('dashboard.voice_studio.configured_profiles',return_value=[profile]),patch.object(Speech,'render',render):
             response=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai'},headers=self.headers)

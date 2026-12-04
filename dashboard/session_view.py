@@ -34,18 +34,20 @@ def _conversation_input(text, routed_original):
     text=text.replace('\r\n','\n')
     if text.lstrip().startswith(('# AGENTS.md instructions','<environment_context>')):
         _,marker,text=text.rpartition('\n\nUser request:\n')
-        if not marker:return ''
+        if not marker:return '', None
     if text.startswith('<codex_internal_context '):
-        return ''
+        return '', None
     if text.startswith('[Interaction controller]\n'):
         header,marker,body=text.partition('\nCurrent attributed input:\n')
         instruction=ROUTED_INSTRUCTION.search(header)
-        if not marker or not instruction or not routed_original:return ''
-        original=routed_original(instruction[1])
+        if not marker or not instruction or not routed_original:return '', None
+        resolved=routed_original(instruction[1])
+        if not resolved:return '', None
+        original, input_id=resolved
         if not isinstance(original,str) or not body.startswith(original.replace('\r\n','\n')+'\n'):
-            return ''
-        return original
-    return text.partition('\n\nFollow these instructions for this turn:')[0]
+            return '', None
+        return original, input_id
+    return text.partition('\n\nFollow these instructions for this turn:')[0], None
 
 
 
@@ -80,6 +82,11 @@ def _conversation_answer(text):
     return body.rstrip()
 
 
+def result_revision(item_id):
+    if isinstance(item_id,str) and item_id:
+        return hashlib.sha256(item_id.encode()).hexdigest()
+
+
 def _event(record,technical,routed_original):
     if not isinstance(record,dict):return None
     p=record.get('payload',{})
@@ -92,10 +99,20 @@ def _event(record,technical,routed_original):
         # conversational assistant phases/channels enter either presentation.
         if role=='assistant' and (p.get('channel')=='analysis' or p.get('phase')=='analysis'):return None
         text=_text(p.get('content'))
+        input_id=None
         if not technical:
-            text=_conversation_input(text,routed_original) if role=='user' else _conversation_answer(text)
+            if role=='user':
+                text,input_id=_conversation_input(text,routed_original)
+            else:
+                text=_conversation_answer(text)
         if not technical and not text.strip():return None
-        return {'kind':'message','role':role,'text':text}
+        result={'kind':'message','role':role,'text':text}
+        if input_id:result['input_id']=input_id
+        if not technical and role=='assistant' and p.get('phase') in (None,'final_answer','final'):
+            revision=result_revision(p.get('id'))
+            if revision:
+                result['result_revision']=revision
+        return result
     if not technical:return None
     if kind in ('function_call','custom_tool_call'):
         value=p.get('arguments') if kind=='function_call' else p.get('input')
@@ -245,5 +262,219 @@ def read(path,native,*,technical=False,revision=None,before=None,after=None,even
         'before':start,'after':following,'before_scan':before_scan,'after_scan':after_scan,
         'has_earlier':start>start_of_events,
         'more':following<end,'skipped_records':skipped,
+        'links_input_ids':routed_original is not None and not technical,
         'role_meaning':'Harness message roles; input can include attributed context, not verified human speech.',
         'source_meaning':'Read-only selected native history; no work, routing, hearing or hidden reasoning is established.'}
+
+
+def portable_binding(db, session, human, harness):
+    generation = db.execute('''SELECT g.generation FROM conversation_entry_generations g
+        JOIN sessions s ON s.id=g.session_id JOIN users u ON u.tg_user_id=s.creator_user_id
+        WHERE g.session_id=? AND s.creator_user_id=? AND u.allowed=1''',
+        (session, human)).fetchone()
+    if generation is None:
+        raise ValueError('Portable conversation binding is unavailable')
+    return generation[0], hashlib.sha256(json.dumps([session, human, harness, generation[0]]).encode()).hexdigest()
+
+
+def read_handoff_acknowledgements(db, session, human):
+    """Recent attributed assistant messages from the Gateway publication journal."""
+    view = db.execute("""SELECT 1 FROM sqlite_schema
+        WHERE type='view' AND name='visible_handoff_acknowledgements'""").fetchone()
+    if view is None:
+        return []
+    rows = db.execute("""SELECT id, generation, body, completed_at, clarification_pending
+        FROM visible_handoff_acknowledgements
+        WHERE session_id=? AND human_id=? ORDER BY id DESC LIMIT 16""", (session, human))
+    return [
+        {
+            'id': f'handoff-ack:{generation}:{publication}',
+            'kind': 'message',
+            'role': 'assistant',
+            'text': text,
+            'timestamp': completed,
+            'handoff_acknowledgement': True,
+            **({'reply': {
+                'source': f'handoff-ack:{publication}',
+                'revision': hashlib.sha256(f'handoff-ack:{publication}:{generation}'.encode()).hexdigest(),
+            }} if pending else {}),
+        }
+        for publication, generation, text, completed, pending in reversed(rows.fetchall())
+    ]
+
+
+def read_portable(db, session, human, harness, *, technical=False, revision=None,
+                  before=None, after=None, event=None, text_offset=0, scan=False):
+    """Project accepted human exchanges from the owning Gateway journal."""
+    if (type(technical) is not bool or scan
+            or sum(v is not None for v in (before, after, event)) > 1):
+        raise ValueError('Select one portable conversation window')
+    for offset in (before, after, event, text_offset):
+        if offset is not None and (type(offset) is not int or not 0 <= offset < 2**63):
+            raise ValueError('Invalid portable conversation offset')
+    if text_offset and event is None:
+        raise ValueError('Select a portable event for text continuation')
+    generation, identity = portable_binding(db, session, human, harness)
+    if (revision is not None or any(v is not None for v in (before, after, event))) and revision != identity:
+        raise ValueError('Portable conversation binding changed')
+    # Only an accepted human original can create an ordinary conversation pair.
+    # Local dependencies and their returns have their own frozen audience.
+    ownership = """i.session_id=? AND s.human_id=? AND i.phase='accepted'
+          AND t.session_id=i.session_id AND t.from_user_id=s.human_id
+          AND t.execution_harness=? AND t.execution_generation=?"""
+    human_original = "NOT EXISTS (SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id)"
+    accepted = """FROM interaction_instructions i
+        JOIN interaction_sources s ON s.id=i.input_id
+        JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')"""
+    live_correction = """t.execution_harness='claude'
+          AND r.item_id LIKE ('claude-correction:'||i.id||':%')"""
+    final = f"""r.local_turn=t.id AND r.native_thread=t.native_thread_id
+          AND r.native_turn=json_extract(i.doc,'$.native_turn')
+          AND length(trim(r.body))>0
+          AND ((r.item_id='final' AND t.status='completed' AND NOT EXISTS (
+                SELECT 1 FROM interaction_results live WHERE live.local_turn=t.id
+                AND live.native_thread=t.native_thread_id AND live.native_turn=r.native_turn
+                AND live.item_id LIKE ('claude-correction:'||i.id||':%')))
+               OR ({human_original} AND {live_correction}))"""
+    answer_time = f"""CASE WHEN {live_correction} THEN
+          (SELECT m.observed_at FROM interaction_native_messages m WHERE m.native_thread=r.native_thread
+           AND m.native_turn=r.native_turn AND m.item_id=r.item_id)
+          ELSE t.completed_at END"""
+    # An older Gateway can serve this dashboard during a rolling update. Its
+    # selected answer remains readable before it exposes the scoped request view.
+    has_request_view = db.execute("""SELECT 1 FROM sqlite_schema
+        WHERE type='view' AND name='visible_portable_report_requests'""").fetchone()
+    handoff_view = ('visible_portable_report_requests' if has_request_view else
+                    '(SELECT id,source,session_id,human_id,local_turn,body FROM topic_publications WHERE 0)')
+    source = f"""{accepted} JOIN interaction_results r ON {final}
+        LEFT JOIN topic_publications p ON p.kind='portable_report' AND p.source=r.id
+          AND p.session_id=i.session_id AND p.human_id=s.human_id AND p.local_turn=t.id
+        LEFT JOIN topic_publications selected ON p.id IS NOT NULL AND selected.kind='portable_report_request'
+          AND selected.source=p.source AND selected.session_id=p.session_id
+          AND selected.human_id=p.human_id AND selected.local_turn=p.local_turn
+        LEFT JOIN {handoff_view} handoff ON p.id IS NOT NULL AND handoff.source=r.id
+          AND handoff.session_id=p.session_id AND handoff.human_id=p.human_id AND handoff.local_turn=p.local_turn
+        WHERE {ownership} AND ({human_original}
+          OR (p.id IS NOT NULL AND (selected.id IS NULL OR handoff.id IS NOT NULL)))"""
+    scope = (session, human, harness, generation)
+    # Keep outstanding originals separate from the append-only result cursor.
+    # A final result can arrive out of order and still has its own position.
+    pending_items = []
+    original_id = """CASE WHEN s.channel='conversation' THEN s.event_id
+        WHEN s.channel LIKE 'telegram:%' THEN 'telegram:'||s.update_id END"""
+    if event is None and before is None:
+        chat, topic = db.execute('SELECT chat_id,thread_id FROM sessions WHERE id=?', (session,)).fetchone()
+        dispatch_binding = hashlib.sha256(json.dumps(
+            [human, {'chat_id':chat, 'thread_id':topic}, session, generation],
+            ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        running_here = """t.status='running' AND t.session_id=i.session_id
+            AND t.from_user_id=s.human_id AND t.execution_harness=?3 AND t.execution_generation=?4"""
+        native_receipt = """i.phase='submitting'
+            AND json_extract(i.doc,'$.native_input_accepted')=1
+            AND json_extract(i.doc,'$.native_thread')=t.native_thread_id"""
+        pending = db.execute(f"""SELECT i.id,COALESCE(s.created_at,t.started_at),
+                substr(json_extract(s.doc,'$.text'),1,1001),{original_id},
+                CASE WHEN {native_receipt} AND {running_here} THEN 'accepted' ELSE i.phase END,
+                coalesce(json_extract(i.doc,'$.native_tool_declined'),0),
+                json_extract(i.doc,'$.subscription_limit')
+            FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+            LEFT JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+            WHERE i.session_id=?1 AND s.human_id=?2 AND {human_original}
+            AND (((i.phase='accepted' OR ({native_receipt})) AND {running_here}
+                  AND NOT EXISTS (SELECT 1 FROM interaction_results r WHERE {final}))
+                OR ((i.phase IN ('queued','submitting','steering','retained_unsent','uncertain')
+                  OR (i.phase='rejected' AND json_type(i.doc,'$.subscription_limit')='object'))
+                  AND json_extract(i.doc,'$.target_execution.harness')=?3
+                  AND json_extract(i.doc,'$.target_execution.revision')=?5
+                  AND ((s.origin_chat=?6 AND s.origin_thread=?7 AND s.channel LIKE 'telegram:%'
+                    AND s.update_id IS NOT NULL AND s.origin_message IS NOT NULL
+                    AND json_type(s.doc,'$.tribu_source') IS NOT 'object')
+                    OR (s.channel='conversation'
+                      AND ((i.phase='uncertain' AND json_extract(i.doc,'$.native_tool_declined')=1)
+                        OR json_type(i.doc,'$.subscription_limit')='object')
+                      AND t.status='failed' AND t.session_id=i.session_id
+                      AND t.from_user_id=s.human_id AND t.execution_harness=?3
+                      AND t.execution_generation=?4))))
+            ORDER BY i.sequence DESC LIMIT 8""", (*scope, dispatch_binding, chat, topic))
+        for instruction, started, text, input_id, phase, tool_declined, limit in reversed(pending.fetchall()):
+            if isinstance(text, str) and text.strip():
+                if len(text)>1000:text=text[:1000]+'…'
+                item_id = hashlib.sha256(f'{identity}:pending:{instruction}'.encode()).hexdigest()[:32]
+                pending_items.append({'id':item_id,'kind':'message','role':'user','text':text,
+                                      'timestamp':started,'pending':True,'portable_phase':phase})
+                if input_id:pending_items[-1]['input_id']=input_id
+                if tool_declined:pending_items[-1]['native_tool_declined']=True
+                if limit:pending_items[-1]['subscription_limit']=json.loads(limit)
+        has_early_view = db.execute("""SELECT 1 FROM sqlite_schema
+            WHERE type='view' AND name='visible_portable_handoff_inputs'""").fetchone()
+        if has_early_view:
+            handoffs = db.execute("""SELECT h.source,t.started_at,substr(h.body,1,1001)
+                FROM visible_portable_handoff_inputs h JOIN turns t ON t.id=h.local_turn
+                WHERE h.session_id=? AND h.human_id=? AND t.execution_harness=?
+                  AND t.execution_generation=? AND t.status='running'
+                ORDER BY h.id DESC LIMIT 8""", scope)
+            for instruction, started, text in reversed(handoffs.fetchall()):
+                if len(text) > 1000:
+                    text = text[:1000] + '…'
+                item_id = hashlib.sha256(f'{identity}:handoff:{instruction}'.encode()).hexdigest()[:32]
+                pending_items.append({'id':item_id,'kind':'message','role':'assistant','text':text,
+                                      'timestamp':started,'pending':True,'handoff':True})
+            pending_items.sort(key=lambda item: item['timestamp'] or '')
+            pending_items = pending_items[-8:]
+    ordered = after is not None
+    bound = after // 2 if ordered else (before // 2 if before is not None else 2**62)
+    order = 'ASC' if ordered else 'DESC'
+    if event is not None:
+        where, bound = 'r.rowid=?', event // 2
+    else:
+        where = 'r.rowid>=?' if ordered else 'r.rowid<=?'
+    rows = db.execute(f'''SELECT r.rowid,t.started_at,{answer_time},
+        CASE WHEN p.id IS NULL THEN json_extract(s.doc,'$.text') ELSE handoff.body END,
+        r.body,{original_id},handoff.id IS NOT NULL {source} AND {where}
+        ORDER BY r.rowid {order} LIMIT {MAX_ITEMS + 1}''', (*scope, bound))
+    items = deque()
+    total = 0
+    examined_through = after
+    for sequence, started, completed, original, answer, input_id, handoff in rows:
+        pair = [(sequence * 2, 'assistant' if handoff else 'user', started, original),
+                (sequence * 2 + 1, 'assistant', completed, _conversation_answer(answer))]
+        for position, role, timestamp, text in (pair if ordered else reversed(pair)):
+            if (event is not None and position != event
+                    or after is not None and position < after
+                    or before is not None and position >= before):
+                continue
+            if not isinstance(text, str) or not text.strip():
+                if ordered:examined_through=position+1
+                continue
+            if text_offset > len(text):
+                raise ValueError('Portable event text offset is unavailable')
+            part = text[text_offset:text_offset+TEXT_PART]
+            item = {'kind':'message', 'role':role, 'position':position, 'next_position':position+1,
+                    'id':hashlib.sha256(f'{identity}:{position}'.encode()).hexdigest()[:32],
+                    'timestamp':timestamp, 'text':part, 'offset':text_offset,
+                    'next':text_offset+len(part), 'characters':len(text),
+                    'more':text_offset+len(part)<len(text)}
+            if role=='user' and input_id:item['input_id']=input_id
+            total += len(json.dumps(item, ensure_ascii=False).encode())
+            if len(items) == MAX_ITEMS or total > MAX_RESPONSE:
+                break
+            (items.append if ordered else items.appendleft)(item)
+            if ordered:examined_through=position+1
+        else:
+            continue
+        break
+    if event is not None and not items:
+        raise ValueError('Selected portable event is unavailable')
+    first = items[0]['position'] if items else bound * 2 if ordered else 0
+    following = (examined_through if ordered else
+                 items[-1]['next_position'] if items else 0)
+    earlier = db.execute(f'SELECT 1 {source} AND r.rowid*2<? LIMIT 1', (*scope, first)).fetchone()
+    newer = db.execute(f'SELECT 1 {source} AND r.rowid*2+1>=? LIMIT 1', (*scope, following)).fetchone()
+    return {'schema':'daimon.session-view/v1', 'revision':identity, 'technical':technical,
+            'items':list(items), 'pending_items':pending_items,
+            'handoff_acknowledgements':read_handoff_acknowledgements(db, session, human)
+                if event is None and before is None else [],
+            'links_input_ids':not technical, 'before':first, 'after':following, 'has_earlier':bool(earlier),
+            'more':bool(newer), 'before_scan':False, 'after_scan':False, 'skipped_records':0,
+            'role_meaning':'Human originals, selected attributed handoffs and retained assistant responses.',
+            'source_meaning':'Read-only portable conversation history.'}

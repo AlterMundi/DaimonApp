@@ -210,6 +210,43 @@ fn artifact_snapshot_retains_actual_bytes_with_partial_failure_and_no_path_autho
 
 #[cfg(unix)]
 #[test]
+fn claude_topics_with_the_same_workspace_have_distinct_output_namespaces() {
+    let (app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let mut defaults = sample_defaults();
+    defaults.cwd = root.path().to_path_buf();
+    let topic = |thread| {
+        app.shared
+            .store
+            .ensure_session(SessionKey::new(100, Some(thread)), 100, &defaults)
+            .unwrap()
+    };
+    let first = topic(7);
+    let second = topic(8);
+    let first_output = turns::prepare_topic_turn_workspace(&first, 5).unwrap();
+    let second_output = turns::prepare_topic_turn_workspace(&second, 6).unwrap();
+    assert_eq!(
+        first_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(first.id.to_string())
+    );
+    assert_eq!(
+        second_output.root.parent().unwrap(),
+        root.path()
+            .join(".telecodex/topic-turns")
+            .join(second.id.to_string())
+    );
+    let legacy = turns::prepare_turn_workspace(&first, 7).unwrap();
+    assert_eq!(
+        fs::read_dir(legacy.root.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert!(first_output.out_dir.is_dir() && second_output.out_dir.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
 fn artifact_snapshot_rejects_replaced_output_directory() {
     use serde_json::json;
     use std::os::unix::fs::symlink;
@@ -295,6 +332,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
         goal_recovery: crate::config::GoalRecoveryConfig::default(),
         voice: None,
         interaction: None,
+        identity_prompt: None,
         nexus: None,
         activity_projection_state: None,
         session_control: None,
@@ -396,7 +434,69 @@ fn conversation_profile_does_not_spread_to_created_workers() {
     assert_eq!(actual.reasoning_effort, source.reasoning_effort);
 }
 
-fn sample_app() -> (App, NamedTempFile) {
+#[tokio::test]
+async fn arbiter_topics_refuse_goal_and_loop_control_on_every_gateway_path() {
+    let (mut app, _db) = sample_app();
+    let interaction: crate::interaction::InteractionConfig =
+        serde_json::from_value(serde_json::json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Work"},{"topic_id":20,"name":"SabioGPT"}],
+            "arbiter_topics":[{"topic_id":20,"daily_requests_per_caller":2,
+                "weekly_requests_per_caller":6,"max_request_tokens":1500,"max_answer_tokens":2500}]
+        }))
+        .unwrap();
+    interaction.validate().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(interaction.clone());
+    let arbiter = SessionKey::new(100, Some(20));
+    let work = SessionKey::new(100, Some(7));
+    assert!(goals::arbiter_goal_refused(&app.shared, arbiter));
+    assert!(!goals::arbiter_goal_refused(&app.shared, work));
+    for action in ["status", "set", "pause", "clear"] {
+        let objective = (action == "set").then_some("keep going");
+        let native = goals::session_control(&app, arbiter, 100, action, objective)
+            .await
+            .unwrap_err();
+        assert!(
+            native.to_string().contains("consult-only arbiter"),
+            "{action}"
+        );
+        let gateway = goals::gateway_control(
+            &app,
+            &interaction,
+            arbiter,
+            100,
+            "parent",
+            action,
+            objective,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            gateway.to_string().contains("consult-only arbiter"),
+            "{action}"
+        );
+    }
+    // Nothing was retained for the refused topic.
+    assert!(
+        app.shared
+            .store
+            .gateway_goal(arbiter, 100)
+            .unwrap()
+            .is_none()
+    );
+    // The owner reads the bounded usage log through the local owner socket.
+    let log = stopping::command(&app, 100, "arbiter usage 5", None)
+        .await
+        .unwrap();
+    assert_eq!(log["consultations"], serde_json::json!([]));
+    assert!(
+        stopping::command(&app, 101, "arbiter usage", None)
+            .await
+            .is_err()
+    );
+}
+
+pub(super) fn sample_app() -> (App, NamedTempFile) {
     let db = NamedTempFile::new().unwrap();
     let config = sample_config(db.path().to_path_buf(), sample_workspace());
     let store = Store::open(db.path(), &[100], &sample_defaults()).unwrap();
@@ -405,6 +505,8 @@ fn sample_app() -> (App, NamedTempFile) {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
+        telegram_dispatchers: Default::default(),
         config,
         store,
         telegram: TelegramClient::new(
@@ -421,10 +523,12 @@ fn sample_app() -> (App, NamedTempFile) {
         voice_shutdown: CancellationToken::new(),
         session_defaults: sample_defaults(),
         limits_cache: Mutex::new(None),
+        claude_runtime_cache: Mutex::new(execution_status::ClaudeRuntimeCache::default()),
         history_page_cache: Mutex::new(HistoryPageCache::default()),
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
         pending_task_text: Mutex::new(HashMap::new()),
         conversation_ingress: Mutex::new(()),
@@ -845,24 +949,54 @@ async fn named_new_reuses_topic_rename_and_preserves_old_native_history() {
 
 #[tokio::test]
 async fn private_topic_creation_uses_real_api_and_starts_an_isolated_session() {
-    let message: Message = serde_json::from_value(serde_json::json!({
+    exercise_private_topic_creation(false).await;
+}
+
+#[tokio::test]
+async fn private_topic_creation_resumes_confirmed_topic_after_workspace_failure() {
+    exercise_private_topic_creation(true).await;
+}
+
+async fn exercise_private_topic_creation(interrupt_after_receipt: bool) {
+    let update: crate::telegram::Update = serde_json::from_value(serde_json::json!({
+        "update_id": 42, "direct_human_text": true, "message": {
         "message_id": 3, "message_thread_id": 12,
-        "chat": {"id": 100, "type": "private"}, "text": "/topic New context"
+        "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+        "chat": {"id": 100, "type": "private"}, "text": "/topic New context"}
     }))
     .unwrap();
     let reply = serde_json::json!({"ok": true, "result": {
         "message_id": 20, "chat": {"id": 100, "type": "private"}
     }});
-    let (api, server) = crate::telegram::tests::serve_api(vec![
-        (
-            200,
-            serde_json::json!({"ok": true, "result": {"message_thread_id": 13, "name": "New context"}}),
-        ),
-        (200, reply.clone()),
-        (200, reply),
-    ]);
+    let mut responses = vec![(
+        200,
+        serde_json::json!({"ok": true, "result": {"message_thread_id": 13, "name": "New context"}}),
+    )];
+    if interrupt_after_receipt {
+        responses.push((200, reply.clone()));
+    }
+    responses.extend([(200, reply.clone()), (200, reply)]);
+    let (api, server) = crate::telegram::tests::serve_api(responses);
     let (mut app, _db) = sample_app();
     let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.max_text_chunk = 4096;
+    let neutral = tempfile::TempDir::new().unwrap();
+    let folder = neutral
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("New context--100-13");
+    if interrupt_after_receipt {
+        std::fs::create_dir(&folder).unwrap();
+    }
+    shared.config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": neutral.path()
+        }))
+        .unwrap(),
+    );
+    let source_cwd = shared.session_defaults.cwd.clone();
     *shared.bot_metadata.get_mut().unwrap() = Some(crate::telegram::User {
         id: 123,
         is_bot: true,
@@ -881,18 +1015,95 @@ async fn private_topic_creation_uses_real_api_and_starts_an_isolated_session() {
         .store
         .set_session_codex_thread(key, "existing-context")
         .unwrap();
-    let user = shared.store.get_user(100).unwrap().unwrap();
-    app.handle_new_topic(&user, &message, Some("New context".to_string()))
-        .await
+    let source = shared.store.get_session(key).unwrap().unwrap();
+    shared
+        .store
+        .save_bot_state(
+            &active_session_state_key(100, 100),
+            &active_session_identity(key, &source),
+        )
         .unwrap();
+    shared.store.admit_update(&update).unwrap();
+    shared.store.begin_update(update.update_id).unwrap();
+    Box::pin(app.process_update(update)).await.unwrap();
+    if interrupt_after_receipt {
+        let receipt = app
+            .shared
+            .store
+            .interaction_creation_for_input(key, 100, 42)
+            .unwrap();
+        assert_eq!(receipt["phase"], "retained_topic");
+        assert_eq!(receipt["topic"], 13);
+        let repeat: crate::telegram::Update = serde_json::from_value(serde_json::json!({
+            "update_id": 43, "direct_human_text": true, "message": {
+            "message_id": 4, "message_thread_id": 12,
+            "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": 100, "type": "private"}, "text": "/topic New context"}
+        }))
+        .unwrap();
+        app.shared.store.admit_update(&repeat).unwrap();
+        app.shared.store.begin_update(repeat.update_id).unwrap();
+        let (existing, claimed) = app
+            .shared
+            .store
+            .prepare_direct_topic(
+                key,
+                100,
+                repeat.update_id,
+                ("New context", false),
+                100,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!claimed);
+        assert_eq!(existing["id"], receipt["id"]);
+        assert!(
+            app.shared
+                .store
+                .interaction_find_creation_for_input(key, 100, 43)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir(&folder).unwrap();
+        let (operation, claimed) = app
+            .shared
+            .store
+            .claim_creation_resume(
+                key,
+                100,
+                42.into(),
+                &tokio_util::sync::CancellationToken::new(),
+                true,
+            )
+            .unwrap();
+        assert!(claimed);
+        creation::complete_direct_topic(&app, 100, &operation)
+            .await
+            .unwrap();
+    }
     let new_session = app
         .shared
         .store
         .get_session(SessionKey::new(100, Some(13)))
         .unwrap()
         .unwrap();
+    assert_eq!(new_session.cwd, folder);
+    assert!(new_session.cwd.is_dir());
+    assert_eq!(
+        app.shared.store.get_session(key).unwrap().unwrap().cwd,
+        source_cwd
+    );
     assert!(new_session.codex_thread_id.is_none());
     assert!(new_session.force_fresh_thread);
+    let receipt = app
+        .shared
+        .store
+        .interaction_creation_for_input(key, 100, 42)
+        .unwrap();
+    assert_eq!(receipt["phase"], "ready");
+    assert_eq!(receipt["topic"], 13);
+    assert_eq!(receipt["instructions"], serde_json::json!([]));
     assert_eq!(
         app.shared
             .store
@@ -907,8 +1118,571 @@ async fn private_topic_creation_uses_real_api_and_starts_an_isolated_session() {
     assert!(requests[0].0.contains("/createForumTopic"));
     assert_eq!(requests[0].1["chat_id"], 100);
     assert_eq!(requests[0].1["name"], "New context");
-    assert_eq!(requests[1].1["message_thread_id"], 13);
-    assert_eq!(requests[2].1["message_thread_id"], 12);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(method, _)| method.contains("createForumTopic"))
+            .count(),
+        1
+    );
+    assert_eq!(requests[requests.len() - 2].1["message_thread_id"], 13);
+    assert_eq!(requests[requests.len() - 1].1["message_thread_id"], 12);
+}
+
+#[test]
+fn topic_workspace_allocation_is_idempotent_and_title_safe() {
+    let (app, _db) = sample_app();
+    let root = tempfile::TempDir::new().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let key = SessionKey::new(100, Some(13));
+    let a = app
+        .allocate_topic_workspace(&root, "../Char / Design", key, 100)
+        .unwrap();
+    let retry = app
+        .allocate_topic_workspace(&root, "Renamed", key, 100)
+        .unwrap();
+    let b = app
+        .allocate_topic_workspace(
+            &root,
+            "../Char / Design",
+            SessionKey::new(100, Some(14)),
+            100,
+        )
+        .unwrap();
+    assert_eq!(a, retry);
+    assert_ne!(a, b);
+    assert_eq!(a.parent(), Some(root.as_path()));
+    assert_eq!(
+        app.shared.store.topic_folder(key, 100).unwrap(),
+        Some(a.clone())
+    );
+    let unrelated = root.join("Char Design--100-15");
+    std::fs::create_dir(&unrelated).unwrap();
+    assert!(
+        app.allocate_topic_workspace(&root, "Char Design", SessionKey::new(100, Some(15)), 100)
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let link = root.join("Char Design--100-16");
+        std::os::unix::fs::symlink(&a, link).unwrap();
+        assert!(
+            app.allocate_topic_workspace(&root, "Char Design", SessionKey::new(100, Some(16)), 100)
+                .is_err()
+        );
+    }
+    let project = tempfile::TempDir::new().unwrap();
+    app.shared
+        .store
+        .set_owned_session_cwd(key, 100, project.path())
+        .unwrap();
+    let mut recovered = app.shared.store.get_session(key).unwrap().unwrap();
+    recovered.cwd = a.clone();
+    app.initialize_topic_session_with_folder(key, 100, &recovered, Some(&a), None)
+        .unwrap();
+    assert_eq!(
+        app.shared.store.get_session(key).unwrap().unwrap().cwd,
+        project.path()
+    );
+    assert_eq!(app.shared.store.topic_folder(key, 100).unwrap(), Some(a));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn topic_dispatch_releases_a_retained_original_once_in_the_committed_workspace() {
+    use crate::tele_daimon::GatewayIngress;
+    use crate::telegram::Update;
+    use serde_json::json;
+
+    let (mut app, db) = sample_app();
+    let (api, server) = crate::telegram::tests::serve_api(vec![(
+        200,
+        json!({
+            "ok": true, "result": {"message_id": 20, "chat": {"id": 100, "type": "private"}}
+        }),
+    )]);
+    Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("synthetic".into(), api);
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let source = SessionKey::new(100, Some(12));
+    let target = SessionKey::new(100, Some(13));
+    let source_session = app.ensure_session(source, 100).unwrap();
+    let update = |id, thread, text| -> Update {
+        serde_json::from_value(
+            json!({"update_id": id, "direct_human_text": true, "message": {
+                "message_id": id, "message_thread_id": thread,
+                "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+                "chat": {"id": 100, "type": "private"}, "text": text
+            }}),
+        )
+        .unwrap()
+    };
+    let original = update(42, 12, "/topic Design");
+    let store = &app.shared.store;
+    store.admit_update(&original).unwrap();
+    let (op, claimed) = store
+        .prepare_direct_topic(source, 100, 42, ("Design", false), 100, Some(&root))
+        .unwrap()
+        .unwrap();
+    assert!(claimed);
+    let id = op["id"].as_str().unwrap();
+    store.interaction_creation_start(id, 100).unwrap();
+    store.interaction_creation_topic(id, 100, 13).unwrap();
+
+    let first = update(43, 13, "/pwd");
+    let mut gateway = telegram_ingress::TelegramGateway::new(app.clone());
+    gateway.accept(first.clone()).await.unwrap();
+    let db = rusqlite::Connection::open(db.path()).unwrap();
+    let phase = || {
+        db.query_row(
+            "SELECT status FROM incoming_updates WHERE update_id=43",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while phase() != "retained_creation" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(store.get_session(target).unwrap().is_none());
+    assert!(store.claim_creation_update(target).unwrap().is_none());
+
+    let folder = app
+        .allocate_topic_workspace(&root, "Design", target, 100)
+        .unwrap();
+    let mut template = source_session;
+    template.force_fresh_thread = true;
+    app.apply_independent_topic_workspace(&mut template, folder.clone());
+    store
+        .save_bot_state(&active_session_state_key(100, 100), "13:new")
+        .unwrap();
+    app.initialize_topic_session_with_folder(target, 100, &template, Some(&folder), Some(id))
+        .unwrap();
+    telegram_ingress::release_created_topic(&app, target).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while phase() != "handled" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gateway.accept(first).await.unwrap();
+    assert!(store.claim_creation_update(target).unwrap().is_none());
+    let requests = server.join().unwrap();
+    assert!(requests[0].0.contains("/sendMessage"));
+    assert_eq!(requests[0].1["message_thread_id"], 13);
+    let response = html_escape::decode_html_entities(requests[0].1["text"].as_str().unwrap());
+    assert!(
+        response.contains(&format!("Working directory: {}", folder.display())),
+        "Unexpected Telegram response: {response}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn topic_workspace_migration_prepares_idempotently_and_keeps_the_native_session() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let previous = tempfile::tempdir().unwrap();
+    let canonical = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    let key = SessionKey::new(100, Some(13));
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_cwd(key, previous.path()).unwrap();
+    store
+        .set_session_codex_thread(key, "older-native-thread")
+        .unwrap();
+    store
+        .set_explicit_session_title(key, "Char Design")
+        .unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    git(canonical.path(), &["init", "-q"]);
+    std::fs::write(canonical.path().join("README"), "canonical\n").unwrap();
+    git(canonical.path(), &["add", "README"]);
+    git(canonical.path(), &["commit", "-qm", "Canonical fixture"]);
+    let pinned = git(canonical.path(), &["rev-parse", "HEAD"]);
+    let origin = canonical.path().canonicalize().unwrap();
+    let id = "018f0c7e-0000-7000-8000-0000000000aa";
+    let prepare = format!("prepare 13 {} {id} {}", stored.id, origin.display());
+
+    // Preparation creates the folder, checkout and continuity file only.
+    let first = creation::workspace_owner_command(&app, 100, &prepare).unwrap();
+    assert_eq!(first["state"], "prepared");
+    assert_eq!(first["continuity_created"], true);
+    assert_eq!(first["native_session"], "older-native-thread");
+    assert_eq!(first["repository"]["commit"], pinned);
+    let folder = store.topic_folder(key, 100).unwrap().unwrap();
+    let checkout = folder.join(
+        origin
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_start_matches('.'),
+    );
+    assert_eq!(first["target_cwd"], serde_json::json!(checkout));
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), pinned);
+    assert_eq!(
+        git(&checkout, &["config", "--get", "remote.origin.url"]),
+        origin.to_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("README")).unwrap(),
+        "canonical\n"
+    );
+    let continuity = folder.join("CONTINUITY.md");
+    assert!(
+        std::fs::read_to_string(&continuity)
+            .unwrap()
+            .contains(&pinned)
+    );
+    let current = store.get_session(key).unwrap().unwrap();
+    assert_eq!(current.cwd, previous.path());
+    assert_eq!(
+        current.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
+    assert!(git(canonical.path(), &["status", "--porcelain"]).is_empty());
+
+    // A retry with the same ID reuses everything, keeps the pinned commit and
+    // preserves an authored continuity file.
+    std::fs::write(&continuity, "Authored continuity.").unwrap();
+    std::fs::write(canonical.path().join("README"), "advanced\n").unwrap();
+    git(canonical.path(), &["commit", "-qam", "Advance canonical"]);
+    let mut retried = creation::workspace_owner_command(&app, 100, &prepare).unwrap();
+    assert_eq!(retried["continuity_created"], false);
+    retried["continuity_created"] = serde_json::json!(true);
+    assert_eq!(retried, first);
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), pinned);
+    assert_eq!(
+        std::fs::read_to_string(&continuity).unwrap(),
+        "Authored continuity."
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder)
+            .unwrap()
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".migration-"))
+            .count(),
+        0
+    );
+
+    // Other owners, other IDs and changed selections are refused.
+    assert!(creation::workspace_owner_command(&app, 101, &prepare).is_err());
+    let other_repo = tempfile::tempdir().unwrap();
+    git(other_repo.path(), &["init", "-q"]);
+    git(
+        other_repo.path(),
+        &["commit", "--allow-empty", "-qm", "Other fixture"],
+    );
+    let other = format!(
+        "prepare 13 {} 018f0c7e-0000-7000-8000-0000000000bb {}",
+        stored.id,
+        other_repo.path().display()
+    );
+    let entries = || std::fs::read_dir(&folder).unwrap().count();
+    let staged = entries();
+    assert!(creation::workspace_owner_command(&app, 100, &other).is_err());
+    let changed = format!(
+        "prepare 13 {} {id} {}",
+        stored.id,
+        other_repo.path().display()
+    );
+    assert!(creation::workspace_owner_command(&app, 100, &changed).is_err());
+    assert_eq!(entries(), staged, "a refused selection stages nothing");
+    let projectless = format!("prepare 13 {} {id}", stored.id);
+    assert!(creation::workspace_owner_command(&app, 100, &projectless).is_err());
+    assert!(
+        creation::workspace_owner_command(
+            &app,
+            100,
+            &format!("prepare 13 {} not-a-uuid", stored.id)
+        )
+        .is_err()
+    );
+
+    // A dirty or active checkout is preserved and blocks the switch.
+    let commit = format!("commit 13 {} {id}", stored.id);
+    std::fs::write(checkout.join("scratch"), "local").unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &commit).is_err());
+    std::fs::remove_file(checkout.join("scratch")).unwrap();
+    store.set_session_busy(key, true).unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &commit).is_err());
+    store.set_session_busy(key, false).unwrap();
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+
+    let committed = creation::workspace_owner_command(&app, 100, &commit).unwrap();
+    assert_eq!(committed["state"], "committed");
+    let current = store.get_session(key).unwrap().unwrap();
+    assert_eq!(current.cwd, checkout);
+    assert_eq!(
+        current.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &commit).unwrap(),
+        committed
+    );
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &prepare).unwrap(),
+        committed
+    );
+
+    // Before any input in the new directory the owner can restore the old one.
+    let abort = format!("abort 13 {} {id}", stored.id);
+    let reverted = creation::workspace_owner_command(&app, 100, &abort).unwrap();
+    assert_eq!(reverted["state"], "reverted");
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+    assert!(
+        checkout.join("README").exists(),
+        "staging is preserved, never deleted"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    let key = SessionKey::new(100, Some(13));
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_cwd(key, checkout.path()).unwrap();
+    store
+        .set_session_codex_thread(key, "older-native-thread")
+        .unwrap();
+    store
+        .set_explicit_session_title(key, "Char Design")
+        .unwrap();
+    let before = store.conversation_request_binding(100, key).unwrap();
+    let selected = format!("adopt 13 {}", stored.id);
+    let plan = format!("plan 13 {}", stored.id);
+    let preview = creation::workspace_owner_command(&app, 100, &plan).unwrap();
+    assert_eq!(preview["changes_applied"], false);
+    assert_eq!(preview["native_relocation"], "requires_exact_resume_proof");
+    assert_eq!(
+        preview["execution"]["native_session"],
+        "older-native-thread"
+    );
+    assert_eq!(preview["writer_held"], false);
+    assert_eq!(
+        preview["workspace"]["working_directory"],
+        serde_json::json!(checkout.path())
+    );
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &plan).unwrap(),
+        preview
+    );
+    let canonical = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(canonical.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Canonical fixture",
+    ]);
+    let repo_plan = format!("{plan} {}", canonical.path().display());
+    let selected_repo = creation::workspace_owner_command(&app, 100, &repo_plan).unwrap();
+    assert_eq!(
+        selected_repo["repository"]["origin"],
+        serde_json::json!(canonical.path().canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_repo["repository"]["commit"],
+        run_git(&["rev-parse", "HEAD"])
+    );
+    assert!(run_git(&["status", "--porcelain"]).is_empty());
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert!(creation::workspace_owner_command(&app, 101, &plan).is_err());
+    assert!(creation::workspace_owner_command(&app, 101, &selected).is_err());
+    assert!(creation::workspace_owner_command(&app, 100, "adopt 13 1000").is_err());
+    assert!(
+        stopping::telegram_command(&app, 100, &format!("topics workspace {selected}"), None)
+            .await
+            .is_err()
+    );
+    store.set_session_busy(key, true).unwrap();
+    let turn = store
+        .record_turn_started(stored.id, &sample_turn_request(key))
+        .unwrap();
+    let project = checkout.path().join("Project Checkout");
+    std::fs::create_dir(&project).unwrap();
+    let set_cwd = format!("set-cwd 13 {} {}", stored.id, project.display());
+    let stale_cwd = format!("set-cwd 13 1000 {}", project.display());
+    assert!(creation::workspace_owner_command(&app, 101, &set_cwd).is_err());
+    assert!(creation::workspace_owner_command(&app, 100, &stale_cwd).is_err());
+    let hold = "native_writer_hold:100:13";
+    store.save_bot_state(hold, "fixture-hold").unwrap();
+    assert!(creation::workspace_owner_command(&app, 100, &set_cwd).is_err());
+    assert!(creation::workspace_owner_command(&app, 100, &selected).is_err());
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    store.take_bot_state(hold).unwrap();
+    let adopted = creation::workspace_owner_command(&app, 100, &selected).unwrap();
+    assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
+    let active = store.get_session(key).unwrap().unwrap();
+    assert!(active.busy);
+    assert_eq!(
+        active.codex_thread_id.as_deref(),
+        Some("older-native-thread")
+    );
+    assert_eq!(adopted["folder_ready"], true);
+    assert_eq!(
+        adopted["working_directory"],
+        serde_json::json!(checkout.path())
+    );
+    assert_eq!(
+        adopted["conversation_folder"],
+        serde_json::json!(
+            root.path()
+                .canonicalize()
+                .unwrap()
+                .join("Char Design--100-13")
+        )
+    );
+    assert_eq!(
+        store.conversation_request_binding(100, key).unwrap(),
+        before
+    );
+    store.set_explicit_session_title(key, "Redesigned").unwrap();
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &selected).unwrap(),
+        adopted
+    );
+
+    let selected_cwd = creation::workspace_owner_command(&app, 100, &set_cwd).unwrap();
+    assert_eq!(
+        selected_cwd["working_directory"],
+        serde_json::json!(project.canonicalize().unwrap())
+    );
+    assert_eq!(
+        selected_cwd["conversation_folder"],
+        adopted["conversation_folder"]
+    );
+    assert_eq!(store.turn_status(turn).unwrap().as_deref(), Some("running"));
+    assert_eq!(
+        store
+            .get_session(key)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("older-native-thread")
+    );
+
+    let interrupted = SessionKey::new(100, Some(14));
+    let session = app.ensure_session(interrupted, 100).unwrap();
+    let reserved = root.path().canonicalize().unwrap().join("Topic--100-14");
+    store
+        .reserve_topic_folder(interrupted, 100, &reserved, Some(session.id))
+        .unwrap();
+    store.set_session_busy(interrupted, true).unwrap();
+    assert!(!reserved.exists());
+    assert_eq!(
+        creation::workspace_owner_command(&app, 100, &format!("adopt 14 {}", session.id)).unwrap()
+            ["folder_ready"],
+        true
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn topic_workspace_adoption_defers_to_confirmed_creation() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    let source = SessionKey::new(100, Some(12));
+    let target = SessionKey::new(100, Some(13));
+    app.ensure_session(source, 100).unwrap();
+    let provisional = app.ensure_session(target, 100).unwrap();
+    let input = serde_json::from_value(serde_json::json!({
+        "update_id": 41, "direct_human_text": true, "message": {
+            "message_id": 41, "message_thread_id": 12,
+            "from": {"id": 100, "first_name": "Human", "is_bot": false},
+            "chat": {"id": 100, "type": "private"}, "text": "/topic Design"}
+    }))
+    .unwrap();
+    let store = &app.shared.store;
+    store.admit_update(&input).unwrap();
+    let (op, _) = store
+        .prepare_direct_topic(source, 100, 41, ("Design", false), 100, Some(root.path()))
+        .unwrap()
+        .unwrap();
+    let id = op["id"].as_str().unwrap();
+    store.interaction_creation_start(id, 100).unwrap();
+    store.interaction_creation_topic(id, 100, 13).unwrap();
+    assert!(
+        creation::workspace_owner_command(&app, 100, &format!("adopt 13 {}", provisional.id))
+            .is_err()
+    );
+    assert!(store.topic_folder(target, 100).unwrap().is_none());
+    assert!(fs::read_dir(root.path()).unwrap().next().is_none());
 }
 
 #[tokio::test]
@@ -924,11 +1698,16 @@ async fn sends_plain_text_to_the_active_turn() {
             sender: turn_tx,
             cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
+                harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -971,11 +1750,16 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
             sender: turn_tx,
             cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
+                harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -1005,11 +1789,16 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
             sender: turn_tx,
             cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
+                harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                attributed_root: false,
+                claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
                 sender: steer_tx,
                 attachments: Arc::new(SteeredFiles::default()),
                 controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
             }))),
         },
     );
@@ -1069,13 +1858,6 @@ fn only_plain_text_messages_are_steer_candidates() {
 }
 
 #[test]
-fn detects_stale_codex_thread_errors() {
-    let error = anyhow::anyhow!("no rollout found for thread id 019abc | code -32600");
-
-    assert!(saved_thread_is_unavailable(&error));
-}
-
-#[test]
 fn formats_turn_completion_notification() {
     assert_eq!(turn_completion_notification_text(&[]), None);
     assert_eq!(
@@ -1098,21 +1880,6 @@ fn builds_rate_limit_retry_keyboard() {
         keyboard.inline_keyboard[0][0].callback_data.as_deref(),
         Some("cmd:/retry 42")
     );
-}
-
-#[test]
-fn detects_stale_codex_thread_errors_in_error_context() {
-    let error = anyhow::anyhow!("codex turn failed")
-        .context("no rollout found for thread id 019abc | code -32600");
-
-    assert!(saved_thread_is_unavailable(&error));
-}
-
-#[test]
-fn ignores_unrelated_invalid_request_errors() {
-    let error = anyhow::anyhow!("json-rpc request rejected with code -32600");
-
-    assert!(!saved_thread_is_unavailable(&error));
 }
 
 #[test]
@@ -2349,6 +3116,7 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
         assistant_text: "answer".to_string(),
         stderr_text: String::new(),
         draft_item: None,
+        collected_terminal: None,
     };
     let failure_messages = Arc::new(StdMutex::new(Vec::<String>::new()));
     let failure_messages_sink = failure_messages.clone();
@@ -2434,6 +3202,8 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
+        telegram_dispatchers: Default::default(),
         config,
         store,
         telegram: TelegramClient::new(
@@ -2450,10 +3220,12 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         voice_shutdown: CancellationToken::new(),
         session_defaults: sample_defaults(),
         limits_cache: Mutex::new(None),
+        claude_runtime_cache: Mutex::new(execution_status::ClaudeRuntimeCache::default()),
         history_page_cache: Mutex::new(HistoryPageCache::default()),
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
         pending_task_text: Mutex::new(HashMap::new()),
         conversation_ingress: Mutex::new(()),
@@ -2504,6 +3276,7 @@ fn deliberate_nexus_binding_never_falls_back_to_latest_cwd_history() {
             author_ref: "human:test".into(),
             human_user_id: 100,
             label: "Nexus".into(),
+            launch_enabled: true,
             launch_selector: None,
         }],
     });
@@ -2565,6 +3338,8 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        handoff_ready: tokio::sync::Notify::new(),
+        telegram_dispatchers: Default::default(),
         config,
         store,
         telegram: TelegramClient::new(
@@ -2581,10 +3356,12 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         voice_shutdown: CancellationToken::new(),
         session_defaults: sample_defaults(),
         limits_cache: Mutex::new(None),
+        claude_runtime_cache: Mutex::new(execution_status::ClaudeRuntimeCache::default()),
         history_page_cache: Mutex::new(HistoryPageCache::default()),
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
         pending_task_text: Mutex::new(HashMap::new()),
         conversation_ingress: Mutex::new(()),
@@ -3138,7 +3915,11 @@ async fn backend_serves_owner_controls_with_no_telegram_credentials_or_api() {
     assert_eq!(app.shared.bot_id, 0);
     assert!(app.shared.bot_username().is_none());
     let cancellation = app.shared.shutdown.clone();
-    let mut running = tokio::spawn(app.run());
+    let mut running = tokio::spawn(app.run(
+        std::future::pending(),
+        #[cfg(unix)]
+        None,
+    ));
     let mut stream = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match UnixStream::connect(&socket).await {
@@ -3242,6 +4023,7 @@ else:
     retained = json.loads(raw)
     assert retained.pop("native_session_id")
     retained.pop("engine", None)
+    retained.pop("native_session_scope", None)
     assert retained == dict(send_id=input["send_id"], text="Synthetic result")
     assert input["text"] == "Synthetic result"
     with open(marker, "a") as f:
@@ -3259,10 +4041,17 @@ if first["text"] == "reject-before-commit":
     print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted",
                       reason="claude_catalog_mismatch"))), flush=True)
     sys.exit(0)
-engine = first["schema"].removeprefix("daimon-gateway.").removesuffix("-turn/v1")
+engine = first["schema"].removeprefix("daimon-gateway.").split("-turn/")[0]
 assert engine in ("claude", "goose", "antigravity")
 native = "goose-native-id" if engine == "goose" else first["sessionId"]
+if engine == "claude":
+    assert first["humanOriginal"] is False
+    native = first["freshNativeSessionId"]
 preparation = dict(ids, type="prepare_submission", nativeSessionId=native)
+if "workspace" in first:
+    preparation["workspace"] = first["workspace"]
+if engine == "claude":
+    preparation["sessionScope"] = "a" * 64
 if first["text"] == "wrong-native-id":
     preparation["nativeSessionId"] = "different-session"
 if first["text"] == "missing-native-id":
@@ -3301,7 +4090,12 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     );
     let interaction = config.interaction.as_mut().unwrap();
     interaction.goose_foreground = interaction.claude_foreground.clone();
-    interaction.antigravity_foreground = interaction.claude_foreground.clone();
+    interaction.antigravity_matrix_foreground = interaction.claude_foreground.clone();
+    let mut agy = interaction.claude_foreground.clone().unwrap();
+    agy.agy_cli = true;
+    agy.interaction_direct = true;
+    agy.worker_command = vec!["/unused-agy-topic-worker".into()];
+    interaction.antigravity_foreground = Some(agy);
     let app = App::bootstrap(config.clone()).await.unwrap();
     let antigravity_id = uuid::Uuid::now_v7().to_string();
     let antigravity_missing_id = uuid::Uuid::now_v7().to_string();
@@ -3329,6 +4123,16 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
             assert!(error.to_string().contains("require the local owner socket"));
         }
     }
+    for command in [
+        "input submit-human {}",
+        "input retry-human {}",
+        "creation empty {}",
+    ] {
+        let error = stopping::telegram_command(&app, 100, command, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("require the local owner socket"));
+    }
     let status = stopping::command(&app, 100, &format!("matrix claude status {id}"), None)
         .await
         .unwrap();
@@ -3337,7 +4141,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
         .await
         .unwrap();
     assert_eq!(delivered["phase"], "delivered");
-    assert_eq!(delivered["native_session_id"], delivered["session_id"]);
+    assert_ne!(delivered["native_session_id"], delivered["session_id"]);
     assert_eq!(delivered["engine"], "claude");
     let goose_run = |id| run(id, "fixture-sender").replacen("claude", "goose", 1);
     let duplicate = stopping::command(&app, 100, &goose_run(&id), None)
@@ -3416,6 +4220,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
             source,
             json!({}),
             original,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -3668,6 +4473,7 @@ async fn machine_source_voice_recovery_owner_command_uses_retained_receipt() {
             None,
             vec![],
             Some(receipt),
+            false,
         )
         .unwrap();
     store

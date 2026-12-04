@@ -522,14 +522,15 @@ fn portfolio_evidence(o: crate::store::SessionObservation, detailed: bool) -> se
     } else {
         vec![]
     };
-    serde_json::json!({"sampled_at":o.sampled_at,"native":o.native_thread,
+    serde_json::json!({"sampled_at":o.sampled_at,"native":o.native_thread,"execution":o.execution,
+        "latest_executions":o.latest_executions,
         "semantic":semantic,"pending_human_items":o.pending.pending_total,
         "actionable_human_items":o.pending.actionable_total,"human_items":pending,
         "human_items_bounded":detailed && o.pending.actionable_total>8,
         "presentation_gaps":o.presentation_gaps,"input_cut":o.input_cut,
         "last_local_turn":o.local_turn.map(|(id,state,at)|serde_json::json!({"id":id,"state":state,"at":at})),
         "last_native_item":o.native_item.map(|(turn,item,at)|serde_json::json!({"turn":turn,"item":item,"observed_at":at})),
-        "activity_scope":"Receiver-retained activity only; old or missing activity is not native idle. Source-check expiry requires reconciliation, not necessarily another synthesis."})
+        "activity_scope":"Latest Gateway attempt per harness, observed in the same owned conversation snapshot. Native goal and semantic evidence below describe their own source binding; an old generation, missing evidence or unconfirmed return does not establish native idle."})
 }
 
 async fn portfolio_inspection(
@@ -544,7 +545,16 @@ async fn portfolio_inspection(
         .store
         .interaction_observation(key, human)?
         .context("Selected source unavailable")?;
-    if o.native_thread.as_deref() != live["native_thread"].as_str() {
+    let portable = live["availability"] == "unsupported";
+    let binding_changed = live["target_binding"]["binding"]
+        .as_str()
+        .is_some_and(|revision| revision != o.execution.revision);
+    let observed_native = if portable {
+        &live["target_binding"]["entry_binding"][3]
+    } else {
+        &live["native_thread"]
+    };
+    if binding_changed || o.native_thread.as_deref() != observed_native.as_str() {
         bail!("Selected source changed");
     }
     let goal = &live["snapshot"]["goal"];
@@ -559,13 +569,23 @@ async fn portfolio_inspection(
             "updated_at_unix_seconds":goal["updatedAt"],"tokens_used":goal["tokensUsed"],"token_budget":goal["tokenBudget"]})
     };
     let mut result = portfolio_evidence(o, true);
+    if portable {
+        let retained = serde_json::json!({
+            "native":result["native"].take(),"execution":result["execution"].take(),
+            "semantic":result["semantic"].take(),"last_local_turn":result["last_local_turn"].take(),
+            "last_native_item":result["last_native_item"].take(),
+            "presentation_gaps":result["presentation_gaps"].take()
+        });
+        result["retained_codex"] = retained;
+        result["selected_harness"] = live["harness"].clone();
+    }
     // Never disguise a shortened objective as an exact CAS snapshot. A future
     // goal mutation must obtain its full preconditions through goal_inspect.
     let history = &live["historical_failure_evidence"];
     let history_items = history["items"].as_array().cloned().unwrap_or_default();
     let history_view = serde_json::json!({"items":history_items.iter().take(2).collect::<Vec<_>>(),
         "more":history["more"].as_bool().unwrap_or(false) || history_items.len()>2,"historical":true});
-    result["live_status"] = serde_json::json!({"availability":live["availability"],"goal":goal_view,
+    result["live_status"] = serde_json::json!({"availability":live["availability"],"harness":live["harness"],"goal":goal_view,
         "native_thread":live["native_thread"],"native_activity":live["native_activity"],"receiver_busy":live["receiver_busy"],
         "stop_held":live["stop_held"],"maintenance_held":live["maintenance_held"],
         "historical_failure_evidence":history_view,
@@ -620,12 +640,25 @@ pub(super) fn tool_owner(
     if cfg.entry() != key || cfg.human_id != human {
         bail!("Tool is outside the integrating conversation");
     }
-    let observed = shared
+    shared.store.validate_owned_binding(key, human, native)?;
+    Ok(())
+}
+
+pub(super) fn tool_owner_for_turn(
+    shared: &AppShared,
+    key: SessionKey,
+    human: i64,
+    request: &crate::execution::ToolInvocation,
+) -> Result<()> {
+    let cfg = routing::profile(shared)?;
+    if cfg.entry() != key || cfg.human_id != human {
+        bail!("Tool is outside the integrating conversation");
+    }
+    let execution = shared
         .store
-        .interaction_observation(key, human)?
-        .context("Entry is no longer owned")?;
-    if observed.native_thread.as_deref() != Some(native) {
-        bail!("Entry native binding changed");
+        .controller_execution(request.local_turn, key, human)?;
+    if !execution.matches(request.harness, &request.native_session) {
+        bail!("Controller execution changed");
     }
     Ok(())
 }
@@ -634,14 +667,16 @@ pub(super) fn tool_call(
     shared: Arc<AppShared>,
     key: SessionKey,
     human: i64,
-    request: crate::codex::DynamicToolRequest,
-) -> oneshot::Receiver<serde_json::Value> {
+    request: crate::execution::ToolInvocation,
+    closed: tokio_util::sync::CancellationToken,
+) -> oneshot::Receiver<crate::execution::ToolReply> {
     let (send, recv) = oneshot::channel();
     tokio::spawn(async move {
         let result: Result<String> = async {
-            tool_owner(&shared,key,human,&request.thread_id)?;
+            if closed.is_cancelled() {bail!("Observer invocation closed");}
+            tool_owner_for_turn(&shared,key,human,&request)?;
             if request.tool!="interaction_candidates" || request.namespace.is_some() || request.arguments.to_string().len()>4096 {bail!("Unsupported integrating tool");}
-            let args: CandidateToolArgs = serde_json::from_value(request.arguments)?;
+            let args: CandidateToolArgs = serde::Deserialize::deserialize(&request.arguments)?;
             let cfg=routing::profile(&shared)?;
             if args.selectors.len()>5 {bail!("Too many selected candidates");}
             let mut selected = vec![];
@@ -693,12 +728,13 @@ pub(super) fn tool_call(
                 _ => bail!("Use inventory, inspect or refresh with one to five selectors; support requires one selector"),
             };
             // The entry may have been rebound or revoked while source reads ran.
-            tool_owner(&shared,key,human,&request.thread_id)?;
+            if closed.is_cancelled() {bail!("Observer invocation closed");}
+            tool_owner_for_turn(&shared,key,human,&request)?;
             Ok(text)
         }.await;
         let result = match result {
-            Ok(text)=>crate::codex::dynamic_tool_result(true,text),
-            Err(_)=>crate::codex::dynamic_tool_result(false,"Observer tool unavailable for this binding or arguments. No worker input was dispatched and no operation was retried automatically.".into()),
+            Ok(text)=>crate::execution::ToolReply::new(true,text),
+            Err(_)=>crate::execution::ToolReply::new(false,"Observer tool unavailable for this binding or arguments. No worker input was dispatched and no operation was retried automatically.".into()),
         };
         let _ = send.send(result);
     });

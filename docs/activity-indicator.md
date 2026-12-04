@@ -21,7 +21,24 @@ conversation clean; reasoning and changing tool identities do not reset the
 silence grace. Completed final answers still retire the indicator unless actual
 pending work remains.
 
-The line also shows the available weekly allowance from native
+For a topic routed to Claude Code, Antigravity or Goose, the observer reads
+the active owned turn and queue from the Gateway journal. The same card shows
+the harness, whether work is starting or underway, elapsed time and messages
+waiting. The card retires after the turn ends. Portable turns currently
+provide no tool-level activity to this observer. Gateway answers explicit
+`/status` directly for routed portable topics. Claude's own account report
+can supply the resolved model and all-models weekly allowance. The same
+Gateway observation is shown in Conversation and on explicit `/status`.
+The read uses the configured subscription through the native `/usage`
+command, starts no inference, and shares one short-lived result per
+selected account and profile. Missing or stale allowance is omitted.
+
+The Interaction workspace uses the selected portable harness's Gateway
+activity for its working, waiting-to-start and idle labels, including topics
+that have no Codex binding. Native Codex history stays available through the
+existing history reader. Its goal and tool flags do not describe portable work.
+
+On Codex, the line also shows the available weekly allowance from native
 `account/rateLimits/read`, cached for sixty seconds. The weekly window is
 identified by its seven-day duration; the Codex bucket is preferred when multiple
 buckets are returned. Missing or unavailable quota is shown as `weekly n/a` rather
@@ -45,7 +62,12 @@ private configuration. Retain the existing `db_path` and
 `python3 -B -m scripts.activity_indicator` from its qualified package so it can
 use the existing owner-socket client. This profile uses no Bot API token or
 endpoint. Gateway checks the selected chat, topic and current owned native
-binding again just before authorizing the operation. Configure Gateway's
+binding again just before authorizing the operation.
+For portable topics, a receipt of native input acceptance in the active
+owned turn authorizes status publication, even without a Codex binding.
+Retiring an old card requires the original portable turn and matching message
+receipt, including after that turn ends or a new native session takes over.
+Configure Gateway's
 `activity_projection_state` to point to the existing private Activity state
 directory. Edits, deletions and marker updates require a matching receipt in
 that directory. The observation carries its original native binding through

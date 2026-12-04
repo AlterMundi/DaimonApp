@@ -18,6 +18,39 @@ handoff; a web-only change does not restart native work. Preserve paused/blocked
 goals and uncertain inputs. Never clear journals or replay a command to manufacture
 convergence. Reuse actual outcomes after a failed verifier.
 
+## Gateway harness updates
+
+Compose the candidate from the serving Gateway source and the qualified harness
+delta. Retain the serving profile's unrelated capabilities and the previous
+compatible binary and profile. Record the exact binary, worker, native runtime and
+configuration selected for each harness. Gateway owns the journal and the
+selected worker commands. A worker update uses this existing Gateway selection.
+TeleDaimon can stay on its current qualified transport release when its Gateway
+interface and profile are compatible.
+
+Stage the adapter from the same source revision as the binary, including the
+shared files imported from its parent directory. Qualify the packaged worker
+from its release directory, and record its module digests with the binary.
+Reuse the existing service selector with its exact predecessor available for
+rollback. Avoid accumulating one service override per release.
+
+Run `daimon-gateway --preflight CONFIG` on the staged binary and the exact
+candidate profile as the receiving service user. This validates the Gateway
+configuration and reads the selected Reports record from the existing journal
+using the candidate's own decoder. It starts no service or provider turn.
+If the predecessor has a selected Reports record, require that the candidate
+reports it readable. Preserve the existing record and reconcile the reader on
+failure. This check caught the difference between a standalone branch and the
+receiving composition's Reports cadence and change-source support.
+
+Use the existing collector-preserving cutover and retain the observed worker and
+projection outcomes in the same deployment checkpoint. Apply the private
+[foreground acceptance procedure](interaction.md#qualify-a-private-matrix-foreground-route)
+for each newly selected harness. A staged binary and a live functional exchange
+have separate evidence. Gateway handles normal process shutdown before it
+opens the journal. Stopping during optional Telegram identity or menu setup
+releases the same writer without waiting for a Telegram response.
+
 For collector-preserving listener replacement, snapshot every owned goal's
 identity, revision, pause state and accounting, but enumerate turns only for
 currently loaded owned threads (`thread/loaded/list`, then `thread/turns/list`).
@@ -204,12 +237,20 @@ input can also own the same physical turn through an ordinary worker rather
 than an explicit attachment. Preserve that input and its publication authority;
 do not create another attachment or repeat the input to repair the verifier.
 
-For the selected physical turn, verify either a fresh current collector receipt,
-or a current running worker with an accepted source correlated to that exact
-native turn after the replacement. A running local row or an owner-command ACK
-alone is insufficient. If the native turn has finished, observe its retained
-terminal/result path instead. Keep the failed operator receipt and record the
-separate verification outcome; never rerun its completed selection phases.
+For the selected physical turn, verify a fresh collector observation or a
+running worker with an accepted source correlated to that exact native turn
+after replacement. An existing collection can span several native turns. Its
+original `first_turn` and local row ID may predate selection, while its current
+anchor names the physical turn being verified. Use that anchor with fresh
+reconciliation or retained output for the same turn. A running local row or an
+owner-command ACK alone is insufficient.
+
+If the native turn has finished, check the retained terminal result and the
+delivery receipt for the selected surface separately. If the turn is active and
+unowned, use exact `attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN` only
+when no previous attachment has an unresolved effect. Keep the failed operator
+receipt and record the later verification separately. Continue inspecting those
+exact identities after an ambiguous acknowledgment.
 
 ## Matrix profile changes and same-scope web companions
 
@@ -379,6 +420,24 @@ configuration, audience and main Conversation/native service invocations. These
 non-voice sidecars need no voice-call restart; a known-unselected preflight failure
 can continue the same frozen candidate after correcting its operator metadata.
 
+### Qualify a tagged successor for an older web composition
+
+An immutable deployment can contain an older qualified composition with web
+assets from multiple revisions. Resolve its source history before preparing
+the replacement. Compare its complete runtime closure (dashboard, imported
+scripts and templates) with the intended default-branch commit. For a differing
+served asset, establish whether its source is already an ancestor of the tag
+and qualify the behavior against the tagged successor. Keep newer validated
+implementations when an older asset's behavior is already represented there.
+
+For the first replacement of an older composition, exercise late voice
+confirmation, ordinary recording and recovery, the floating audio controls,
+and authenticated Conversation access on an isolated candidate. Compare owner,
+foreign and anonymous access without changing configured grants or selected
+voice providers. An older serving process may lack the speech fence header;
+use the existing bootstrap boundary below, retaining the old deployment and
+its exact selector until the new process and its served assets are verified.
+
 ## Finite Sysops consumption, including vendor/manual changes
 
 Cluster keeps the single fleet/operator writer; Heartbeat owns its cadence. An
@@ -439,10 +498,14 @@ The current maintained OpenAI consumers have distinct contracts: Conversation
 reading uses the explicit Realtime2.1/mini binding; file ASR uses its selected
 `gpt-transcribe` binding; live transcription uses `gpt-live-transcribe`. The Live
 session builder and its creation-request validator, context composition, saved
-voice catalogue and Live speech renderer coherently select `gpt-live-1`.
+voice catalogue and Live speech renderer coherently select one configured model:
+`gpt-live-1.1` by default (`openai_live.model`), with deprecated `gpt-live-1`
+only by explicit configuration before its 2027-06-01 shutdown. Recorded
+`gpt-live-1` visits, transcript context and saved voices remain valid history.
 `session_options.model` is not a supported override. A proposed next Live version
 requires all those consumers to be qualified together; do not relax one literal
-or silently replace it with Realtime. Keep image/other vendor consumers in the
+or silently replace it with Realtime. See
+[model selection](interaction-public-gpt-live.md#model-selection). Keep image/other vendor consumers in the
 owning Cluster inventory rather than inventing an App image pipeline. A404 from
 the selected account/project for a candidate remains unavailable even when a
 public catalogue describes it. No candidate activation follows from this guide.

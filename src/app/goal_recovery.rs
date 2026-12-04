@@ -1,38 +1,110 @@
 //! Shared model-free recovery. Its lifecycle belongs to the backend, not a UI.
 use super::*;
+use serde_json::{Value, json};
 
 pub(super) async fn run(app: App) {
     let settings = app.shared.config.goal_recovery.clone();
-    if !settings.enabled || !app.shared.config.codex.shared_app_server {
+    let codex_enabled = settings.enabled && app.shared.config.codex.shared_app_server;
+    let claude_enabled = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| !cfg.claude_quota_resume_topics.is_empty());
+    let session_holds = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .map(|cfg| cfg.human_id);
+    if !codex_enabled && !claude_enabled && session_holds.is_none() {
         return;
     }
+    let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
     let mut interval = tokio::time::interval(Duration::from_secs(settings.interval_seconds));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let held_deadline = session_holds.and_then(|human| {
+            super::session_requests::next_hold_deadline(&app.shared.store, human)
+                .ok()
+                .flatten()
+        });
+        let held_wakeup = async {
+            if let Some(at) = held_deadline {
+                let delay = (at - Utc::now()).to_std().unwrap_or_default();
+                tokio::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _=app.shared.shutdown.cancelled()=>return,
             _=app.shared.goal_recovery_wakeup.notified()=>{},
             _=interval.tick()=>{},
+            _=held_wakeup=>{},
         }
-        if tick(&app, settings.batch_size).await.is_err() {
+        if let Some(human) = session_holds
+            && super::session_requests::run_due_holds(
+                &app,
+                human,
+                settings.batch_size,
+                &mut hold_capacity,
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("Local holds remain pending");
+        }
+        if super::goals::dispatch_gateway_goals(&app).await.is_err() {
+            tracing::warn!("Gateway goal continuations remain pending");
+        }
+        if claude_enabled && recover_claude_quota(&app).await.is_err() {
+            tracing::warn!("Claude quota continuation remains pending");
+        }
+        if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
         }
-        if let Some(settings) = &settings.alerts {
-            if publish_alerts(&app, settings).await.is_err() {
-                tracing::warn!(
-                    "Goal recovery Alerts acceptance unavailable; immutable projection retained"
-                );
-            }
+        let mailbox_alerts = app
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| cfg.mailbox_observation());
+        if (codex_enabled || mailbox_alerts)
+            && let Some(settings) = &settings.alerts
+            && publish_alerts(&app, settings, codex_enabled).await.is_err()
+        {
+            tracing::warn!(
+                "Goal recovery Alerts acceptance unavailable; immutable projection retained"
+            );
         }
     }
 }
 
-async fn publish_alerts(app: &App, settings: &crate::config::GoalRecoveryAlerts) -> Result<()> {
+async fn publish_alerts(
+    app: &App,
+    settings: &crate::config::GoalRecoveryAlerts,
+    goals: bool,
+) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    app.shared.store.goal_recovery_alerts_prepare(settings)?;
+    if goals {
+        app.shared.store.goal_recovery_alerts_prepare(settings)?;
+    }
+    // Mail that stays untaken shares the same Alerts adapter and outbox.
+    if let Some(cfg) = app.shared.config.interaction.as_ref()
+        && cfg.mailbox_observation()
+        && cfg.human_id == settings.human_id
+    {
+        app.shared.store.mailbox_alerts_prepare(
+            settings,
+            cfg.human_id,
+            cfg.entry(),
+            Utc::now().timestamp_millis(),
+        )?;
+    }
     for payload in app.shared.store.goal_recovery_alerts_due(settings)? {
         if app.shared.shutdown.is_cancelled() {
             return Ok(());
@@ -92,6 +164,217 @@ async fn tick(app: &App, batch: usize) -> Result<()> {
                 "Admission or observation unavailable; retained native effects are not replayed",
             )?;
         }
+    }
+    Ok(())
+}
+
+pub(super) async fn owner_arm_claude_quota(
+    app: &App,
+    human: i64,
+    args: &str,
+) -> Result<serde_json::Value> {
+    let mut fields = args.split_whitespace();
+    let id = fields
+        .next()
+        .context("Retained quota instruction required")?;
+    anyhow::ensure!(
+        Uuid::parse_str(id)?.to_string() == id,
+        "Expected exact quota instruction ID"
+    );
+    let authorization: i64 = fields
+        .next()
+        .context("Retained human authorization required")?
+        .parse()?;
+    let pinned_turn: i64 = fields
+        .next()
+        .context("Completed local turn required")?
+        .parse()?;
+    let returns: Vec<String> = fields
+        .next()
+        .context("Exact return IDs required")?
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    anyhow::ensure!(
+        fields.next().is_none()
+            && (1..=4).contains(&returns.len())
+            && returns.iter().enumerate().all(|(index, id)| {
+                Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == *id)
+                    && !returns[..index].contains(id)
+            }),
+        "Expected quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS"
+    );
+    let arm = crate::store::ClaudeQuotaArm {
+        instruction: id,
+        authorization,
+        pinned_turn,
+        returns: &returns,
+    };
+    let base = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction disabled")?;
+    let cfg = app.shared.store.interaction_profile(base)?;
+    anyhow::ensure!(human == cfg.human_id, "Quota owner changed");
+    let (key, topic, window, reset) = app.shared.store.claude_quota_arm_candidate(&cfg, &arm)?;
+    let (_, worker) = cfg
+        .portable_route(key)
+        .context("Claude worker unavailable")?;
+    let profile = super::execution_status::claude_quota_profile(&worker.worker_command)
+        .context("Selected subscription profile unavailable")?;
+    anyhow::ensure!(
+        super::execution_status::claude_quota_still_limited(
+            &worker.worker_command,
+            topic,
+            &profile,
+            &window,
+            reset
+        )
+        .await,
+        "Selected provider did not independently confirm this exhausted quota window"
+    );
+    anyhow::ensure!(
+        !app.shared.shutdown.is_cancelled(),
+        "Gateway maintenance started"
+    );
+    let receipt = app
+        .shared
+        .store
+        .claude_quota_arm(&cfg, &arm, &profile, reset)?;
+    app.shared.goal_recovery_wakeup.notify_one();
+    Ok(receipt)
+}
+
+pub(super) async fn owner_continue_claude_arm(
+    app: &App,
+    human: i64,
+    selected: &str,
+) -> Result<Value> {
+    use crate::interaction::ForegroundEngine;
+    let mut parts = selected.split_whitespace();
+    let id = parts.next().context("Armed Claude instruction required")?;
+    anyhow::ensure!(
+        Uuid::parse_str(id)?.to_string() == id,
+        "Exact instruction ID required"
+    );
+    let authorization = parts
+        .next()
+        .context("Paired authorization update required")?
+        .parse()?;
+    anyhow::ensure!(
+        parts.next().is_none(),
+        "Expected quota continue-armed INSTRUCTION AUTHORIZATION_UPDATE"
+    );
+    let cfg = app.shared.store.interaction_profile(
+        app.shared
+            .config
+            .interaction
+            .as_ref()
+            .context("Interaction disabled")?,
+    )?;
+    anyhow::ensure!(cfg.human_id == human, "Quota owner changed");
+    let (key, window, reset) = app
+        .shared
+        .store
+        .authorized_claude_arm(id, human, authorization)?;
+    let (_, worker) = cfg
+        .portable_route(key)
+        .filter(|(engine, _)| *engine == ForegroundEngine::Claude)
+        .context("Selected Claude worker unavailable")?;
+    let profile = super::execution_status::claude_quota_profile(&worker.worker_command)
+        .context("Selected subscription profile unavailable")?;
+    anyhow::ensure!(
+        super::execution_status::claude_reset_available(
+            &worker.worker_command,
+            key.thread_id,
+            &profile,
+            &window,
+            reset
+        )
+        .await,
+        "Selected Claude provider did not verify available allowance on the renewed window"
+    );
+    anyhow::ensure!(
+        !app.shared.shutdown.is_cancelled(),
+        "Gateway maintenance started"
+    );
+    let next = app
+        .shared
+        .store
+        .claim_claude_quota_with_authorization(&cfg, key, id, &profile, reset, Some(authorization))?
+        .context("Armed continuation is held, superseded, or its returns changed")?;
+    super::routing::dispatch(app, &next.id, human).await?;
+    Ok(json!({"instruction":next.id, "topic":key.thread_id, "admitted":true}))
+}
+
+async fn recover_claude_quota(app: &App) -> Result<()> {
+    use crate::interaction::ForegroundEngine;
+    let Some(base) = app.shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    if base.claude_quota_resume_topics.is_empty() {
+        return Ok(());
+    }
+    let cfg = app.shared.store.interaction_profile(base)?;
+    for topic in &cfg.claude_quota_resume_topics {
+        if app.shared.shutdown.is_cancelled() {
+            break;
+        }
+        let key = SessionKey::new(cfg.chat_id, Some(*topic));
+        if app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .contains_key(&key)
+            || app.shared.store.native_writer_held(key)?
+        {
+            continue;
+        }
+        let Some((ForegroundEngine::Claude, worker)) = cfg.portable_route(key) else {
+            continue;
+        };
+        let Some(profiles) = super::execution_status::claude_quota_profiles(&worker.worker_command)
+        else {
+            continue;
+        };
+        let mut due = None;
+        for profile in &profiles {
+            if let Some(candidate) =
+                app.shared
+                    .store
+                    .due_claude_quota_original(key, cfg.human_id, profile)?
+            {
+                due = Some((profile, candidate));
+                break;
+            }
+        }
+        let Some((profile, (id, window, reset, session))) = due else {
+            continue;
+        };
+        let available = tokio::select! {
+            biased;
+            _=app.shared.shutdown.cancelled()=>return Ok(()),
+            available=super::execution_status::claude_reset_available(&worker.worker_command,session,profile,&window,reset)=>available,
+        };
+        if available
+            && !app
+                .shared
+                .routing_runs
+                .lock()
+                .expect("routing mutex poisoned")
+                .contains_key(&key)
+            && let Some(next) = app
+                .shared
+                .store
+                .claim_claude_quota_original(&cfg, key, &id, profile, reset)?
+        {
+            super::routing::dispatch(app, &next.id, cfg.human_id).await?;
+        }
+        // One bounded account observation per existing backend tick.
+        break;
     }
     Ok(())
 }

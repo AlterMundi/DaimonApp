@@ -60,12 +60,35 @@ startup. An unavailable key refuses activation before microphone permission or a
 provider POST; it does not discover credentials.
 
 See the commented `openai_live` settings in `dashboard/config.example.toml`.
+
+### Model selection
+
+New sessions use [`gpt-live-1.1`](https://developers.openai.com/api/docs/models/gpt-live-1.1)
+unless `openai_live.model` selects another known model. OpenAI announced the
+[deprecation](https://developers.openai.com/api/docs/deprecations) of `gpt-live-1`
+on 2026-12-01 with shutdown on 2027-06-01 and `gpt-live-1.1` as replacement.
+Both use the same `v1/live/sessions` endpoint, session fields and context
+events; the guide states no configuration or voice difference. They have
+separate concurrent-session rate limits.
+
+`model = "gpt-live-1"` is accepted only by explicit configuration and refuses
+startup from 2027-06-01 (UTC). Unknown models refuse startup;
+`session_options.model` remains rejected. One value selects the creation request,
+saved-voice catalogue, audition/reading renderer and transcript context together.
+
+Each creation record retains its `model`. Records written before that field were
+all `gpt-live-1`; their receipts, transcripts and native context keep that
+attribution and are never rewritten. A recorded intent is reread with its own
+model, never substituted. Changing the model changes the configuration digest, so
+a stored fork of a `gpt-live-1` visit is not continued under `gpt-live-1.1`;
+start a fresh visit. Saved voices keep their recorded profile and transfer only
+voice and delivery to the configured model.
 Session/backend/delegation options pass through bounded owner configuration rather
 than reducing provider features to the old manual-turn adapter. Browser overrides
 are not accepted. WebRTC negotiates audio format. Total serialized configuration
 is bounded to32KiB.
 
-After explicitly configuring and qualifying this mode, select **Under the hood →
+After explicitly configuring and qualifying this mode, select **Conversation settings →
 Avatar → OpenAI · GPT-Live comparison**. Activation is a human action. Existing
 current-provider defaults and native Codex remain unchanged. Choice and owner are
 frozen per visit; there is no mid-capture switch or silent fallback. Disable only
@@ -555,7 +578,7 @@ model peers remain synthetic; no paid inference or device acceptance is claimed.
 
 For a separately selectable comparison, the owner enables
 `openai_live.native_backend_enabled=true`. Keep `backend_mode` and the existing
-Responses settings unchanged. Under the hood then offers **OpenAI · GPT-Live +
+Responses settings unchanged. Conversation settings then offers **OpenAI · GPT-Live +
 CompAII** in addition to the current modes; the additional option is disabled
 when the server does not advertise it. Selecting it sends only the bounded
 `backend="native"` admission choice, authenticated through the existing
@@ -711,7 +734,7 @@ tested64-item unrelated backlog does not permanently hide the later matching
 answer. Source cursors/unknown append guards still apply before any new send.
 ### Page-local usage comparison
 
-The prepared Under the hood panel reads the existing trusted server usage and
+Before the Conversation settings transition, the voice usage panel read the existing trusted server usage and
 finalization messages; it creates no API, provider call, timer or persistent store.
 It retains at most eight observations on this page and clears them on reload or
 conversation reset. Backend labels follow the accepted admission, not a guessed

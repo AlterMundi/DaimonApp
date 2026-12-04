@@ -122,7 +122,8 @@ class PublicLiveContextHistory:
                 if page['more'] or claim:raise ValueError('Public transcript append remains unconfirmed')
                 return []
             before=dict(cursor);text='';spans=[];raw=[]
-            metadata={'model':'gpt-live-1','session_id':value['call']['session_id'],
+            # Visits recorded before the model field were all gpt-live-1.
+            metadata={'model':value.get('model','gpt-live-1'),'session_id':value['call']['session_id'],
                 'authority':'transcript_context_only','journal_revision':page['revision'],
                 'journal_from':before['after'],'journal_after':before['after'],
                 'journal_sha256':'0'*64,'spans':spans}

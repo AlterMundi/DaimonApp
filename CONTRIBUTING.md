@@ -2,7 +2,9 @@
 
 Use English for code, documentation, issues, commits and PRs. Link an implementation PR to its owning repository issue and, when applicable, the Matrix parent. Preserve upstream's MIT license and propose focused, generally useful changes upstream after qualification.
 
-Before integration, require passing checks for the final changed behavior. Independent review is required for new token handling, changed ingress durability or session-binding semantics, migrations and changes to an existing authority contract. Nicolas's recorded operational delegation authorizes requested same-actor service composition through the existing writer; preserving authentication, tokens, sessions, grants and private-state contracts does not require another external approval. Verify the concrete own/foreign/anonymous, current-selection and receiving boundaries instead. Keep new identities, authority changes and migrations within their applicable review requirements. Never describe self-review or runtime checks as an independent review.
+Review the final diff and run the checks for the changed behavior before publishing. The author can do both and publish directly. Delegate a focused review to a subagent when another pass is likely to catch a concrete problem. A separate session or reviewer approval is optional.
+
+For credentials, ingress durability, session binding, migrations and authority changes, verify the affected boundaries in the receiving system. Cover own, foreign, anonymous and changed-selection cases where they apply. Preserve authentication, grants and private state through the existing writer. Record the review, checks and deployment as observed.
 
 Reuse a coherent passing CI baseline for unchanged behavior, naming its exact source and the subsequent delta in the PR. Recheck corrections against affected invariants instead of restarting unrelated audits or compatibility suites. Read and report infrastructure/provisioning failures separately; never describe them as passed tests. An unrelated runner prerequisite does not invalidate retained evidence or become a deployment gate for unchanged features.
 
@@ -21,4 +23,12 @@ to repair a test verifier.
 
 Keep credentials, numeric human allowlists, body bindings, private endpoints and conversation databases local. No changes may silently reuse another bot's polling consumer, import unrelated native history, replace owner identity/authentication or introduce Matrix polling/autonomous peer replies. A human-authorized listener starts only through an explicit local setup action.
 
-Document exact deployment reference/hash, feature set, local prerequisites, health checks and rollback. Preserve input journals/offsets and report ambiguous effects honestly. Operational progress belongs in issues or project context, not durable personal memory.
+Document exact deployment reference/hash, feature set, local prerequisites, health checks and rollback. Preserve input journals/offsets and report ambiguous effects honestly.
+
+Update the owning issue when the diagnosis, blocker, acceptance or rollout
+changes. Update the maintained project status view in the same increment
+when that change affects what is usable or what work remains. For harness
+support, use [the Gateway capability inventory](adapters/acp/gateway-coverage.md)
+as the status view. Separate implemented, fixture-qualified, served and
+live-observed behavior. Link the evidence and the next unresolved check
+instead of maintaining a second copy of the work log.

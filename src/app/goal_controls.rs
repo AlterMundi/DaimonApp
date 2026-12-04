@@ -32,7 +32,7 @@ struct Decision {
 }
 
 pub(super) fn capabilities(value: &mut Value) {
-    value["operations"]["goal_prepare"] = json!({"arguments":{"selector":"one enrolled target","target_binding":"exact goal_inspect target_binding","input_ref":"actual retained explicit human command reference, omit for a daimon action only with effective delegation; otherwise an assistant proposal","plan":{"action":"start|edit|pause|resume|clear|replace","expected":"exact native {goal,revision} from goal_inspect","objective":"optional selected objective, at most 4000 Unicode characters","token_budget":"optional expressly requested budget","followup":"optional exact follow-up clause of the human instruction"},"reason":"bounded explanation"},"description":"Retain one immutable goal-control interpretation. A legacy start definitively rejected only for the 4000-character objective limit may be repaired once via the same original and fresh inspected unchanged snapshot, changing only the compact objective and reason; original evidence remains; the one corrected interpretation gets a fresh 900-second submission window. A supplied original must actually request this control. Omitted original uses an effective retained delegation for its supported actions, otherwise it is an assistant proposal requiring later human confirmation. Retention never mutates the goal or starts work. Do not dispatch the same original separately; ordered follow-up belongs to this intent."});
+    value["operations"]["goal_prepare"] = json!({"arguments":{"selector":"one enrolled target","target_binding":"exact goal_inspect target_binding","input_ref":"actual retained explicit human command reference, omit for a daimon action only with effective delegation; otherwise an assistant proposal","plan":{"action":"start|edit|pause|resume|clear|replace","expected":"exact native {goal,revision} from goal_inspect","objective":"optional selected objective, at most 4000 Unicode characters","token_budget":"optional expressly requested budget","followup":"optional exact follow-up clause of the human instruction"},"reason":"bounded explanation"},"description":"Retain one immutable goal-control interpretation. A legacy start definitively rejected only for the 4000-character objective limit may be repaired once via the same original and fresh inspected unchanged snapshot, changing only the compact objective and reason; original evidence remains; the one corrected interpretation gets a fresh 900-second submission window. A supplied original must actually request this control. A direct Telegram original in the selected target is valid only with an accepted first-hop handoff from that topic to this owned Conversation. Omitted original uses an effective retained delegation for its supported actions, otherwise it is an assistant proposal requiring later human confirmation. Reuse the exact original, snapshot, plan and reason to renew an expired never-claimed explicit intent once. Retention never mutates the goal or starts work. Do not dispatch the same original separately; ordered follow-up belongs to this intent."});
     value["operations"]["goal_decide"] = json!({"arguments":{"id":"retained proposal","input_ref":"actual later captured human confirmation/cancellation","execute":"true only when this human input explicitly accepts the exact proposal"},"description":"Single-use proposal decision; actual capture must postdate proposal creation. No native mutation. Stale goal definitions are rejected at execution, never silently refreshed."});
     value["operations"]["goal_status"] = json!({"arguments":{"id":"retained goal-control ID"},"description":"Inspect immutable interpretation and outcome; never replay uncertain work."});
     value["operations"]["goal_execute"] = json!({"arguments":{"id":"prepared explicit or confirmed goal-control ID"},"description":"Execute one frozen explicit or confirmed control. Pause/clear/inactive edits mutate conditional metadata on the owning writer; an exact human follow-up then uses ordinary start/steer on its collector without reactivating the goal. Start/resume/replace/active edits use its native continuation collector with fresh invocation context; there is no artificial kickoff. No implicit interrupt. Inspect retained status after queued admission. A known-unsent outcome may retry this same frozen intent after checking readiness, without another human confirmation. Native acknowledgment is separate from work incorporation. Lost ACK and partial effects are never replayed."});
@@ -74,7 +74,7 @@ pub(super) async fn tool(
     app: &App,
     key: SessionKey,
     human: i64,
-    request: &crate::codex::DynamicToolRequest,
+    request: &crate::execution::ToolInvocation,
     operation: &str,
     args: Value,
     closed: &CancellationToken,
@@ -89,7 +89,7 @@ pub(super) async fn tool(
         && !app
             .shared
             .store
-            .goal_delegation_allows_actor(human, key, &request.thread_id)?
+            .goal_delegation_allows_actor(human, key, &request.native_session)?
     {
         bail!("This native execution has no effective goal delegation");
     }
@@ -110,8 +110,8 @@ pub(super) async fn tool(
         key,
         human,
         local,
-        native: &request.thread_id,
-        physical: &request.turn_id,
+        native: &request.native_session,
+        physical: &request.native_turn,
         integrator,
     };
     match operation {
@@ -124,10 +124,11 @@ pub(super) async fn tool(
                 .unwrap_or(&args.selector);
             let delegated = args.input_ref.is_none()
                 && args.plan.delegatable()
-                && app
-                    .shared
-                    .store
-                    .goal_delegation_allows_actor(human, key, &request.thread_id)?;
+                && app.shared.store.goal_delegation_allows_actor(
+                    human,
+                    key,
+                    &request.native_session,
+                )?;
             let targets = if integrator && !delegated {
                 super::goals::resolve_goal_target(&super::routing::profile(&app.shared)?, selector)
             } else {
@@ -139,6 +140,15 @@ pub(super) async fn tool(
                 return Ok(json!({"kind":"clarification_required","candidates":targets}));
             }
             let target = targets[0];
+            anyhow::ensure!(
+                !super::goals::arbiter_goal_refused(&app.shared, target)
+                    && !super::goals::arbiter_goal_refused(&app.shared, key),
+                super::goals::ARBITER_GOAL_REFUSAL
+            );
+            anyhow::ensure!(
+                super::goals::portable_goal_unavailable(&app.shared, target).is_none(),
+                "Goal controls are not connected for the selected harness"
+            );
             let native = app
                 .shared
                 .store
@@ -211,6 +221,10 @@ pub(super) async fn tool(
                     .as_ref()
                     .is_some_and(|g| g.status == "active"));
             let target: SessionKey = serde_json::from_value(retained["intent"]["target"].clone())?;
+            anyhow::ensure!(
+                super::goals::portable_goal_unavailable(&app.shared, target).is_none(),
+                "The retained goal control belongs to a different execution harness"
+            );
             let target_session = app
                 .shared
                 .store
@@ -482,16 +496,16 @@ pub(super) fn delegated_call(
     app: App,
     key: SessionKey,
     human: i64,
-    request: crate::codex::DynamicToolRequest,
+    request: crate::execution::ToolInvocation,
     operation: String,
     args: Value,
     closed: CancellationToken,
-) -> oneshot::Receiver<Value> {
+) -> oneshot::Receiver<crate::execution::ToolReply> {
     let (send, recv) = oneshot::channel();
     tokio::spawn(async move {
         let result:Result<Value>=async {
             if closed.is_cancelled() || request.namespace.is_some() || args.to_string().len()>16000 ||
-                !app.shared.store.goal_delegation_allows_actor(human,key,&request.thread_id)? {
+                !app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {
                 bail!("Goal delegation is unavailable for this execution");
             }
             match operation.as_str() {
@@ -515,8 +529,8 @@ pub(super) fn delegated_call(
             }
         }.await;
         let result = match result {
-            Ok(value) => crate::codex::dynamic_tool_result(true, value.to_string()),
-            Err(error) => crate::codex::dynamic_tool_result(
+            Ok(value) => crate::execution::ToolReply::new(true, value.to_string()),
+            Err(error) => crate::execution::ToolReply::new(
                 false,
                 format!(
                     "Goal control was not confirmed: {error}. Inspect retained status before retrying; uncertain work is not replayable."

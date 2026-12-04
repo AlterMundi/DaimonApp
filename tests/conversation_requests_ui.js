@@ -66,6 +66,28 @@ function boot(count=1, mayDecide=true,maxCards=200,allowCancel=true) {
   };
 }
 (async()=>{
+  const selected=boot(4),home={chat_id:1,thread_id:7};
+  Object.assign(selected.sources.get('request-1'),{target:home});
+  Object.assign(selected.sources.get('request-2'),{target:{chat_id:1,thread_id:8}});
+  Object.assign(selected.sources.get('request-3'),{target:home,kind:'approval'});
+  Object.assign(selected.sources.get('request-4'),{target:home,state:'unknown'});
+  const ids=await selected.ui.questionIds(home,()=>true);
+  assert.deepEqual(clone(ids),['request:request-1']);
+  assert.deepEqual(clone(await selected.ui.questionIds(home,()=>false)),[]);
+  assert.equal(selected.calls.filter(v=>v.body).length,0,'Opening a room question never applies a decision');
+  const exactQuestion=selected.ui.attentionItems().find(v=>v.id===ids[0]);
+  await selected.read(exactQuestion.box);
+  await selected.button(exactQuestion.box,'Selected scope').handlers.click();
+  const decision=selected.calls.filter(v=>v.body);
+  assert.equal(decision.length,1);
+  assert.equal(decision[0].route,'interaction/requests/request-1');
+  assert.equal(decision[0].body.revision,'revision-1-0');
+  const laterQuestion=boot(9);
+  laterQuestion.sources.get('request-9').target=home;
+  assert.deepEqual(clone(await laterQuestion.ui.questionIds(home,()=>true)),['request:request-9']);
+  assert.deepEqual(laterQuestion.calls.filter(v=>v.route.startsWith('interaction/requests?')).map(v=>v.route),
+    ['interaction/requests?after=0','interaction/requests?after=8']);
+
   const bounded=boot(3,true,2);await bounded.ui.refresh();
   assert.equal(bounded.cards().length,2);
   assert.match(bounded.nodes.get('#conversation-request-state').textContent,/up to 2 loaded/);
@@ -190,7 +212,7 @@ function boot(count=1, mayDecide=true,maxCards=200,allowCancel=true) {
   await gu.observe({binding:"bound",items:[proposal],cursor:1,more:false});
   let gc=goals.nodes.get('#conversation-goal-cards').children[0];
   assert(goals.button(gc,'Confirm in conversation').disabled);
-  await goals.button(gc,'Review proposal and outcome').handlers.click();
+  await goals.button(gc,'Read proposed change').handlers.click();
   goals.button(gc,'Confirm in conversation').handlers.click();
   assert(decisions[0].includes(proposal.id)&&decisions[0].includes(proposal.plan.followup));
   goals.button(gc,'Decline in conversation').handlers.click();assert(!decisions[1].includes(proposal.plan.followup));
@@ -199,16 +221,16 @@ function boot(count=1, mayDecide=true,maxCards=200,allowCancel=true) {
   await gu.observe({binding:"bound",items:[],cursor:0,more:false});
   assert(!goals.button(gc,'Dismiss').hidden && goals.button(gc,'Confirm in conversation').disabled);
   gu.reset();await gu.observe({binding:"bound",items:[proposal],cursor:1,more:false});gc=goals.nodes.get('#conversation-goal-cards').children[0];
-  const goalHold=deferred();delayed=goalHold;const pendingDetail=goals.button(gc,'Review proposal and outcome').handlers.click();await goalHold.entered;
+  const goalHold=deferred();delayed=goalHold;const pendingDetail=goals.button(gc,'Read proposed change').handlers.click();await goalHold.entered;
   gu.reset();goalHold.release();await pendingDetail;assert.equal(goals.nodes.get('#conversation-goal-cards').children.length,0);
   await gu.observe({binding:"bound",items:[proposal],cursor:1,more:false});gc=goals.nodes.get('#conversation-goal-cards').children[0];
-  offline=true;await goals.button(gc,'Review proposal and outcome').handlers.click();assert(goals.button(gc,'Confirm in conversation').disabled);
+  offline=true;await goals.button(gc,'Read proposed change').handlers.click();assert(goals.button(gc,'Confirm in conversation').disabled);
   await gu.observe({binding:"bound",items:[{...proposal,current:false,can_confirm:false,phase:"partial"}],cursor:1,more:false});
-  assert.equal(gu.attentionItems().length,0,'A retained partial outcome has no current human decision');
+  assert.equal(gu.attentionItems,undefined,'Work decisions are not published to For you');
   assert(goals.all(gc,v=>v.textContent.startsWith('Part of this instruction applied.')).length,'Expired selection cannot hide an acknowledged partial effect');
   const readonly=boot(0), ro=readonly.goals({readOnly:true,api:async()=>clone(proposal),onChoose:()=>{throw Error('Read-only client chose');}});
   await ro.observe({binding:"bound",items:[proposal],cursor:1,more:false});const readonlyCard=readonly.nodes.get('#conversation-goal-cards').children[0];
-  await readonly.button(readonlyCard,'Review proposal and outcome').handlers.click();assert(readonly.button(readonlyCard,'Confirm in conversation').hidden);
+  await readonly.button(readonlyCard,'Read proposed change').handlers.click();assert(readonly.button(readonlyCard,'Confirm in conversation').hidden);
   }
   {
     const f=boot(0), replies=[];let offline=false,hold;

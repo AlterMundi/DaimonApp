@@ -214,13 +214,19 @@ pub(crate) async fn poll<NoticeFuture: Future<Output = ()> + Send>(
     shutdown: impl Future<Output = ()>,
     notify: impl Fn(Lifecycle) -> NoticeFuture,
 ) -> Result<()> {
-    client
-        .set_my_commands(commands)
-        .await
-        .context("failed to register bot commands")?;
-    notify(Lifecycle::Started).await;
-    let mut offset = gateway.next_offset().await?;
     tokio::pin!(shutdown);
+    // Optional Telegram startup must not hold the Gateway writer open after
+    // the owner has requested shutdown. User admission still begins below.
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        started = async {
+            client.set_my_commands(commands).await.context("failed to register bot commands")?;
+            notify(Lifecycle::Started).await;
+            Ok::<_, anyhow::Error>(())
+        } => started?,
+    }
+    let mut offset = gateway.next_offset().await?;
 
     loop {
         offset = tokio::select! {
@@ -337,31 +343,39 @@ impl RemoteGateway<'_> {
     async fn read_readiness(&self) -> Result<IngressReply> {
         use std::io::{Error, ErrorKind};
 
-        let interrupted = |error: &anyhow::Error| {
+        let temporarily_unavailable = |error: &anyhow::Error| {
             error.downcast_ref::<Error>().is_some_and(|io| {
                 matches!(
                     io.kind(),
-                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                        | ErrorKind::NotFound
+                        | ErrorKind::TimedOut
                 )
-            })
+            }) || error
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some()
         };
         let initial = self.ready(false).await;
-        if !initial.as_ref().is_err_and(interrupted) {
+        if !initial.as_ref().is_err_and(temporarily_unavailable) {
             return initial;
         }
-        // A saturated Gateway can close a connection before reading it.
-        // Repeat only this observation. Admission may already have taken effect.
-        tokio::time::timeout(Duration::from_secs(7), async {
+        // Readiness is safe to repeat while the owner listener is being
+        // replaced. Admission is a separate operation with a retained offset.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 sleep(Duration::from_secs(1)).await;
                 let result = self.ready(false).await;
-                if !result.as_ref().is_err_and(interrupted) {
+                if !result.as_ref().is_err_and(temporarily_unavailable) {
                     return result;
                 }
             }
         })
         .await
-        .context("Gateway readiness remained unavailable during socket backpressure")?
+        .context("Gateway readiness remained unavailable during owner recovery")?
     }
 
     async fn projection_ready(&self) -> Result<Option<i64>> {
@@ -454,7 +468,7 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
             &menu,
             config.poll_timeout_seconds,
             &mut gateway,
-            crate::app::shutdown_signal(tokio_util::sync::CancellationToken::new()),
+            crate::app::shutdown_signal(),
             |_| async {},
         ) => result,
     }

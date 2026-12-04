@@ -1,0 +1,241 @@
+diff --git a/packages/cli/src/acp-integration/session/Session.ts b/packages/cli/src/acp-integration/session/Session.ts
+index 9a31d1c5..478f1168 100644
+--- a/packages/cli/src/acp-integration/session/Session.ts
++++ b/packages/cli/src/acp-integration/session/Session.ts
+@@ -9565,6 +9565,13 @@ export class Session implements SessionContext {
+         });
+     }
+
++    if (quota) {
++      throw new RequestError(-32603, errorMessage, {
++        details: errorMessage,
++        subscriptionQuota: quota,
++      });
++    }
++
+     if (errorStatus === 429) {
+       throw new RequestError(
+         429,
+@@ -9574,13 +9581,6 @@ export class Session implements SessionContext {
+       );
+     }
+
+-    if (quota) {
+-      throw new RequestError(-32603, errorMessage, {
+-        details: errorMessage,
+-        subscriptionQuota: quota,
+-      });
+-    }
+-
+     throw repetitiveToolCallsRequestError(errorMessage) ?? error;
+   }
+
+diff --git a/packages/core/src/core/llm-chat.ts b/packages/core/src/core/llm-chat.ts
+index 2c45783b..2d3fb2c5 100644
+--- a/packages/core/src/core/llm-chat.ts
++++ b/packages/core/src/core/llm-chat.ts
+@@ -56,6 +56,7 @@ import {
+   formatQuotaExhaustedMessage,
+ } from '../utils/quotaErrorDetection.js';
+ import { getErrorStatus, isAbortError } from '../utils/errors.js';
++import { subscriptionQuotaFromError } from '../utils/subscription-quota.js';
+ import { unescapePath } from '../utils/paths.js';
+ import { createDebugLogger } from '../utils/debugLogger.js';
+ import {
+@@ -4885,6 +4886,9 @@ export class LlmChat {
+               extraRetryErrorCodes,
+             });
+
++            // Keep the provider-qualified receipt available to the ACP caller.
++            if (subscriptionQuotaFromError(retryError)) throw retryError;
++
+             // Permanent quota exhaustion (e.g. Bailian token-plan "1-week
+             // quota has been exhausted, will reset at ...") can arrive
+             // mid-stream as a StreamContentError, bypassing retryWithBackoff
+diff --git a/packages/core/src/core/openaiContentGenerator/errorHandler.ts b/packages/core/src/core/openaiContentGenerator/errorHandler.ts
+index bd15bcce..c8c9fac5 100644
+--- a/packages/core/src/core/openaiContentGenerator/errorHandler.ts
++++ b/packages/core/src/core/openaiContentGenerator/errorHandler.ts
+@@ -25,6 +25,7 @@ import {
+ import {
+   formatSubscriptionQuotaDisplay,
+   subscriptionQuotaDisplay,
++  tokenPlanQuotaDisplay,
+ } from '../../utils/subscription-quota.js';
+ import { resolveApiErrorRequestId } from '../../utils/errorParsing.js';
+ import { AuthType } from '../../utils/auth-type.js';
+@@ -50,6 +51,7 @@ export class EnhancedErrorHandler implements ErrorHandler {
+       request: GenerateContentParameters,
+     ) => boolean = () => false,
+     private readonly authType?: AuthType,
++    private readonly providerBaseUrl?: string,
+   ) {}
+
+   handle(
+@@ -60,6 +62,30 @@ export class EnhancedErrorHandler implements ErrorHandler {
+     const redactedError = redactProxyError(error);
+     const status = getErrorStatus(redactedError);
+     let hasSubscriptionGatewayMessage = false;
++    // This code is subscription-specific on the dedicated Token Plan
++    // endpoint. Other OpenAI-compatible providers can use the same code.
++    if (
++      this.authType === AuthType.USE_OPENAI &&
++      this.providerBaseUrl?.replace(/\/$/, '') ===
++        'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1' &&
++      status === 429 &&
++      redactedError instanceof Error &&
++      'error' in redactedError &&
++      redactedError.error &&
++      typeof redactedError.error === 'object'
++    ) {
++      const quota = tokenPlanQuotaDisplay(
++        redactedError.error as Record<string, unknown>,
++      );
++      if (quota) {
++        Object.assign(redactedError, {
++          subscriptionQuota: {
++            ...quota,
++            requestId: resolveApiErrorRequestId(redactedError),
++          },
++        });
++      }
++    }
+     if (
+       this.authType === AuthType.QWEN_SUBSCRIPTION &&
+       status !== undefined &&
+diff --git a/packages/core/src/core/openaiContentGenerator/openaiContentGenerator.ts b/packages/core/src/core/openaiContentGenerator/openaiContentGenerator.ts
+index f3a8f7b5..d039779d 100644
+--- a/packages/core/src/core/openaiContentGenerator/openaiContentGenerator.ts
++++ b/packages/core/src/core/openaiContentGenerator/openaiContentGenerator.ts
+@@ -35,6 +35,7 @@ export class OpenAIContentGenerator implements ContentGenerator {
+         (error: unknown, request: GenerateContentParameters) =>
+           this.shouldSuppressErrorLogging(error, request),
+         contentGeneratorConfig.authType,
++        contentGeneratorConfig.baseUrl,
+       ),
+     };
+
+diff --git a/packages/core/src/utils/retry.ts b/packages/core/src/utils/retry.ts
+index d8e5aebc..6dbe5fca 100644
+--- a/packages/core/src/utils/retry.ts
++++ b/packages/core/src/utils/retry.ts
+@@ -21,6 +21,7 @@ import {
+ import { retryContext } from './retryContext.js';
+ import { beginRetryWait } from './retry-wait.js';
+ import { ResponsesHttpError } from './responses-http-error.js';
++import { subscriptionQuotaFromError } from './subscription-quota.js';
+
+ const debugLogger = createDebugLogger('RETRY');
+
+@@ -405,6 +406,10 @@ export async function retryWithBackoff<T>(
+         );
+       }
+
++      // A provider-qualified subscription refusal already carries a typed
++      // receipt. Keep it intact and leave retry decisions to the caller.
++      if (subscriptionQuotaFromError(error)) throw error;
++
+       // Permanent quota exhaustion (e.g. Bailian token-plan "1-week quota has
+       // been exhausted, will reset at …"). Unlike transient 429 throttling,
+       // retrying cannot succeed until the reset time — fast-fail and surface a
+diff --git a/packages/core/src/utils/subscription-quota.test.ts b/packages/core/src/utils/subscription-quota.test.ts
+index b5ea32d6..af1f6d1d 100644
+--- a/packages/core/src/utils/subscription-quota.test.ts
++++ b/packages/core/src/utils/subscription-quota.test.ts
+@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ import {
+   formatSubscriptionQuotaDisplay,
+   subscriptionQuotaDisplay,
++  tokenPlanQuotaDisplay,
+ } from './subscription-quota.js';
+ import {
+   subscriptionErrorMessage,
+@@ -129,3 +130,47 @@ describe('subscription quota presentation', () => {
+     expect(translate).not.toHaveBeenCalled();
+   });
+ });
++
++describe('Singapore Token Plan quota data', () => {
++  const quotaMessage = (date: string) =>
++    `Your token-plan 1-week quota has been exhausted. The quota will reset at ${date} UTC.`;
++  const quota = (date: string) => ({
++    code: 'insufficient_quota',
++    message: quotaMessage(date),
++  });
++
++  it('resolves a December reset that really falls in the next year', () => {
++    expect(
++      tokenPlanQuotaDisplay(
++        quota('01-01 02:00:01'),
++        Date.parse('2026-12-31T23:59:59Z'),
++      ),
++    ).toEqual({
++      type: 'subscription_quota',
++      resetAt: Date.parse('2027-01-01T02:00:01Z') / 1000,
++    });
++  });
++
++  it.each([
++    '11-01 00:00:01',
++    '11-12 00:00:00',
++    '11-31 00:00:00',
++    '11-05 24:00:00',
++  ])(
++    'retains the quota without an invalid or out-of-window date %s',
++    (date) => {
++      expect(tokenPlanQuotaDisplay(quota(date))).toEqual({
++        type: 'subscription_quota',
++      });
++    },
++  );
++
++  it('keeps a generic rate limit distinct from subscription exhaustion', () => {
++    expect(
++      tokenPlanQuotaDisplay({
++        code: 'rate_limit',
++        message: quotaMessage('11-05 00:00:01'),
++      }),
++    ).toBeUndefined();
++  });
++});
+diff --git a/packages/core/src/utils/subscription-quota.ts b/packages/core/src/utils/subscription-quota.ts
+index 0b33cde9..ff428304 100644
+--- a/packages/core/src/utils/subscription-quota.ts
++++ b/packages/core/src/utils/subscription-quota.ts
+@@ -51,6 +51,36 @@ export function subscriptionQuotaDisplay(
+   });
+ }
+
++export function tokenPlanQuotaDisplay(
++  detail: Record<string, unknown>,
++  now = Date.now(),
++): SubscriptionQuotaDisplay | undefined {
++  if (detail['code'] !== 'insufficient_quota') return undefined;
++  const quota: SubscriptionQuotaDisplay = { type: 'subscription_quota' };
++  if (typeof detail['message'] !== 'string') return quota;
++  const reset =
++    /^Your token-plan (5-hour|1-week) quota has been exhausted\. The quota will reset at (\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) UTC\.?$/u.exec(
++      detail['message'].trim(),
++    );
++  if (!reset) return quota;
++  const [, window, month, day, hour, minute, second] = reset;
++  const thisYear = new Date(now).getUTCFullYear();
++  const maxWindow = (window === '1-week' ? 168 : 5) * 3_600_000;
++  for (const year of [thisYear, thisYear + 1]) {
++    const exact = `${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
++    const timestamp = Date.parse(exact);
++    if (
++      Number.isFinite(timestamp) &&
++      new Date(timestamp).toISOString() === exact &&
++      timestamp > now &&
++      timestamp - now <= maxWindow
++    ) {
++      return { ...quota, resetAt: timestamp / 1000 };
++    }
++  }
++  return quota;
++}
++
+ export function subscriptionQuotaFromError(
+   error: unknown,
+ ): SubscriptionQuotaDisplay | undefined {

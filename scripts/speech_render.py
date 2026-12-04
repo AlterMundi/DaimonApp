@@ -32,6 +32,32 @@ SCHEMA = 'telecodex.speech-route/v1'
 ENDPOINT = 'https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize'
 MAX_INPUT = 32768
 MAX_AUDIO = 8 * 1024 * 1024
+# Public GPT-Live models. New sessions default to gpt-live-1.1. OpenAI deprecated
+# gpt-live-1 on 2026-12-01 with shutdown on 2027-06-01; it stays selectable only
+# by explicit configuration until then. Recorded gpt-live-1 history stays valid.
+# https://developers.openai.com/api/docs/deprecations
+LIVE_MODEL = 'gpt-live-1.1'
+LIVE_MODELS = ('gpt-live-1.1', 'gpt-live-1')
+LIVE_SHUTDOWN = {'gpt-live-1': '2027-06-01'}
+
+
+def live_model(value=None):
+    """A known GPT-Live model, the current default when none is configured."""
+    if value is None:
+        return LIVE_MODEL
+    if not isinstance(value, str) or value not in LIVE_MODELS:
+        raise ValueError('Select a supported GPT-Live model')
+    return value
+
+
+def admit_live_model(value=None, *, today=None):
+    """Model for new sessions; a shut-down model refuses configuration."""
+    model = live_model(value)
+    shutdown = LIVE_SHUTDOWN.get(model)
+    today = time.strftime('%Y-%m-%d', time.gmtime()) if today is None else today
+    if shutdown is not None and today >= shutdown:
+        raise ValueError('The configured GPT-Live model has shut down; select ' + LIVE_MODEL)
+    return model
 
 
 class RenderError(Exception):
@@ -137,8 +163,9 @@ def atomic(path, data):
 
 
 @contextmanager
-def lock(path):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def lock(path, *, create=True):
+    flags = (os.O_CREAT | os.O_RDWR) if create else (os.O_RDONLY | os.O_NONBLOCK)
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'rb') as handle:
         info = os.fstat(handle.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -210,7 +237,7 @@ def route(path):
             or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
         raise RenderError('invalid-speech-route')
     if value['provider']=='openai-live' and (
-            value.get('model')!='gpt-live-1' or not isinstance(value.get('instruction',''),str)
+            value.get('model') not in LIVE_MODELS or not isinstance(value.get('instruction',''),str)
             or len(value.get('instruction','').encode())>2048
             or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
         raise RenderError('invalid-speech-route')
@@ -294,15 +321,39 @@ def cached_audio(job, state):
     return job / name
 
 
+def has_audio_payload(job):
+    with os.scandir(job) as entries:
+        return any(entry.name in ('audio.wav', 'audio.mp3') for entry in entries)
+
+
+def needs_audio_inventory(job):
+    # A writer holds this lock until its final payload and receipt are durable.
+    # Check for payloads while holding the lock so a render completing during
+    # the scan cannot be mistaken for an inactive receipt.
+    try:
+        with lock(job / '.lock', create=False):
+            return has_audio_payload(job)
+    except FileNotFoundError:
+        # A directory without a lock has no active reservation. Still account
+        # for a retained payload from a prior layout.
+        return has_audio_payload(job)
+    except (OSError, RenderError):
+        # Active or unreadable locks go through the established receipt and
+        # payload checks. A failed probe never makes a job disposable.
+        return True
+
+
 def audio_inventory(root, *, exclude=None):
     """One authoritative pass counts protected bytes and eligible completed media."""
     used, candidates = 0, []
-    for job in root.iterdir():
-        if not re.fullmatch(r'[a-f0-9]{64}', job.name):
+    with os.scandir(root) as entries:
+        jobs = [entry for entry in entries if re.fullmatch(r'[a-f0-9]{64}', entry.name)
+                and entry.is_dir(follow_symlinks=False)]
+    for entry in jobs:
+        job = Path(entry.path)
+        if not needs_audio_inventory(job):
             continue
-        info = job.lstat()
-        if not stat.S_ISDIR(info.st_mode):
-            continue
+        info = entry.stat(follow_symlinks=False)
         try:
             prior = json.loads(private_bytes(job / 'state.json', 32768))
         except FileNotFoundError:
@@ -466,6 +517,43 @@ def render_plan(binding, request):
     return config, fields, ident
 
 
+def _receipt(state, ident, request, config):
+    if (not isinstance(state, dict) or state.get('schema') != 'telecodex.speech-render/v1'
+            or state.get('identity_sha256') != ident or state.get('phase') not in ('rendered', 'audio_expired')
+            or state.get('text_sha256') != sha(request['text'].encode())
+            or state.get('voice') != config['voice'] or state.get('language') != config['language']):
+        raise RenderError('retained-render-outcome-no-automatic-retry')
+    return state
+
+
+def _read_rendered_wav(audio_file, state_file, state):
+    data = private_bytes(audio_file, MAX_AUDIO)
+    if sha(data) != state['audio_sha256'] or audio_info(data) != state['format']:
+        raise RenderError('retained-render-integrity-failed')
+    state['last_used_at'] = time.time()
+    write_state(state_file, state)
+    return data, result(state, audio_file, True)
+
+
+def read_completed_wav(binding, request):
+    """Read an exact completed WAV. A miss cannot start synthesis."""
+    config, _, ident = render_plan(binding, request)
+    job = Path(config['cache_root']) / ident
+    if not job.exists() and not job.is_symlink():
+        return None
+    job = render_job(config, ident)
+    state_file, audio_file = job / 'state.json', job / 'audio.wav'
+    with lock(job / '.lock'):
+        if not state_file.exists() and not state_file.is_symlink():
+            if audio_file.exists() or audio_file.is_symlink():
+                raise RenderError('orphan-render-no-automatic-retry')
+            return None
+        state = _receipt(json.loads(private_bytes(state_file, 32768)), ident, request, config)
+        if state['phase'] == 'audio_expired':
+            return None
+        return _read_rendered_wav(audio_file, state_file, state)
+
+
 def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None):
     config, fields, ident = render_plan(binding, request)
     job = render_job(config, ident)
@@ -473,25 +561,15 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
     with lock(job / '.lock'):
         generation = 1
         if state_file.exists() or state_file.is_symlink():
-            state = json.loads(private_bytes(state_file, 32768))
-            if (not isinstance(state, dict) or state.get('schema') != 'telecodex.speech-render/v1'
-                    or state.get('identity_sha256') != ident or state.get('phase') not in ('rendered', 'audio_expired')
-                    or state.get('text_sha256') != sha(request['text'].encode())
-                    or state.get('voice') != config['voice'] or state.get('language') != config['language']):
-                raise RenderError('retained-render-outcome-no-automatic-retry')
+            state = _receipt(json.loads(private_bytes(state_file, 32768)), ident, request, config)
             if state['phase'] == 'rendered':
-                data = private_bytes(audio_file, MAX_AUDIO)
-                info = audio_info(data)
-                if sha(data) != state['audio_sha256'] or info != state['format']:
-                    raise RenderError('retained-render-integrity-failed')
-                state['last_used_at'] = time.time()
-                write_state(state_file, state)
+                data, receipt = _read_rendered_wav(audio_file, state_file, state)
                 if on_pcm:
                     with wave.open(io.BytesIO(data), 'rb') as cached:
                         if cached.getparams()[:3] != (1, 2, 24000):
                             raise RenderError('cached-pcm-format-mismatch')
                         while part := cached.readframes(16384):on_pcm(part)
-                return result(state, audio_file, True)
+                return receipt
             if not allow_regenerate:raise RenderError('audition-preview-expired-no-automatic-regeneration')
             # This is a known completed render whose disposable payload expired,
             # not an uncertain provider request. Only this new render call may

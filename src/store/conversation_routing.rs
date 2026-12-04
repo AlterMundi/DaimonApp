@@ -17,6 +17,17 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 impl ConversationReply {
+    pub(super) fn portable_quote_candidate(&self) -> bool {
+        self.source.starts_with("delivery:") || self.source.starts_with("native:")
+    }
+
+    pub(super) fn handoff_question(&self) -> Option<i64> {
+        let id = self.source.strip_prefix("handoff-ack:")?;
+        let publication = id.parse::<i64>().ok()?;
+        (!self.context_only && publication > 0 && publication.to_string() == id)
+            .then_some(publication)
+    }
+
     pub(super) fn validate_context(&self) -> Result<()> {
         let question = self
             .source
@@ -54,7 +65,7 @@ impl ConversationReply {
                 .source
                 .strip_prefix("session:")
                 .is_some_and(|id| session_parts(id).is_ok());
-        if !(question || delivery || native || destination)
+        if !(question || delivery || native || destination || self.handoff_question().is_some())
             || self.revision.len() != 64
             || !self
                 .revision
@@ -85,6 +96,14 @@ pub struct ConversationRouting {
     pub selection_input: Option<crate::interaction::InputReference>,
     pub instruction: Option<String>,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_limit: Option<crate::interaction::SubscriptionLimit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_control_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_tool_declined: bool,
 }
 pub enum ConversationRouteAction {
     Worker(Box<crate::interaction::Instruction>, bool),
@@ -161,8 +180,9 @@ fn destination_on(
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (session, _) = super::presentation::entry_on(conn, human, entry)?;
     let entry_binding = super::presentation::entry_binding(conn, human, entry, session)?;
-    let (chat, topic, native, label): (i64, i64, String, Option<String>) = conn.query_row(
-        "SELECT s.chat_id,s.thread_id,s.codex_thread_id,s.session_title FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND s.creator_user_id=?2 AND u.allowed=1 AND s.force_fresh_thread=0 AND s.codex_thread_id IS NOT NULL AND s.codex_thread_id!=''",
+    let (chat, topic, native, label): (i64, i64, Option<String>, Option<String>) = conn.query_row(
+        "SELECT s.chat_id,s.thread_id,CASE WHEN s.force_fresh_thread=0 THEN NULLIF(s.codex_thread_id,'') END,s.session_title
+         FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND s.creator_user_id=?2 AND u.allowed=1",
         params![id,human], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let target = SessionKey::new(chat, Some(topic));
     if target == entry
@@ -172,18 +192,38 @@ fn destination_on(
         bail!("Selected session is unavailable for direct input");
     }
     let epoch = super::stopping::admission_epoch_on(conn, target)?;
-    let revision = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&json!([
-            "session-destination/v1",
-            human,
-            entry_binding,
-            id,
-            target,
-            native,
-            epoch
-        ]))?)
-    );
+    let profile = super::creation::empty_topic_profile_on(conn, target, human)?;
+    let (revision, native) = if let Some(profile) = profile {
+        let generation = super::presentation::entry_binding(conn, human, target, id)?;
+        (
+            digest(json!([
+                "portable-session-destination/v1",
+                human,
+                entry_binding,
+                id,
+                target,
+                generation,
+                profile,
+                epoch
+            ])),
+            None,
+        )
+    } else if let Some(native) = native {
+        (
+            digest(json!([
+                "session-destination/v1",
+                human,
+                entry_binding,
+                id,
+                target,
+                native,
+                epoch
+            ])),
+            Some(native),
+        )
+    } else {
+        bail!("Selected session is unavailable for direct input");
+    };
     Ok((
         ConversationReply {
             source: format!("session:{id}"),
@@ -193,7 +233,7 @@ fn destination_on(
         ConversationFocus {
             target,
             session: id,
-            native: Some(native),
+            native,
             retired: false,
             requests: vec![],
         },
@@ -235,7 +275,7 @@ fn selected_destination_on(
     let (mut reference, focus, label) = destination_on(conn, human, entry, id)?;
     if let Some(row) = message {
         let selected: (String,String,String,Option<String>,String)=conn.query_row(
-            "SELECT m.native_thread,m.native_turn,m.item_id,m.phase,m.text FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE m.rowid=?1 AND t.session_id=?2 AND m.native_thread=?3 AND COALESCE(m.phase,'final_answer') IN ('commentary','final_answer','final')",
+            "SELECT m.native_thread,m.native_turn,m.item_id,m.phase,m.text FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE m.rowid=?1 AND t.session_id=?2 AND t.execution_harness='codex' AND m.native_thread=?3 AND COALESCE(m.phase,'final_answer') IN ('commentary','final_answer','final')",
             params![row,id,focus.native],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         reference.source = format!("session:{id}/{row}");
         reference.revision = format!(
@@ -264,6 +304,22 @@ pub(super) fn reply_on(
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         bail!("Invalid reply source revision");
+    }
+    if let Some(publication) = reply.handoff_question() {
+        let selected = super::session_requests::acknowledgements::clarification_binding_on(
+            conn,
+            human,
+            publication,
+            Some(&reply.revision),
+        )?
+        .context("Selected handoff question is unavailable")?;
+        return Ok(ConversationFocus {
+            target: selected.target,
+            session: selected.session,
+            native: Some(selected.native),
+            retired: false,
+            requests: vec![],
+        });
     }
     if reply.source.starts_with("session:") {
         reply.validate_context()?;
@@ -409,6 +465,20 @@ impl Store {
     }
 
     /// Current owned targets for an explicit UI pin, not router enrollment.
+    pub(crate) fn conversation_command_topic(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        reply: Option<&ConversationReply>,
+    ) -> Result<SessionKey> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(reply) = reply else { return Ok(entry) };
+        if reply.context_only || !reply.source.starts_with("session:") {
+            bail!("Select an owned topic");
+        }
+        Ok(reply_on(&conn, human, entry, reply)?.target)
+    }
+
     pub fn conversation_workspace_destinations(
         &self,
         human: i64,
@@ -417,23 +487,34 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, native) = super::presentation::entry_on(&conn, human, entry)?;
         let binding = super::presentation::entry_binding(&conn, human, entry, session)?;
-        let mut q = conn.prepare("SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.creator_user_id=?1 AND u.allowed=1 ORDER BY s.id LIMIT 129")?;
+        let mut q = conn.prepare("SELECT s.id,s.model,s.reasoning_effort FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.creator_user_id=?1 AND u.allowed=1 ORDER BY s.id LIMIT 129")?;
         let ids = q
-            .query_map([human], |r| r.get::<_, i64>(0))?
+            .query_map([human], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if ids.len() > 128 {
             bail!("Session workspace exceeds qualified bound");
         }
         let mut items = Vec::new();
-        for id in ids {
+        let mut entry_runtime = Value::Null;
+        for (id, model, effort) in ids {
+            let runtime = json!({"harness":"codex","model":model,"effort":effort});
+            if id == session {
+                entry_runtime = runtime.clone();
+            }
             let Ok((reference, focus, label)) = destination_on(&conn, human, entry, id) else {
                 continue;
             };
             let latest: Option<i64>=conn.query_row(
-                "SELECT m.rowid FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE t.session_id=?1 AND m.native_thread=?2 AND COALESCE(m.phase,'final_answer') IN ('commentary','final_answer','final') ORDER BY m.rowid DESC LIMIT 1",
+                "SELECT m.rowid FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE t.session_id=?1 AND t.execution_harness='codex' AND m.native_thread=?2 AND COALESCE(m.phase,'final_answer') IN ('commentary','final_answer','final') ORDER BY m.rowid DESC LIMIT 1",
                 params![id,focus.native],|r|r.get(0)).optional()?;
             let result_available: bool=conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE t.session_id=?1 AND m.native_thread=?2 AND COALESCE(m.phase,'final_answer') IN ('final_answer','final'))",
+                "SELECT EXISTS(SELECT 1 FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE t.session_id=?1 AND t.execution_harness='codex' AND m.native_thread=?2 AND COALESCE(m.phase,'final_answer') IN ('final_answer','final'))",
                 params![id,focus.native],|r|r.get(0))?;
             let latest_reply = latest
                 .map(|row| {
@@ -443,16 +524,16 @@ impl Store {
                 .transpose()?;
             items.push(
                 json!({"audio_key":format!("{}:{}",focus.target.chat_id,focus.target.thread_id),
-                "label":label,"destination":reference,"latest_reply":latest_reply,"result_available":result_available}),
+                "label":label,"runtime":runtime,"destination":reference,"latest_reply":latest_reply,"result_available":result_available}),
             );
         }
         let entry_latest: Option<i64>=conn.query_row(
-            "SELECT m.rowid FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE t.session_id=?1 AND m.native_thread=?2 ORDER BY m.rowid DESC LIMIT 1",
+            "SELECT m.rowid FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE t.session_id=?1 AND t.execution_harness='codex' AND m.native_thread=?2 ORDER BY m.rowid DESC LIMIT 1",
             params![session,native],|r|r.get(0)).optional()?;
         let entry_latest_reply=entry_latest.map(|row|super::presentation::source_on(&conn,human,entry,&format!("native:{row}")))
             .transpose()?.flatten().map(|source|json!({"source":source["id"],"revision":source["revision"],"context_only":true}));
         Ok(
-            json!({"schema":"daimon.session-destinations/v1","binding":binding,"entry_binding":[human,entry,session,native],"items":items,"entry_latest_reply":entry_latest_reply,
+            json!({"schema":"daimon.session-destinations/v1","binding":binding,"entry_binding":[human,entry,session,native],"items":items,"entry_runtime":entry_runtime,"entry_latest_reply":entry_latest_reply,
             "meaning":"Owned current destination references. Listing does not admit input, enroll routing or start work."}),
         )
     }
@@ -481,6 +562,7 @@ impl Store {
         for route in rows {
             if !super::stopping::fenced_on(&conn, route.target)?
                 && !super::maintenance_writer_held_on(&conn, route.target)?
+                && super::interaction::target_execution_allowed_on(&conn, &route)?
             {
                 available.push(route);
             }
@@ -496,7 +578,17 @@ impl Store {
         entry: SessionKey,
         id: &str,
         instruction: &str,
+        paired: bool,
     ) -> Result<(bool, SessionKey)> {
+        // Git verification must not hold the owner writer. The same
+        // checkpoint and authority are checked again in the requeue transaction.
+        let startup = if paired {
+            self.interaction_instruction(instruction, human)?
+                .filter(|selected| selected.codex_recovery_refusal.is_some())
+                .map(|selected| self.project_startup(selected.target, entry, human))
+        } else {
+            None
+        };
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let input = super::conversation_inputs::read_on(&tx, id, human)?;
@@ -504,14 +596,55 @@ impl Store {
             bail!("Recovery belongs to another entry");
         }
         super::conversation_inputs::eligible_on(&tx, &input)?;
-        let raw:String=tx.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.channel='conversation' AND source.event_id=?2 AND source.human_id=?3",params![instruction,id,human],|r|r.get(0)).context("Recovery does not match this original route")?;
-        let selected: crate::interaction::Instruction = serde_json::from_str(&raw)?;
+        let (raw, phase): (String, String)=tx.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.channel='conversation' AND source.event_id=?2 AND source.human_id=?3",params![instruction,id,human],|r|Ok((r.get(0)?,r.get(1)?))).context("Recovery does not match this original route")?;
+        let mut selected: crate::interaction::Instruction = serde_json::from_str(&raw)?;
+        selected.phase = phase.as_str().try_into()?;
         if super::stopping::fenced_on(&tx, selected.target)?
             || super::maintenance_writer_held_on(&tx, selected.target)?
         {
             bail!("Selected work session is held");
         }
-        let changed = super::interaction::recover_on(&tx, instruction, human, &self.instance_id)?;
+        if selected
+            .codex_successor_reservation
+            .as_ref()
+            .is_some_and(|r| r.creation_turn.is_some())
+        {
+            return Ok((false, selected.target));
+        }
+        let reservation = startup
+            .as_ref()
+            .map(|startup| startup.successor_reservation_on(&tx, entry, &selected))
+            .transpose()?
+            .flatten();
+        let changed = super::interaction::recover_on(
+            &tx,
+            instruction,
+            human,
+            &self.instance_id,
+            paired,
+            None,
+        )?;
+        if changed && let Some(reservation) = reservation {
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.codex_successor_reservation',json(?2))
+                 WHERE id=?1 AND phase='queued'",
+                params![instruction, serde_json::to_string(&reservation)?],
+            )?;
+            if selected.codex_successor_reservation.as_ref() != Some(&reservation) {
+                tx.execute(
+                    "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
+                     VALUES(?1,'codex_project_successor_reserved',?2,?3)",
+                    params![
+                        human,
+                        json!({
+                            "original": id, "instruction": instruction, "reservation": reservation
+                        })
+                        .to_string(),
+                        now_string()
+                    ],
+                )?;
+            }
+        }
         if changed {
             tx.execute("INSERT INTO audit_log(actor_user_id,action,details_json,created_at) VALUES(?1,'conversation_route_recovery',?2,?3)",params![human,json!({"original":id,"instruction":instruction,"entry":entry,"target":selected.target,"kind":"explicit_known_unsent_recovery"}).to_string(),now_string()])?;
         }
@@ -697,11 +830,32 @@ impl Store {
                 .name
                 .clone()
         };
-        if body.trim().is_empty() {
+        let route = profile
+            .portable_route(target)
+            .map(|(engine, config)| (engine, &config.transport.source, config.agy_cli));
+        if pinned.is_some()
+            && input
+                .focus
+                .as_ref()
+                .is_some_and(|focus| focus.native.is_none())
+            && route.is_none()
+        {
+            bail!("Selected portable route is no longer available");
+        }
+        let permits_file_only = !input.files.is_empty()
+            && route.is_some_and(|(engine, _, agy)| {
+                agy || engine == crate::interaction::ForegroundEngine::Claude
+            });
+        if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
-        if body.starts_with('/') && body != "/interrupt" {
-            bail!("Only scoped /interrupt is supported after a selector");
+        if body.starts_with('/')
+            && body != "/interrupt"
+            && !(route.is_some_and(|(engine, _, _)| {
+                engine == crate::interaction::ForegroundEngine::Claude
+            }) && input.selected_claude_goal())
+        {
+            bail!("Only scoped /interrupt or a directly selected Claude /goal is supported");
         }
         let target_session:i64=tx.query_row("SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",params![target.chat_id,target.thread_id,human],|r|r.get(0))?;
         let selected_focus = input.focus.as_ref().filter(|f| {
@@ -728,6 +882,10 @@ impl Store {
         if body == "/interrupt" {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
+                subscription_limit: None,
+                context_unavailable: false,
+                goal_control_unavailable: false,
+                native_tool_declined: false,
                 target,
                 label,
                 session: target_session,
@@ -753,6 +911,8 @@ impl Store {
             return Ok(Some(ConversationRouteAction::Interrupt(target)));
         }
         let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: input.tribu_source.clone(),
             transcription: input.voice.as_ref().and_then(|v| v.transcription.clone()),
             channel: "conversation".into(),
@@ -770,10 +930,21 @@ impl Store {
         let relation = inherited
             .map(|f| RequestRelation::Amends(f.requests.clone()))
             .unwrap_or(RequestRelation::New);
-        let (instruction, fresh) =
-            super::interaction::admit_on(&tx, &source, target, relation, &self.instance_id)?;
+        let (instruction, fresh) = super::interaction::admit_selected_on(
+            &tx,
+            &source,
+            target,
+            relation,
+            &self.instance_id,
+            None,
+            route,
+        )?;
         input.phase = "routed".into();
         input.routing = Some(ConversationRouting {
+            subscription_limit: None,
+            context_unavailable: false,
+            goal_control_unavailable: false,
+            native_tool_declined: false,
             target,
             label,
             session: target_session,

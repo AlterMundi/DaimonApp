@@ -4,6 +4,26 @@ Owner: [Telecodex #297](https://github.com/AlterMundi/telecodex/issues/297).
 The human delegation/proposal in that issue selects a shared backend capability,
 not a Telegram command handler, UI-owned timer or second native goal engine.
 
+Paired Claude topics use Claude Code's native `/goal` commands. An explicit
+status or clear command may resume the last exposed session in the same
+authorized scope after an uncertain turn. The command has its own receipt.
+Reading or clearing the native goal leaves the original input and its outcome
+available for reconciliation. This path uses Claude's own evaluation loop.
+
+The pinned native interrupt fixture runs one actual Claude evaluation against a
+disposable loopback provider, interrupts the next iteration and reopens the
+same native session. Claude returned a successful terminal envelope with empty
+result text, along with the exact cancellation receipt for the queued correction.
+A standalone `/goal` returns the same active condition
+without any provider request, with status `not yet evaluated`. The next real
+input continues the work and invokes the evaluator again. This confirms
+condition persistence and a reset of the native evaluation baseline. An
+interrupt followed by a status query is therefore insufficient evidence for
+durable pause, cumulative accounting or a native resume operation. Keep the
+native objective intact and attach any portable accounting to the existing
+goal service and its exact execution receipts.
+[Claude goal restoration contract](https://code.claude.com/docs/en/goal#resume-with-an-active-goal)
+
 ## Implementation checkpoint
 
 The first implementation slice retains native failure evidence in the existing
@@ -28,6 +48,10 @@ The existing authenticated presentation result includes one compact
 `historical_failure_evidence` in `goal_inspect`, schema
 `telecodex.goal-failure-evidence/v1`: at most sixteen observations, an explicit
 `more` flag, bounded goal/error previews and full evidence retained privately.
+A terminal Codex `usageLimitExceeded` is reported as `subscription_quota`
+in historical evidence. This classification leaves automatic recovery eligibility
+unchanged. The native reset arrives in a separate account-scoped notification,
+so historical turn evidence carries no reset synthesized from that notification.
 Aggregate presentation never multiplies full objectives/provider details across
 targets. A separate `recovery` projection distinguishes retained authority,
 configured settings and current scheduler phase; historical failure evidence
@@ -260,9 +284,9 @@ adoption remain separate from these retained results.
 
 A real human-selected blocked Realtime conversation is deliberately retained for
 later rescue acceptance. It is not resumed as a deployment or test convenience.
-No global Stop was authorized. No Oliva/Eko installation is changed without the
-human's prior consultation. Eko's current host is MEDUSA, not its stopped source
-container; resolve future authorized adoption from the maintained receiving map.
+No global Stop was authorized. Changing a peer installation requires following
+the applicable operator direction and resolving its current host through the
+maintained receiving map.
 
 Before capability activation, update the maintained shared skill and context used
 by all affected CompAII sessions; publish through AlterMundi/Skills. Capability
@@ -391,6 +415,17 @@ Qualification: `cargo test --no-default-features scoped_maintenance` and
 `tests/scoped_maintenance_io.py` exercise private synthetic SQLite/native peers
 through the real owner socket. No real session, provider or service is operated.
 
+## Expired explicit preparation
+
+An expired, never-claimed explicit intent can receive one fresh 900-second
+submission window, including when startup retained that preparation as known
+unsent. From the owning integrating controller, inspect the target
+and call `goal_prepare` with the original input reference and exact retained
+binding, plan and reason. The observed goal revision must agree, and a later
+command, changed binding or withdrawn original prevents renewal. The control
+ID and prior deadline are retained. The prepare does not mutate native state.
+Read the renewed control, then use `goal_execute` for that same ID.
+
 ## Oversized legacy start recovery
 
 Native objectives are limited to 4000 Unicode characters; retain detailed task
@@ -439,3 +474,69 @@ observed native contention and an active goal. The existing attach-active path
 revalidates physical identity, local admission, Stop/maintenance and newer human
 work. It sends no input, activates no goal and reserves no inference allowance.
 No separate observer or timer is installed.
+
+
+### A goal request made directly in a work topic
+
+The general conversation can prepare a control for that same topic with the
+original Telegram update reference after receiving its exact first-hop
+coordination request. The Gateway validates both owned native bindings and the
+retained acceptance receipt. A forwarded or session-authored note alone gives
+no authority. The exact original is reserved once and a withdrawn handoff or
+changed binding prevents submission. Goal preparation remains metadata only.
+The owning conditional writer still checks the inspected native revision.
+## Revalidate an armed Claude continuation
+
+When a previously armed return is pinned to a legacy worker fingerprint, an
+owner can use `quota continue-armed INSTRUCTION AUTHORIZATION_UPDATE` on the
+local Gateway socket. Supply the exact unclaimed armed instruction and the
+paired human's fresh retained Telegram authorization. The command checks the
+selected subscription's renewed allowance and preserves the arm, its exact
+native session and scoped returns. The worker must prepare that exact session
+and scope before the prompt can be submitted. The operation claims only one
+continuation. It does not reexecute the interrupted original.
+
+The paired human can steer that continuation after Gateway journals the exact
+native writer. Corrections follow the ordinary native receipt rules. The
+continuation's private output keeps its original audience.
+
+A live quota continuation can read its topic's retained requests and canonical
+results once the pinned Claude session is bound. Those reads use the current
+owner, generation and active continuation claim. Reading a result in this turn
+does not start a helper, dispatch a return or establish new delegation authority.
+
+## Live Claude console control
+
+A paired human can send `/goal pause` or `/goal clear` to the topic that
+owns a running Claude console goal. This path requires the active worker
+to negotiate `liveGoalClear`. Gateway correlates the retained original,
+turn binding, native session and selected condition before sending the
+control. A fresh native clear sentinel confirms the outcome. Gateway
+retains the paused condition on the original's receipt and publishes the
+confirmation while the current response can still finish.
+
+The scoped `goal` operation can also admit pause or clear from a
+paired-authorized portable execution, including a request to its own topic.
+Admission returns immediately. The writer publishes the verified control
+receipt as an attributed result for the requesting session, with the
+request's original visibility.
+
+The signed foreground qualification can exercise this path against an
+actual disposable Code Mode console. Select
+`FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION=clear` with the existing
+`CLAUDE_TEST_LIVE_CONSOLE_WORKER` and `CLAUDE_TEST_LIVE_CONSOLE_PROFILE`
+bindings. Run once with `FOREGROUND_TEST_TELEGRAM_TOPIC=1` and once with
+Telegram disabled. The fixture requires the selected session's native mode,
+one visible pause receipt while Claude is still working, and eventual
+settlement of that same turn.
+
+A reattached collector reads the resident worker's recorded negotiation and
+written controls before admitting another one. An unconfirmed write remains
+retained without another submission.
+
+On a routed topic, an explicit paired `/goal resume` uses the confirmed pause
+in the same native session, scope and conversation generation. Gateway keeps the
+original command and rechecks the pause receipt before exposing the retained
+condition to Claude. A later goal mutation, including one whose effect is
+uncertain, makes the earlier pause ineligible. This restores the condition by
+setting it again through Claude's native command. Claude owns the run's counters.

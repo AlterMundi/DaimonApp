@@ -117,15 +117,17 @@ class Speech:
 
     def selected_voice(self, config, revision):
         """Freeze the actor's selected voice for this reading; share existing quotas."""
-        from .voice_studio import configured_profiles, choice
+        from .voice_studio import configured_profiles, choice, compatible_profile
         frozen=choice(revision,revision['profile'])
-        if frozen['profile'] not in configured_profiles(config):
+        # Read with the configured model; an earlier GPT-Live revision keeps its voice.
+        current=compatible_profile(frozen['profile'],configured_profiles(config))
+        if current is None:
             raise SpeechUnavailable('Selected voice is unavailable; no fallback')
         base=speech_render.route(self.binding)
         if base['provider']!='openai-realtime':
             raise SpeechUnavailable('Selected voice requires the configured OpenAI reader')
         route={k:base[k] for k in ('schema','cache_root','language','audio_retention_seconds','audio_cache_max_bytes') if k in base}
-        route.update(provider='openai-live',model=frozen['profile']['model'],voice=frozen['profile']['voice'],
+        route.update(provider='openai-live',model=current['model'],voice=current['voice'],
             credential_file=config['openai_live']['api_key_file'],purpose='read-aloud',timeout_seconds=120,
             instruction=base.get('instruction','')+'\n'+frozen['delivery'])
         result=copy.copy(self)
@@ -137,11 +139,26 @@ class Speech:
     def receiving_route(self):
         return getattr(self,'frozen_route',None) or speech_render.route(self.binding)
 
-    async def render(self, source):
+    async def render(self, source, *, before_synthesis=None):
         if self.capacity.locked():
             raise SpeechUnavailable('Speech preparation capacity is occupied')
         async with self.capacity:
             retention = getattr(self, 'media_retention', None)
+            completed = None
+            if before_synthesis is not None:
+                # A protected original can create durable state even on a cache
+                # hit. Compare the binding alone so a time cutoff cannot change
+                # this decision while reading or reserving audio.
+                protected = retention and retention.matches_source_binding(source)
+                if not getattr(self, 'frozen_route', None) and not protected:
+                    config_bytes = speech_render.private_bytes(self.binding, 16384)
+                    route = self.receiving_route()
+                    payload = speech_request(source, route['language'])
+                    completed = await retain_io(speech_render.read_completed_wav, route, payload)
+                    if speech_render.private_bytes(self.binding, 16384) != config_bytes:
+                        raise SpeechUnavailable('Speech receiving binding changed')
+                if completed is None:
+                    await before_synthesis()
             original = await retain_io(retention.begin, source, 'assistant', 'audio/wav', speech_render.MAX_AUDIO) if retention else None
             fallback = None
             try:
@@ -150,7 +167,7 @@ class Speech:
                     payload = speech_request(source, route['language'])
                     _, _, ident = speech_render.render_plan(route, payload)
                     fallback = Path(route['cache_root']) / ident
-                data, result = await self._render(source)
+                data, result = completed if completed is not None else await self._render(source)
                 if original:
                     await retain_io(original.append, data)
                     await retain_io(original.finish, complete=True)

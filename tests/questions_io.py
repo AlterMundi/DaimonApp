@@ -131,6 +131,8 @@ class Journey:
                         previous=next(m for m,_ in reversed(owner.messages) if m['message_id']==payload['message_id'])
                         result=dict(previous,text=html.unescape(payload['text']))
                         owner.messages.append((dict(result),payload))
+                elif method == 'sendMessageDraft' and hasattr(owner, 'observed_draft'):
+                    result = owner.observed_draft(payload)
                 elif method == 'sendMessage':
                     with owner.lock:
                         owner.message_id += 1
@@ -150,6 +152,8 @@ class Journey:
                     owner.delivery_reply.wait(timeout=10)
                 if method == 'sendChatAction' and hasattr(owner, 'before_send_chat_action_reply'):
                     owner.before_send_chat_action_reply(payload)
+                if method in ('getMe', 'setMyCommands') and hasattr(owner, 'before_telegram_startup_reply'):
+                    owner.before_telegram_startup_reply(method)
                 response = {'ok': True, 'result': result}
                 if method == 'sendMessage' and hasattr(owner, 'before_send_message_reply'):
                     override = owner.before_send_message_reply(payload)
@@ -247,7 +251,7 @@ import_desktop_history=false
         if self.temporary is not None:
             self.temporary.cleanup()
 
-    def admit(self, text=None, *, topic=7, user=100, callback=None, reply=None):
+    def admit(self, text=None, *, topic=7, user=100, callback=None, reply=None, message_fields=None):
         with self.lock:
             self.sequence += 1
             sender = {'id': user, 'is_bot': False, 'first_name': 'Fixture'}
@@ -259,6 +263,7 @@ import_desktop_history=false
             else:
                 message = {'message_id': self.sequence, 'message_thread_id': topic,
                            'from': sender, 'chat': {'id': 100, 'type': 'private'}, 'text': text}
+                message.update(message_fields or {})
                 if reply:
                     message['reply_to_message'] = next((dict(m[0]) for m in self.messages if m[0]['message_id']==reply), {'message_id': reply})
                 update = {'update_id': self.sequence, 'message': message}

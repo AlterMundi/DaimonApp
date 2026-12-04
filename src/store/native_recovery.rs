@@ -15,13 +15,131 @@ pub(crate) struct NativeCollection {
     pub next_local: Option<i64>,
 }
 
+fn completed_boundary_selected_on(
+    conn: &Connection,
+    human: i64,
+    local: i64,
+    native: &str,
+    physical: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_collections n
+           JOIN turns t ON t.id=n.local_turn
+           JOIN sessions s ON s.id=t.session_id
+           JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+           JOIN conversation_entry_generations g ON g.session_id=s.id
+         WHERE n.local_turn=?1 AND t.from_user_id=?2 AND s.creator_user_id=?2
+           AND t.status='failed'
+           AND ((n.first_turn=?4 AND n.phase='boundary')
+             OR (n.phase IN ('boundary','transferred','complete') AND EXISTS (
+               SELECT 1 FROM incoming_updates i JOIN native_input_receipts r USING(update_id)
+               WHERE i.turn_id=t.id AND r.native_thread=?3 AND r.native_turn=?4)))
+           AND t.execution_harness='codex' AND t.native_thread_id=?3
+           AND s.codex_thread_id=?3 AND s.force_fresh_thread=0
+           AND t.execution_generation=g.generation)",
+        params![local, human, native, physical],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
+    pub(crate) fn check_completed_codex_boundary(
+        &self,
+        human: i64,
+        local: i64,
+        native: &str,
+        physical: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        anyhow::ensure!(
+            completed_boundary_selected_on(&conn, human, local, native, physical)?,
+            "The original Codex collection boundary is not current and owned"
+        );
+        Ok(())
+    }
+
+    /// Restore an observed final to canonical history. A boundary does not
+    /// authorize an external delivery lifetime.
+    pub(crate) fn retain_completed_codex_final(
+        &self,
+        human: i64,
+        local: i64,
+        native: &str,
+        physical: &str,
+        observation: &Value,
+    ) -> Result<(usize, usize)> {
+        anyhow::ensure!(
+            observation["id"] == physical && observation["status"] == "completed",
+            "The selected native turn has no confirmed completion"
+        );
+        let finals: Vec<_> = observation["items"]
+            .as_array()
+            .context("Native items unavailable")?
+            .iter()
+            .filter(|item| item["type"] == "agentMessage" && item["phase"] == "final_answer")
+            .collect();
+        anyhow::ensure!(
+            !finals.is_empty(),
+            "The selected native turn has no final answer"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            completed_boundary_selected_on(&tx, human, local, native, physical)?,
+            "The original Codex collection boundary changed during observation"
+        );
+        let mut inserted = 0;
+        for final_item in finals {
+            let item = final_item["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Native final item identity missing")?;
+            let text = final_item["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .context("Native final item text missing")?;
+            let retained: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT phase,text FROM interaction_native_messages
+                 WHERE native_thread=?1 AND native_turn=?2 AND item_id=?3",
+                    params![native, physical, item],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((phase, retained)) = retained {
+                anyhow::ensure!(
+                    phase.as_deref() == Some("final_answer") && retained == text,
+                    "Completed native item identity was reused with different content"
+                );
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO native_recovery_baseline(native_thread,native_turn,item_id)
+                 VALUES(?1,?2,?3)",
+                params![native, physical, item],
+            )?;
+            inserted += usize::from(super::interaction::record_native_message_on(
+                &tx,
+                local,
+                native,
+                physical,
+                item,
+                Some("final_answer"),
+                text,
+            )?);
+        }
+        let settled = settle_completed_inputs_on(&tx, local, native, physical, &now_string())?;
+        tx.commit()?;
+        Ok((inserted, settled))
+    }
+
     pub(super) fn init_native_recovery(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let baseline_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_recovery_baseline')",[],|r|r.get(0))?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS native_input_receipts(update_id INTEGER PRIMARY KEY REFERENCES incoming_updates(update_id),native_thread TEXT NOT NULL,native_turn TEXT NOT NULL,observed_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS native_input_receipts_by_turn ON native_input_receipts(native_thread,native_turn);
              CREATE TABLE IF NOT EXISTS native_collections(local_turn INTEGER PRIMARY KEY REFERENCES turns(id),anchor TEXT NOT NULL,first_turn TEXT NOT NULL,client_id TEXT,phase TEXT NOT NULL DEFAULT 'open',checked_at TEXT NOT NULL DEFAULT '',detail TEXT NOT NULL DEFAULT '');
              CREATE INDEX IF NOT EXISTS native_collection_physical ON native_collections(first_turn,local_turn);
              CREATE TABLE IF NOT EXISTS native_recovery_baseline(native_thread TEXT NOT NULL,native_turn TEXT NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(native_thread,native_turn,item_id));"
@@ -48,8 +166,11 @@ impl Store {
     /// Only explicitly registered new publication lifetimes acquire recovery.
     /// Never backfill an old stream with unknown historical Telegram receipts.
     pub fn native_collection_started(&self, local: i64, physical: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute("INSERT INTO native_collections(local_turn,anchor,first_turn,phase) SELECT t.id,?2,?2,CASE WHEN EXISTS(SELECT 1 FROM direct_topic_turns d WHERE d.local_turn=t.id) THEN 'open' ELSE 'boundary' END FROM turns t JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE t.id=?1 AND t.native_thread_id=s.codex_thread_id AND s.force_fresh_thread=0 AND u.allowed=1 ON CONFLICT(local_turn) DO UPDATE SET anchor=excluded.anchor,first_turn=excluded.first_turn WHERE native_collections.first_turn=''",params![local,physical])?;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        super::execution::pin_codex_turn_on(&tx, local)?;
+        tx.execute("INSERT INTO native_collections(local_turn,anchor,first_turn,phase) SELECT t.id,?2,?2,CASE WHEN EXISTS(SELECT 1 FROM direct_topic_turns d WHERE d.local_turn=t.id) THEN 'open' ELSE 'boundary' END FROM turns t JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE t.id=?1 AND t.native_thread_id=s.codex_thread_id AND s.force_fresh_thread=0 AND u.allowed=1 ON CONFLICT(local_turn) DO UPDATE SET anchor=excluded.anchor,first_turn=excluded.first_turn WHERE native_collections.first_turn=''",params![local,physical])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -85,10 +206,13 @@ impl Store {
     }
 
     pub fn native_collection_submitting(&self, local: i64, client: Option<&str>) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        super::execution::pin_codex_turn_on(&tx, local)?;
         // Routed/browser/other-participant executions are observation boundaries,
         // never new direct observers or implicit projection enrollment.
-        conn.execute("INSERT OR IGNORE INTO native_collections(local_turn,anchor,first_turn,client_id,phase) SELECT t.id,'','',?2,CASE WHEN EXISTS(SELECT 1 FROM direct_topic_turns d WHERE d.local_turn=t.id) THEN 'open' ELSE 'boundary' END FROM turns t JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE t.id=?1 AND t.native_thread_id=s.codex_thread_id AND s.force_fresh_thread=0 AND u.allowed=1",params![local,client])?;
+        tx.execute("INSERT OR IGNORE INTO native_collections(local_turn,anchor,first_turn,client_id,phase) SELECT t.id,'','',?2,CASE WHEN EXISTS(SELECT 1 FROM direct_topic_turns d WHERE d.local_turn=t.id) THEN 'open' ELSE 'boundary' END FROM turns t JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE t.id=?1 AND t.native_thread_id=s.codex_thread_id AND s.force_fresh_thread=0 AND u.allowed=1",params![local,client])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -108,9 +232,27 @@ impl Store {
     }
 
     pub fn native_collection_next(&self) -> Result<Option<NativeCollection>> {
+        self.next_native_collection(false)
+    }
+
+    pub(crate) fn startup_native_collection_next(&self) -> Result<Option<NativeCollection>> {
+        self.next_native_collection(true)
+    }
+
+    fn next_native_collection(&self, startup: bool) -> Result<Option<NativeCollection>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let row=tx.query_row("SELECT n.local_turn,t.from_user_id,s.chat_id,s.thread_id,t.native_thread_id,n.anchor,(SELECT NULLIF(later.first_turn,'') FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),n.client_id,(SELECT later.client_id FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),(SELECT later.local_turn FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1) FROM native_collections n JOIN turns t ON t.id=n.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE n.phase='open' AND t.native_thread_id IS NOT NULL AND s.creator_user_id=t.from_user_id AND u.allowed=1 AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0 ORDER BY n.checked_at,n.local_turn LIMIT 1",[],|r|Ok(NativeCollection{local:r.get(0)?,human:r.get(1)?,key:SessionKey::new(r.get(2)?,Some(r.get(3)?)),native:r.get(4)?,anchor:r.get(5)?,stop_before:r.get(6)?,client_id:r.get(7)?,stop_client:r.get(8)?,next_local:r.get(9)?})).optional()?;
+        let row=tx.query_row("SELECT n.local_turn,t.from_user_id,s.chat_id,s.thread_id,t.native_thread_id,n.anchor,(SELECT NULLIF(later.first_turn,'') FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),n.client_id,(SELECT later.client_id FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1),(SELECT later.local_turn FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1) FROM native_collections n JOIN turns t ON t.id=n.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE n.phase='open' AND (t.status NOT IN ('completed','failed','cancelled','interrupted') OR n.anchor!='' OR n.client_id IS NOT NULL) AND (
+        n.detail!='Native observation temporarily unavailable; retained output recovery pending'
+        OR t.status NOT IN ('completed','failed','cancelled','interrupted')
+        OR julianday(n.checked_at)<=julianday('now','-15 minutes')
+        ) AND t.native_thread_id IS NOT NULL AND t.execution_harness='codex' AND (
+        t.execution_generation IS NULL OR t.execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=t.session_id)) AND s.creator_user_id=t.from_user_id AND u.allowed=1 AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0
+        AND (NOT ?1 OR (n.first_turn!='' AND NOT EXISTS(
+            SELECT 1 FROM nexus_requests r
+            WHERE r.local_turn=t.id AND r.native_turn IS NOT NULL
+              AND r.phase IN ('accepted','undetermined')
+        ))) ORDER BY n.checked_at,n.local_turn LIMIT 1",[startup],|r|Ok(NativeCollection{local:r.get(0)?,human:r.get(1)?,key:SessionKey::new(r.get(2)?,Some(r.get(3)?)),native:r.get(4)?,anchor:r.get(5)?,stop_before:r.get(6)?,client_id:r.get(7)?,stop_client:r.get(8)?,next_local:r.get(9)?})).optional()?;
         if let Some(r) = &row {
             tx.execute(
                 "UPDATE native_collections SET checked_at=?2 WHERE local_turn=?1",
@@ -151,9 +293,22 @@ impl Store {
         Ok(text)
     }
 
-    pub fn native_collection_failed(&self, local: i64) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE native_collections SET detail='Native observation unavailable; retained output recovery pending' WHERE local_turn=?",[local])?;
-        Ok(())
+    pub fn native_collection_failed(&self, local: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE native_collections SET detail='Native observation temporarily unavailable; retained output recovery pending'
+             WHERE local_turn=?1 AND phase='open'",
+            [local],
+        )?;
+        let warn = changed > 0
+            && tx.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value)
+             SELECT 'native_recovery_warned:'||session_id,'true' FROM turns WHERE id=?1",
+                [local],
+            )? > 0;
+        tx.commit()?;
+        Ok(warn)
     }
 
     /// Commit a complete bounded read, oldest first, into the existing durable
@@ -166,7 +321,8 @@ impl Store {
     ) -> Result<Option<Value>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_collections n JOIN turns t ON t.id=n.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE n.local_turn=?1 AND n.phase='open' AND n.anchor=?2 AND t.native_thread_id=?3 AND t.from_user_id=?4 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?3 AND s.force_fresh_thread=0 AND s.chat_id=?5 AND s.thread_id=?6 AND (SELECT later.local_turn FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1) IS ?7)",params![selected.local,selected.anchor,selected.native,selected.human,selected.key.chat_id,selected.key.thread_id,selected.next_local],|r|r.get(0))?;
+        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_collections n JOIN turns t ON t.id=n.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=t.from_user_id WHERE n.local_turn=?1 AND n.phase='open' AND n.anchor=?2 AND t.execution_harness='codex' AND (
+        t.execution_generation IS NULL OR t.execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=t.session_id)) AND t.native_thread_id=?3 AND t.from_user_id=?4 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?3 AND s.force_fresh_thread=0 AND s.chat_id=?5 AND s.thread_id=?6 AND (SELECT later.local_turn FROM native_collections later JOIN turns lt ON lt.id=later.local_turn WHERE lt.session_id=t.session_id AND lt.execution_harness=t.execution_harness AND later.local_turn>n.local_turn AND later.phase!='rejected' ORDER BY later.local_turn LIMIT 1) IS ?7)",params![selected.local,selected.anchor,selected.native,selected.human,selected.key.chat_id,selected.key.thread_id,selected.next_local],|r|r.get(0))?;
         if !valid {
             bail!("Native recovery owner or observation boundary changed");
         }
@@ -267,6 +423,15 @@ impl Store {
                     }
                 }
             }
+            if turn["status"] == "completed" {
+                settle_completed_inputs_on(
+                    &tx,
+                    selected.local,
+                    &selected.native,
+                    id,
+                    &now_string(),
+                )?;
+            }
         }
         let last = turns.last().context("Empty native recovery snapshot")?;
         let terminal = last["status"]
@@ -297,12 +462,109 @@ impl Store {
                 }
             ],
         )?;
+        tx.execute(
+            "DELETE FROM bot_state WHERE key=(SELECT 'native_recovery_warned:'||session_id FROM turns WHERE id=?1)
+             AND NOT EXISTS(SELECT 1 FROM native_collections n JOIN turns t ON t.id=n.local_turn
+               WHERE t.session_id=(SELECT session_id FROM turns WHERE id=?1) AND n.phase='open'
+                 AND n.detail LIKE 'Native observation%unavailable%')",
+            [selected.local],
+        )?;
         tx.commit()?;
         Ok(Some(last.clone()))
     }
 }
 
-fn input_receipt_on(
+/// The normal collector already retained the exact physical final and terminal.
+/// Closing this checkpoint does not change delivery state or publish anything.
+pub(super) fn complete_live_collection_on(
+    conn: &Connection,
+    local: i64,
+    physical: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE native_collections SET phase='complete',detail='Native output collected live'
+         WHERE local_turn=?1 AND phase='open' AND anchor=?2 AND first_turn=?2
+         AND EXISTS(SELECT 1 FROM turns t JOIN interaction_native_messages m
+           ON m.local_turn=t.id AND m.native_thread=t.native_thread_id AND m.native_turn=?2
+           WHERE t.id=?1 AND t.execution_harness='codex' AND t.status='completed'
+           AND m.phase='final_answer' AND length(trim(m.text))>0)",
+        params![local, physical],
+    )?;
+    Ok(())
+}
+
+/// A replacement collector may finish the exact physical turn a previous
+/// process had admitted. Reconcile the original input only from its own
+/// matching acceptance receipt. The successor remains the sole final writer.
+pub(super) fn settle_attached_original_on(
+    conn: &Connection,
+    collector: i64,
+    now: &str,
+) -> Result<()> {
+    let older = {
+        let mut query = conn.prepare(
+            "SELECT old.id,r.native_thread,r.native_turn FROM turns current
+             JOIN bot_state attached ON attached.key='collector_attachment:'||current.id
+             JOIN sessions s ON s.id=current.session_id
+             JOIN users u ON u.tg_user_id=s.creator_user_id
+             JOIN turns old ON old.session_id=current.session_id AND old.id<current.id
+                 AND old.native_thread_id=current.native_thread_id
+                 AND old.from_user_id=current.from_user_id AND old.execution_harness='codex'
+                 AND (old.execution_generation IS NULL OR old.execution_generation=current.execution_generation)
+             JOIN native_collections n ON n.local_turn=old.id
+             JOIN incoming_updates i ON i.turn_id=old.id AND i.status='undetermined'
+             JOIN native_input_receipts r ON r.update_id=i.update_id
+                 AND r.native_thread=current.native_thread_id AND r.native_turn=n.first_turn
+             WHERE current.id=?1 AND current.status='completed' AND old.status='failed'
+                 AND current.execution_harness='codex'
+                 AND current.from_user_id=s.creator_user_id AND u.allowed=1
+                 AND s.codex_thread_id=current.native_thread_id AND s.force_fresh_thread=0
+                 AND json_extract(attached.value,'$.native_thread')=r.native_thread
+                 AND json_extract(attached.value,'$.native_turn')=r.native_turn
+             GROUP BY old.id,r.native_thread,r.native_turn",
+        )?;
+        query
+            .query_map([collector], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (local, native, physical) in older {
+        settle_completed_inputs_on(conn, local, &native, &physical, now)?;
+        conn.execute(
+            "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1 AND status='failed'",
+            params![local, now],
+        )?;
+        conn.execute(
+            "UPDATE native_collections SET phase='transferred',detail='Exact native turn completed under its replacement collector'
+             WHERE local_turn=?1 AND first_turn=?2 AND phase IN ('open','boundary')",
+            params![local, physical],
+        )?;
+    }
+    Ok(())
+}
+
+fn settle_completed_inputs_on(
+    conn: &Connection,
+    local: i64,
+    native: &str,
+    physical: &str,
+    now: &str,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE incoming_updates SET status='settled',updated_at=?4
+         WHERE turn_id=?1 AND status='undetermined' AND EXISTS(
+             SELECT 1 FROM native_input_receipts r WHERE r.update_id=incoming_updates.update_id
+                 AND r.native_thread=?2 AND r.native_turn=?3)",
+        params![local, native, physical, now],
+    )?)
+}
+
+pub(super) fn input_receipt_on(
     conn: &Connection,
     local: i64,
     client: Option<&str>,
@@ -377,6 +639,162 @@ mod tests {
     fn snapshot(id: &str, status: &str, text: &str) -> Value {
         json!({"id":id,"status":status,"items":[{"id":format!("{id}-answer"),"type":"agentMessage","phase":"final_answer","text":text}]})
     }
+    #[test]
+    fn live_collection_closes_only_with_exact_terminal_and_canonical_final() {
+        for (physical, final_retained, complete) in [
+            (Some("first"), true, true),
+            (Some("different"), true, false),
+            (None, true, false),
+            (Some("first"), false, false),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let (local, _) = start(&store);
+            if final_retained {
+                store
+                    .record_native_message(
+                        local,
+                        "native",
+                        "first",
+                        "answer",
+                        Some("final_answer"),
+                        "Done",
+                    )
+                    .unwrap();
+            }
+            store
+                .record_collected_codex_finish(local, "Done", physical)
+                .unwrap();
+            assert_eq!(store.native_collection_next().unwrap().is_none(), complete);
+        }
+    }
+
+    #[test]
+    fn exact_terminal_boundary_restores_canonical_output_without_publication() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, _) = start(&s);
+        s.record_turn_finished(local, "failed", None).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE native_collections SET phase='boundary' WHERE local_turn=?1",
+                [local],
+            )
+            .unwrap();
+        assert!(
+            s.check_completed_codex_boundary(101, local, "native", "first")
+                .is_err()
+        );
+        assert!(
+            s.check_completed_codex_boundary(100, local, "native", "second")
+                .is_err()
+        );
+        let pending = snapshot("first", "inProgress", "Exact final");
+        assert!(
+            s.retain_completed_codex_final(100, local, "native", "first", &pending)
+                .is_err()
+        );
+        let final_turn = snapshot("first", "completed", "Exact final");
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "first", &final_turn)
+                .unwrap(),
+            (1, 0)
+        );
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "first", &final_turn)
+                .unwrap(),
+            (0, 0)
+        );
+        let conn = s.conn.lock().unwrap();
+        let (native_count, publication_count, status): (i64, i64, String) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM interaction_native_messages
+                     WHERE local_turn=?1 AND phase='final_answer' AND text='Exact final'),
+                    (SELECT count(*) FROM topic_publications WHERE local_turn=?1),
+                    (SELECT status FROM turns WHERE id=?1)",
+                [local],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (native_count, publication_count, status),
+            (1, 0, "failed".into())
+        );
+    }
+
+    #[test]
+    fn exact_completed_continuation_settles_only_its_accepted_corrections() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, _) = start(&s);
+        for id in 40..=42 {
+            let update = serde_json::from_value(json!({"update_id":id,"message":{
+                "message_id":id,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Synthetic"},
+                "chat":{"id":100,"type":"private"},"text":"Correction"
+            }}))
+            .unwrap();
+            s.admit_update(&update).unwrap();
+            s.begin_update(id).unwrap();
+            s.begin_update_steer(id, local).unwrap();
+            s.mark_update_steer_undetermined(id).unwrap();
+        }
+        s.native_input_receipt(local, Some("telegram:100:100:40"), "continuation")
+            .unwrap();
+        s.native_input_receipt(local, Some("telegram:100:100:41"), "other")
+            .unwrap();
+        s.record_turn_finished(local, "failed", None).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE native_collections SET phase='transferred' WHERE local_turn=?1",
+                [local],
+            )
+            .unwrap();
+        assert!(
+            s.check_completed_codex_boundary(100, local, "native", "unobserved")
+                .is_err()
+        );
+        let final_turn = snapshot("continuation", "completed", "Exact final");
+        // This final already went through the ordinary publication path.
+        s.record_native_message(
+            local,
+            "native",
+            "continuation",
+            "continuation-answer",
+            Some("final_answer"),
+            "Exact final",
+        )
+        .unwrap();
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "continuation", &final_turn)
+                .unwrap(),
+            (0, 1)
+        );
+        assert_eq!(
+            s.retain_completed_codex_final(100, local, "native", "continuation", &final_turn)
+                .unwrap(),
+            (0, 0)
+        );
+        let conn = s.conn.lock().unwrap();
+        let statuses = conn
+            .prepare("SELECT status FROM incoming_updates ORDER BY update_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(statuses, ["settled", "undetermined", "undetermined"]);
+        let suppressed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_recovery_baseline WHERE native_turn='continuation')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!suppressed);
+    }
+
     #[test]
     fn routed_successor_bounds_direct_recovery_without_enrolling_an_observer() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -458,6 +876,31 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn failed_terminal_observation_yields_without_retiring_receipts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (local, _) = start(&store);
+        store.record_turn_finished(local, "failed", None).unwrap();
+        assert_eq!(
+            store.native_collection_next().unwrap().unwrap().local,
+            local
+        );
+        assert!(store.native_collection_failed(local).unwrap());
+        assert!(!store.native_collection_failed(local).unwrap());
+        assert!(store.native_collection_next().unwrap().is_none());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE native_collections SET checked_at=datetime('now','-16 minutes') WHERE local_turn=?",
+                [local],
+            ).unwrap();
+        }
+        let reread = store.native_collection_next().unwrap().unwrap();
+        assert_eq!(reread.local, local);
+        assert_eq!(reread.anchor, "first");
+    }
+
     #[test]
     fn explicit_session_removal_retires_delivery_without_erasing_original_receipts() {
         let file = tempfile::NamedTempFile::new().unwrap();

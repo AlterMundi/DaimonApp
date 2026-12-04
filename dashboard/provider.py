@@ -30,6 +30,10 @@ class OwnerControlNotSubmitted(ProviderUnavailable):
     """The owner socket was unavailable before any request bytes were written."""
 
 
+class OwnerControlReplyUnavailable(ProviderUnavailable):
+    """The owner socket closed before returning a complete acknowledgement."""
+
+
 class VoiceStorageFull(ProviderUnavailable, RetentionUnavailable):
     """Known admission refusal, also compatible with existing voice consumers."""
     pass
@@ -91,7 +95,9 @@ def control(path, nonce=None, command='all', *, envelope=None):
         data = bytearray()
         while b'\n' not in data:
             block = stream.recv(min(4096, 262145 - len(data)))
-            if not block or len(data) + len(block) > 262144:
+            if not block:
+                raise OwnerControlReplyUnavailable('Receiving operation acknowledgement unavailable')
+            if len(data) + len(block) > 262144:
                 raise ProviderUnavailable('Receiving operation acknowledgement unavailable')
             data.extend(block)
         reply = json.loads(data)
@@ -147,6 +153,18 @@ class Host:
         result['network_scope'] = 'Aggregate non-loopback interfaces; virtual links may count traffic twice'
         return result
 
+
+
+def observed_codex_weekly(db, directory):
+    try:health=read_owner_json(Path(directory)/'health.json') if directory else {}
+    except (OSError,ValueError):health={}
+    observed=health.get('updated_at');available=health.get('weekly_available');reset=health.get('weekly_resets_at')
+    if (health.get('source')==inventory_source(db) and health.get('connected') is True
+            and type(observed) in (int,float) and math.isfinite(observed) and 0<=time.time()-observed<=20
+            and type(available) in (int,float) and math.isfinite(available) and 0<=available<=100):
+        return {'state':'observed','available_percent':available,'observed_at':observed,
+            'resets_at':reset if type(reset) in (int,float) and math.isfinite(reset) and reset>0 else None}
+    return {'state':'unavailable'}
 
 class Provider:
     def __init__(self, config):
@@ -287,11 +305,21 @@ class Provider:
                 suffix+=f' {publications}'
         return self.presentation(f'presentation {operation} {delivery} {native}'+suffix)
 
+    def conversation_commands(self, topic):
+        self.check_reply(topic)
+        if topic is not None and (topic.get('context_only') or not topic['source'].startswith('session:')):
+            raise ValueError('Select an owned topic')
+        result = self.presentation('input commands ' + json.dumps(topic, separators=(',', ':')))
+        if result.get('schema') != 'daimon.command-catalog/v1':
+            raise ProviderUnavailable('Command list unavailable')
+        return {key: result[key] for key in ('harness', 'available', 'native')}
+
     def session_workspace(self):
         """All owned session metadata, without opening native/model processes."""
         self.assert_binding()
         if not self.authorized(self.human):raise ProviderUnavailable('Session audience unavailable')
-        destinations={};latest_replies={};results_available={};entry_latest=None;destinations_state='unavailable'
+        destinations={};latest_replies={};results_available={};runtimes={};entry_latest=None;entry_runtime=None;destinations_state='unavailable'
+        portable_status={}
         try:
             selected=self.presentation('input workspace')
         except ProviderUnavailable:
@@ -311,30 +339,80 @@ class Provider:
                     latest_replies[item['audio_key']]=latest
                 if type(item.get('result_available')) is bool:results_available[item['audio_key']]=item['result_available']
                 destinations[item['audio_key']]=item['destination']
+                runtimes[item['audio_key']]=item.get('runtime')
+            entry_runtime=selected.get('entry_runtime')
+            portable_status=selected.get('portable_status',{})
+            if not isinstance(portable_status,dict) or len(portable_status)>128:
+                raise ProviderUnavailable('Invalid portable session observations')
             entry_latest=selected.get('entry_latest_reply')
             if entry_latest is not None:
                 self.check_reply(entry_latest)
                 if not entry_latest['source'].startswith('native:') or entry_latest.get('context_only') is not True:
                     raise ProviderUnavailable('Latest conversation reply is not contextual evidence')
             destinations_state='available'
+        from .session_view import result_revision
         directory=self.config.get('activity_state_dir')
         with closing(readonly(self.receiver['db_path'])) as db:
             inventory=read_topic_inventory(db,Path(directory)/'topics.json') if directory else topic_activity_inventory(db,{})
             owned=[v for v in inventory['items'] if v['human']==self.human]
             if len(owned)>128 or inventory['truncated']:
                 raise ProviderUnavailable('Session inventory exceeds qualified bound')
+            quota=observed_codex_weekly(db,directory)
+            def runtime_view(runtime):
+                if not isinstance(runtime,dict):
+                    return None
+                result={name:runtime[name] for name in ('harness','model','effort')
+                        if isinstance(runtime.get(name),str)}
+                available=runtime.get('weekly_available_percent')
+                reset=runtime.get('weekly_resets_at')
+                if runtime.get('quota_source')=='codex' and quota.get('state')=='observed':
+                    available=quota['available_percent']
+                    reset=quota.get('resets_at')
+                if type(available) in (int,float) and 0 <= available <= 100:
+                    result['weekly_available_percent']=available
+                    if type(reset) in (int,float) and math.isfinite(reset) and reset>time.time():
+                        result['weekly_resets_at']=reset
+                available=runtime.get('session_available_percent')
+                reset=runtime.get('session_resets_at')
+                if type(available) in (int,float) and 0 <= available <= 100:
+                    result['session_available_percent']=available
+                    if type(reset) in (int,float) and math.isfinite(reset) and reset>time.time():
+                        result['session_resets_at']=reset
+                return result
             items=[]
             for row in owned:
                 chat,topic=map(int,row['key'].split(':'))
                 requests=pending_requests(db,chat,topic,self.human) if row.get('native') else None
                 ident=self.identity({'id':row['session'],'chat_id':chat,'thread_id':topic,'codex_thread_id':row['native']})
-                items.append({'id':ident,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
+                available=results_available.get(row['key'])
+                latest_result=db.execute('''SELECT m.item_id FROM interaction_native_messages m
+                    JOIN turns t ON t.id=m.local_turn WHERE t.session_id=? AND m.native_thread=?
+                    AND COALESCE(m.phase,'final_answer') IN ('final_answer','final')
+                    ORDER BY m.rowid DESC LIMIT 1''', (row['session'],row['native'])).fetchone() if available else None
+                is_entry=chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id']
+                runtime=runtime_view(entry_runtime if is_entry else runtimes.get(row['key']))
+                observation=portable_status.get(row['key'])
+                portable_view=isinstance(observation,dict) and observation.get('session')==row['session']
+                if portable_view:
+                    execution=observation.get('execution')
+                    sampled=observation.get('observed_at')
+                    selected_runtime=runtime_view(observation.get('runtime'))
+                    if execution not in ('working','idle','queued') or type(sampled) not in (int,float) or not math.isfinite(sampled) or not selected_runtime:
+                        raise ProviderUnavailable('Invalid portable session observation')
+                    runtime=selected_runtime
+                    row={**row,'execution':execution,'observed_at':sampled,'fresh':True,
+                         'goal_state':'unknown','waiting_for_human':None,'tools_running':None,
+                         'error':None,'marker':'⚙' if execution=='working' else ''}
+                items.append({'id':ident,'topic_ref':self.logical_topic_ref(self.human,row['session'],chat,topic),
+                    'runtime':runtime,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
                     'last_activity_at':row['last_observed_conversation_at'],'observed_at':row['observed_at'],
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,
-                    'results_review':'unknown','result_available':results_available.get(row['key']),'destination':destinations.get(row['key']),
+                    'results_review':'unknown','result_available':available,'destination':destinations.get(row['key']),
+                    'view_available':portable_view,
+                    'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':entry_latest if chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id'] else latest_replies.get(row['key']),
-                    'is_entry':chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id']})
+                    'is_entry':is_entry})
         items.sort(key=lambda v:(-(v['last_activity_at'] or 0),v['id']))
         self.assert_binding()
         if not self.authorized(self.human):raise ProviderUnavailable('Session audience changed')
@@ -343,6 +421,83 @@ class Provider:
             'activity_meaning':'Latest retained conversation activity; observer refresh time is not session activity.',
             'input_authority':'Metadata only; destination selection requires native admission.'}
 
+    def topic_rooms(self, room=None, *, include_projects=False, project_cursor=None, project_selection=None):
+        """Project the current owned workspace into a bounded room catalogue."""
+        if room is not None and (not isinstance(room,str) or re.fullmatch('[a-f0-9]{64}',room) is None):
+            raise ValueError('Select a topic room')
+        workspace=self.session_workspace()
+        rooms=[]
+        for row in workspace['sessions']:
+            if room is not None and row['topic_ref'] != room:
+                continue
+            selected={'room':row['topic_ref'],'title':row['title'],'general':row['is_entry'],
+                      'direct_available':row['is_entry'] or row['destination'] is not None}
+            if include_projects and room is not None:
+                execution=row['execution']
+                selected['work']={
+                    'execution':execution if row['fresh'] and execution in ('working','queued','idle') else 'unknown',
+                    'question':row['human_action_pending'] is True,
+                    'result':not row['is_entry'] and row['result_available'] is True,
+                }
+                chat,topic=map(int,row['audio_key'].split(':'))
+                target={'chat_id':chat,'thread_id':topic}
+                selection={**target, **({'cursor':project_cursor} if project_cursor is not None else {})}
+                if project_selection is not None:
+                    selection.update(project=project_selection['project'],repository=project_selection['repository'])
+                    if project_selection.get('evidence'):
+                        selection['evidence']=project_selection['evidence']
+                try:
+                    projects=self.presentation('input topic-projects '+json.dumps(selection,separators=(',',':')))
+                except ProviderUnavailable:
+                    pass  # Older owners can still describe the room.
+                else:
+                    if (projects.get('schema')!='daimon.topic-projects/v1' or projects.get('target')!=target
+                        or projects.get('project')!=(project_selection or {}).get('project')
+                        or not isinstance(projects.get('repositories'),list) or len(projects['repositories'])>8):
+                        raise ProviderUnavailable('Invalid topic project projection')
+                    next_page=projects.get('next')
+                    restarted=projects.get('restarted',False)
+                    if ((next_page is not None and (not isinstance(next_page,str) or
+                         re.fullmatch(r'[0-9]{1,19}\.[0-9]{1,19}',next_page) is None))
+                        or type(restarted) is not bool):
+                        raise ProviderUnavailable('Invalid topic project page')
+                    selected['projects']={'repositories':projects['repositories'],'next':next_page,'restarted':restarted}
+                    if project_selection:
+                        selected['projects']['project']=projects['project']
+                        if project_selection.get('evidence'):
+                            evidence=projects.get('evidence',[])
+                            if not isinstance(evidence,list) or len(evidence)>8:
+                                raise ProviderUnavailable('Invalid project evidence')
+                            selected['projects']['evidence']=evidence
+            rooms.append(selected)
+        return {'schema':'daimon.topic-rooms/v1','rooms':rooms}
+
+    def portable_session_runtime(self, selected):
+        profile=self.receiver.get('interaction',{})
+        portable_harnesses=('claude','antigravity','goose','muse','qwen','minimax')
+        expected=next((row.get('harness') for row in profile.get('targets',[])
+                       if profile.get('chat_id')==selected['chat_id']
+                       and row.get('topic_id')==selected['thread_id']),None)
+        try:
+            receipt=self.presentation('input workspace')
+        except ProviderUnavailable:
+            if expected in portable_harnesses:raise
+            return None
+        key=f"{selected['chat_id']}:{selected['thread_id']}"
+        portable=receipt.get('portable_status',{})
+        if not isinstance(portable,dict):
+            raise ProviderUnavailable('Portable routing inventory changed')
+        state=portable.get(key)
+        if state is None:
+            if expected in portable_harnesses:raise ProviderUnavailable('Selected portable route unavailable')
+            return None
+        runtime=state.get('runtime') if isinstance(state,dict) else None
+        harness=runtime.get('harness') if isinstance(runtime,dict) else None
+        if (harness not in portable_harnesses or state.get('session')!=selected['id']
+                or expected and harness!=expected):
+            raise ProviderUnavailable('Selected portable route changed')
+        return harness
+
     def session_view(self,ident,**window):
         """One explicitly selected owned root; never discover or open a model."""
         if not isinstance(ident,str) or not re.fullmatch('[a-f0-9]{24}',ident):
@@ -350,7 +505,24 @@ class Provider:
         self.assert_binding()
         if not self.authorized(self.human):raise ProviderUnavailable('Session audience unavailable')
         selected=next((r for r in self.bindings() if self.identity(r)==ident),None)
-        if selected is None or not selected.get('codex_thread_id'):
+        if selected is None:
+            raise ProviderUnavailable('Selected session binding is unavailable')
+        portable=self.portable_session_runtime(selected)
+        if portable:
+            from .session_view import portable_binding, read_portable
+            with closing(readonly(self.receiver['db_path'])) as db:
+                db.execute('BEGIN')
+                value=read_portable(db,selected['id'],self.human,portable,**window)
+            self.assert_binding()
+            current=next((r for r in self.bindings() if self.identity(r)==ident),None)
+            if current is None or self.portable_session_runtime(current)!=portable or not self.authorized(self.human):
+                raise ProviderUnavailable('Selected portable conversation changed')
+            with closing(readonly(self.receiver['db_path'])) as db:
+                _, revision=portable_binding(db,current['id'],self.human,portable)
+            if revision!=value['revision']:
+                raise ProviderUnavailable('Selected portable conversation generation changed')
+            return {**value,'session':ident,'title':current.get('session_title') or 'Untitled session'}
+        if not selected.get('codex_thread_id'):
             raise ProviderUnavailable('Selected session binding is unavailable')
         with closing(readonly(self.native_home/'state_5.sqlite')) as db:
             row=db.execute('SELECT rollout_path FROM threads WHERE id=? AND archived=0',
@@ -359,19 +531,23 @@ class Provider:
         path=Path(row['rollout_path']).resolve()
         if not path.is_relative_to((self.native_home/'sessions').resolve()):
             raise ProviderUnavailable('Selected history is outside the native root')
-        from .session_view import read
+        from .session_view import read, read_handoff_acknowledgements
         meta=path.stat()
         with closing(readonly(self.receiver['db_path'])) as db:
+            db.execute('BEGIN')
             def routed_original(instruction):
-                row=db.execute('''SELECT json_extract(src.doc,'$.text')
+                row=db.execute('''SELECT json_extract(src.doc,'$.text'),
+                    CASE WHEN src.channel='conversation' THEN src.event_id END
                     FROM interaction_instructions i JOIN interaction_sources src ON src.id=i.input_id
                     WHERE i.id=? AND i.session_id=? AND src.human_id=?
                       AND src.channel!='local-session'
                       AND NOT EXISTS (SELECT 1 FROM interaction_session_authors a WHERE a.input_id=src.id)''',
                     (instruction,selected['id'],self.human)).fetchone()
-                return row[0] if row else None
+                return tuple(row) if row else None
             value=read(path,selected['codex_thread_id'],expected_file=(meta.st_dev,meta.st_ino),
                 routed_original=routed_original,**window)
+            if window.get('event') is None and window.get('before') is None:
+                value['handoff_acknowledgements']=read_handoff_acknowledgements(db, selected['id'], self.human)
         self.assert_binding()
         current=next((r for r in self.bindings() if self.identity(r)==ident),None)
         if current is None or self.identity(current)!=self.identity(selected) or not self.authorized(self.human):
@@ -412,15 +588,7 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             inventory=read_topic_inventory(db,Path(directory)/'topics.json') if directory else topic_activity_inventory(db,{})
             owned={item['key']:item for item in inventory['items'] if item['human']==self.human}
-            quota={'state':'unavailable'}
-            try:health=read_owner_json(Path(directory)/'health.json') if directory else {}
-            except (OSError,ValueError):health={}
-            observed=health.get('updated_at');available=health.get('weekly_available');reset=health.get('weekly_resets_at')
-            if (health.get('source')==inventory_source(db) and health.get('connected') is True
-                    and type(observed) in (int,float) and math.isfinite(observed) and 0<=time.time()-observed<=20
-                    and type(available) in (int,float) and math.isfinite(available) and 0<=available<=100):
-                quota={'state':'observed','available_percent':available,'observed_at':observed,
-                    'resets_at':reset if type(reset) in (int,float) and math.isfinite(reset) and reset>0 else None}
+            quota=observed_codex_weekly(db,directory)
             items=[]
             for key,label in selected.items():
                 item=owned.get(key,{})
@@ -641,9 +809,10 @@ class Provider:
         return self.presentation(f'input telegram-list {before} {direction}')
 
     def conversation_trace_text(self, ident, source, offset):
-        if type(offset) is not int or not 0 <= offset <= 32768:
+        max_offset = 65536 if source == 'claude-reply' else 32768
+        if type(offset) is not int or not 0 <= offset <= max_offset:
             raise ValueError('Invalid trace text offset')
-        selected = 'original' if source == 'original' else self.input_id(source)
+        selected = source if source in ('original', 'claude-reply') else self.input_id(source)
         return self.presentation(f'input trace-text {self.trace_id(ident)} {selected} {offset}')
 
     @classmethod
@@ -993,9 +1162,12 @@ class Provider:
     def retained_conversation_machine_source(self, ident):
         return self.presentation('input context retained ' + self.input_id(ident))
 
-    def conversation_input_submit(self, body):
-        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','machine_source'}:
+    def conversation_input_submit(self, body, *, private_host_access=False):
+        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target','machine_source'}:
             raise ValueError('Select the conversation and provide one original message')
+        if 'target' in body and (body['target'] != 'claude'
+                or set(body) & {'reply', 'visual', 'playback', 'files', 'machine_source'}):
+            raise ValueError('Claude currently accepts plain text')
         self.input_id(body['id'])
         if 'machine_source' in body:self.input_id(body['machine_source'])
         self.check_reply(body.get('reply'))
@@ -1007,10 +1179,11 @@ class Provider:
         import re
         if (not isinstance(body['binding'], str) or not re.fullmatch('[a-f0-9]{64}', body['binding'])
                 or not isinstance(body['text'], str) or not body['text'].strip() and not body.get('files')
-                or '\0' in body['text'] or len(body['text'].encode('utf-8')) > 32768):
-            raise ValueError('A message must contain text and fit within 32 KiB')
+                or '\0' in body['text'] or len(body['text'].encode('utf-8')) > (16384 if 'target' in body else 32768)):
+            raise ValueError('A message must contain text and fit the selected destination')
         # The Rust journal owns idempotency and exact-source checks. No retry.
-        return self.decorate_input(self.presentation('input submit ' + json.dumps(body, ensure_ascii=False)))
+        prefix = 'input submit-human ' if private_host_access is True else 'input submit '
+        return self.decorate_input(self.presentation(prefix + json.dumps(body, ensure_ascii=False)))
 
     def check_visual_original(self,value,ident):
         if value is None:return
@@ -1135,14 +1308,15 @@ class Provider:
             raise ValueError('Select one destination for this original message')
         return self.decorate_input(self.presentation('input route '+json.dumps({**body, 'id':ident})))
 
-    def conversation_input_retry(self, ident, body):
+    def conversation_input_retry(self, ident, body, *, paired=False):
         import re
         self.input_id(ident)
         if (not isinstance(body, dict) or set(body) != {'binding', 'instruction'}
                 or not isinstance(body['binding'], str) or not re.fullmatch('[a-f0-9]{64}', body['binding'])):
             raise ValueError('Select one saved, definitely-unsent route')
         self.input_id(body['instruction'])
-        return self.decorate_input(self.presentation('input retry '+json.dumps({**body, 'id':ident})))
+        prefix = 'input retry-human ' if paired is True else 'input retry '
+        return self.decorate_input(self.presentation(prefix+json.dumps({**body, 'id':ident})))
 
     @staticmethod
     def check_capture_questions(value):
@@ -1210,7 +1384,8 @@ class Provider:
                 raise ProviderUnavailable('Live recovery cannot select a file recognizer')
         return {'current':current,'command':completed,'media':directory/metadata['id'],'timeout':timeout}
 
-    def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None, defer_foreground=False):
+    def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None,
+                                  defer_foreground=False, paired=False):
         import re
         if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt','machine_source'}:
             raise ValueError('Select one original voice recording')
@@ -1295,7 +1470,14 @@ class Provider:
                 archive_pending = True
         # The controller reserves original order/authority before asynchronous ASR.
         # A retry names the same clip and only inspects existing capture state.
-        value = self.decorate_input(self.presentation('input voice submit '+json.dumps(metadata)))
+        prefix = 'input voice submit '
+        if paired is True:
+            capabilities = capabilities or self.presentation('input voice capabilities')
+            if capabilities.get('binding') != metadata['binding']:
+                raise ProviderUnavailable('Original conversation binding changed')
+            if capabilities.get('voice_paired_actor') == 'v1':
+                prefix = 'input voice submit-human '
+        value = self.decorate_input(self.presentation(prefix + json.dumps(metadata)))
         self.retire_voice_capture(value)
         if archive_pending:
             value['media_retention'] = {'state':'pending', 'original_retained':True,
@@ -1477,6 +1659,12 @@ class Provider:
         if not valid:
             raise ValueError('Invalid request action')
         return self.presentation(('requests internal decide ' if internal else 'requests decide ') + json.dumps({**body, 'id':ident}, ensure_ascii=False))
+
+    @staticmethod
+    def logical_topic_ref(human, session, chat, topic):
+        """Stable logical topic identity, independent of the native thread and title."""
+        key=json.dumps(['daimon.logical-topic/v1',human,session,chat,topic],separators=(',',':'))
+        return hashlib.sha256(key.encode()).hexdigest()
 
     @staticmethod
     def identity(row):

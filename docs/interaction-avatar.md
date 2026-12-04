@@ -1,5 +1,21 @@
 # Conversation companion
 
+The ASCII avatar is deprecated. Conversation shows a neutral marker by default.
+Set the dashboard option `conversation_legacy_avatar = true` to restore the
+previous ASCII renderer and Avatar Workshop entry in standalone Conversation.
+The setting affects presentation only. Existing definitions, selections and
+access controls remain available to the retained implementation.
+
+## Possible Holodeck portrait
+
+Holodeck could provide a revisioned still render of its selected avatar. Resolve
+it by the being's stable identity and authorize the render for the viewer using
+the existing audience rules. Conversation can keep its neutral marker whenever
+no authorized render exists. Which audiences should see it, and should the first
+version be a still portrait or follow the live Holodeck render? This is a proposal.
+
+## Retained ASCII implementation
+
 The independent conversation separates a being's authored representation from
 ordinary readable operational evidence. The installed Source fallback is an
 original abstract interval field, inspired by the orb/hub and character-built

@@ -1,0 +1,1213 @@
+//! The independently supervised transport for the existing foreground JSONL protocol.
+use crate::interaction::ResidentWorkerConfig;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::mpsc,
+};
+
+const PROTOCOL: &str = "daimon.resident-worker/v1";
+const BROKER_FRAME_BYTES: u64 = 529_408;
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) fn verify_console_receipt_boundary(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    input_id: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags, params};
+    let path = config
+        .state_root
+        .join(attempt.simple().to_string())
+        .join("journal.sqlite");
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let frame = |table: &str, seq| -> Result<Value> {
+        let bytes: Vec<u8> = db.query_row(
+            &format!("SELECT CAST(frame AS BLOB) FROM {table} WHERE seq=?1"),
+            params![seq],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let start = frame("input", 1)?;
+    let decision = frame("input", 2)?;
+    let prepared = frame("output", 1)?;
+    let attempt = attempt.to_string();
+    for evidence in [&start, &decision, &prepared] {
+        ensure!(
+            evidence["schema"] == "daimon-gateway.claude-turn/v2"
+                && evidence["inputId"] == input_id
+                && evidence["sessionId"] == attempt,
+            "Terminal recovery has a different resident attempt"
+        );
+    }
+    let closed: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM input)=2
+             AND (SELECT count(*) FROM input WHERE status='written')=2
+             AND (SELECT count(*) FROM output)=1
+             AND (SELECT count(*) FROM terminal WHERE status='exited')=1",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        closed
+            && start["type"] == "start"
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native,
+        "Terminal recovery requires one committed original and a retired collector"
+    );
+    Ok(())
+}
+
+/// Recover a single correction absorbed by a console command after its collector closed.
+pub(super) fn verify_late_command_correction(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    correction: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let frames = |sql: &str| -> Result<Vec<Value>> {
+        let mut query = db.prepare(sql)?;
+        let rows = query.query_map([BROKER_FRAME_BYTES], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(serde_json::from_slice(&row?)?)).collect()
+    };
+    let input = frames(
+        "SELECT CAST(frame AS BLOB) FROM input WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 4",
+    )?;
+    let output = frames(
+        "SELECT CAST(frame AS BLOB) FROM output WHERE length(frame)<=?1 ORDER BY seq LIMIT 4",
+    )?;
+    let terminal: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM input)=3 AND (SELECT count(*) FROM output)=3
+            AND count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
+        [],
+        |row| row.get(0),
+    )?;
+    let attempt = attempt.to_string();
+    ensure!(
+        terminal
+            && input.len() == 3
+            && output.len() == 3
+            && input
+                .iter()
+                .chain(&output)
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == root
+                    && frame["sessionId"] == attempt)
+            && input[0]["type"] == "start"
+            && input[0]["nativeGoalCommand"] == true
+            && input[1]["type"] == "submission_decision"
+            && input[1]["committed"] == true
+            && input[1]["steering"] == true
+            && input[2]["type"] == "steer"
+            && input[2]["id"] == correction
+            && output[0]["type"] == "prepare_submission"
+            && output[0]["nativeSessionId"] == native
+            && output[1]["type"] == "steer_ready"
+            && output[2]["type"] == "outcome"
+            && output[2]["outcome"]["phase"] == "completed"
+            && output[2]["outcome"]["sessionId"] == native
+            && output[2]["outcome"]["steerSubmitted"] == json!([correction]),
+        "Broker does not prove the exact retired command and its only correction"
+    );
+    Ok(())
+}
+
+/// The resident console never writes an original before a committed decision.
+pub(super) fn verify_unreleased_console_original(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    original: &str,
+    native: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (start, prepared): (String, String) = db
+        .query_row(
+            "SELECT CAST(i.frame AS TEXT),CAST(o.frame AS TEXT) FROM input i,output o
+         WHERE i.seq=1 AND i.status='written' AND o.seq=1
+           AND length(i.frame)<=?1 AND length(o.frame)<=?1
+           AND (SELECT count(*) FROM input)=1 AND (SELECT count(*) FROM output)=1
+           AND (SELECT count(*) FROM terminal)=1
+           AND EXISTS(SELECT 1 FROM terminal WHERE status='exited' AND code<>0)",
+            [BROKER_FRAME_BYTES],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("No terminal, unreleased console receipt")?;
+    let start: Value = serde_json::from_str(&start)?;
+    let prepared: Value = serde_json::from_str(&prepared)?;
+    let attempt = attempt.to_string();
+    ensure!(
+        start["type"] == "start"
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && [start, prepared]
+                .iter()
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == original
+                    && frame["sessionId"] == attempt),
+        "Console receipt coordinates changed"
+    );
+    Ok(())
+}
+
+/// A retired worker reported completion for an earlier reply while its final
+/// accepted correction lacked a result. Keep the correction accepted.
+pub(super) fn verify_unanswered_console_correction(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    correction: &str,
+    native: &str,
+) -> Result<()> {
+    let (written, observed) = retired_console_frames(config, attempt, root)?;
+    ensure!(
+        written[0]["type"] == "start"
+            && written[1]["type"] == "submission_decision"
+            && written[1]["committed"] == true
+            && observed[0]["type"] == "prepare_submission"
+            && observed[0]["nativeSessionId"] == native,
+        "Console preparation or native binding changed"
+    );
+    ensure!(
+        written[2..]
+            .iter()
+            .all(|frame| matches!(frame["type"].as_str(), Some("steer" | "controller_reply"))),
+        "Console attempt contains additional controls"
+    );
+    let steers = written[2..]
+        .iter()
+        .filter(|frame| frame["type"] == "steer")
+        .map(|frame| {
+            frame["id"]
+                .as_str()
+                .context("Missing console correction ID")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ids = |kind| -> Result<Vec<&str>> {
+        observed
+            .iter()
+            .filter(|frame| frame["type"] == kind)
+            .map(|frame| {
+                frame["ids"]
+                    .as_array()
+                    .context("Malformed console correction receipt")
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().context("Invalid console correction receipt"))
+            .collect()
+    };
+    let terminal = observed.last().context("No terminal collector outcome")?;
+    let accepted = ids("steer_accepted")?;
+    let answered = ids("steer_result")?;
+    ensure!(
+        steers
+            .split_last()
+            .is_some_and(|(last, earlier)| *last == correction && earlier == answered)
+            && accepted == steers
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "completed"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["steerSubmitted"] == json!(steers),
+        "Console journal does not isolate one last accepted, unanswered correction"
+    );
+    Ok(())
+}
+
+fn retired_console_frames(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    use rusqlite::{Connection, OpenFlags};
+    let directory = config.state_root.join(attempt.simple().to_string());
+    ensure!(
+        directory.join("released").is_file(),
+        "Console worker has not been released"
+    );
+    let db = Connection::open_with_flags(
+        directory.join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let exited: bool = db.query_row(
+        "SELECT count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(exited, "Console worker did not exit cleanly");
+    let mut input =
+        db.prepare("SELECT CAST(frame AS BLOB),status FROM input ORDER BY seq LIMIT 129")?;
+    let mut written = Vec::new();
+    for row in input.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (bytes, state) = row?;
+        ensure!(
+            state == "written" && bytes.len() <= BROKER_FRAME_BYTES as usize,
+            "Unconfirmed console input write"
+        );
+        written.push(serde_json::from_slice::<Value>(&bytes)?);
+    }
+    let mut output = db.prepare("SELECT CAST(frame AS BLOB) FROM output ORDER BY seq LIMIT 129")?;
+    let mut observed = Vec::new();
+    for row in output.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        let bytes = row?;
+        ensure!(
+            bytes.len() <= BROKER_FRAME_BYTES as usize,
+            "Oversized console receipt"
+        );
+        observed.push(serde_json::from_slice::<Value>(&bytes)?);
+    }
+    let attempt = attempt.to_string();
+    ensure!(
+        written.len() < 129
+            && observed.len() < 129
+            && written.len() >= 3
+            && !observed.is_empty()
+            && written
+                .iter()
+                .chain(&observed)
+                .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                    && frame["inputId"] == root
+                    && frame["sessionId"] == attempt),
+        "Console attempt coordinates changed"
+    );
+    Ok((written, observed))
+}
+
+/// The older console adapter reported an uncertain reply even when it
+/// had observed an interrupt and every submitted correction was accepted.
+pub(super) fn verify_interrupted_console(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+) -> Result<Vec<uuid::Uuid>> {
+    let (input, output) = retired_console_frames(config, attempt, root)?;
+    interrupted_console_steers(&input, &output, native)
+}
+
+fn interrupted_console_steers(
+    input: &[Value],
+    output: &[Value],
+    native: &str,
+) -> Result<Vec<uuid::Uuid>> {
+    let terminal = output.last().context("No terminal collector outcome")?;
+    ensure!(
+        input.len() >= 4
+            && input[0]["type"] == "start"
+            && input[1]["type"] == "submission_decision"
+            && input[1]["committed"] == true
+            && input[1]["targetedInterrupt"] == true
+            && input[1]["steering"] == true
+            && input
+                .last()
+                .is_some_and(|frame| frame["type"] == "interrupt")
+            && output[0]["type"] == "prepare_submission"
+            && output[0]["nativeSessionId"] == native
+            && output
+                .iter()
+                .filter(|frame| frame["type"] == "input_accepted")
+                .map(|frame| &frame["nativeSessionId"])
+                .eq([&json!(native)])
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["phase"] == "uncertain"
+            && terminal["outcome"]["reason"] == "console_interrupted_with_corrections",
+        "No confirmed interruption for this console session"
+    );
+    let mut submitted = Vec::new();
+    for frame in &input[2..input.len() - 1] {
+        match frame["type"].as_str() {
+            Some("controller_reply") => {}
+            Some("steer") => submitted.push(frame["id"].as_str().context("Missing correction ID")?),
+            _ => anyhow::bail!("Unexpected input during console interruption"),
+        }
+    }
+    let mut accepted = Vec::new();
+    for frame in &output[1..output.len() - 1] {
+        match frame["type"].as_str() {
+            Some(
+                "input_accepted"
+                | "steer_ready"
+                | "controller_call"
+                | "session_usage"
+                | "activity"
+                | "progress"
+                | "checkpoint"
+                | "steer_tool_decision",
+            ) => {}
+            Some("steer_accepted") => {
+                for id in frame["ids"]
+                    .as_array()
+                    .context("Invalid correction receipt")?
+                {
+                    accepted.push(id.as_str().context("Missing correction receipt ID")?);
+                }
+            }
+            _ => anyhow::bail!("Unexpected output during console interruption"),
+        }
+    }
+    ensure!(
+        !submitted.is_empty()
+            && accepted == submitted
+            && terminal["outcome"]["steerSubmitted"] == json!(submitted),
+        "Console did not confirm all corrections before interruption"
+    );
+    let unique: std::collections::HashSet<_> = submitted.iter().collect();
+    ensure!(
+        unique.len() == submitted.len(),
+        "Duplicate correction receipts"
+    );
+    submitted
+        .into_iter()
+        .map(|id| Ok(uuid::Uuid::parse_str(id)?))
+        .collect()
+}
+
+/// An SDK worker was killed and reaped after the original reached Claude,
+/// with no other writes. Its reply remains uncertain; its writer is retired.
+pub(super) fn verify_retired_claude_sdk(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let frames: (String, String, String, String) = db.query_row(
+        "SELECT CAST(s.frame AS TEXT),CAST(d.frame AS TEXT),CAST(p.frame AS TEXT),CAST(a.frame AS TEXT)
+         FROM input s,input d,output p,output a
+         WHERE s.seq=1 AND d.seq=2 AND p.seq=1 AND a.seq=2
+           AND s.status='written' AND d.status='written'
+           AND length(s.frame)<=?1 AND length(d.frame)<=?1 AND length(p.frame)<=?1 AND length(a.frame)<=?1
+           AND (SELECT count(*) FROM input)=2 AND (SELECT count(*) FROM output)=2
+           AND (SELECT count(*) FROM terminal)=1
+           AND EXISTS(SELECT 1 FROM terminal WHERE status='explicit_abort' AND code=-9)",
+        [BROKER_FRAME_BYTES],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).context("No retired SDK worker with exactly one accepted original")?;
+    let [start, decision, prepared, accepted] =
+        [frames.0, frames.1, frames.2, frames.3].map(|frame| serde_json::from_str::<Value>(&frame));
+    let (start, decision, prepared, accepted) = (start?, decision?, prepared?, accepted?);
+    let attempt = attempt.to_string();
+    ensure!(
+        [&start, &decision, &prepared, &accepted]
+            .iter()
+            .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                && frame["inputId"] == root
+                && frame["sessionId"] == attempt)
+            && start["type"] == "start"
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && decision["observeAcceptance"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && accepted["type"] == "input_accepted"
+            && accepted["nativeSessionId"] == native,
+        "Retired SDK worker did not accept an original in this pinned session"
+    );
+    Ok(())
+}
+
+/// A terminal quota result retires the SDK writer even when work and steers
+/// ran before the limit. This verifies a boundary, never the earlier effects.
+pub(super) fn verify_claude_sdk_quota_terminal(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let (input, output) = retired_console_frames(config, attempt, root)?;
+    sdk_quota_terminal(&input, &output, native, scope)
+}
+
+fn sdk_quota_terminal(input: &[Value], output: &[Value], native: &str, scope: &str) -> Result<()> {
+    let [start, decision, remaining @ ..] = input else {
+        anyhow::bail!("No committed SDK original");
+    };
+    let prepared = output.first().context("No SDK preparation receipt")?;
+    let terminal = output.last().context("No SDK terminal outcome")?;
+    ensure!(
+        start["type"] == "start"
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "subscription_limited"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["terminalObserved"] == true
+            && remaining
+                .iter()
+                .all(|frame| matches!(frame["type"].as_str(), Some("controller_reply" | "steer"))),
+        "No terminal quota result for this pinned SDK session"
+    );
+    let submitted: Vec<_> = remaining
+        .iter()
+        .filter(|frame| frame["type"] == "steer")
+        .map(|frame| &frame["id"])
+        .collect();
+    let accepted: Vec<_> = output
+        .iter()
+        .filter(|frame| frame["type"] == "steer_accepted")
+        .map(|frame| {
+            frame["ids"]
+                .as_array()
+                .context("Invalid SDK correction receipt")
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    ensure!(
+        accepted == submitted
+            && terminal["outcome"]["steerSubmitted"] == json!(submitted)
+            && submitted.iter().all(|id| id.as_str().is_some_and(
+                |id| uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+            ))
+            && submitted
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == submitted.len(),
+        "SDK quota journal has an unresolved steer"
+    );
+    Ok(())
+}
+
+#[test]
+fn sdk_quota_boundary_requires_the_exact_terminal_and_all_steers() -> Result<()> {
+    let native = "1a29903d-f42c-4ac3-8be8-88f2c56caffa";
+    let steer = "2a29903d-f42c-4ac3-8be8-88f2c56caffa";
+    let input = [
+        json!({"type":"start","resume":{"sessionId":native,"scope":"exact"}}),
+        json!({"type":"submission_decision","committed":true}),
+        json!({"type":"controller_reply"}),
+        json!({"type":"steer","id":steer}),
+    ];
+    let prepared =
+        json!({"type":"prepare_submission","nativeSessionId":native,"sessionScope":"exact"});
+    let receipt = json!({"type":"steer_accepted","ids":[steer]});
+    let mut terminal = json!({"type":"outcome","outcome":{
+        "phase":"subscription_limited","terminalObserved":true,"sessionId":native,
+        "workObserved":true,"steerSubmitted":[steer]}});
+    sdk_quota_terminal(
+        &input,
+        &[prepared.clone(), receipt.clone(), terminal.clone()],
+        native,
+        "exact",
+    )?;
+    assert!(
+        sdk_quota_terminal(
+            &input,
+            &[prepared.clone(), terminal.clone()],
+            native,
+            "exact"
+        )
+        .is_err()
+    );
+    terminal["outcome"]["terminalObserved"] = json!(false);
+    assert!(sdk_quota_terminal(&input, &[prepared, receipt, terminal], native, "exact").is_err());
+    Ok(())
+}
+
+type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
+
+#[derive(Clone)]
+struct Broker(mpsc::Sender<Request>);
+
+impl Broker {
+    async fn request(&self, request: Value) -> Result<Value> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.0
+            .send((request, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("Resident worker connection closed"))?;
+        response
+            .await
+            .context("Resident worker receipt unavailable")?
+    }
+}
+
+pub(super) struct ResidentInput {
+    broker: Broker,
+    seq: u64,
+}
+
+impl ResidentInput {
+    pub(super) async fn abort(&self) -> Result<()> {
+        let response = self.broker.request(json!({"operation":"abort"})).await?;
+        ensure!(
+            response["aborted"] == true,
+            "Resident worker abort was not confirmed"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn send(&mut self, frame: Value) -> Result<()> {
+        let response = self
+            .broker
+            .request(json!({"operation":"input","seq":self.seq,"frame":frame}))
+            .await?;
+        ensure!(
+            response["status"] == "written",
+            "Resident worker did not confirm the input write"
+        );
+        self.seq += 1;
+        Ok(())
+    }
+}
+
+pub(super) enum WorkerObservation {
+    Frame(Value),
+    Exited,
+}
+
+pub(super) struct ResidentOutput {
+    broker: Broker,
+    cursor: u64,
+}
+
+impl ResidentOutput {
+    pub(super) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    async fn next(&mut self) -> Result<Value> {
+        let mut delay = 20;
+        loop {
+            let value = self
+                .broker
+                .request(json!({"operation":"output","after":self.cursor}))
+                .await?;
+            if value["pending"] != true {
+                return Ok(value);
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(160);
+        }
+    }
+
+    pub(super) async fn receive(&mut self) -> Result<Value> {
+        match self.observe().await? {
+            WorkerObservation::Frame(frame) => Ok(frame),
+            WorkerObservation::Exited => {
+                anyhow::bail!("Resident worker exited without a native outcome")
+            }
+        }
+    }
+
+    pub(super) async fn observe(&mut self) -> Result<WorkerObservation> {
+        let value = self.next().await?;
+        if let Some(terminal) = value.get("terminal") {
+            ensure!(
+                matches!(
+                    terminal["status"].as_str(),
+                    Some("exited" | "unconfirmed_output" | "explicit_abort")
+                ) && terminal["code"].as_i64().is_some(),
+                "Resident worker terminal receipt is invalid"
+            );
+            return Ok(WorkerObservation::Exited);
+        }
+        ensure!(
+            value["cursor"].as_u64() == Some(self.cursor + 1),
+            "Resident worker output sequence changed"
+        );
+        let frame = value["frame"]
+            .as_object()
+            .context("Resident worker did not provide an output frame")?;
+        self.cursor += 1;
+        Ok(WorkerObservation::Frame(Value::Object(frame.clone())))
+    }
+
+    pub(super) async fn finish(&mut self) -> Result<()> {
+        let value = self.next().await?;
+        ensure!(
+            value["terminal"]["status"] == "exited" && value["terminal"]["code"] == 0,
+            "Resident worker exited without a verified outcome"
+        );
+        Ok(())
+    }
+}
+
+async fn read(stream: &mut BufReader<UnixStream>) -> Result<Value> {
+    let mut line = Vec::new();
+    let n = stream
+        .take(BROKER_FRAME_BYTES + 1)
+        .read_until(b'\n', &mut line)
+        .await?;
+    ensure!(
+        n as u64 <= BROKER_FRAME_BYTES && line.last() == Some(&b'\n'),
+        "Invalid resident worker response"
+    );
+    Ok(serde_json::from_slice(&line)?)
+}
+
+async fn exchange(stream: &mut BufReader<UnixStream>, request: Value) -> Result<Value> {
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    ensure!(
+        line.len() as u64 <= BROKER_FRAME_BYTES,
+        "Resident worker request exceeds its bound"
+    );
+    stream.get_mut().write_all(&line).await?;
+    let response = read(stream).await?;
+    ensure!(
+        response.get("error").is_none(),
+        "Resident worker refused the operation"
+    );
+    Ok(response)
+}
+
+pub(super) async fn launch(
+    config: &ResidentWorkerConfig,
+    command: &[String],
+    attempt: &str,
+) -> Result<(ResidentInput, ResidentOutput)> {
+    use std::{os::unix::fs::MetadataExt, process::Stdio};
+    ensure!(
+        config.systemd_run.is_absolute()
+            && config.state_root.is_absolute()
+            && config
+                .broker_command
+                .first()
+                .is_some_and(|program| std::path::Path::new(program).is_absolute()),
+        "Resident worker launcher, broker and state must be configured with absolute paths"
+    );
+    let attempt =
+        uuid::Uuid::parse_str(attempt).context("Resident worker attempt requires a UUID")?;
+    let root = tokio::fs::symlink_metadata(&config.state_root).await?;
+    // The directory and its contents are created and retained by the receiver.
+    ensure!(
+        root.is_dir() && root.uid() == unsafe { libc::geteuid() } && root.mode() & 0o777 == 0o700,
+        "Resident worker state root must be a private receiver directory"
+    );
+    let state = config.state_root.join(attempt.simple().to_string());
+    let socket = state.join("worker.sock");
+    ensure!(
+        state
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "Resident worker attempt already exists"
+    );
+    let unit = format!("daimon-worker-{}.service", attempt.simple());
+    let mut working_directory = std::ffi::OsString::from("--working-directory=");
+    working_directory.push(std::env::current_dir()?);
+    let mut launcher = tokio::process::Command::new(&config.systemd_run);
+    launcher
+        .args([
+            "--user",
+            "--collect",
+            "--quiet",
+            "--unit",
+            &unit,
+            "--property=Type=exec",
+            "--property=TimeoutStopSec=5",
+            "--property=RuntimeMaxSec=24h",
+            "--property=KillMode=control-group",
+        ])
+        .arg(working_directory)
+        .arg("--")
+        .args(&config.broker_command)
+        .arg("--state")
+        .arg(&state)
+        .arg("--")
+        .args(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let launch = launcher.kill_on_drop(true).status();
+    ensure!(
+        tokio::time::timeout(ATTACH_TIMEOUT, launch)
+            .await??
+            .success(),
+        "Resident worker service launch was not confirmed"
+    );
+    attach_new(socket, attempt.to_string()).await
+}
+
+pub(super) struct ReattachedWorker {
+    pub input: ResidentInput,
+    pub output: ResidentOutput,
+    pub replied_call: u64,
+    pub controller: bool,
+    pub steer_ids: Vec<String>,
+    pub goal_clear_ids: Vec<String>,
+    pub live_goal_clear: bool,
+    pub interrupt_sent: bool,
+    pub targeted_interrupt: bool,
+    pub steering: bool,
+    /// The worker may cut one safe tool call for a paired human's correction.
+    pub steer_modes: Option<crate::app::steer_modes::SteerModes>,
+    pub progress_after: u64,
+    pub workspace: Option<PathBuf>,
+}
+
+/// Claim only the retained process and verify the owner had released the
+/// original. No input frame is sent by this collector.
+pub(super) async fn reattach_committed(
+    config: &ResidentWorkerConfig,
+    input: &str,
+    attempt: &str,
+    schema: &str,
+    cursor: u64,
+) -> Result<ReattachedWorker> {
+    let id = uuid::Uuid::parse_str(attempt)?;
+    let socket = config
+        .state_root
+        .join(id.simple().to_string())
+        .join("worker.sock");
+    let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
+    let mut stream = connect(&socket, &binding, cursor).await?;
+    let (
+        seq,
+        last_call,
+        controller,
+        steering,
+        steer_ids,
+        goal_clear_ids,
+        live_goal_clear,
+        interrupt_sent,
+        targeted_interrupt,
+        steer_modes,
+        progress_after,
+        workspace,
+    ) = tokio::time::timeout(ATTACH_TIMEOUT, async {
+        let start = exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
+        ensure!(
+            start["seq"] == 1
+                && start["status"] == "written"
+                && start["receipt"]["type"] == "start",
+            "Resident native start is unconfirmed"
+        );
+        let controller = start["receipt"]["controller"] == true;
+        let workspace = start["receipt"]["workspace"].as_str().map(PathBuf::from);
+        let decision =
+            exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
+        ensure!(
+            decision["seq"] == 2
+                && decision["status"] == "written"
+                && decision["receipt"]["type"] == "submission_decision"
+                && decision["receipt"]["committed"] == true,
+            "Resident original release was not confirmed"
+        );
+        let progress_after =
+            exchange(&mut stream, json!({"operation":"status"})).await?["lastOutput"]
+                .as_u64()
+                .context("Resident worker did not report its output position")?;
+        let mut seq = 2;
+        let mut last_call = 0;
+        let steering = decision["receipt"]["steering"] == true;
+        let steer_modes = steering
+            .then(|| crate::app::steer_modes::SteerModes::from_frame(&decision["receipt"]))
+            .flatten();
+        let live_goal_clear = steering && decision["receipt"]["liveGoalClear"] == true;
+        let mut steer_ids = Vec::new();
+        let mut goal_clear_ids = Vec::new();
+        let mut interrupt_sent = false;
+        let targeted_interrupt = decision["receipt"]["targetedInterrupt"] == true;
+        loop {
+            let receipt = exchange(
+                &mut stream,
+                json!({"operation":"input_receipt","after":seq}),
+            )
+            .await?;
+            if receipt["pending"] == true {
+                break;
+            }
+            ensure!(
+                receipt["seq"].as_u64() == Some(seq + 1) && receipt["status"] == "written",
+                "Resident input requires independent reconciliation"
+            );
+            let frame = &receipt["receipt"];
+            match frame["type"].as_str() {
+                Some("controller_reply")
+                    if controller && frame["callId"].as_u64() == Some(last_call + 1) =>
+                {
+                    last_call += 1
+                }
+                Some("steer") if steering && steer_ids.len() < super::MAX_WORKER_STEERS => {
+                    let id = frame["id"]
+                        .as_str()
+                        .context("Resident steer has no retained ID")?;
+                    ensure!(
+                        !steer_ids.iter().any(|prior| prior == id),
+                        "Resident steer ID was repeated"
+                    );
+                    steer_ids.push(id.to_owned());
+                }
+                Some("interrupt") if targeted_interrupt && !interrupt_sent => {
+                    interrupt_sent = true;
+                }
+                Some("goal_clear")
+                    if live_goal_clear && goal_clear_ids.len() < super::MAX_WORKER_STEERS =>
+                {
+                    let id = frame["operationId"]
+                        .as_str()
+                        .context("Resident goal control has no retained ID")?;
+                    ensure!(
+                        uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+                            && !goal_clear_ids.iter().any(|prior| prior == id),
+                        "Resident goal control ID changed or was repeated"
+                    );
+                    goal_clear_ids.push(id.to_owned());
+                }
+                _ => anyhow::bail!("Resident input requires independent reconciliation"),
+            }
+            seq += 1;
+        }
+        Ok::<_, anyhow::Error>((
+            seq,
+            last_call,
+            controller,
+            steering,
+            steer_ids,
+            goal_clear_ids,
+            live_goal_clear,
+            interrupt_sent,
+            targeted_interrupt,
+            steer_modes,
+            progress_after,
+            workspace,
+        ))
+    })
+    .await??;
+    let broker = collect(stream, socket, binding, attempt.to_owned());
+    // Rebuild correction results from immutable output, regardless of which
+    // acknowledgements the departing collector had already applied.
+    let read_from = if steering { 1 } else { cursor };
+    Ok(ReattachedWorker {
+        input: ResidentInput {
+            broker: broker.clone(),
+            seq: seq + 1,
+        },
+        output: ResidentOutput {
+            broker,
+            cursor: read_from,
+        },
+        replied_call: last_call,
+        controller,
+        steer_ids,
+        goal_clear_ids,
+        live_goal_clear,
+        interrupt_sent,
+        targeted_interrupt,
+        steering,
+        steer_modes,
+        progress_after,
+        workspace,
+    })
+}
+
+pub(super) async fn release_settled(
+    config: &ResidentWorkerConfig,
+    input_id: &str,
+    outcome: &Value,
+) -> Result<()> {
+    let Some(attempt) = outcome["residentAttempt"].as_str() else {
+        return Ok(());
+    };
+    let id = uuid::Uuid::parse_str(attempt)?;
+    let cursor = outcome["residentOutputCursor"]
+        .as_u64()
+        .context("Resident result had no output cursor")?;
+    let schema = outcome["residentSchema"]
+        .as_str()
+        .context("Resident result had no protocol schema")?;
+    let socket = config
+        .state_root
+        .join(id.simple().to_string())
+        .join("worker.sock");
+    let binding = json!({"schema":schema,"inputId":input_id,"sessionId":attempt});
+    let mut stream = connect(&socket, &binding, cursor).await?;
+    let release = tokio::time::timeout(
+        ATTACH_TIMEOUT,
+        exchange(&mut stream, json!({"operation":"release","after":cursor})),
+    )
+    .await??;
+    ensure!(
+        release["released"] == true,
+        "Resident worker release was not confirmed"
+    );
+    Ok(())
+}
+
+/// Attempt selection is checked before collecting any journal frames.
+async fn connect(
+    socket: &std::path::Path,
+    binding: &Value,
+    cursor: u64,
+) -> Result<BufReader<UnixStream>> {
+    tokio::time::timeout(ATTACH_TIMEOUT, async {
+        loop {
+            let stream = match UnixStream::connect(socket).await {
+                Ok(stream) => stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut stream = BufReader::new(stream);
+            if read(&mut stream).await?["attached"] != true {
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let status = exchange(&mut stream, json!({"operation":"status"})).await?;
+            ensure!(
+                status["protocol"] == PROTOCOL
+                    && status["binding"] == *binding
+                    && status["lastOutput"]
+                        .as_u64()
+                        .is_some_and(|last| last >= cursor),
+                "Resident worker protocol, attempt binding or output position changed"
+            );
+            return Ok(stream);
+        }
+    })
+    .await
+    .context("Resident worker collector lease did not become reachable")?
+}
+
+async fn attach_new(socket: PathBuf, attempt: String) -> Result<(ResidentInput, ResidentOutput)> {
+    let stream = connect(&socket, &Value::Null, 0).await?;
+    let broker = collect(stream, socket, Value::Null, attempt);
+    Ok((
+        ResidentInput {
+            broker: broker.clone(),
+            seq: 1,
+        },
+        ResidentOutput { broker, cursor: 0 },
+    ))
+}
+
+fn collect(
+    mut stream: BufReader<UnixStream>,
+    socket: PathBuf,
+    mut binding: Value,
+    attempt: String,
+) -> Broker {
+    let (requests, mut queue) = mpsc::channel::<Request>(2);
+    tokio::spawn(async move {
+        while let Some((request, response)) = queue.recv().await {
+            // This task owns the wire exchange even if a caller drops its
+            // receive future while steering. A later request cannot read the
+            // acknowledgement to a different operation.
+            let initial =
+                (request["operation"] == "input" && request["seq"] == 1).then(|| &request["frame"]);
+            if let Some(frame) = initial {
+                binding = json!({"schema":frame["schema"],"inputId":frame["inputId"],"sessionId":attempt});
+            }
+            let result =
+                tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request.clone()))
+                    .await
+                    .context("Resident worker did not return a receipt")
+                    .and_then(|value| value);
+            let result = if result.is_err()
+                && request["operation"] == "output"
+                && !binding.is_null()
+                && let Some(cursor) = request["after"].as_u64()
+            {
+                // An output read never writes to the native worker. Reattach to
+                // its exact lease and repeat only that read, from the same cursor.
+                drop(stream);
+                match connect(&socket, &binding, cursor).await {
+                    Ok(fresh) => {
+                        stream = fresh;
+                        tokio::time::timeout(ATTACH_TIMEOUT, exchange(&mut stream, request))
+                            .await
+                            .context("Resident worker did not return a reattached receipt")
+                            .and_then(|value| value)
+                    }
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                        break;
+                    }
+                }
+            } else {
+                result
+            };
+            let failed = result.is_err();
+            let _ = response.send(result);
+            if failed {
+                break;
+            }
+        }
+    });
+    Broker(requests)
+}
+
+#[cfg(test)]
+mod unreleased_console_tests {
+    use super::*;
+
+    #[test]
+    fn sdk_abort_proof_rejects_an_existing_outcome_or_a_different_scope() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = uuid::Uuid::new_v4();
+        let directory = root.path().join(attempt.simple().to_string());
+        std::fs::create_dir(&directory)?;
+        let db = rusqlite::Connection::open(directory.join("journal.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE input(seq INTEGER,frame BLOB,status TEXT);
+             CREATE TABLE output(seq INTEGER,frame BLOB);
+             CREATE TABLE terminal(status TEXT,code INTEGER);",
+        )?;
+        let frame = |event: Value| {
+            let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+                "inputId":"root","sessionId":attempt});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(event.as_object().unwrap().clone());
+            frame.to_string()
+        };
+        let start = frame(json!({"type":"start","resume":{"sessionId":"native","scope":"scope"}}));
+        let decision =
+            frame(json!({"type":"submission_decision","committed":true,"observeAcceptance":true}));
+        let prepared = frame(
+            json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope"}),
+        );
+        let accepted = frame(json!({"type":"input_accepted","nativeSessionId":"native"}));
+        db.execute(
+            "INSERT INTO input VALUES(1,?1,'written'),(2,?2,'written')",
+            [start, decision],
+        )?;
+        db.execute(
+            "INSERT INTO output VALUES(1,?1),(2,?2)",
+            [prepared, accepted],
+        )?;
+        db.execute("INSERT INTO terminal VALUES('explicit_abort',-9)", [])?;
+        let config = ResidentWorkerConfig {
+            state_root: root.path().into(),
+            broker_command: vec![],
+            systemd_run: PathBuf::new(),
+        };
+        verify_retired_claude_sdk(&config, attempt, "root", "native", "scope")?;
+        assert!(verify_retired_claude_sdk(&config, attempt, "root", "native", "other").is_err());
+        db.execute(
+            "INSERT INTO output VALUES(3,?1)",
+            [frame(json!({"type":"outcome"}))],
+        )?;
+        assert!(verify_retired_claude_sdk(&config, attempt, "root", "native", "scope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn interruption_recovery_requires_the_same_session_and_every_correction() -> Result<()> {
+        let correction = uuid::Uuid::new_v4();
+        let native = "pinned-session";
+        let mut input = vec![
+            json!({"type":"start"}),
+            json!({"type":"submission_decision","committed":true,"steering":true,"targetedInterrupt":true}),
+            json!({"type":"steer","id":correction}),
+            json!({"type":"interrupt"}),
+        ];
+        let mut output = vec![
+            json!({"type":"prepare_submission","nativeSessionId":native}),
+            json!({"type":"input_accepted","nativeSessionId":native}),
+            json!({"type":"steer_tool_decision","toolUseId":"toolu_1","tool":"Bash",
+                "decision":"deferred","reason":"writes_file"}),
+            json!({"type":"steer_accepted","ids":[correction]}),
+            json!({"type":"outcome","outcome":{"phase":"uncertain","sessionId":native,
+                "reason":"console_interrupted_with_corrections","steerSubmitted":[correction]}}),
+        ];
+        assert_eq!(
+            interrupted_console_steers(&input, &output, native)?,
+            vec![correction]
+        );
+        assert!(interrupted_console_steers(&input, &output, "other").is_err());
+        let accepted = output.remove(3);
+        assert!(interrupted_console_steers(&input, &output, native).is_err());
+        output.insert(3, accepted);
+        input.pop();
+        assert!(interrupted_console_steers(&input, &output, native).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_requires_terminal_without_any_decision_frame() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = uuid::Uuid::new_v4();
+        let directory = root.path().join(attempt.simple().to_string());
+        std::fs::create_dir(&directory)?;
+        let db = rusqlite::Connection::open(directory.join("journal.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE input(seq INTEGER,frame BLOB,status TEXT);
+             CREATE TABLE output(seq INTEGER,frame BLOB);
+             CREATE TABLE terminal(status TEXT,code INTEGER);",
+        )?;
+        let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+            "inputId":"original","sessionId":attempt,"type":"start"});
+        db.execute(
+            "INSERT INTO input VALUES(1,?1,'written')",
+            [frame.to_string()],
+        )?;
+        frame["type"] = json!("prepare_submission");
+        frame["nativeSessionId"] = json!("original-native");
+        db.execute("INSERT INTO output VALUES(1,?1)", [frame.to_string()])?;
+        let config = ResidentWorkerConfig {
+            state_root: root.path().into(),
+            broker_command: vec![],
+            systemd_run: PathBuf::new(),
+        };
+        assert!(
+            verify_unreleased_console_original(&config, attempt, "original", "original-native")
+                .is_err()
+        );
+        db.execute("INSERT INTO terminal VALUES('exited',1)", [])?;
+        verify_unreleased_console_original(&config, attempt, "original", "original-native")?;
+        assert!(
+            verify_unreleased_console_original(&config, attempt, "other", "original-native")
+                .is_err()
+        );
+        db.execute("INSERT INTO input VALUES(2,'{}','unconfirmed')", [])?;
+        assert!(
+            verify_unreleased_console_original(&config, attempt, "original", "original-native")
+                .is_err()
+        );
+        Ok(())
+    }
+}

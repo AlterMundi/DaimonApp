@@ -1261,6 +1261,7 @@ mod tests {
                 None,
                 vec![],
                 Some(Uuid::parse_str(offer["receipt"].as_str().unwrap()).unwrap()),
+                false,
             )
             .unwrap();
         store
@@ -1949,6 +1950,7 @@ mod tests {
                     None,
                     Vec::new(),
                     Some(receipt),
+                    false,
                 )
                 .unwrap();
             let sealed = control_status(&store, entry, &binding, original).unwrap();
@@ -2125,6 +2127,7 @@ mod tests {
                 None,
                 Vec::new(),
                 Some(receipt),
+                false,
             )
             .unwrap();
         let machine = store
@@ -2347,7 +2350,8 @@ mod tests {
                         None,
                         None,
                         files,
-                        Some(selected)
+                        Some(selected),
+                        false,
                     )
                     .is_err()
             );
@@ -2368,6 +2372,7 @@ mod tests {
                 None,
                 eight.clone(),
                 receipt,
+                false,
             )
         };
         assert!(capture(Some(Uuid::new_v4())).is_err());
@@ -2444,6 +2449,7 @@ mod tests {
                 None,
                 Vec::new(),
                 receipt,
+                false,
             )
         };
         assert!(capture(voice.clone(), Some(Uuid::new_v4())).is_err());
@@ -2474,7 +2480,7 @@ mod tests {
             reopened
                 .conversation_machine_source_retained(&original)
                 .unwrap(),
-            Some(receipt)
+            Some(receipt),
         );
         let (recovered, resumed) = reopened
             .conversation_voice_resume(100, entry, &binding, &id.to_string())
@@ -2484,7 +2490,7 @@ mod tests {
             reopened
                 .conversation_machine_source_retained(&recovered)
                 .unwrap(),
-            Some(receipt)
+            Some(receipt),
         );
     }
 
@@ -2569,6 +2575,7 @@ mod tests {
                         None,
                         Vec::new(),
                         Some(receipt),
+                        false,
                     )
                     .is_err()
             );
@@ -2605,7 +2612,8 @@ mod tests {
                             None,
                             None,
                             Vec::new(),
-                            Some(receipt)
+                            Some(receipt),
+                            false,
                         )
                         .unwrap()
                         .1
@@ -2646,6 +2654,7 @@ mod tests {
                     None,
                     Vec::new(),
                     source,
+                    false,
                 )
             };
             assert_eq!(capture(Some(receipt)).unwrap().1, i == 1);

@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 const MAX_TOTAL: usize = 64 * 1024 * 1024;
-const MAX_DIALOGUES: usize = 64;
+const MAX_UNFINISHED_DIALOGUES: usize = 64;
+const MAX_RETAINED_DIALOGUES: usize = 512;
 const MAX_SOURCES: usize = 4096;
 const PAGE: usize = 8000;
 const INLINE: usize = 16000;
@@ -186,6 +187,12 @@ pub(crate) struct LiveAssistantSource {
 
 /// App-reported trusted-sideband language, never a canonical human original,
 /// utterance boundary, execution request or measurement of played/heard words.
+/// GPT-Live models whose transcripts may be attributed context. gpt-live-1 is
+/// deprecated but its recorded transcripts remain readable history.
+fn is_live_model(model: &str) -> bool {
+    matches!(model, "gpt-live-1.1" | "gpt-live-1")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveTranscriptFragment {
@@ -205,7 +212,7 @@ impl LiveTranscriptFragment {
         bounded(&self.provider_event_id, 1024)?;
         let start = self.start_ms.as_f64().unwrap_or(f64::NAN);
         let end = self.end_ms.as_f64().unwrap_or(f64::NAN);
-        if self.model != "gpt-live-1"
+        if !is_live_model(&self.model)
             || !matches!(self.speaker.as_str(), "input" | "output")
             || self.authority != "transcript_context_only"
             || self.event_sha256.len() != 64
@@ -258,7 +265,7 @@ impl LiveTranscript {
                         && s.bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 };
-                if block.model != "gpt-live-1"
+                if !is_live_model(&block.model)
                     || block.authority != "transcript_context_only"
                     || !digest(&block.journal_revision)
                     || !digest(&block.journal_sha256)
@@ -646,9 +653,19 @@ fn save(conn: &Connection, p: &Projection) -> Result<()> {
         [&p.dialogue], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     if reserved_bytes > MAX_DOCUMENT
         || total - previous + reserved_bytes > MAX_TOTAL
-        || count + usize::from(previous == 0) > MAX_DIALOGUES
+        || count + usize::from(previous == 0) > MAX_RETAINED_DIALOGUES
     {
         bail!("Live context retention full; preserve originals and review before continuing");
+    }
+    if previous == 0 {
+        let unfinished: usize = conn.query_row(
+            "SELECT count(*) FROM live_context WHERE json_extract(doc,'$.closed') IS NOT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if unfinished >= MAX_UNFINISHED_DIALOGUES {
+            bail!("Unfinished Live contexts reached their bound; preserve originals");
+        }
     }
     conn.execute("INSERT INTO live_context(dialogue,human,chat,topic,doc,reserved_bytes) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(dialogue) DO UPDATE SET doc=excluded.doc,reserved_bytes=excluded.reserved_bytes",
         params![p.dialogue,p.human,p.entry.chat_id,p.entry.thread_id,raw,reserved_bytes])?;
@@ -2070,6 +2087,28 @@ mod tests {
     }
 
     #[test]
+    fn closed_contexts_do_not_consume_unfinished_capacity() {
+        let f = Fixture::new();
+        f.call(json!({"action":"close","dialogue":f.dialogue,"generation":f.generation}))
+            .unwrap();
+        let open = |dialogue: &str, generation: &str| {
+            f.call(json!({"action":"open","dialogue":dialogue,"generation":generation,"binding":f.binding}))
+        };
+        for _ in 0..MAX_UNFINISHED_DIALOGUES {
+            let dialogue = Uuid::now_v7().to_string();
+            let generation = Uuid::now_v7().to_string();
+            open(&dialogue, &generation).unwrap();
+        }
+        let error = open(&Uuid::now_v7().to_string(), &Uuid::now_v7().to_string()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Unfinished Live contexts reached their bound")
+        );
+        assert_eq!(f.read(false)["closed"], true);
+    }
+
+    #[test]
     fn protocol_refusal_preserves_frozen_pages_and_does_not_disclose_retired_binding() {
         let f = Fixture::new();
         for _ in 0..2 {
@@ -2317,6 +2356,35 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn public_transcripts_accept_current_and_recorded_live_models_only() {
+        let f = Fixture::new();
+        for model in ["gpt-live-1.1", "gpt-live-1"] {
+            let mut fragment = transcript(&f, "input", model);
+            fragment["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert_eq!(
+                f.call(fragment).unwrap()["assistant_receipts"][0]["fresh"],
+                true
+            );
+            let mut block = transcript_block(&f);
+            block["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert_eq!(
+                f.call(block).unwrap()["assistant_receipts"][0]["fresh"],
+                true
+            );
+        }
+        let high = f.read(true)["high"].clone();
+        for model in ["gpt-live-2", "gpt-realtime-2.1", ""] {
+            let mut fragment = transcript(&f, "input", "Unknown model");
+            fragment["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert!(f.call(fragment).is_err());
+            let mut block = transcript_block(&f);
+            block["assistant"][0]["live_transcript"]["model"] = json!(model);
+            assert!(f.call(block).is_err());
+        }
+        assert_eq!(f.read(true)["high"], high);
     }
 
     #[test]

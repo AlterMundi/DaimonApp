@@ -21,11 +21,35 @@ pub(super) fn enabled(shared: &AppShared, key: SessionKey, human: i64) -> bool {
         })
 }
 
+/// Gateway-authored request, state and result notices of a visible handoff.
+pub(super) fn handoff_notice(kind: &str) -> bool {
+    matches!(
+        kind,
+        "handoff_request"
+            | "handoff_running"
+            | "handoff_result"
+            | "handoff_outcome"
+            | "handoff_acknowledgement"
+    )
+}
+
 pub(super) fn recover(shared: Arc<AppShared>) -> Result<()> {
     if !shared.config.telegram.enabled {
         return Ok(());
     }
     for key in shared.store.topic_publication_targets()? {
+        wake(shared.clone(), key);
+    }
+    Ok(())
+}
+
+/// Wake only topics with pending handoff notices. A handoff event must not
+/// drain unrelated publications at that moment.
+pub(super) fn recover_handoffs(shared: Arc<AppShared>) -> Result<()> {
+    if !shared.config.telegram.enabled {
+        return Ok(());
+    }
+    for key in shared.store.topic_handoff_targets()? {
         wake(shared.clone(), key);
     }
     Ok(())
@@ -64,7 +88,10 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
             shared: shared.clone(),
             id: publication.id,
         };
-        if !publication.direct && !enabled(shared, key, human) {
+        // Visible handoff notices carry their own retained owner/request scope,
+        // revalidated by the store before every part. Both topics see them.
+        let handoff = handoff_notice(&publication.kind);
+        if !publication.direct && !handoff && !enabled(shared, key, human) {
             shared
                 .store
                 .topic_publication_not_selected(publication.id)?;
@@ -104,7 +131,8 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
                         {
                             return Ok(false);
                         }
-                        if (!enabled(shared, key, human)
+                        if (!handoff
+                            && !enabled(shared, key, human)
                             && (!publication.direct
                                 || shared
                                     .store
@@ -145,6 +173,9 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
             }
         }
         shared.store.topic_publication_finish(publication.id)?;
+        if publication.kind == "handoff_acknowledgement" {
+            shared.handoff_ready.notify_one();
+        }
     }
     Ok(())
 }

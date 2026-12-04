@@ -208,7 +208,7 @@ class DashboardHTTP(unittest.TestCase):
     def test_explicit_openai_recording_route_refuses_missing_configuration_and_keeps_pin(self):
         from dashboard.companion import permitted
         csrf=self.login();retained=[]
-        self.provider.conversation_voice_submit=lambda meta,data: retained.append((meta,data)) or {'id':meta['id'],'phase':'preparing'}
+        self.provider.conversation_voice_submit=lambda meta,data,*,paired: retained.append((meta,data)) or {'id':meta['id'],'phase':'preparing'}
         self.provider.receiver={'voice':{}}
         headers={**self.headers,'x-dashboard-csrf':csrf,'content-type':'audio/webm',
                  'x-input-binding':'a'*64,'x-input-id':'10000000-0000-4000-8000-000000000001','x-audio-sha256':'b'*64}
@@ -241,7 +241,7 @@ class DashboardHTTP(unittest.TestCase):
 
     def test_voice_playback_context_is_bounded_advisory_metadata(self):
         csrf=self.login();retained=[]
-        self.provider.conversation_voice_submit=lambda metadata,data: retained.append((metadata,data)) or {'id':metadata['id'],'phase':'preparing'}
+        self.provider.conversation_voice_submit=lambda metadata,data,*,paired: retained.append((metadata,data)) or {'id':metadata['id'],'phase':'preparing'}
         hint={'source':'native:7','revision':'a'*64,'segment_offset':240,'position_millis':3700,'duration_millis':12000,'state':'interrupted'}
         headers={**self.headers,'x-dashboard-csrf':csrf,'content-type':'audio/webm','x-input-binding':'a'*64,'x-input-id':'10000000-0000-4000-8000-000000000001','x-audio-sha256':'b'*64,'x-playback-context':json.dumps(hint)}
         response=self.client.post('/api/interaction/voice',content=b'synthetic',headers=headers)
@@ -278,16 +278,17 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(self.client.get('/api/interaction/events').status_code,401)
         self.login()
         self.provider.receiver={'db_path':str(Path(self.tmp.name)/'source.db')}
-        async def events(paths, subscribe=None):
+        async def events(paths, subscriptions):
             self.assertEqual(paths,[Path(self.tmp.name)/'source.db'])
-            self.assertTrue(subscribe is None or callable(subscribe))
-            yield True
-            yield False
+            self.assertEqual(set(subscriptions),{'conversation'})
+            self.assertTrue(callable(subscriptions['conversation']))
+            yield {'conversation'}
+            yield set()
         with patch('dashboard.live.changes',events):
             response=self.client.get('/api/interaction/events')
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.headers['x-accel-buffering'],'no')
-        self.assertEqual(response.text,'data: {}\n\n: keepalive\n\n')
+        self.assertEqual(response.text,'data: {"changes": ["conversation"]}\n\n: keepalive\n\n')
         self.assertEqual(self.provider.calls,[])
 
     def test_public_live_browser_transport_is_served_as_an_asset(self):
@@ -779,6 +780,7 @@ class DashboardAppearance(unittest.TestCase):
             with TestClient(create_app({**config,'conversation_appearance':'authored'},Receiver()),base_url='https://example.test') as client:
                 standalone=client.get('/?view=conversation&client=standalone').text
                 self.assertIn('data-style-policy="authored"',standalone)
+                self.assertNotIn('data-conversation-legacy-avatar',standalone)
                 self.assertIn('<body class="conversation-mode standalone-conversation">',standalone)
                 self.assertIn('<h1>Daimon</h1>',standalone)
                 self.assertNotIn('<h1>Sessions</h1>',standalone)
@@ -788,6 +790,10 @@ class DashboardAppearance(unittest.TestCase):
                 self.assertNotIn('data-home-style',standalone)
                 self.assertNotIn('home-style.js',standalone)
                 self.assertIn('data-home-style',client.get('/').text)
+            with TestClient(create_app({**config,'conversation_legacy_avatar':True},Receiver()),base_url='https://example.test') as client:
+                self.assertIn('data-conversation-legacy-avatar="true"',client.get('/?view=conversation&client=standalone').text)
+                self.assertNotIn('data-conversation-legacy-avatar',client.get('/').text)
+            with self.assertRaises(ValueError): create_app({**config,'conversation_legacy_avatar':'false'},Receiver())
             with self.assertRaises(ValueError): create_app({**config,'conversation_appearance':'wrong'},Receiver())
             for origin in ('http://home.example.test','https://home.example.test/path','https://secret@home.example.test','https://home.example.test?token=x'):
                 with self.assertRaises(ValueError):create_app({**config,'appearance_origin':origin},Receiver())

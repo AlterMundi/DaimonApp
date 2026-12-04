@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Selected native history: bounded pagination, append races and private analysis."""
+from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dashboard.session_view import read,MAX_LINE,TEXT_PART,WINDOW
+from dashboard.session_view import read,read_portable,MAX_LINE,TEXT_PART,WINDOW
 
 
 def encoded(value):return (json.dumps(value,ensure_ascii=False)+'\n').encode()
@@ -46,7 +49,7 @@ class SelectedHistory(unittest.TestCase):
                'Current attributed input:\n'+original+
                '\n\nSelected creation context (source data):\n{"private":"do not show"}\n'
                '\nReturn your answer followed by <daimon-result>')
-        resolve=lambda ident: original if ident==instruction else None
+        resolve=lambda ident: (original, "confirmed-original") if ident==instruction else None
         self.append(message('<environment_context>\nInternal only\n</environment_context>','user'),
                     message(managed,'user'),message(relay,'user'),
                     message(relay.replace(original,'Unmatched relay'),'user'),
@@ -64,6 +67,7 @@ class SelectedHistory(unittest.TestCase):
         same=read(self.path,'owned',event=first['position'],revision=ordinary['revision'])
         self.assertEqual(same['items'][0]['text'],prompt)
         routed=ordinary['items'][1]
+        self.assertEqual(routed['input_id'],'confirmed-original')
         self.assertEqual(read(self.path,'owned',event=routed['position'],revision=ordinary['revision'],
             routed_original=resolve)['items'][0]['text'],original)
     def test_conversation_hides_only_trailing_assistant_result_declarations(self):
@@ -86,6 +90,18 @@ class SelectedHistory(unittest.TestCase):
         self.assertEqual(part['items'][0]['characters'],len(answer))
         raw=read(self.path,'owned',technical=True)
         self.assertEqual([item['text'] for item in raw['items']],[*samples,'My text\n'+receipt])
+
+    def test_only_ordinary_final_items_project_a_result_revision(self):
+        self.append(message('Same text',id='progress',phase='commentary'),
+                    message('Same text',id='final-one',phase='final_answer'),
+                    message('Same text',id='final-two',phase='final_answer'),
+                    message('A prompt','user',id='prompt'))
+        ordinary=read(self.path,'owned')['items']
+        self.assertEqual([item.get('result_revision') for item in ordinary],
+                         [None,hashlib.sha256(b'final-one').hexdigest(),
+                          hashlib.sha256(b'final-two').hexdigest(),None])
+        self.assertTrue(all('result_revision' not in item
+                            for item in read(self.path,'owned',technical=True)['items']))
 
     def test_partial_append_is_not_acknowledged_and_completion_appears_once(self):
         self.append(message('First'))
@@ -172,5 +188,157 @@ class SelectedHistory(unittest.TestCase):
         self.append(message('x'*(MAX_LINE*4),channel='analysis'),message('Visible'))
         page=read(self.path,'owned');self.assertEqual([v['text']for v in page['items']],['Visible'])
         self.assertNotIn('xxx',json.dumps(page))
+
+
+class PortableHistory(unittest.TestCase):
+    def test_owned_generation_has_human_exchanges_only(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript("""
+                CREATE TABLE conversation_entry_generations(session_id, generation);
+                CREATE TABLE sessions(id, creator_user_id, chat_id, thread_id);
+                CREATE TABLE users(tg_user_id, allowed);
+                CREATE TABLE interaction_instructions(sequence, input_id, doc, session_id, phase,id);
+                CREATE TABLE interaction_sources(id, human_id, doc, channel, event_id,
+                    update_id, origin_chat, origin_thread, origin_message, created_at);
+                CREATE TABLE interaction_session_authors(input_id);
+                CREATE TABLE interaction_results(id,local_turn,native_thread,native_turn,item_id,body);
+                CREATE TABLE interaction_native_messages(native_thread,native_turn,item_id,observed_at);
+                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body);
+                CREATE TABLE turns(id, session_id, from_user_id, execution_harness,
+                  execution_generation, status, assistant_text, started_at, completed_at, native_thread_id);
+                INSERT INTO users VALUES(10,1);
+                INSERT INTO sessions VALUES(20,10,100,7);
+                INSERT INTO conversation_entry_generations VALUES(20,'generation');
+                INSERT INTO interaction_session_authors VALUES(2);
+            """)
+            def exchange(sequence, answer, generation='generation', status='completed'):
+                db.execute("INSERT INTO interaction_sources(id,human_id,doc,channel,event_id) VALUES(?,10,?,'conversation',?)",
+                           (sequence,json.dumps({'text':f'Human {sequence}'}),f'input{sequence}'))
+                db.execute("INSERT INTO interaction_instructions VALUES(?,?,?,20,'accepted',?)",
+                           (sequence,sequence,json.dumps({'local_turn':sequence,'native_turn':f'turn{sequence}'}),f'instruction{sequence}'))
+                db.execute("INSERT INTO turns VALUES(?,20,10,'claude',?,?,?,'start','finish','thread')",
+                           (sequence,generation,status,answer))
+                db.execute("INSERT INTO interaction_results VALUES(?,?,'thread',?,'final',?)",
+                           (sequence,sequence,f'turn{sequence}',answer))
+            exchange(1,'First')
+            exchange(2,'Private result')
+            exchange(3,'Old generation','old')
+            exchange(4,'Unreadable attempt',status='failed')
+            exchange(5,'Last')
+            exchange(7,'Unfinished',status='running')
+            exchange(8,'Private running',status='running')
+            db.execute('INSERT INTO interaction_session_authors VALUES(8)')
+            page=read_portable(db,20,10,'claude')
+            self.assertEqual([item['text'] for item in page['items']],
+                             ['Human 1','First','Human 5','Last'])
+            self.assertEqual([item['text'] for item in page['pending_items']], ['Human 7'])
+            self.assertEqual(page['pending_items'][0]['input_id'],'input7')
+            db.executescript("""
+                CREATE TABLE fixture_handoff_acknowledgements(id,generation,body,completed_at,session_id,human_id,clarification_pending);
+                CREATE VIEW visible_handoff_acknowledgements AS SELECT * FROM fixture_handoff_acknowledgements;
+                INSERT INTO fixture_handoff_acknowledgements VALUES
+                  (5,'generation','Acknowledged in the app','when',20,10,1),
+                  (6,'generation','Private acknowledgement','when',21,10,1),
+                  (7,'generation','Other owner','when',20,11,0);
+            """)
+            acknowledged = read_portable(db,20,10,'claude')['handoff_acknowledgements']
+            self.assertEqual([(item['text'],item['role'],item['kind']) for item in acknowledged],
+                             [('Acknowledged in the app','assistant','message')])
+            self.assertNotIn('pending',acknowledged[0])
+
+            # This revision is Gateway's digest of the selected conversation binding.
+            binding = hashlib.sha256(b'[10,{"chat_id":100,"thread_id":7},20,"generation"]').hexdigest()
+            for sequence, phase, target, origin, internal in (
+                    (20,'queued',binding,7,False), (21,'steering',binding,7,False),
+                    (22,'queued','old-revision',7,False), (23,'queued',binding,8,False),
+                    (24,'queued',binding,7,True)):
+                doc = {'text': f'Telegram {sequence}'}
+                if internal:
+                    doc['tribu_source'] = {}
+                db.execute("INSERT INTO interaction_sources VALUES(?,10,?,'telegram:fixture',?,?,100,?,12,'captured')",
+                           (sequence,json.dumps(doc),str(sequence),sequence,origin))
+                db.execute('INSERT INTO interaction_instructions VALUES(?,?,?,20,?,?)',
+                           (sequence,sequence,json.dumps({'target_execution':{'harness':'claude','revision':target}}),
+                            phase,f'instruction{sequence}'))
+            before_reply = read_portable(db,20,10,'claude')
+            self.assertEqual([(row['input_id'],row['text']) for row in before_reply['pending_items']],
+                             [('input7','Human 7'),('telegram:20','Telegram 20'),('telegram:21','Telegram 21')])
+            self.assertEqual(before_reply['after'],page['after'])
+            exchange(25,'Unconfirmed reply',status='failed')
+            declined = {'local_turn':25,'native_tool_declined':True,
+                        'target_execution':{'harness':'claude','revision':binding}}
+            db.execute("UPDATE interaction_instructions SET phase='uncertain',doc=? WHERE sequence=25",
+                       (json.dumps(declined),))
+            ended = read_portable(db,20,10,'claude')
+            self.assertEqual(ended['items'],page['items'])
+            saved = next(row for row in ended['pending_items'] if row['input_id']=='input25')
+            self.assertTrue(saved['native_tool_declined'])
+            self.assertEqual(saved['portable_phase'],'uncertain')
+            db.execute("UPDATE turns SET execution_generation='old' WHERE id=25")
+            self.assertNotIn('input25',[row['input_id'] for row in read_portable(db,20,10,'claude')['pending_items']])
+            limit = {'window':'five_hour','resets_at':1795874400}
+            doc = {'target_execution':{'harness':'claude','revision':binding},
+                   'subscription_limit':limit}
+            db.execute("UPDATE interaction_instructions SET phase='rejected',doc=? WHERE sequence=21",
+                       (json.dumps(doc),))
+            limited = read_portable(db,20,10,'claude')
+            self.assertEqual(limited['items'],page['items'])
+            saved = next(row for row in limited['pending_items'] if row['input_id']=='telegram:21')
+            self.assertEqual(saved['subscription_limit'],limit)
+            self.assertEqual(saved['portable_phase'],'rejected')
+            db.execute('DELETE FROM interaction_instructions WHERE sequence>=20')
+            db.execute("INSERT INTO topic_publications VALUES(4,'portable_handoff_input','instruction8',20,10,8,'Handoff from #Design')")
+            db.execute("INSERT INTO topic_publications VALUES(5,'portable_handoff_input','foreign',20,11,8,'Foreign handoff')")
+            db.execute("CREATE VIEW visible_portable_handoff_inputs AS SELECT * FROM topic_publications WHERE id IN (4,5)")
+            early = read_portable(db,20,10,'claude')
+            self.assertEqual(early['items'],page['items'])
+            self.assertEqual([(item['role'],item['text']) for item in early['pending_items']],
+                             [('user','Human 7'),('assistant','Handoff from #Design')])
+            self.assertTrue(early['pending_items'][1]['handoff'])
+            self.assertNotIn('input_id',early['pending_items'][1])
+            db.execute("UPDATE turns SET status='completed' WHERE id=8")
+            self.assertEqual(read_portable(db,20,10,'claude')['pending_items'],page['pending_items'])
+            end=page['after']
+            revision=page['revision']
+            self.assertEqual(read_portable(db,20,10,'claude',after=end,revision=revision)['items'],[])
+            self.assertEqual(read_portable(db,20,10,'claude',before=10,revision=revision)['after'],4)
+            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2,'Private result')")
+            report=read_portable(db,20,10,'claude')
+            self.assertEqual([item['text'] for item in report['items']],
+                             ['Human 1','First','Private result','Human 5','Last'])
+            db.execute("INSERT INTO topic_publications VALUES(2,'portable_report_request',2,20,10,2,?)",
+                       ('Handoff from #Design\n\nInspect the rig.',))
+            db.execute("INSERT INTO topic_publications VALUES(3,'portable_report_request',2,20,11,2,'Foreign handoff')")
+            self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
+                             ['Human 1','First','Human 5','Last'])
+            db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id IN (2,3)")
+            report=read_portable(db,20,10,'claude')
+            self.assertEqual([(item['role'],item['text']) for item in report['items'][2:4]],
+                             [('assistant','Handoff from #Design\n\nInspect the rig.'),('assistant','Private result')])
+            self.assertNotIn('input_id',report['items'][2])
+            db.execute('DROP VIEW visible_portable_report_requests')
+            db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id=3")
+            self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
+                             ['Human 1','First','Human 5','Last'])
+            exchange(6,'<daimon-result>{"requests":[],"covered":[]}</daimon-result>')
+            empty=read_portable(db,20,10,'claude',after=end,revision=revision)
+            self.assertEqual([v['text'] for v in empty['items']],['Human 6'])
+            self.assertFalse(empty['more'])
+            end=empty['after']
+            exchange(0,'Recovered earlier admission')
+            self.assertEqual([v['text'] for v in read_portable(db,20,10,'claude',after=end,revision=revision)['items']],
+                             ['Human 0','Recovered earlier admission'])
+            db.execute("UPDATE turns SET status='completed' WHERE id=7")
+            db.execute("UPDATE interaction_results SET rowid=100 WHERE local_turn=7")
+            completed=read_portable(db,20,10,'claude',after=end,revision=revision)
+            self.assertEqual(completed['pending_items'],[])
+            self.assertEqual([item['text'] for item in completed['items']],
+                             ['Human 0','Recovered earlier admission','Human 7','Unfinished'])
+            self.assertEqual(completed['items'][2]['input_id'],'input7')
+            with self.assertRaises(ValueError):
+                read_portable(db,20,11,'claude')
+            db.execute("UPDATE conversation_entry_generations SET generation='replacement'")
+            with self.assertRaises(ValueError):
+                read_portable(db,20,10,'claude',after=end,revision=revision)
 
 if __name__=='__main__':unittest.main()

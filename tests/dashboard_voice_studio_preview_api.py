@@ -49,7 +49,7 @@ class Mounted(unittest.TestCase):
         self.store=install(self.app,self.config,Owner(),owner,['https://example.test'])
         self.client=TestClient(self.app,base_url='https://example.test');self.addCleanup(self.client.close)
         self.headers={'authorization':'actor100','origin':'https://example.test','x-dashboard-csrf':'fresh'}
-        self.profile={'provider':'openai','api':'gpt-live','model':'gpt-live-1','voice':'cedar'}
+        self.profile={'provider':'openai','api':'gpt-live','model':'gpt-live-1.1','voice':'cedar'}
         self.calls=[];self.mode='rendered';self.started=threading.Event()
         async def run(runner,route,request,stop):
             self.calls.append(request);self.started.set()
@@ -66,7 +66,7 @@ class Mounted(unittest.TestCase):
         with wave.open(output,'wb') as wav:wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000);wav.writeframes(b'\1\0'*2400)
         data=output.getvalue();state={'schema':'telecodex.speech-render/v1','identity_sha256':ident,
             'provider':'openai-live','voice':route['voice'],'language':route['language'],'text_sha256':speech.sha(request['text'].encode()),
-            'phase':'unconfirmed' if cancelled else 'rendered','provider_receipt':{'stage':'session_closed','model':'gpt-live-1',
+            'phase':'unconfirmed' if cancelled else 'rendered','provider_receipt':{'stage':'session_closed','model':'gpt-live-1.1',
                 'session_id':'synthetic-session','usage':{'seconds':2},'finalized':True,'hearing':'not_observed','passage_match':True}}
         if not cancelled:
             speech.atomic(job/'audio.wav',data);state.update(audio_sha256=speech.sha(data),format=speech.audio_info(data),audio_bytes=len(data))

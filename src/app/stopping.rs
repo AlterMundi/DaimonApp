@@ -21,6 +21,36 @@ pub(super) async fn telegram_command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if args.starts_with("input submit-human ")
+        || args.starts_with("input retry-human ")
+        || args.starts_with("input handoff-recover ")
+        || args.starts_with("input recover-retained-telegram ")
+        || args.starts_with("input recover-legacy-forward ")
+        || args.starts_with("input retain-codex-final ")
+        || args.starts_with("input recover-claude-console ")
+        || args.starts_with("input reconcile-claude-console ")
+        || args.starts_with("input reconcile-claude-console-interrupt ")
+        || args.starts_with("input reconcile-claude-sdk-abort ")
+        || args.starts_with("input reconcile-claude-sdk-quota ")
+        || args.starts_with("input recover-claude-console-correction ")
+        || args.starts_with("input recover-unreleased-claude-console ")
+        || args.starts_with("input topic-projects ")
+    {
+        bail!("Paired Conversation input controls require the local owner socket");
+    }
+    if args.starts_with("quota ")
+        || args.starts_with("coordination graph")
+        || args.starts_with("hold ")
+        || args.starts_with("rollout ")
+    {
+        bail!("This owner control requires the local owner socket");
+    }
+    if args.starts_with("creation empty ") {
+        bail!("Empty topic controls require the local owner socket");
+    }
+    if args.starts_with("topics workspace ") || args.starts_with("topics renew-claude ") {
+        bail!("Topic workspace controls require the local owner socket");
+    }
     if let Some(selected) = args.strip_prefix("matrix ")
         && matrix::foreground_command(selected).is_some()
     {
@@ -35,6 +65,55 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    if let Some(selected) = args.strip_prefix("rollout ") {
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
+        let (verb, id) = selected
+            .split_once(' ')
+            .context("Use rollout begin|status|cancel UUID")?;
+        let result = app
+            .shared
+            .store
+            .portable_rollout_control(verb, Uuid::parse_str(id)?)?;
+        if verb == "cancel" {
+            super::backend::recover_rollout_originals(app).await;
+        }
+        return Ok(result);
+    }
+    if let Some(selected) = args.strip_prefix("hold ") {
+        return super::session_requests::owner_hold(app, human, selected).await;
+    }
+    if args == "arbiter usage" || args.starts_with("arbiter usage ") {
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Arbiter usage owner mismatch");
+        let limit = match args.strip_prefix("arbiter usage ") {
+            Some(raw) => raw.trim().parse::<usize>()?,
+            None => 50,
+        };
+        return app.shared.store.arbiter_usage_log(human, limit);
+    }
+    if args == "coordination graph" || args.starts_with("coordination graph ") {
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");
+        let raw = args.strip_prefix("coordination graph ").unwrap_or("{}");
+        anyhow::ensure!(
+            raw.len() <= 1024,
+            "Coordination graph selection is too large"
+        );
+        let query = serde_json::from_str(raw)?;
+        return Ok(serde_json::to_value(app.shared.store.coordination_graph(
+            human,
+            cfg.chat_id,
+            None,
+            query,
+        )?)?);
+    }
+    if let Some(selected) = args.strip_prefix("quota arm ") {
+        return goal_recovery::owner_arm_claude_quota(app, human, selected).await;
+    }
+    if let Some(selected) = args.strip_prefix("quota continue-armed ") {
+        return goal_recovery::owner_continue_claude_arm(app, human, selected).await;
+    }
     if let Some(selected) = args.strip_prefix("goal ") {
         return goal_controls::owner_command(app, human, selected).await;
     }
@@ -43,6 +122,87 @@ pub(super) async fn command(
     }
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
+    }
+    if let Some(selected) = args.strip_prefix("topics workspace ") {
+        return creation::workspace_owner_command(app, human, selected);
+    }
+    if let Some(raw) = args.strip_prefix("topics renew-claude ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Renewal {
+            topic: i64,
+            predecessor: Uuid,
+            original: Uuid,
+            handoff: Uuid,
+        }
+        let request: Renewal = serde_json::from_str(raw)?;
+        let cfg = routing::profile(&app.shared)?;
+        let key = crate::models::SessionKey::new(cfg.chat_id, Some(request.topic));
+        anyhow::ensure!(
+            cfg.human_id == human
+                && key != cfg.entry()
+                && routing::portable_topic(&app.shared, key).is_some_and(
+                    |(engine, _)| engine == crate::interaction::ForegroundEngine::Claude
+                ),
+            "Expected an owned Claude work topic"
+        );
+        let store = &app.shared.store;
+        let id = request.original.to_string();
+        let original = store
+            .interaction_instruction(&id, human)?
+            .context("Human original missing")?;
+        anyhow::ensure!(
+            original.phase == crate::interaction::TransportPhase::Accepted
+                && store.interaction_author(&id, human)?.is_none()
+                && store.interaction_session_parent_eligible(&id, human)?,
+            "Expected an accepted human authorization"
+        );
+        let handoff = store.session_hold(human, &request.handoff.to_string())?;
+        let target = store
+            .interaction_instruction(&handoff.target_instruction, human)?
+            .context("Held handoff input missing")?;
+        anyhow::ensure!(
+            handoff.phase == "requested"
+                && handoff.hold.is_some_and(|hold| hold.phase
+                    == crate::interaction::session_hold::HoldPhase::Held
+                    && hold.spec.expires_at > chrono::Utc::now())
+                && handoff.parent_instruction == id
+                && target.target == key
+                && target.phase == crate::interaction::TransportPhase::RetainedUnsent
+                && target.local_turn.is_none()
+                && !target.native_input_accepted,
+            "Expected the exact held handoff to the selected topic"
+        );
+        let renewed =
+            store.renew_claude_native(key, human, request.predecessor, request.original)?;
+        return Ok(
+            json!({"topic":request.topic,"predecessor":request.predecessor,"renewed":renewed}),
+        );
+    }
+    if let Some(selected) = args.strip_prefix("topics console-output ") {
+        use base64::Engine as _;
+        let fields: Vec<&str> = selected.split_whitespace().collect();
+        let [chat, thread, source, text] = fields.as_slice() else {
+            bail!("Expected topics console-output CHAT THREAD SOURCE BASE64_TEXT");
+        };
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(source).is_ok(),
+            "Console output source must be a UUID"
+        );
+        let text = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(text)?)?;
+        anyhow::ensure!(
+            !text.trim().is_empty() && text.chars().count() <= 4000,
+            "Console output must be 1-4000 characters"
+        );
+        let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        let queued = app
+            .shared
+            .store
+            .topic_console_output(key, human, source, &text)?;
+        if queued {
+            super::topic_publications::wake(app.shared.clone(), key);
+        }
+        return Ok(serde_json::json!({"queued": queued}));
     }
     if args == "topics publications" {
         return app.shared.store.topic_publication_inventory(human);
@@ -65,6 +225,10 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("workflow ") {
         return workflows::owner_command(app, human, selected).await;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("owner-action ") {
+        return private_projection::owner(app, human, selected).await;
+    }
     if let Some(selected) = args.strip_prefix("heartbeat ") {
         return heartbeat::owner(app, human, selected).await;
     }
@@ -75,10 +239,161 @@ pub(super) async fn command(
         return matrix::owner(app, human, selected).await;
     }
     if let Some(selected) = args.strip_prefix("presentation ") {
+        if selected.starts_with("part ") {
+            let app = app.clone();
+            let selected = selected.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                presentation::owner_read(&app, human, &selected)
+            })
+            .await?;
+        }
         return presentation::owner_read(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("requests ") {
         return conversation_requests::command(app, human, selected).await;
+    }
+    if let Some(raw) = args.strip_prefix("input retain-codex-final ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selection {
+            local_turn: i64,
+            native_thread: Uuid,
+            native_turn: Uuid,
+        }
+        let selected: Selection = serde_json::from_str(raw)?;
+        let native = selected.native_thread.to_string();
+        let physical = selected.native_turn.to_string();
+        app.shared.store.check_completed_codex_boundary(
+            human,
+            selected.local_turn,
+            &native,
+            &physical,
+        )?;
+        let observed = app
+            .shared
+            .codex
+            .workflow_return_history(&native, &physical)
+            .await?;
+        let (inserted, settled) = app.shared.store.retain_completed_codex_final(
+            human,
+            selected.local_turn,
+            &native,
+            &physical,
+            &observed,
+        )?;
+        return Ok(
+            json!({"local_turn":selected.local_turn,"native_turn":physical,
+            "new_canonical_finals":inserted,"settled_inputs":settled,"telegram_publication":false}),
+        );
+    }
+    if let Some(raw) = args.strip_prefix("input recover-legacy-forward ") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Recovery {
+            chat_id: i64,
+            thread_id: i64,
+            message_id: i64,
+            update_id: i64,
+            native_session: Uuid,
+        }
+        let selected: Recovery = serde_json::from_str(raw)?;
+        let key = SessionKey::new(selected.chat_id, Some(selected.thread_id));
+        let (_, worker) = routing::portable_topic(&app.shared, key)
+            .filter(|(engine, _)| *engine == crate::interaction::ForegroundEngine::Claude)
+            .context("Selected topic has no current Claude route")?;
+        let (instruction, fresh) = app.shared.store.recover_legacy_forward(
+            human,
+            key,
+            selected.update_id,
+            selected.message_id,
+            selected.native_session,
+            &worker.transport.source,
+        )?;
+        if fresh {
+            routing::dispatch(app, &instruction.id, human).await?;
+        }
+        let current = app
+            .shared
+            .store
+            .interaction_instruction(&instruction.id, human)?
+            .context("Recovery receipt unavailable")?;
+        return Ok(
+            json!({"instruction":current.id,"admitted":fresh,"phase":current.phase,
+            "native_session":current.native_thread,"local_turn":current.local_turn}),
+        );
+    }
+    if let Some(selected) = args.strip_prefix("input recover-retained-telegram ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        let (recovered, phase) = routing::recover_retained_telegram(app, human, &id).await?;
+        return Ok(json!({"instruction": id, "recovered": recovered, "phase": phase}));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-terminal-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_unreleased_claude_console(app, human, &id).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-claude-console-correction ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-correction-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-unanswered-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console-interrupt ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-interrupt-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((selected, receipt)) = args
+        .strip_prefix("input reconcile-claude-sdk-abort ")
+        .map(|selected| (selected, "--sdk-topic-receipt"))
+        .or_else(|| {
+            args.strip_prefix("input reconcile-claude-sdk-quota ")
+                .map(|selected| (selected, "--sdk-quota-receipt"))
+        })
+    {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(app, human, &id, receipt).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
         return conversation_inputs::command(app, human, selected).await;
@@ -148,6 +463,7 @@ pub(super) async fn command(
         }
         op.phase = "released".into();
         app.shared.store.stop_save(&op, &previous)?;
+        wake_created_topic_inputs(app, &op);
         return Ok(public_status(app, &op));
     }
     if args == "status" {
@@ -363,7 +679,17 @@ async fn stop_target(
     index: usize,
 ) -> Result<()> {
     app.shared.store.stop_binding(op.human, t)?;
+    // Portable work has its own local cancellation even when a retained Codex
+    // thread is unreachable. The Codex goal still needs its own observation.
+    let portable = app.shared.store.portable_turn_running(t.key, op.human)?;
+    let portable_cancelled = portable && app.stop_session(t.key).await;
+    t.was_busy |= portable_cancelled;
     let Some(native) = t.native.clone() else {
+        if portable_cancelled || (!portable && app.stop_session(t.key).await) {
+            t.was_busy = true;
+            t.phase = "stop_requested".into();
+            return Ok(());
+        }
         if app.shared.store.get_session(t.key)?.is_some_and(|s| s.busy) {
             bail!("Native startup is still being resolved; fence retained");
         }
@@ -427,9 +753,8 @@ async fn stop_target(
     op.targets[index] = t.clone();
     app.shared.store.stop_save(op, "stopping")?;
     app.shared.store.stop_binding(op.human, t)?;
-    if !app.stop_session(t.key).await
-        && app.shared.codex.native_activity(&native).await? == "active"
-    {
+    let local_codex_cancelled = !portable && app.stop_session(t.key).await;
+    if !local_codex_cancelled && app.shared.codex.native_activity(&native).await? == "active" {
         let physical = app
             .shared
             .codex
@@ -579,12 +904,33 @@ async fn resume(app: &App, human: i64, id: &str) -> Result<Value> {
             Ok(false) => "resume_unchanged",
             Err(_) => "resume_unconfirmed",
         };
-        app.shared
-            .store
-            .stop_resume_event(id, t.key, phase, None, None)?;
+        record_resume_event(&app.shared, id, t.key, phase, None, None)?;
     }
     op = app.shared.store.stop_read(human, id)?;
     Ok(public_status(app, &op))
+}
+
+pub(super) fn record_resume_event(
+    shared: &AppShared,
+    operation: &str,
+    target: SessionKey,
+    phase: &str,
+    local: Option<i64>,
+    native: Option<&str>,
+) -> Result<()> {
+    let released = shared
+        .store
+        .stop_resume_event(operation, target, phase, local, native)?;
+    telegram_ingress::wake_released_topics(shared, &released);
+    Ok(())
+}
+
+fn wake_created_topic_inputs(app: &App, operation: &StopOperation) {
+    for target in &operation.targets {
+        if let Err(error) = telegram_ingress::release_created_topic(app, target.key) {
+            tracing::warn!(%error, "Created topic inputs remain retained after Stop release");
+        }
+    }
 }
 async fn resume_target(app: &App, human: i64, t: &StopTarget, id: &str) -> Result<bool> {
     app.shared.store.stop_binding(human, t)?;
@@ -620,12 +966,18 @@ async fn resume_target(app: &App, human: i64, t: &StopTarget, id: &str) -> Resul
 }
 
 #[cfg(unix)]
-pub(super) async fn start_control_socket(app: App) -> Result<()> {
+pub(super) async fn start_control_socket(
+    app: App,
+    inherited_owner: Option<tokio::net::UnixListener>,
+) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let Some(config) = app.shared.config.session_control.clone() else {
         return Ok(());
     };
-    let listener = crate::control_client::bind_owner(&config.socket_path).await?;
+    let listener = match inherited_owner {
+        Some(listener) => listener,
+        None => crate::control_client::bind_owner(&config.socket_path).await?,
+    };
     let uid = unsafe { libc::geteuid() };
     let capacity = Arc::new(tokio::sync::Semaphore::new(4));
     let telegram = app.shared.config.telegram.external_polling.then(|| {

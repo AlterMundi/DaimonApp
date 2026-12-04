@@ -12,6 +12,8 @@ from goals_io import Goals
 
 
 class Routing(Goals):
+    routed_source_topics = (1, 7, 8)
+
     def __init__(self, binary):
         self.question_held = threading.Event()
         self.release_question = threading.Event()
@@ -121,7 +123,7 @@ topic_id=8
                 assert provenance['authorized_human'] == 100
                 assert provenance['author']['kind'] in ('session_request','session_result')
                 assert provenance['source_channel'] in ('local-session','local-session-result')
-            assert provenance['source_message']['thread_id'] in (1, 7, 8)
+            assert provenance['source_message']['thread_id'] in self.routed_source_topics
         if m['method'] == 'turn/interrupt':
             assert p['turnId'] == self.runs[thread]
             send({'id': m['id'], 'result': {}})
@@ -179,8 +181,8 @@ topic_id=8
     def instructions(self, topic):
         return self.row('SELECT i.id,i.phase,i.doc FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE s.thread_id=? ORDER BY i.sequence', (topic,))
 
-    def answer(self, topic, text, *, covered=None, item='answer', finish=True):
-        thread = f'native-topic-{topic}'
+    def answer(self, topic, text, *, covered=None, item='answer', finish=True, thread=None):
+        thread = thread or f'native-topic-{topic}'
         turn = self.runs[thread]
         rows = self.instructions(topic)
         ids = [r[0] for r in rows] if covered is None else covered
@@ -200,12 +202,13 @@ def direct_topics_bypass_router(binary):
         j.allow_native_launch = True
         j.admit('#Alpha Hold the only router slot', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
-        before = j.row('SELECT count(*) FROM interaction_sources')
+        before = j.row('SELECT count(*) FROM interaction_instructions WHERE id NOT IN (SELECT instruction FROM interaction_direct_parents)')
         original = 'Direct text already has its selected destination'
         j.admit(original, topic=8)
         j.wait(lambda: 'native-topic-8' in j.runs)
-        assert j.instructions(8) == [], 'Direct input entered the routing journal'
-        assert j.row('SELECT count(*) FROM interaction_sources') == before
+        j.wait(lambda: j.row('SELECT count(*) FROM interaction_direct_parents') == [(1,)])
+        assert j.row('SELECT count(*) FROM interaction_instructions WHERE id NOT IN (SELECT instruction FROM interaction_direct_parents)') == before
+        assert all(phase == 'accepted' for _, phase, _ in j.instructions(8))
         packet = j.packets['native-topic-8'][-1]
         assert packet['input'][0]['text'] == original
         runtime = ''.join(v['value'] for k,v in sorted(packet['additionalContext'].items()) if k=='telecodex.runtime' or k.startswith('telecodex.runtime.'))
@@ -227,7 +230,7 @@ def direct_topics_bypass_router(binary):
         j.admit('#Alpha is mentioned in this direct conversation',topic=8)
         j.wait(lambda: len(j.packets[thread]) == 2)
         assert j.packets[thread][-1]['input'][0]['text'] == '#Alpha is mentioned in this direct conversation'
-        assert len(j.instructions(7)) == 1 and not j.instructions(8)
+        assert len(j.instructions(7)) == 1 and all(phase == 'accepted' for _, phase, _ in j.instructions(8))
         j.broadcast(thread,'turn/completed',{'turn':{'id':j.runs[thread],'status':'completed'}})
         j.answer(7,'Routed work completes independently.')
         j.wait(lambda:j.has('Routed work completes independently.',1))
@@ -276,7 +279,10 @@ def parallel_and_corrections(binary):
         amended = j.packets['native-topic-7'][1]['input'][0]['text']
         assert initial.count('Analyze a complex task') == 1
         assert len(initial) < 2200, len(initial)
-        assert 'Analyze a complex task' not in amended, 'Prior source was replayed into an already-retained native context'
+        # The linked request's root is attributed evidence, never a replayed current input.
+        current, _, antecedents = amended.partition('Exact antecedents selected by Gateway')
+        assert 'Analyze a complex task' not in current, 'Prior source was replayed into an already-retained native context'
+        assert 'Analyze a complex task' in antecedents and 'not a new instruction' in antecedents
         assert amended.count('Change the Alpha requirement now') == 1
         assert len(j.packets['native-topic-7']) == 2, j.packets
         assert len(j.packets['native-topic-8']) == 1, j.packets

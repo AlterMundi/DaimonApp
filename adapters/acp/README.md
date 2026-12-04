@@ -1,5 +1,8 @@
 # Goose ACP foreground turn
 
+The [Gateway harness capability inventory](gateway-coverage.md) tracks the
+shared workflows, native features and qualification evidence across harnesses.
+
 `runGooseTurn` is the native ACP client for the Goose candidate in
 [Matrix #497](https://github.com/AlterMundi/daimon-matrix/issues/497).
 It takes an explicit executable, working directory, isolated environment, MCP
@@ -20,7 +23,9 @@ The callback receives Goose's native ID and must return true only after the
 existing Gateway transaction retains that ID with the original and marks
 provider exposure. A denied decision sends no prompt. A missing terminal reply,
 unexpected session, oversized reply or interruption after exposure retains an
-uncertain outcome. When the ACP client reaches its deadline, it attempts
+uncertain outcome. A terminal text consisting solely of an unframed local
+provider tool call also remains uncertain, even if ACP reports end of turn.
+When the ACP client reaches its deadline, it attempts
 `session/cancel` and bounds process teardown. On Gateway shutdown the owning
 worker group can end before that ACP request. Both paths retain the original
 and its provider uncertainty. The caller owns the worker group and the
@@ -38,7 +43,8 @@ with all extensions disabled. Its ACP catalog omits that native operation.
 Use the [pinned native skills patch](goose-v1.60.2-native-skills.patch) on
 [Goose v1.60.2](https://github.com/aaif-goose/goose/tree/v1.60.2)
 (commit `fb55b5a6d7f5b5df96c8f817f1cde6a81880d9f1`, [Apache-2.0](https://github.com/aaif-goose/goose/blob/v1.60.2/LICENSE)) and build
-`cargo build --locked -p goose --bin goose-acp --no-default-features`.
+`cargo build --locked -p goose --bin goose-acp --no-default-features --features rustls-tls`.
+Use the TLS-enabled build for external HTTPS providers such as DeepSeek.
 The worker disables the native skills operation and slash commands in that
 process. It requires the running ACP connection to report skills disabled
 before creating a native session or authorizing provider exposure. Stock
@@ -50,12 +56,18 @@ The private `interaction.goose_foreground` configuration uses the same
 Select a Goose Matrix body, its authorized `/we` transport and the absolute
 Node command invoking `adapters/acp/gateway-worker.mjs --profile PROFILE`.
 The owner-private profile selects `binary`, `cwd`, `stateRoot`, `provider`
-(`openai` or `anthropic`), `model`, `providerKeyFile`,
+(`deepseek`, `openai` or `anthropic`), `model`, `providerKeyFile`,
 `matrixStatusCommand` and the exact signed `body`. The worker uses at most
 two Goose turns for the read and reply. Select an owner-only state directory
 and a workspace suitable for the approved provider. The configured status command must
 read the same authenticated body before submission and for each status tool
 call. The MCP server returns only the verified binding fields.
+
+For an owner-managed local OpenAI-compatible endpoint, set `providerPort` in
+the private profile. Goose uses only `127.0.0.1` on that port. After confirming
+the effective catalog and body, the worker checks the listener before asking
+Gateway to release the original. A closed listener is a known unsent turn.
+The connection check sends no original or HTTP request.
 
 For an explicitly approved memory read, set optional `selectedMemory` to
 `command` (the absolute DMK reader command with its existing owner-local
@@ -75,6 +87,10 @@ if another harness is selected. Gateway authorizes, dispatches and settles the
 return once through the existing journal. For software rollback, remove the
 Goose configuration before selecting an older executable. Keep the same
 journal and retain pending or uncertain work.
+
+`matrix goose interrupt EVENT_ID` requests a stop of the selected current
+worker. An already exposed original remains uncertain even when the worker
+exits. The status command and restart readback preserve the same attempt.
 
 Run the contract tests using Node 20:
 
@@ -104,7 +120,291 @@ python3 -B tests/foreground_signed_io.py goose \
   /absolute/gateway-executable /absolute/patched/goose-acp /absolute/dmk/scripts
 ```
 
+Set `FOREGROUND_TEST_SIGNED_INTERRUPT=before` to test interruption before
+provider exposure, or `=1` to interrupt after the fixture provider has
+received the request. Both cases check the original across restart.
+
 The fixture checks the exact provider-facing tool list, a read through the
 real DMK reader, a signed same-thread reply observed by the sender and
 restart without resubmission. It uses a disposable Matrix authority,
 synthetic memory and a loopback model responder.
+
+The Goose owner profile defaults to DeepSeek when it omits `provider`.
+With that provider, omitting `model` selects `deepseek-flash`. Point
+`providerKeyFile` to the existing private DeepSeek credential. The worker
+uses the pinned client's OpenAI-compatible transport at the fixed
+`https://api.deepseek.com` endpoint. The credential is loaded only into
+that native process. Explicit alternative provider selections still apply.
+A TLS-enabled worker completed an isolated turn with the official DeepSeek
+endpoint and the selected model. The signed production topic is qualified
+separately from provider connectivity.
+
+## Read-only handoff acknowledgements on Goose
+
+For a Linux Goose topic with a pinned native store, Gateway can opt the topic
+into `handoff_acknowledgement_topics`. The receiving worker disables native
+skills and requires an exact catalog containing only the scoped workspace
+reader before it permits the acknowledgement. The reader rejects symlinks,
+path traversal and files above 16 KiB. The original requires the qualified
+acknowledgement, any needed reply, and the same native session, workspace
+and store. The ordinary turn loads its usual catalog.
+
+The real-binary case in `gateway-worker.test.mjs` verifies that the single
+workspace reader reaches the loopback provider, that the reader returns the
+exact file bytes, and that the ordinary turn resumes with its normal
+catalog. The Gateway fixture in `tests/handoff_acknowledgement_io.py`
+qualifies publication and single release across both conversation surfaces.
+
+## Confirmed topic inputs across surfaces
+
+The integrating Conversation also lists originals sent directly by the
+paired human to a portable Telegram topic. A receipt from that same running
+native session updates the original in place while the answer is pending.
+The listing and exact original read use the same ownership checks.
+
+With Telegram projection selected, an ordinary paired Conversation original
+is mirrored to its topic after Gateway receives an exact native incorporation
+receipt. It can appear while the turn is still running. A verified correction
+uses the same publication path and may arrive later if its adapter verifies
+incorporation through history. When a worker cannot report receipt separately,
+Gateway can still mirror the original with the final exchange. A retained
+early mirror suppresses the later copy, including when Telegram delivery is
+uncertain. The assistant reply keeps its own publication and acknowledgment.
+
+## Antigravity topic lifetime
+
+Paired Antigravity topic turns have a bounded startup and owner-acceptance
+handshake. Once Gateway durably accepts the selected native session, the
+compatible worker and ACP client release their startup timers. Work can then
+continue until the native turn finishes or the owner interrupts it. Private
+finite profiles and older workers keep their existing deadlines. A closed
+worker connection still cancels the child and an uncertain input is never
+sent again automatically.
+
+The opt-in `AGY_TEST_AUTHENTICATED_BINARY` journey in
+`tests/creation_io.py` exercises the deployed shape with the real agy CLI
+and selected account, an isolated Gateway and disposable Telegram traffic.
+It verifies that a Telegram answer appears in the Conversation presentation,
+then that a Conversation reply returns to the same Telegram topic and uses
+the exact native session. It uses the ordinary projection settings and keeps
+the real topic and its history outside the fixture.
+
+## Declined tools in an Antigravity topic
+
+Antigravity defaults to sandboxed tools. An owner-selected topic profile can set
+`nativeTools: "unrestricted"` to start its own agy process without `--sandbox`
+and approve native tool requests without interaction. This mode puts the
+owner's installed local executables on PATH after the system directories.
+The worker exposes the active mode in its receiving instructions so tool
+denials in retained history do not obscure present capability. The topic
+retains its signed body and workspace selection. Other profiles keep their
+system PATH and sandbox defaults.
+The Gateway controller remains subject to its existing tool grant and receipt.
+
+The sandboxed Antigravity pilot can ask for native tools outside the provided
+catalog. A request for a tool in the current prompt is input acceptance, even
+when the tool is declined before any assistant text. If the turn then closes
+without a reply, Gateway retains the original and the uncertain work outcome.
+The Telegram reply and Conversation status explain the missing reply without
+claiming completion or resubmitting the original. A tool denial does not widen
+the topic's workspace access.
+
+## Qwen Code candidate
+
+`runQwenTurn` uses the shared ACP transport with the owner-selected Qwen Code
+installation, workspace, environment, and exact native session ID. For an
+existing ID it uses `session/load` and fails before submission if that load
+fails. For a topic without a native binding it returns the new ID to the
+journal callback, which must durably record exposure before prompt release.
+The caller must validate the topic, account, body, workspace, and selected
+provider before invoking the adapter.
+
+Qwen Code 0.28.7 emits a roughly 636 KiB command-list notification. Only that
+notification can use the Qwen-specific 768 KiB frame allowance. Ordinary
+frames and assistant text use the shared limits. The adapter attempts ACP
+cancellation after exposure and returns an uncertain outcome if the terminal
+reply was not confirmed. It does not replay the original.
+
+For a synthetic receiving test, set `QWEN_TEST_ACP_BINARY` to the pinned Qwen
+Code 0.28.7 executable and run `node --test adapters/acp/qwen-turn.test.mjs`
+using its compatible Node runtime. The test exercises a denied journal
+decision, two prompts through the same native binding, a failed load, and an
+interruption after provider exposure,
+with only a loopback model endpoint and a disposable home. It disables
+background memory, suggestions and provider retries in that test profile.
+
+Use the subscription the owner selects. Alibaba's
+[Qwen Code setup](https://www.alibabacloud.com/help/en/model-studio/qwen-code)
+distinguishes Singapore Token Plan, Coding Plan and standard API credentials.
+Qwen Code 0.28.7 completed one isolated ACP prompt through the Singapore Token
+Plan using `qwen4-max`. This proof predates the topic worker. A signed
+receiving body and live topic acceptance remain separate.
+
+### Model Studio tools through Bailian
+
+Bailian (`bailian-cli`, executable `bl`) is a tool for Qwen Code and other
+harnesses. Install the pinned release in the receiving tools environment.
+Select the existing Token Plan credential through the owner-local secret
+binding and put it in `DASHSCOPE_API_KEY` only for the Bailian process.
+Use an isolated profile with both `BAILIAN_BASE_URL` and
+`DASHSCOPE_BASE_URL` set to
+`https://token-plan.ap-southeast-1.maas.aliyuncs.com` for the Singapore plan.
+In 2.14.0, the first variable alone did not appear as the selected base in
+`bl auth status --output json`. Verify `authenticated`, `api_key.source`
+and `api_key.base_url` without emitting the masked key. Keep credentials
+out of the tool arguments, repository, project environment and transcript.
+
+Receiving qualification with Bailian 2.14.0 confirmed one bounded real
+`text chat` response from `qwen4-max` using the selected subscription key
+and endpoint. A local auth-status response only checks configuration.
+Each additional capability has its own model and plan eligibility.
+Model Studio account operations may require separate console or OpenAPI
+authentication, as documented in the
+[Bailian installation guide](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/cli/installation).
+
+### Qwen Code topics through Gateway
+
+The [Token Plan quota patch](qwen-v0.28.7-token-plan-quota.patch) applies to
+[Qwen Code v0.28.7](https://github.com/QwenLM/qwen-code/tree/v0.28.7), commit
+`3a9baf531a8e54793de635dc3ab0e21a51c3542f`. It gives the dedicated Singapore
+Token Plan endpoint a typed ACP quota receipt for its documented
+HTTP 429 `insufficient_quota` response. The provider-qualified refusal exits
+native retry with its typed receipt intact. Ordinary rate limiting keeps its
+existing response and retry policy. The adapter preserves a reset from the
+provider's recognized UTC message when its date falls inside the stated
+window. Missing or ambiguous reset times stay unknown. Provider selection and
+credentials are unchanged. Qualify a rebuilt artifact on the chosen account
+lane before selecting it.
+
+Set `harness = "qwen"` for the selected existing topic and configure
+`[interaction.qwen_foreground]` with `interaction_direct = true` and the
+selected Qwen body's authenticated Matrix transport. Set `worker_command`
+to the absolute Node binary and
+`adapters/acp/qwen-gateway-worker.mjs --profile PROFILE`. The private worker
+profile contains `body`, `binary`, `cwd`, `stateRoot`, `model`,
+`providerKeyFile`, `matrixStatusCommand` and `bodyGuidanceFile`. The
+status reader must match the signed body, incarnation and manifest before
+the worker opens Qwen or reads its provider key. The owner-private guidance
+file supplies a separate ACP content block before the retained original.
+Select the same workspace in the topic and the profile.
+Use an owner-private persistent state directory and the trusted pilot workspace.
+The worker uses the Singapore Token Plan endpoint and a dedicated Qwen home.
+Keep the key in the existing credential binding. The pilot refuses user or
+workspace Qwen settings and applicable dotenv files before reading the
+credential. It pins both system settings layers to the shipped pilot settings,
+which disable background model calls and provider retries. After opening or restoring the
+session, the worker verifies the effective runtime model reported through ACP.
+
+Gateway loads the most recent retained Qwen session within the same topic,
+generation and signed incarnation. It checks the workspace and records the
+ACP session before releasing the original. For a new conversation it supplies
+the exact fresh UUID and requires Qwen to return it. A failed load leaves the original
+unsubmitted and preserves the selected binding. The worker covers bounded
+text turns. Its signed read-only MCP catalog includes `daimon_status`.
+Optional private profile fields `sharedSkillsDirectory` and `sharedMemory`
+add `shared_skill` and `dmk_recall` using the same catalog as MiniMax.
+Qwen uses its explicit CLI MCP configuration and checks the native MCP
+inventory before the Gateway journal releases an original. The CLI allowlist
+covers only the selected Matrix catalog. Every call still goes through its
+body verification and, for coordination, the controller's native receipt
+and exact turn authorization.
+The paired Qwen worker can use the native
+[tool-boundary drain](https://github.com/QwenLM/qwen-code/blob/v0.28.7/docs/design/2026-10-08-send-mid-turn-messages-now.md)
+for ordinary text corrections. It gives the original an exact Gateway ID
+before returning it at Qwen's next drain point. The worker records the
+correction as incorporated only if the selected session's native history
+emits its exact user message after the turn. Gateway associates that
+correction with the same native turn and publishes the verified input.
+A correction the worker never handed to Qwen can run next. An exposed
+correction with no matching history receipt stays uncertain and is not
+submitted again automatically. The pinned real CLI test exercises the
+tool boundary with a loopback provider and checks the readback without
+additional inference. Attachments and native goals remain separate.
+
+On topics that require handoff acknowledgement, the pinned Qwen worker opens
+the same native session in bare plan mode. It excludes every built-in tool
+outside the read-only file catalog and registers no MCP servers, controller
+or corrections for that turn. The worker requires Gateway's confirmation
+of that boundary before submission. The ordinary work turn restores the
+configured tools and resumes the exact native session.
+
+When selecting a Qwen adapter package, use the worker entry with
+`--check-profile PROFILE` as the launcher preflight. It checks the private
+state and selected provider settings, guidance, executable, and signed
+body without starting an ACP worker or sending a model request.
+
+The Qwen and MiniMax topic workers negotiate targeted interruption with
+Gateway. The interrupt applies to the already selected native ACP session.
+Gateway records cancellation only after that prompt returns `cancelled`.
+If the connection closes before the matching receipt, the ordinary
+unconfirmed outcome holds and the original is never submitted again
+automatically. A later original can resume the same native history.
+
+Paired Qwen and MiniMax topic turns keep bounded startup and submission
+handshakes. Once the Gateway journal commits the selected native session,
+the worker and Gateway release the startup timers. The foreground turn
+continues until native completion, targeted interruption or a lost
+connection. Finite private adapter uses keep their existing deadline.
+
+Paired originals and their authorized handoffs can use the same
+`interaction_controller` tool as the other portable topics. The bounded
+workers bridge a tool call only after the native ACP stream identifies the
+controller, its exact arguments and the active session. A local MCP call
+without a matching native update grants no action. The native request and
+the model-tool update can arrive on separate pipes. The bridge consumes each
+matching receipt once. Gateway retains the canonical return and checks the
+requesting native session, workspace, body incarnation and topic generation
+before delivering it. A selected return never starts a replacement session.
+
+## MiniMax Code
+
+`runMiniMaxTurn` uses the shared ACP transport with the pinned MiniMax Code
+0.8.0 `mcode acp` server. It accepts the owner-selected environment and
+uses the CLI's `--append-system-prompt-file` for receiving guidance. A bound
+native session must load successfully before the adapter calls the journal
+callback. A negative journal decision withholds the original.
+
+Set `MINIMAX_TEST_ACP_BINARY` to the pinned executable then run
+`node --test adapters/acp/minimax-turn.test.mjs` on its compatible Node
+runtime. The test configures a disposable loopback provider and verifies
+both refusal paths and native context after reopening ACP. The provider
+request contains the guidance and both originals after the reopen.
+
+The opt-in `MINIMAX_TEST_GLOBAL_GATEWAY_CONFIG` journey in
+`tests/creation_io.py` takes the selected Global Token Plan worker from a
+Gateway configuration. It uses the same OAuth account with a disposable
+workspace and synthetic Telegram, Matrix status and peer. It checks native
+resume and replies published across Telegram and Conversation, then one
+scoped handoff and its canonical result on the same MiniMax session. This
+is separate from using the newly enrolled live topic.
+
+The owner-selected Global Token Plan account completed a real ACP turn on
+ITACA. For a topic, set `harness = "minimax"` and configure
+`[interaction.minimax_foreground]` with `interaction_direct = true`, the
+signed receiving body's Matrix transport and the absolute Node command for
+`adapters/acp/minimax-gateway-worker.mjs --profile PROFILE`. The private
+profile selects `body`, `binary`, `cwd`, `stateRoot`, `bodyGuidanceFile`
+and `matrixStatusCommand`. The worker checks the signed body and selected
+OAuth account before opening the native topic. Its read-only MCP catalog
+provides `daimon_status`. The optional private profile fields
+`sharedSkillsDirectory` and `sharedMemory` add `shared_skill` and
+`dmk_recall`, respectively. The pinned CLI fixture verifies that this catalog
+reaches the provider. Live signed topic delivery remains separate from the
+provider qualification.
+
+The pinned MiniMax worker uses `mcode/session/steer` while the original ACP
+prompt is active. It supplies the retained Gateway input ID as MiniMax's
+idempotency key and marks the exact input in the text. Gateway records
+incorporation after the same session's history confirms that user message.
+An exact native refusal that guarantees nothing was queued allows ordinary
+next-turn admission. A lost response without history evidence leaves the
+correction uncertain. The isolated pinned CLI test verifies the real
+correction path and separate native assistant messages in the final
+projection. Native queue and goal commands remain separate.
+
+The native `mcode/session/goal/{get,create,patch,clear}` methods verified an
+exact lifecycle on 0.8.0. The paused state, goal ID and selected token budget
+survived loading the same session in a fresh process. The run then resumed,
+completed and cleared that synthetic goal without a model request. The
+readback includes provider request, token, turn and time accounting. The
+Gateway commands and their concurrent-writer checks still need qualification.

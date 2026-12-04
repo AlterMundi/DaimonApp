@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse, RedirectResponse
 from init_data_py import errors, validate_by_signature
 
-from .provider import Provider, ProviderUnavailable
+from .provider import OwnerControlReplyUnavailable, Provider, ProviderUnavailable
 from .computer_health import ComputerHealth, HealthUnavailable
 from .coordination import Coordination, CoordinationUnavailable, ControlRejected
 from .visual import VisualSelectionInvalid
@@ -108,6 +108,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     daimon_name = config.get('daimon_name', 'Daimon')
     if not isinstance(daimon_name, str) or not 1 <= len(daimon_name) <= 80 or any(ord(c) < 32 for c in daimon_name):
         raise ValueError('daimon_name must be a display name of 1 to 80 characters')
+    conversation_legacy_avatar = config.get('conversation_legacy_avatar', False)
+    if not isinstance(conversation_legacy_avatar, bool):
+        raise ValueError('conversation_legacy_avatar must be a boolean')
     conversation_appearance = config.get('conversation_appearance', 'inherit')
     if conversation_appearance not in ('inherit', 'authored'):
         raise ValueError('conversation_appearance must be inherit or authored')
@@ -191,7 +194,10 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 return JSONResponse({'detail':exc.detail}, status_code=exc.status_code)
         if request.method == 'POST':
             allowed = launcher_origins if request.url.path == '/api/alerts/attention' else [origin, *additional_origins]
-            if request.headers.get('origin') not in allowed:
+            # A worker's scoped Home publisher call is not a browser request: it
+            # carries only its per-topic credential and no ambient session.
+            from .gateway_client import home_publisher_request
+            if request.headers.get('origin') not in allowed and not home_publisher_request(request):
                 return JSONResponse({'detail': 'Wrong request origin'}, status_code=403)
             # Bound chunked bodies as well as Content-Length before parsing them.
             if request.url.path in ('/api/interaction/voice','/api/interaction/voice/limited','/api/interaction/voice/openai','/api/interaction/voice/openai/limited','/api/interaction/voice/previous','/api/interaction/voice/previous/limited','/api/interaction/voice/openai-live','/api/interaction/voice/openai-live/limited','/api/interaction/voice/openai-live/interrupt','/api/interaction/voice/previous-live','/api/interaction/voice/previous-live/limited','/api/interaction/voice/recover','/api/interaction/visual','/api/interaction/files'):
@@ -204,7 +210,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 bound = 2*1024*1024 if request.url.path.endswith('/visual') else 20*1024*1024
             else:
                 bound = (1048576 if request.url.path=='/api/interaction/avatars' else
-                    262144 if (request.url.path in ('/api/interaction/inputs','/api/interaction/draft') or re.fullmatch(r'/api/interaction/(?:internal/)?requests/[a-f0-9]{32}',request.url.path)) else 16384)
+                    262144 if (request.url.path in ('/api/interaction/inputs','/api/interaction/draft','/api/gateway/v1/originals') or re.fullmatch(r'/api/interaction/(?:internal/)?requests/[a-f0-9]{32}',request.url.path)) else 16384)
             # Native capture-only uploads own their fresh-auth/CSRF checks,
             # two upload slots and bounded streaming body. Do not
             # buffer them before that admission in the general JSON middleware.
@@ -245,7 +251,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                     raise HTTPException(401, 'Companion access is unavailable; operator enrollment required')
                 if not companion_permitted(request.method, request.url.path, grant['scope'], grant.get('artifact_access', False), coordination_access=grant.get('coordination_access', False), coordination_control_access=grant.get('coordination_control_access', False), workspace_access=grant.get('workspace_access', False)):
                     raise HTTPException(403, 'Companion access is limited to the integrating conversation')
-                return {**grant, 'native_decision_access': False}
+                return {**grant, 'native_decision_access': False, '_companion_credential': True}
             # A restricted WebView may omit cookies. Never downgrade an invalid
             # explicit credential to a different ambient cookie session.
             if len(headers) != 1 or not (match := re.fullmatch(
@@ -372,6 +378,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             body = body.replace('</head>', '<link rel="manifest" href="manifest.webmanifest">'
                 '<meta name="theme-color" content="#0b1018">'
                 '<link rel="apple-touch-icon" href="assets/interaction-192.png"></head>')
+        if standalone_entry and conversation_legacy_avatar:
+            body = body.replace('<html lang="en"', '<html lang="en" data-conversation-legacy-avatar="true"', 1)
         if standalone_entry and conversation_appearance == 'authored':
             body = body.replace('<html lang="en"', '<html lang="en" data-style-policy="authored"', 1)
         if appearance and not (standalone_entry and conversation_appearance == 'authored'):
@@ -409,20 +417,13 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if config.get('activity_state_dir'):
             paths.append(Path(config['activity_state_dir']) / 'topics.json')
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
-        alert_subscribe=getattr(alerts,'subscribe',None) if alert_reads else None
-        def subscribe(notify):
-            closers=[app.state.native_history.subscribe(notify)]
-            try:
-                if alert_subscribe:closers.append(alert_subscribe(notify))
-            except BaseException:
-                for close in closers:close()
-                raise
-            def close():
-                for closer in closers:closer()
-            return close
+        subscriptions = {'conversation': app.state.native_history.subscribe}
+        alert_subscribe = getattr(alerts, 'subscribe', None) if alert_reads else None
+        if alert_subscribe:
+            subscriptions['alerts'] = alert_subscribe
         async def stream():
             checked = time.monotonic()
-            async for changed in changes(paths, subscribe=subscribe):
+            async for changed in changes(paths, subscriptions=subscriptions):
                 if await request.is_disconnected():
                     break
                 try:
@@ -434,7 +435,10 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 except HTTPException:
                     yield 'event: expired\ndata: {}\n\n'
                     break
-                yield 'data: {}\n\n' if changed else ': keepalive\n\n'
+                if changed:
+                    yield f'data: {json.dumps({"changes": sorted(changed)})}\n\n'
+                else:
+                    yield ': keepalive\n\n'
         return StreamingResponse(stream(), media_type='text/event-stream',
             headers={'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})
 
@@ -672,6 +676,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             except (ProviderUnavailable,OSError,ValueError):
                 files={'state':'unavailable'}
         await authorize_async(request)
+        if result.pop('claude_requires_paired_actor', False) and dict(session).get('_companion_credential', False):
+            result['can_select_claude'] = False
         return {**result, 'csrf':session['csrf'],
                 'can_decide_requests':dict(session).get('scope') is None or dict(session).get('native_decision_access') is True,
                 'presentation_profile':dict(session).get('presentation_profile', companions.default_profile),
@@ -804,6 +810,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.get('/api/interaction/inputs/{ident}')
+    @app.get('/api/gateway/v1/originals/{ident}')
     async def conversation_input_status(request: Request, ident: str):
         await authorize_async(request)
         try:
@@ -843,6 +850,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.post('/api/interaction/inputs')
+    @app.post('/api/gateway/v1/originals')
     async def conversation_input_submit(request: Request):
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
@@ -851,7 +859,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             body = await request.json()
             from starlette.concurrency import run_in_threadpool
             require_pin_grant(session,body.get('reply') if isinstance(body,dict) else None)
-            result = await run_in_threadpool(provider.conversation_input_submit, body)
+            result = await run_in_threadpool(
+                provider.conversation_input_submit, body,
+                private_host_access=not dict(session).get('_companion_credential', False))
         except VisualSelectionInvalid:
             return JSONResponse({'detail':'Select the captured image again. This attempt did not submit a message.','code':'visual_reselection','submission_attempted':False},status_code=400)
         except (ValueError, UnicodeError):
@@ -885,7 +895,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         try:
             body = await request.json()
             from starlette.concurrency import run_in_threadpool
-            result = await run_in_threadpool(provider.conversation_input_retry, ident, body)
+            result = await run_in_threadpool(
+                provider.conversation_input_retry, ident, body,
+                paired=not dict(session).get('_companion_credential', False))
         except (ValueError, UnicodeError):
             raise HTTPException(400, 'Select one saved route that was not sent') from None
         except (ProviderUnavailable, OSError):
@@ -1059,7 +1071,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         try:
             data = await request.body()
             from starlette.concurrency import run_in_threadpool
-            result = await run_in_threadpool(provider.conversation_voice_submit, metadata, data)
+            result = await run_in_threadpool(
+                provider.conversation_voice_submit, metadata, data,
+                paired=not dict(session).get('_companion_credential', False))
         except RetentionUnavailable as exc:
             raise HTTPException(507, str(exc)) from None
         except VisualSelectionInvalid:
@@ -1079,19 +1093,44 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(403,'This device has no session destination permission')
 
     @app.get('/api/interaction/sessions')
-    async def conversation_session_workspace(request: Request):
+    async def conversation_session_workspace(request: Request, projection: str|None=None, room: str|None=None):
         session=await authorize_async(request)
         if not workspace_granted(session):
             raise HTTPException(403,'This device has no complete session workspace grant')
+        if projection not in (None,'holodeck') or room is not None and (
+                projection!='holodeck' or re.fullmatch('[a-f0-9]{64}',room) is None):
+            raise HTTPException(400,'Select a topic room projection')
         try:
             from starlette.concurrency import run_in_threadpool
-            result=await run_in_threadpool(provider.session_workspace)
+            result=(await run_in_threadpool(provider.topic_rooms,room) if projection=='holodeck'
+                    else await run_in_threadpool(provider.session_workspace))
         except (ValueError,KeyError,ProviderUnavailable,OSError,sqlite3.Error):
             raise HTTPException(503,'Session list unavailable; no work was started') from None
         session=await authorize_async(request)
         if not workspace_granted(session):
             raise HTTPException(403,'Session workspace grant changed')
+        if projection=='holodeck':
+            if room is not None and len(result['rooms'])!=1:
+                raise HTTPException(404,'Topic room unavailable')
+            return JSONResponse(result,headers={'Cache-Control':'private, no-store'})
         return {**result,'default_filter':'all' if config.get('session_workspace',{}).get('default_filter')=='all' else 'recent'}
+
+    @app.get('/api/interaction/commands')
+    async def conversation_commands(request: Request, source: str|None=None, revision: str|None=None):
+        session = await authorize_async(request)
+        if (source is None) != (revision is None):
+            raise HTTPException(400, 'Select one topic')
+        topic = None if source is None else {'source': source, 'revision': revision}
+        require_pin_grant(session, topic)
+        try:
+            from starlette.concurrency import run_in_threadpool
+            result = await run_in_threadpool(provider.conversation_commands, topic)
+        except ValueError:
+            raise HTTPException(400, 'Select one topic') from None
+        except (KeyError, ProviderUnavailable, OSError, sqlite3.Error):
+            raise HTTPException(503, 'Command list unavailable') from None
+        require_pin_grant(await authorize_async(request), topic)
+        return JSONResponse(result, headers={'Cache-Control':'private, no-store'})
 
     @app.get('/api/interaction/sessions/{ident}')
     async def conversation_selected_session(request: Request,ident: str,technical: bool=False,
@@ -1104,12 +1143,19 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             from starlette.concurrency import run_in_threadpool
             result=await run_in_threadpool(provider.session_view,ident,technical=technical,
                 revision=revision,before=before,after=after,event=event,text_offset=text_offset,scan=scan)
+        except (OwnerControlReplyUnavailable,ConnectionError,TimeoutError,sqlite3.OperationalError):
+            raise HTTPException(503,'Conversation temporarily unavailable; try reading again') from None
         except (ValueError,KeyError,ProviderUnavailable,OSError,sqlite3.Error):
             raise HTTPException(409,'Selected conversation changed or is unavailable; select it again') from None
         session=await authorize_async(request)
         if not workspace_granted(session):
             raise HTTPException(403,'Session workspace grant changed')
         return result
+
+    from .gateway_client import install as install_gateway_client
+    from .home_publisher import HomePublisher
+    install_gateway_client(app, conversation_selected_session, lambda: Path(provider.receiver['db_path']),
+                           authorize_async, HomePublisher(config, provider))
 
     @app.get('/api/interaction/sonic')
     async def conversation_sonic_state(request: Request):
@@ -1362,6 +1408,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         try:
             from starlette.concurrency import run_in_threadpool
             result = await run_in_threadpool(provider.presentation_part, source, revision, offset)
+        except (OwnerControlReplyUnavailable, ConnectionError):
+            raise HTTPException(503, 'Saved message temporarily unavailable; try reading again') from None
         except (ProviderUnavailable, OSError, ValueError):
             raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
         await authorize_async(request)
@@ -1410,15 +1458,19 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 lookahead = speech_part(following, part_bound)['next_offset']
         except (ProviderUnavailable, OSError, ValueError, KeyError, SpeechUnavailable, RenderError):
             raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
-        await authorize_async(request)
+        async def authorize_synthesis():
+            await authorize_async(request)
+
+        # Stream is a transport preference. A trusted saved Live choice keeps
+        # its exact existing buffered voice before any attempt.
+        buffered_choice = getattr(engine, 'frozen_route', None) is not None and not engine.streaming
+        streaming = body.get('stream') and not buffered_choice
+        if streaming:
+            await authorize_synthesis()
         from .voice_admission import admit_voice, VoiceAdmissionError
         try:admit_voice(request.scope)
         except VoiceAdmissionError as error:raise HTTPException(409, str(error)) from None
-        # Stream is a transport preference. A trusted saved Live choice keeps
-        # its exact existing buffered voice, before any attempt, rather than
-        # streaming the default route or retrying after a provider failure.
-        buffered_choice = getattr(engine, 'frozen_route', None) is not None and not engine.streaming
-        if body.get('stream') and not buffered_choice:
+        if streaming:
             if not engine.streaming or selected.get('kind')=='native_question':
                 raise HTTPException(409,'Streaming speech unavailable; use the ordinary reader')
             async def audio_frames():
@@ -1443,7 +1495,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 'X-Presentation-Text-Sha256':hashlib.sha256(selected['text'].encode()).hexdigest(),
                 'X-Presentation-Prefetch':'true','X-Audio-Encoding':('pcm_s16le' if engine.receiving_route()['provider']=='openai-realtime' else 'mp3'),'X-Playback-Observation':'not_observed'})
         try:
-            data, rendered = await engine.render(selected)
+            data, rendered = await engine.render(selected, before_synthesis=authorize_synthesis)
             # Retained text, bindings and correction state are rechecked after synthesis.
             latest = await run_in_threadpool(provider.presentation_part, body['source'], body['revision'], body['offset'])
             if latest != canonical:

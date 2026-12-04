@@ -28,17 +28,29 @@ pub(super) fn record_native_message_on(
     }
     // A return binding can belong to an earlier human turn on this native
     // thread. It does not authorize progress from an internal-only execution.
+    let attributed_steer = item
+        .strip_prefix("claude-correction:")
+        .and_then(|suffix| suffix.split_once(':'))
+        .map(|(id, _)| id);
     let internal_only: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN interaction_session_authors a ON a.input_id=i.input_id WHERE json_extract(i.doc,'$.local_turn')=?1)
-         AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE json_extract(i.doc,'$.local_turn')=?1 AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=i.input_id))",
-        [local_turn], |r|r.get(0),
+        &format!(
+            "SELECT ({}) OR EXISTS(SELECT 1 FROM interaction_instructions i
+                JOIN interaction_session_authors a ON a.input_id=i.input_id
+                WHERE i.id=?2 AND i.session_id=t.session_id AND i.phase='accepted'
+                  AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND json_extract(i.doc,'$.native_turn')=?3)
+             FROM turns t WHERE t.id=?1",
+            super::presentation::ONLY_INTERNAL_HANDOFF
+        ),
+        params![local_turn, attributed_steer, turn],
+        |row| row.get(0),
     )?;
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO interaction_native_messages
-             (native_thread,native_turn,item_id,local_turn,phase,text,observed_at,presentation_input)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,(SELECT p.source_input FROM conversation_returns p
+             (native_thread,native_turn,item_id,local_turn,phase,text,observed_at,internal_handoff,presentation_input)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,(SELECT p.source_input FROM conversation_returns p
                JOIN conversation_inputs c ON c.id=p.source_input AND c.human_id=p.human_id
-               JOIN turns t ON t.id=?4 WHERE p.native_thread=?1 AND p.human_id=t.from_user_id AND ?8=0))",
+               JOIN turns t ON t.id=?4 WHERE p.native_thread=?1 AND p.human_id=t.from_user_id AND ?8=0 AND t.execution_harness='codex'))",
         params![thread, turn, item, local_turn, phase, text, now_string(),internal_only],
     )? == 1;
     if inserted {
@@ -78,6 +90,91 @@ pub(super) fn admit_on(
     relation: crate::interaction::RequestRelation,
     instance: &str,
 ) -> Result<(crate::interaction::Instruction, bool)> {
+    admit_selected_on(tx, source, target, relation, instance, None, None)
+}
+
+pub(super) fn admit_selected_on(
+    tx: &Connection,
+    source: &crate::interaction::SourceInput,
+    target: SessionKey,
+    relation: crate::interaction::RequestRelation,
+    instance: &str,
+    portable: Option<&super::ConversationInput>,
+    route: Option<crate::interaction::ForegroundAdmission<'_>>,
+) -> Result<(crate::interaction::Instruction, bool)> {
+    admit_selected_with_origin_on(
+        tx, source, target, relation, instance, portable, route, None, true,
+    )
+}
+
+pub(super) fn admit_local_session_on(
+    tx: &Connection,
+    source: &crate::interaction::SourceInput,
+    target: SessionKey,
+    relation: crate::interaction::RequestRelation,
+    instance: &str,
+    route: Option<crate::interaction::ForegroundAdmission<'_>>,
+    parent_epoch: &str,
+) -> Result<(crate::interaction::Instruction, bool)> {
+    anyhow::ensure!(
+        matches!(
+            source.channel.as_str(),
+            "local-session"
+                | "local-session-result"
+                | "local-quota-recovery"
+                | "local-goal-continuation"
+        ) && source.update_id.is_none()
+            && source.tribu_source.is_none()
+            && source.transcription.is_none()
+            && source.telegram_files.is_empty(),
+        "Invalid attributed local session source"
+    );
+    admit_selected_with_origin_on(
+        tx,
+        source,
+        target,
+        relation,
+        instance,
+        None,
+        route,
+        Some(parent_epoch),
+        true,
+    )
+}
+
+pub(super) fn retain_direct_parent_on(
+    tx: &Connection,
+    source: &crate::interaction::SourceInput,
+    target: SessionKey,
+    instance: &str,
+) -> Result<(crate::interaction::Instruction, bool)> {
+    let mut unplanned = source.clone();
+    unplanned.target_sessions.clear();
+    admit_selected_with_origin_on(
+        tx,
+        &unplanned,
+        target,
+        crate::interaction::RequestRelation::New,
+        instance,
+        None,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_selected_with_origin_on(
+    tx: &Connection,
+    source: &crate::interaction::SourceInput,
+    target: SessionKey,
+    relation: crate::interaction::RequestRelation,
+    instance: &str,
+    portable: Option<&super::ConversationInput>,
+    route: Option<crate::interaction::ForegroundAdmission<'_>>,
+    parent_epoch: Option<&str>,
+    select_return: bool,
+) -> Result<(crate::interaction::Instruction, bool)> {
     use crate::interaction::{Instruction, RequestRelation};
     super::matrix::unclaimed_on(
         tx,
@@ -86,7 +183,22 @@ pub(super) fn admit_on(
         &source.event_id,
         source.update_id,
     )?;
-    if source.text.trim().is_empty()
+    let claude =
+        route.is_some_and(|(engine, _, _)| engine == crate::interaction::ForegroundEngine::Claude);
+    let agy_images = route.is_some_and(|(_, _, agy)| agy);
+    let conversation_original = (source.channel == "conversation")
+        .then(|| super::conversation_inputs::read_on(tx, &source.event_id, source.human_id))
+        .transpose()?;
+    if (source.text.trim().is_empty()
+        && source.telegram_files.is_empty()
+        && !((claude || agy_images)
+            && conversation_original
+                .as_ref()
+                .is_some_and(|input| !input.files.is_empty())))
+        || (!source.telegram_files.is_empty()
+            && (source.update_id.is_none() || (!claude && !agy_images)))
+        || (!source.telegram_album_members.is_empty()
+            && (source.telegram_files.is_empty() || !source.channel.starts_with("telegram:")))
         || source.text.len() > 256 * 1024
         || source.channel.is_empty()
         || source.channel.len() > 64
@@ -99,11 +211,15 @@ pub(super) fn admit_on(
         || (source.origin.message_id.is_none()
             && !matches!(
                 source.channel.as_str(),
-                "conversation" | "local-session" | "local-session-result"
+                "conversation"
+                    | "local-session"
+                    | "local-session-result"
+                    | "local-quota-recovery"
+                    | "local-goal-continuation"
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64
-        || source.target_sessions.is_empty()
+        || (select_return && source.target_sessions.is_empty())
         || source.target_sessions.len() > 64
         || source
             .target_sessions
@@ -115,7 +231,7 @@ pub(super) fn admit_on(
         return Err(anyhow!("Invalid interaction input"));
     }
     let mut creation_target = false;
-    {
+    if select_return {
         let reference = source
             .update_id
             .map(crate::interaction::InputReference::Telegram)
@@ -125,6 +241,12 @@ pub(super) fn admit_on(
         let reserved:Option<(String,Option<i64>,i64,String)>=tx.query_row("SELECT phase,topic,entry_chat,doc FROM interaction_creations WHERE human_id=?1 AND input_update=?2",params![source.human_id,reference],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         if let Some((phase, topic, chat, raw)) = reserved {
             let intent: serde_json::Value = serde_json::from_str(&raw)?;
+            anyhow::ensure!(
+                intent["context"]["empty_profile"].is_null()
+                    || topic != Some(target.thread_id)
+                    || chat != target.chat_id,
+                "Empty topic creation original cannot become its first input"
+            );
             if let Some(prior) = intent.get("prior_dispatch") {
                 use sha2::{Digest, Sha256};
                 if prior["source_sha256"]
@@ -170,10 +292,26 @@ pub(super) fn admit_on(
             bail!("Voice input does not match committed interpretation");
         }
     }
-    let mut source_epoch = None;
-    if source.channel == "conversation" {
-        let original = super::conversation_inputs::read_on(tx, &source.event_id, source.human_id)?;
-        super::conversation_inputs::eligible_on(tx, &original)?;
+    let mut source_epoch = parent_epoch.map(str::to_owned);
+    if let Some(original) = conversation_original {
+        if route.is_some() && !claude && !(original.files.is_empty() && original.visual.is_none()) {
+            anyhow::ensure!(
+                agy_images
+                    && original.paired_actor
+                    && original
+                        .files
+                        .iter()
+                        .all(|file| matches!(file.mime.as_str(), "image/png" | "image/jpeg")),
+                "The selected route cannot receive these attachments"
+            );
+        }
+        if portable.is_some_and(|input| {
+            input.portable.is_some() && input.id == original.id && input.human == original.human
+        }) {
+            super::conversation_inputs::eligible_dispatched_source_on(tx, &original, instance)?;
+        } else {
+            super::conversation_inputs::eligible_on(tx, &original)?;
+        }
         source_epoch = Some(original.epoch.clone());
         if source.update_id.is_some()
             || source.transcription
@@ -189,6 +327,17 @@ pub(super) fn admit_on(
             bail!("Canonical routing source does not match its original");
         }
     }
+    if route.is_some() && source.channel != "conversation" && parent_epoch.is_none() {
+        source_epoch = Some(
+            super::routed_portable::telegram_original_epoch(tx, source, target)?
+                .context("Portable Telegram source does not match its retained original")?,
+        );
+    } else if route.is_some() {
+        anyhow::ensure!(
+            source.tribu_source.is_none() && source.update_id.is_none(),
+            "The routed portable worker requires a local retained conversation original"
+        );
+    }
     let id = Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
         format!(
@@ -202,22 +351,12 @@ pub(super) fn admit_on(
     let target_row: Option<(i64, Option<String>)> = tx.query_row(
         "SELECT s.id,s.codex_thread_id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
          WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
-         AND (s.codex_thread_id IS NOT NULL OR s.force_fresh_thread=1)",
-        params![target.chat_id,target.thread_id,source.human_id], |r| Ok((r.get(0)?,r.get(1)?)),
+         AND (?4 OR s.codex_thread_id IS NOT NULL OR s.force_fresh_thread=1)",
+        params![target.chat_id,target.thread_id,source.human_id,route.is_some()], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let (session, native) =
         target_row.context("Interaction target is not an owned bound session")?;
-    if source.origin.message_id.is_none()
-        && let Some(native) = native.as_deref()
-    {
-        super::conversation_inputs::select_return_on(
-            tx,
-            source.human_id,
-            native,
-            &source.event_id,
-        )?;
-    }
-    if !source.target_sessions.contains(&session) && !creation_target {
+    if select_return && !source.target_sessions.contains(&session) && !creation_target {
         return Err(anyhow!(
             "Destination is outside the immutable selected target plan"
         ));
@@ -228,7 +367,9 @@ pub(super) fn admit_on(
     ).optional()?;
     if let Some((old_source, old_instruction, phase)) = existing {
         let mut previous: Instruction = serde_json::from_str(&old_instruction)?;
-        if raw_source != old_source || previous.relation != relation {
+        if !source_plan_matches(source, &raw_source, &old_source, select_return)?
+            || previous.relation != relation
+        {
             return Err(anyhow!("Interaction source identity is immutable"));
         }
         previous.phase = phase.as_str().try_into()?;
@@ -241,8 +382,43 @@ pub(super) fn admit_on(
             |r| r.get(0),
         )
         .optional()?;
-    if old_source.as_ref().is_some_and(|old| old != &raw_source) {
-        return Err(anyhow!("Interaction source identity is immutable"));
+    if let Some(old) = old_source.as_ref().filter(|old| *old != &raw_source) {
+        let retained: crate::interaction::SourceInput = serde_json::from_str(old)?;
+        if !source_plan_matches(source, &raw_source, old, false)?
+            || (select_return && !retained.target_sessions.is_empty())
+        {
+            return Err(anyhow!("Interaction source identity is immutable"));
+        }
+        if select_return {
+            // An accepted direct parent records receipt before any destinations
+            // are chosen. The first real routing plan freezes them once.
+            tx.execute(
+                "UPDATE interaction_sources SET doc=?2 WHERE id=?1",
+                params![id, raw_source],
+            )?;
+        }
+    }
+    let mut target_execution = super::execution::binding_on(tx, target, source.human_id)?
+        .context("Interaction target execution is unavailable")?
+        .execution;
+    if target_execution.conversation_id != session {
+        bail!("Interaction target selection changed");
+    }
+    if let Some((engine, body, _)) = route {
+        target_execution.harness = engine.harness();
+        target_execution.body = Some(body.clone());
+        target_execution.native_session = None;
+    }
+    if select_return
+        && source.origin.message_id.is_none()
+        && let Some(native) = target_execution.native_session.as_deref()
+    {
+        super::conversation_inputs::select_return_on(
+            tx,
+            source.human_id,
+            native,
+            &source.event_id,
+        )?;
     }
     let instruction_id =
         Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{id}:{session}").as_bytes()).to_string();
@@ -278,6 +454,7 @@ pub(super) fn admit_on(
         human_id: source.human_id,
         target_session: session,
         target,
+        target_execution: Some(target_execution),
         sequence,
         relation,
         requests,
@@ -285,9 +462,20 @@ pub(super) fn admit_on(
         origin: source.origin.clone(),
         phase: crate::interaction::TransportPhase::Queued,
         admission_epoch: source_epoch,
+        subscription_limit: None,
+        context_unavailable: false,
+        goal_control_unavailable: false,
+        claude_goal_control: None,
+        claude_goal_resume: None,
+        native_tool_declined: false,
         local_turn: None,
-        native_thread: native,
+        native_thread: if route.is_none() { native } else { None },
         native_turn: None,
+        native_input_accepted: false,
+        native_muse_command_id: None,
+        recovered_claude_session: None,
+        codex_recovery_refusal: None,
+        codex_successor_reservation: None,
     };
     tx.execute("INSERT OR IGNORE INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,source.human_id,source.update_id,source.channel,source.event_id,source.origin.chat_id,source.origin.thread_id,source.origin.message_id,raw_source,now_string()])?;
     tx.execute("INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'queued',?5,?6)",params![instruction.id,instruction.input_id,session,sequence,serde_json::to_string(&instruction)?,instance])?;
@@ -311,17 +499,446 @@ pub(super) fn admit_on(
     Ok((instruction, true))
 }
 
-pub(super) fn recover_on(conn: &Connection, id: &str, human: i64, instance: &str) -> Result<bool> {
+fn source_plan_matches(
+    source: &crate::interaction::SourceInput,
+    raw_source: &str,
+    retained: &str,
+    selected_plan: bool,
+) -> Result<bool> {
+    if selected_plan || raw_source == retained {
+        return Ok(raw_source == retained);
+    }
+    let mut old: crate::interaction::SourceInput = serde_json::from_str(retained)?;
+    old.target_sessions.clone_from(&source.target_sessions);
+    Ok(old == *source)
+}
+
+// A direct-acceptance row has the original but no selected target plan.
+pub(super) fn selected_local_dispatch_on(
+    conn: &Connection,
+    human: i64,
+    channel: &str,
+    event: &str,
+    update: Option<i64>,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_sources
+         WHERE human_id=?1 AND json_array_length(doc,'$.target_sessions')>0
+           AND ((?4 IS NOT NULL AND update_id=?4) OR (?4 IS NULL AND channel=?2 AND event_id=?3)))",
+        params![human, channel, event, update],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn transport_on(
+    tx: &Connection,
+    id: &str,
+    human: i64,
+    local_turn: i64,
+    phase: crate::interaction::TransportPhase,
+    native_turn: Option<&str>,
+) -> Result<crate::interaction::Instruction> {
+    use crate::interaction::{Instruction, TransportPhase as P};
+    let (doc,old):(String,String)=tx.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let mut instruction: Instruction = serde_json::from_str(&doc)?;
+    let old = P::try_from(old.as_str())?;
+    let valid = old == phase
+        || matches!(
+            (old, phase),
+            (
+                P::Queued,
+                P::Submitting | P::Steering | P::Cancelled | P::RetainedUnsent
+            ) | (
+                P::Submitting | P::Steering,
+                P::Accepted | P::Rejected | P::Uncertain | P::Cancelled
+            ) | (P::Uncertain, P::Accepted | P::Rejected)
+        );
+    if !valid {
+        return Err(anyhow!(
+            "Interaction transport cannot skip admission or replay uncertainty"
+        ));
+    }
+    let binding: Option<(i64, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT session_id,from_user_id,native_thread_id FROM turns WHERE id=?",
+            [local_turn],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (session, owner, native) = binding.context("Interaction execution missing")?;
+    if session != instruction.target_session
+        || owner != human
+        || instruction
+            .local_turn
+            .is_some_and(|previous| previous != local_turn)
+    {
+        return Err(anyhow!("Interaction execution ownership changed"));
+    }
+    if matches!(phase, P::Submitting | P::Steering) {
+        let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND u.tg_user_id=?2 AND u.allowed=1)",params![session,human],|r|r.get(0))?;
+        if !allowed {
+            return Err(anyhow!("Interaction execution is no longer admitted"));
+        }
+    }
+    if phase == P::Accepted && (native.is_none() || native_turn.is_none_or(str::is_empty)) {
+        return Err(anyhow!(
+            "Native acceptance requires exact thread and turn evidence"
+        ));
+    }
+    if old == P::Accepted
+        && (instruction.native_thread != native
+            || instruction.native_turn.as_deref() != native_turn)
+    {
+        return Err(anyhow!("Accepted interaction execution is immutable"));
+    }
+    instruction.phase = phase;
+    instruction.local_turn = Some(local_turn);
+    if phase == P::Accepted
+        && instruction
+            .codex_successor_reservation
+            .as_ref()
+            .is_some_and(|reservation| {
+                reservation.creation_turn != Some(local_turn)
+                    || reservation.candidate_native.as_deref() != native.as_deref()
+            })
+    {
+        instruction.codex_successor_reservation = None;
+    }
+    if native.is_some() {
+        instruction.native_thread = native;
+    }
+    if let Some(turn) = native_turn {
+        instruction.native_turn = Some(turn.to_owned());
+    }
+    tx.execute(
+        "UPDATE interaction_instructions SET phase=?2,doc=?3 WHERE id=?1",
+        params![id, phase.as_str(), serde_json::to_string(&instruction)?],
+    )?;
+    if phase == P::Accepted {
+        super::topic_publications::accepted_on(tx, &instruction)?;
+    }
+    if old != phase {
+        let outcome = match phase {
+            P::Rejected => Some("failed"),
+            P::Uncertain => Some("uncertain"),
+            P::Cancelled => Some("canceled"),
+            _ => None,
+        };
+        if let Some(state) = outcome {
+            super::topic_publications::handoff_outcome_on(tx, &instruction, state)?;
+        }
+    }
+    Ok(instruction)
+}
+
+pub(super) fn instruction_on(
+    conn: &Connection,
+    id: &str,
+    human: i64,
+) -> Result<Option<crate::interaction::Instruction>> {
+    let raw:Option<(String,String)>=conn.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    raw.map(|(doc, phase)| {
+        let mut instruction: crate::interaction::Instruction = serde_json::from_str(&doc)?;
+        instruction.phase = phase.as_str().try_into()?;
+        Ok(instruction)
+    })
+    .transpose()
+}
+
+pub(super) fn target_execution_allowed_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+) -> Result<bool> {
+    target_execution_matches_on(conn, input, None)
+}
+
+pub(super) fn target_execution_matches_on(
+    conn: &Connection,
+    input: &crate::interaction::Instruction,
+    native: Option<&str>,
+) -> Result<bool> {
+    let Some(selected) = input.target_execution.as_ref() else {
+        return Ok(true);
+    };
+    Ok(
+        super::execution::binding_on(conn, input.target, input.human_id)?.is_some_and(|current| {
+            let current = current.execution;
+            current.conversation_id == selected.conversation_id
+                && current.revision == selected.revision
+                && (current.harness == selected.harness
+                    || (selected.harness.is_portable()
+                        && selected.body.is_some()
+                        && native.is_none()))
+                && selected
+                    .native_session
+                    .as_ref()
+                    .is_none_or(|id| current.native_session.as_ref() == Some(id))
+                && native.is_none_or(|observed| {
+                    current
+                        .native_session
+                        .as_deref()
+                        .is_none_or(|id| id == observed)
+                })
+        }),
+    )
+}
+
+pub(super) fn routed_native_allowed_on(
+    conn: &Connection,
+    local: i64,
+    native: &str,
+) -> Result<bool> {
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT value FROM bot_state WHERE key=?1",
+            [format!("execution_root:{local}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = root else {
+        return Ok(true);
+    };
+    let Some(id) = serde_json::from_str::<Option<String>>(&raw)? else {
+        return Ok(true);
+    };
+    let raw: String = conn.query_row(
+        "SELECT doc FROM interaction_instructions WHERE id=?1 AND phase='queued'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    target_execution_matches_on(conn, &serde_json::from_str(&raw)?, Some(native))
+}
+
+pub(super) fn queued_root_allowed_on(
+    conn: &Connection,
+    id: &str,
+    request: &TurnRequest,
+    session: i64,
+) -> Result<bool> {
+    let raw: Option<String> = conn.query_row(
+        "SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+         WHERE i.id=?1 AND i.session_id=?2 AND i.phase='queued' AND s.human_id=?3",
+        params![id, session, request.from_user_id], |row| row.get(0),
+    ).optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let input: crate::interaction::Instruction = serde_json::from_str(&raw)?;
+    Ok(input.target == request.session_key && target_execution_allowed_on(conn, &input)?)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TelegramRecovery {
+    HumanUpdate(i64),
+    OwnerSocket,
+}
+
+pub(super) fn recover_on(
+    conn: &Connection,
+    id: &str,
+    human: i64,
+    instance: &str,
+    paired: bool,
+    telegram_recovery: Option<TelegramRecovery>,
+) -> Result<bool> {
     use crate::interaction::{Instruction, TransportPhase};
-    let doc:Option<String>=conn.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1 AND i.phase='retained_unsent'",params![id,human],|r|r.get(0)).optional()?;
-    let Some(doc) = doc else {
+    let owner_recovery = matches!(telegram_recovery, Some(TelegramRecovery::OwnerSocket));
+    let row: Option<(String, String)> = conn.query_row(
+        "SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+         JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id
+         WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1
+         AND (NOT ?3 OR t.busy=0)
+         AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued'))",
+        params![id,human,owner_recovery],|r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let Some((doc, phase)) = row else {
         return Ok(false);
     };
     let mut instruction: Instruction = serde_json::from_str(&doc)?;
+    if !target_execution_allowed_on(conn, &instruction)? {
+        return Ok(false);
+    }
+    let mut epoch = None;
+    if instruction
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable())
+    {
+        let source = super::routing::source_on(conn, id, human)?;
+        if source.update_id.is_some() {
+            match telegram_recovery {
+                Some(TelegramRecovery::HumanUpdate(update)) => {
+                    let command: Option<String> = conn.query_row(
+                        "SELECT json_extract(payload_json,'$.message.text') FROM incoming_updates
+                         WHERE update_id=?1 AND instance_id=?2 AND status='processing'
+                         AND json_extract(payload_json,'$.direct_human_text')=1
+                         AND json_extract(payload_json,'$.message.from.id')=?3",
+                        params![update, instance, human], |row| row.get(0),
+                    ).optional()?;
+                    if !command.as_deref().is_some_and(|text| {
+                        text.split_whitespace().eq(["/interaction", "retry", id])
+                    }) {
+                        return Ok(false);
+                    }
+                }
+                Some(TelegramRecovery::OwnerSocket) => {
+                    let unsent_preparation: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns t
+                         JOIN interaction_instructions i ON i.session_id=t.session_id
+                         WHERE t.id=?1 AND i.id=?2 AND i.phase='retained_unsent'
+                           AND t.from_user_id=?3 AND t.status='failed' AND t.execution_harness='claude'
+                           AND ((t.native_thread_id IS NULL AND t.resident_attempt IS NULL)
+                           OR json_extract(i.doc,'$.console_unreleased_attempt')=t.resident_attempt))",
+                        params![instruction.local_turn, id, human],
+                        |row| row.get(0),
+                    )?;
+                    // A retained input alone cannot authorize a replay across
+                    // the provider exposure boundary.
+                    if source.origin.chat_id != instruction.target.chat_id
+                        || source.origin.thread_id != instruction.target.thread_id
+                        || (instruction.local_turn.is_some() && !unsent_preparation)
+                        || instruction.native_turn.is_some()
+                        || instruction.native_muse_command_id.is_some()
+                        || instruction.native_input_accepted
+                        || conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM native_input_receipts WHERE update_id=?1)",
+                            [source.update_id],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                    // A definite steering rejection clears both turn IDs
+                    // but can retain the preceding session. Pin that writer.
+                    if instruction
+                        .target_execution
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+                    {
+                        let previous: Option<String> = conn
+                            .query_row(
+                                "SELECT t.native_thread_id FROM turns t
+                             JOIN sessions s ON s.id=t.session_id AND s.busy=0
+                             JOIN conversation_entry_generations g ON g.session_id=t.session_id
+                             WHERE t.id=(SELECT MAX(p.id) FROM turns p WHERE p.session_id=?1 AND p.native_thread_id IS NOT NULL
+                               AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
+                                  AND value=json_quote(p.resident_attempt)))
+                               AND t.from_user_id=?2 AND t.execution_harness='claude'
+                               AND t.execution_generation=g.generation
+                               AND t.native_thread_id IS NOT NULL
+                               AND (t.status='completed' OR (t.status='failed' AND EXISTS(
+                                 SELECT 1 FROM interaction_instructions root
+                                 WHERE root.session_id=t.session_id
+                                 AND json_extract(root.doc,'$.local_turn')=t.id
+                                 AND json_extract(root.doc,'$.native_thread')=t.native_thread_id
+                                 AND ((root.phase='cancelled' AND json_extract(root.doc,'$.native_interrupt_confirmed')=1)
+                                   OR (root.phase='uncertain'
+                                      AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
+                                      AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
+                                   OR (root.phase='uncertain'
+                                      AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
+                                      AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))))
+
+                               AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
+                                 WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
+                               AND EXISTS(SELECT 1 FROM interaction_instructions i
+                                 WHERE i.session_id=t.session_id
+                                 AND json_extract(i.doc,'$.local_turn')=t.id
+                                 AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+                                 AND (i.phase='accepted' OR (i.phase='uncertain'
+                                      AND json_extract(i.doc,'$.native_input_accepted')=1
+                                      AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
+                                      AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
+                                    OR (i.phase='uncertain'
+                                      AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
+                                      AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))",
+                                params![instruction.target_session, human],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if unsent_preparation && previous.is_none() {
+                            // An unsent first Claude preparation can be retried
+                            // after fixing the worker, even if this topic has
+                            // prior native turns on a different harness.
+                            let has_claude_attempt: bool = conn.query_row(
+                                "SELECT EXISTS(
+                                   SELECT 1 FROM turns t JOIN conversation_entry_generations g
+                                     ON g.session_id=t.session_id AND g.generation=t.execution_generation
+                                   WHERE t.session_id=?1 AND t.execution_harness='claude'
+                                     AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
+                                       WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
+                                     AND (t.native_thread_id IS NOT NULL OR t.resident_attempt IS NOT NULL
+                                          OR t.status='running')
+                                 )",
+                                [instruction.target_session],
+                                |row| row.get(0),
+                            )?;
+                            if has_claude_attempt {
+                                return Ok(false);
+                            }
+                        }
+                        if instruction
+                            .native_thread
+                            .as_ref()
+                            .is_some_and(|native| previous.as_ref() != Some(native))
+                            || instruction
+                                .recovered_claude_session
+                                .as_ref()
+                                .is_some_and(|native| previous.as_ref() != Some(native))
+                        {
+                            return Ok(false);
+                        }
+                        instruction.recovered_claude_session = previous;
+                    } else if instruction.native_thread.is_some() {
+                        return Ok(false);
+                    }
+                    if phase == "queued" && instruction.recovered_claude_session.is_none() {
+                        return Ok(false);
+                    }
+                }
+                None => return Ok(false),
+            }
+            epoch =
+                super::routed_portable::telegram_original_epoch(conn, &source, instruction.target)?;
+            if epoch.as_deref()
+                != Some(super::stopping::admission_epoch_on(conn, instruction.target)?.as_str())
+                || super::stopping::fenced_on(conn, instruction.target)?
+                || super::maintenance_writer_held_on(conn, instruction.target)?
+            {
+                return Ok(false);
+            }
+        } else if !paired
+            && instruction
+                .target_execution
+                .as_ref()
+                .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
+            && source.channel == "conversation"
+            && super::conversation_inputs::read_on(conn, &source.event_id, human)?.paired_actor
+        {
+            bail!("Only the paired human can requeue this retained original");
+        }
+    }
+    if matches!(telegram_recovery, Some(TelegramRecovery::OwnerSocket)) {
+        if epoch.is_none() {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
+             VALUES(?1,'telegram_original_owner_recovery',?2,?3)",
+            params![
+                human,
+                serde_json::json!({"instruction": id, "target": instruction.target}).to_string(),
+                now_string()
+            ],
+        )?;
+    }
     instruction.phase = TransportPhase::Queued;
     instruction.local_turn = None;
     instruction.native_turn = None;
-    instruction.admission_epoch = None;
+    instruction.context_unavailable = false;
+    instruction.admission_epoch = epoch;
+    instruction.codex_recovery_refusal = None;
+    instruction.codex_successor_reservation = None;
     conn.execute(
         "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3 WHERE id=?1",
         params![id, serde_json::to_string(&instruction)?, instance],
@@ -330,7 +947,7 @@ pub(super) fn recover_on(conn: &Connection, id: &str, human: i64, instance: &str
 }
 
 impl Store {
-    pub(super) fn init_interaction(&self) -> Result<()> {
+    pub(super) fn init_interaction(&self, recover_resident: bool) -> Result<()> {
         self.conn
             .lock()
             .expect("store mutex poisoned")
@@ -360,6 +977,8 @@ impl Store {
                 phase TEXT NOT NULL,doc TEXT NOT NULL,instance_id TEXT NOT NULL,
                 UNIQUE(input_id,session_id),UNIQUE(session_id,sequence)
              );
+             CREATE INDEX IF NOT EXISTS interaction_instructions_by_local_turn
+                ON interaction_instructions(session_id,json_extract(doc,'$.local_turn')) WHERE phase='accepted';
              CREATE TABLE IF NOT EXISTS interaction_requests(
                 id TEXT PRIMARY KEY,input_id TEXT NOT NULL REFERENCES interaction_sources(id),
                 session_id INTEGER NOT NULL,human_id INTEGER NOT NULL
@@ -378,6 +997,18 @@ impl Store {
                     "ALTER TABLE interaction_native_messages ADD COLUMN presentation_input TEXT;",
                 )?;
             }
+            add_column_if_missing(
+                &conn,
+                "turns",
+                "private_handoff",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "interaction_native_messages",
+                "internal_handoff",
+                "INTEGER",
+            )?;
             let returns:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('interaction_native_messages') WHERE name='native_return_sources')",[],|r|r.get(0))?;
             if !returns {
                 conn.execute_batch(
@@ -403,8 +1034,103 @@ impl Store {
                 migration?;
             }
         }
-        self.conn.lock().expect("store mutex poisoned").execute(
-            "UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE instance_id!=?1 AND phase IN ('queued','submitting','steering')",[&self.instance_id],
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::routed_portable::recover_on(&tx, &self.instance_id, recover_resident)?;
+        if recover_resident {
+            super::portable_rollout::preserve_restart_queue_on(&tx, &self.instance_id)?;
+        }
+        tx.execute(
+            "UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE instance_id!=?1 AND phase IN ('queued','submitting','steering')
+               AND (NOT ?2 OR NOT EXISTS(SELECT 1 FROM turns t
+                    WHERE t.id=json_extract(interaction_instructions.doc,'$.local_turn')
+                      AND t.status='running' AND t.resident_attempt IS NOT NULL))",
+            params![&self.instance_id, recover_resident],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The paired owner can steer an internal turn in their own topic. Freeze
+    /// its audience before accepting the steer, including before the first draft.
+    pub(crate) fn human_steer_allowed(
+        &self,
+        local: i64,
+        key: SessionKey,
+        human: i64,
+        attributed_root: bool,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let private: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=?1 AND ({}))",
+                super::presentation::ONLY_INTERNAL_HANDOFF
+            ),
+            [local],
+            |row| row.get(0),
+        )?;
+        if !attributed_root && !private {
+            return Ok(true);
+        }
+        let selected = tx.execute(
+            "UPDATE turns AS t SET private_handoff=1
+             WHERE t.id=?1 AND t.status='running' AND t.from_user_id=?4
+             AND NOT EXISTS (
+                SELECT 1 FROM interaction_native_messages m
+                WHERE m.local_turn=t.id AND m.phase='final_answer'
+             )
+             AND EXISTS (
+                SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+                WHERE s.id=t.session_id AND s.chat_id=?2 AND s.thread_id=?3
+                  AND s.creator_user_id=?4 AND u.allowed=1
+             )
+             AND (EXISTS (
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                JOIN interaction_session_authors author ON author.input_id=src.id
+                JOIN interaction_session_requests req
+                  ON req.id=json_extract(author.doc,'$.local_request')
+                WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.human_id=?4 AND req.human_id=?4
+                  AND json_extract(author.doc,'$.authorized_human')=?4
+                  AND (
+                    (json_extract(author.doc,'$.kind')='session_request'
+                        AND req.target_instruction=i.id)
+                    OR (json_extract(author.doc,'$.kind')='session_result'
+                        AND req.caller_chat=?2 AND req.caller_topic=?3)
+                  )
+             ) OR EXISTS (
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                JOIN interaction_session_authors author ON author.input_id=src.id
+                JOIN interaction_instructions prior
+                  ON prior.id=json_extract(author.doc,'$.original_instruction') AND prior.session_id=i.session_id
+                WHERE t.execution_harness='claude' AND i.session_id=t.session_id
+                  AND i.phase='submitting' AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.channel='local-quota-recovery' AND src.human_id=?4
+                  AND json_extract(author.doc,'$.kind')='quota_recovery'
+                  AND json_extract(author.doc,'$.authorized_human')=?4
+                  AND json_extract(author.doc,'$.pinned_native_session')=t.native_thread_id
+                  AND json_extract(prior.doc,'$.quota_recovery.claim')=i.id
+             ))",
+            params![local, key.chat_id, key.thread_id, human],
+        )?;
+        tx.commit()?;
+        Ok(selected == 1)
+    }
+
+    /// Keep an attributed-only execution private once native output starts.
+    /// A later human steer cannot grant access to its cumulative drafts.
+    pub fn freeze_private_handoff(&self, local: i64, thread: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            &format!(
+                "UPDATE turns AS t SET private_handoff=1 WHERE t.id=?1
+                AND t.native_thread_id=?2 AND t.private_handoff=0 AND ({})",
+                super::presentation::ONLY_INTERNAL_HANDOFF
+            ),
+            params![local, thread],
         )?;
         Ok(())
     }
@@ -442,19 +1168,78 @@ impl Store {
         Ok(result)
     }
 
+    pub(crate) fn interaction_admit_portable_topic(
+        &self,
+        source: &crate::interaction::SourceInput,
+        target: SessionKey,
+        route: crate::interaction::ForegroundAdmission<'_>,
+        album_generation: Option<&str>,
+    ) -> Result<(crate::interaction::Instruction, bool)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        if let Some(generation) = album_generation {
+            anyhow::ensure!(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions s
+                     JOIN conversation_entry_generations g ON g.session_id=s.id
+                     WHERE s.chat_id=?1 AND s.thread_id=?2 AND g.generation=?3)",
+                    params![target.chat_id, target.thread_id, generation],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "Topic generation changed during Telegram album collection"
+            );
+        }
+        let result = admit_selected_on(
+            &tx,
+            source,
+            target,
+            crate::interaction::RequestRelation::New,
+            &self.instance_id,
+            None,
+            Some(route),
+        )?;
+        if result.1 {
+            // Once the canonical instruction exists, Telegram dispatch has
+            // finished. A restart must consult the instruction's own phase.
+            let update = source.update_id.context("Missing Telegram original")?;
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE incoming_updates SET status='handled',updated_at=?2
+                     WHERE update_id=?1 AND instance_id=?3 AND status='processing'",
+                    params![update, now_string(), self.instance_id],
+                )? == 1,
+                "Portable topic no longer owns this Telegram dispatch"
+            );
+            for member in &source.telegram_album_members {
+                anyhow::ensure!(
+                    tx.execute(
+                        "UPDATE incoming_updates SET status='handled',updated_at=?2
+                         WHERE update_id=?1 AND instance_id=?3 AND status='received' AND turn_id IS NULL",
+                        params![member, now_string(), self.instance_id],
+                    )? == 1,
+                    "Portable topic no longer owns an album member"
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn interaction_target_execution_allowed(
+        &self,
+        input: &crate::interaction::Instruction,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        target_execution_allowed_on(&conn, input)
+    }
+
     pub fn interaction_instruction(
         &self,
         id: &str,
         human: i64,
     ) -> Result<Option<crate::interaction::Instruction>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw:Option<(String,String)>=conn.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        raw.map(|(doc, phase)| {
-            let mut instruction: crate::interaction::Instruction = serde_json::from_str(&doc)?;
-            instruction.phase = phase.as_str().try_into()?;
-            Ok(instruction)
-        })
-        .transpose()
+        instruction_on(&conn, id, human)
     }
 
     /// Reuse an immutable accepted routed execution when its exact physical
@@ -467,11 +1252,14 @@ impl Store {
         physical: &str,
     ) -> Result<Option<(i64, Option<String>)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query=conn.prepare("SELECT DISTINCT t.id FROM interaction_instructions i
+        let mut query=conn.prepare("SELECT DISTINCT t.id, t.execution_harness='codex'
+             AND (t.execution_generation IS NULL OR t.execution_generation=g.generation)
+            FROM interaction_instructions i
             JOIN interaction_sources o ON o.id=i.input_id
             JOIN sessions s ON s.id=i.session_id
             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=s.id
             JOIN users u ON u.tg_user_id=s.creator_user_id
+            JOIN conversation_entry_generations g ON g.session_id=s.id
             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
             AND o.human_id=?3 AND t.from_user_id=?3 AND t.native_thread_id=?4
             AND s.codex_thread_id=?4 AND s.force_fresh_thread=0 AND i.phase='accepted'
@@ -479,15 +1267,15 @@ impl Store {
         let ids = query
             .query_map(
                 params![key.chat_id, key.thread_id, human, native, physical],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if ids.len() > 1 {
+        if ids.len() > 1 || ids.iter().any(|(_, current)| !current) {
             return Err(anyhow!(
-                "Native writer has ambiguous retained local executions"
+                "Native writer has stale or ambiguous retained local executions"
             ));
         }
-        let Some(local) = ids.first().copied() else {
+        let Some((local, _)) = ids.first().copied() else {
             return Ok(None);
         };
         let raw: Option<String> = conn
@@ -514,14 +1302,27 @@ impl Store {
         local: i64,
         human: i64,
     ) -> Result<Vec<crate::interaction::Instruction>> {
+        self.turn_inputs(local, human, false)
+    }
+
+    pub(super) fn turn_inputs(
+        &self,
+        local: i64,
+        human: i64,
+        include_direct_parents: bool,
+    ) -> Result<Vec<crate::interaction::Instruction>> {
         let mut ids = {
             let conn = self.conn.lock().expect("store mutex poisoned");
             let mut stmt = conn.prepare("SELECT i.id FROM interaction_instructions i
                 JOIN interaction_sources s ON s.id=i.input_id JOIN turns t ON t.session_id=i.session_id
                 WHERE t.id=?1 AND t.from_user_id=?2 AND s.human_id=?2
-                AND json_extract(i.doc,'$.local_turn')=?1 ORDER BY i.sequence DESC LIMIT 256")?;
-            stmt.query_map(params![local, human], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
+                AND json_extract(i.doc,'$.local_turn')=?1
+                AND (?3 OR NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id))
+                ORDER BY i.sequence DESC LIMIT 256")?;
+            stmt.query_map(params![local, human, include_direct_parents], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
         };
         ids.reverse();
         ids.into_iter()
@@ -581,76 +1382,9 @@ impl Store {
         phase: crate::interaction::TransportPhase,
         native_turn: Option<&str>,
     ) -> Result<crate::interaction::Instruction> {
-        use crate::interaction::{Instruction, TransportPhase as P};
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let (doc,old):(String,String)=tx.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let mut instruction: Instruction = serde_json::from_str(&doc)?;
-        let old = P::try_from(old.as_str())?;
-        let valid = old == phase
-            || matches!(
-                (old, phase),
-                (
-                    P::Queued,
-                    P::Submitting | P::Steering | P::Cancelled | P::RetainedUnsent
-                ) | (
-                    P::Submitting | P::Steering,
-                    P::Accepted | P::Rejected | P::Uncertain
-                ) | (P::Uncertain, P::Accepted | P::Rejected)
-            );
-        if !valid {
-            return Err(anyhow!(
-                "Interaction transport cannot skip admission or replay uncertainty"
-            ));
-        }
-        let binding: Option<(i64, i64, Option<String>)> = tx
-            .query_row(
-                "SELECT session_id,from_user_id,native_thread_id FROM turns WHERE id=?",
-                [local_turn],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (session, owner, native) = binding.context("Interaction execution missing")?;
-        if session != instruction.target_session
-            || owner != human
-            || instruction
-                .local_turn
-                .is_some_and(|previous| previous != local_turn)
-        {
-            return Err(anyhow!("Interaction execution ownership changed"));
-        }
-        if matches!(phase, P::Submitting | P::Steering) {
-            let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND u.tg_user_id=?2 AND u.allowed=1)",params![session,human],|r|r.get(0))?;
-            if !allowed {
-                return Err(anyhow!("Interaction execution is no longer admitted"));
-            }
-        }
-        if phase == P::Accepted && (native.is_none() || native_turn.is_none_or(str::is_empty)) {
-            return Err(anyhow!(
-                "Native acceptance requires exact thread and turn evidence"
-            ));
-        }
-        if old == P::Accepted
-            && (instruction.native_thread != native
-                || instruction.native_turn.as_deref() != native_turn)
-        {
-            return Err(anyhow!("Accepted interaction execution is immutable"));
-        }
-        instruction.phase = phase;
-        instruction.local_turn = Some(local_turn);
-        if native.is_some() {
-            instruction.native_thread = native;
-        }
-        if let Some(turn) = native_turn {
-            instruction.native_turn = Some(turn.to_owned());
-        }
-        tx.execute(
-            "UPDATE interaction_instructions SET phase=?2,doc=?3 WHERE id=?1",
-            params![id, phase.as_str(), serde_json::to_string(&instruction)?],
-        )?;
-        if phase == P::Accepted {
-            super::topic_publications::accepted_on(&tx, &instruction)?;
-        }
+        let instruction = transport_on(&tx, id, human, local_turn, phase, native_turn)?;
         tx.commit()?;
         Ok(instruction)
     }
@@ -677,10 +1411,184 @@ impl Store {
         Ok(true)
     }
 
-    pub fn interaction_recover(&self, id: &str, human: i64) -> Result<bool> {
+    pub fn interaction_recover(
+        &self,
+        id: &str,
+        human: i64,
+        telegram_update: Option<i64>,
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let changed = recover_on(&tx, id, human, &self.instance_id)?;
+        let changed = recover_on(
+            &tx,
+            id,
+            human,
+            &self.instance_id,
+            false,
+            telegram_update.map(TelegramRecovery::HumanUpdate),
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub(crate) fn recover_legacy_forward(
+        &self,
+        human: i64,
+        key: SessionKey,
+        update_id: i64,
+        message_id: i64,
+        expected_native: Uuid,
+        worker: &crate::interaction::MatrixDestination,
+    ) -> Result<(crate::interaction::Instruction, bool)> {
+        use crate::interaction::{ForegroundEngine, RequestRelation, ReturnRoute, SourceInput};
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (raw, bot, previous): (String, i64, Option<String>) = tx.query_row(
+            "SELECT i.payload_json,json_extract(b.value,'$.id'),i.legacy_forward_context_json
+             FROM incoming_updates i JOIN bot_state b ON b.key='telegram_identity'
+             WHERE i.update_id=?1 AND i.status='handled' AND i.turn_id IS NULL
+                AND i.topic_creation_id IS NULL AND i.forwarded_origin_json IS NULL
+                AND i.media_group_id IS NULL
+                AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=i.update_id)",
+            [update_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.context("No exact unsubmitted legacy Telegram update")?;
+        let retained = crate::telegram::Update::from_journal(&raw, None)?;
+        let message = retained
+            .message
+            .filter(|message| {
+                message.chat.id == key.chat_id
+                    && message.message_thread_id == Some(key.thread_id)
+                    && message.message_id == message_id
+                    && !message.has_own_attachment()
+                    && message
+                        .from
+                        .as_ref()
+                        .is_some_and(|author| author.id == human && !author.is_bot)
+            })
+            .context("Retained Telegram message does not match the owner and topic")?;
+        let text = message
+            .text
+            .filter(|text| !text.trim().is_empty() && text.len() <= 12 * 1024)
+            .context("Legacy recovery needs complete retained text")?;
+        anyhow::ensure!(
+            retained.update_id == update_id
+                && !retained.direct_human_text
+                && !retained.direct_human_attachment
+                && retained.forwarded_origin.is_none(),
+            "The input was not a legacy context-only message"
+        );
+        let native = expected_native.to_string();
+        let source_channel = format!("telegram:{bot}");
+        if previous.is_some() {
+            let id: String = tx
+                .query_row(
+                    "SELECT i.id FROM interaction_instructions i
+                 JOIN interaction_sources x ON x.id=i.input_id
+                 JOIN sessions s ON s.id=i.session_id
+                 WHERE x.channel=?1 AND x.update_id=?2 AND x.human_id=?3
+                   AND s.chat_id=?4 AND s.thread_id=?5
+                   AND json_extract(i.doc,'$.recovered_claude_session')=?6",
+                    params![
+                        source_channel,
+                        update_id,
+                        human,
+                        key.chat_id,
+                        key.thread_id,
+                        native
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("Legacy recovery already selected a different binding")?;
+            let retained =
+                instruction_on(&tx, &id, human)?.context("Recovery receipt unavailable")?;
+            return Ok((retained, false));
+        }
+        let session: i64 = tx.query_row(
+            "SELECT s.id FROM sessions s JOIN users u ON u.allowed=1 AND u.tg_user_id=s.creator_user_id
+             JOIN conversation_entry_generations g ON g.session_id=s.id
+             JOIN turns t ON t.id=(SELECT max(p.id) FROM turns p
+                WHERE p.session_id=s.id AND p.execution_generation=g.generation
+                  AND p.execution_harness='claude' AND p.native_thread_id IS NOT NULL)
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+               AND t.native_thread_id=?4 AND t.status='completed'
+               AND t.id>coalesce((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
+                     WHERE r.session_id=s.id AND r.generation=g.generation),0)
+               AND EXISTS(SELECT 1 FROM interaction_instructions accepted
+                   WHERE accepted.session_id=s.id AND accepted.phase='accepted'
+                     AND json_extract(accepted.doc,'$.local_turn')=t.id
+                     AND json_extract(accepted.doc,'$.native_input_accepted')=1)
+               AND NOT EXISTS(SELECT 1 FROM interaction_sources WHERE update_id=?5)",
+            params![key.chat_id,key.thread_id,human,native,update_id],
+            |row| row.get(0),
+        ).optional()?.context("The topic's latest confirmed Claude binding changed or this update was already admitted")?;
+        anyhow::ensure!(
+            !super::stopping::fenced_on(&tx, key)? && !super::maintenance_writer_held_on(&tx, key)?,
+            "The topic writer is held"
+        );
+        let origin = serde_json::json!({
+            "type":"legacy_recovered",
+            "author":"unverified",
+            "message_id":message_id,
+            "meaning":"Earlier text selected for context from the original ingress journal."
+        });
+        tx.execute(
+            "UPDATE incoming_updates SET legacy_forward_context_json=?2 WHERE update_id=?1",
+            params![update_id, origin.to_string()],
+        )?;
+        let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+            channel: source_channel,
+            event_id: update_id.to_string(),
+            update_id: Some(update_id),
+            human_id: human,
+            target_sessions: vec![session],
+            origin: ReturnRoute {
+                chat_id: key.chat_id,
+                thread_id: key.thread_id,
+                message_id: Some(message_id),
+            },
+            text,
+        };
+        let (mut instruction, fresh) = admit_selected_on(
+            &tx,
+            &source,
+            key,
+            RequestRelation::New,
+            &self.instance_id,
+            None,
+            Some((ForegroundEngine::Claude, worker, false)),
+        )?;
+        anyhow::ensure!(
+            fresh
+                && instruction.admission_epoch.as_deref()
+                    == Some(super::stopping::admission_epoch_on(&tx, key)?.as_str()),
+            "Legacy context no longer belongs to the current admission epoch"
+        );
+        instruction.recovered_claude_session = Some(native);
+        tx.execute(
+            "UPDATE interaction_instructions SET doc=?2 WHERE id=?1",
+            params![instruction.id, serde_json::to_string(&instruction)?],
+        )?;
+        tx.commit()?;
+        Ok((instruction, true))
+    }
+
+    pub fn interaction_recover_telegram_owner(&self, id: &str, human: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = recover_on(
+            &tx,
+            id,
+            human,
+            &self.instance_id,
+            false,
+            Some(TelegramRecovery::OwnerSocket),
+        )?;
         tx.commit()?;
         Ok(changed)
     }
@@ -869,6 +1777,8 @@ mod tests {
     }
     fn input(event: i64, targets: &[i64]) -> crate::interaction::SourceInput {
         crate::interaction::SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: None,
             transcription: None,
             channel: "telegram:test-bot".into(),
@@ -1048,9 +1958,9 @@ mod tests {
                 .phase,
             P::Uncertain
         );
-        assert!(!store.interaction_recover(&unknown.id, 100).unwrap());
-        assert!(store.interaction_recover(&unsent.id, 100).unwrap());
-        assert!(!store.interaction_recover(&unsent.id, 100).unwrap());
+        assert!(!store.interaction_recover(&unknown.id, 100, None).unwrap());
+        assert!(store.interaction_recover(&unsent.id, 100, None).unwrap());
+        assert!(!store.interaction_recover(&unsent.id, 100, None).unwrap());
         let accepted = store
             .interaction_transport(
                 &unknown.id,
@@ -1138,9 +2048,16 @@ mod tests {
                     "origin_message INTEGER,",
                     "origin_message INTEGER NOT NULL,",
                 );
-            // This fixture constructs the historical schema, before native
-            // request retirement triggers referenced interaction_sources.
-            conn.execute_batch("DROP TRIGGER IF EXISTS native_request_binding_retired; DROP TRIGGER IF EXISTS native_request_entry_deleted; DROP TRIGGER IF EXISTS native_request_grant_retired;").unwrap();
+            // Reconstruct the schema before these triggers and derived views
+            // referenced interaction_sources.
+            conn.execute_batch(
+                "DROP VIEW IF EXISTS visible_portable_report_requests;
+                DROP VIEW IF EXISTS visible_portable_handoff_inputs;
+                DROP TRIGGER IF EXISTS native_request_binding_retired;
+                DROP TRIGGER IF EXISTS native_request_entry_deleted;
+                DROP TRIGGER IF EXISTS native_request_grant_retired;",
+            )
+            .unwrap();
             conn.pragma_update(None, "foreign_keys", false).unwrap();
             conn.execute_batch(&format!("BEGIN IMMEDIATE; {old}; INSERT INTO interaction_sources_old SELECT * FROM interaction_sources; DROP TABLE interaction_sources; ALTER TABLE interaction_sources_old RENAME TO interaction_sources; CREATE INDEX interaction_sources_reply ON interaction_sources(human_id,origin_chat,origin_thread,origin_message); COMMIT;")).unwrap();
             conn.pragma_update(None, "foreign_keys", true).unwrap();

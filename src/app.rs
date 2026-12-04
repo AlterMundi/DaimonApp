@@ -29,27 +29,51 @@ mod conversation_inputs;
 mod conversation_requests;
 mod creation;
 mod dialogue;
+mod execution_status;
+mod foreground;
 mod forum;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
+#[cfg(unix)]
+mod handoff_acknowledgement;
 mod heartbeat;
 mod icons;
 mod interactions;
 mod io;
 mod matrix;
 mod merging;
+mod model_selection;
+pub(crate) use model_selection::valid_model_label;
 #[cfg(unix)]
 mod native_account;
 mod native_recovery;
 mod nexus;
 mod observer;
 mod presentation;
+#[cfg(target_os = "linux")]
+mod private_projection;
+#[cfg(not(target_os = "linux"))]
+mod private_projection {
+    use super::*;
+    pub(super) async fn tool(
+        _app: &App,
+        _key: SessionKey,
+        _human: i64,
+        _request: &crate::execution::ToolInvocation,
+        _args: serde_json::Value,
+        _closed: &CancellationToken,
+        _purpose: crate::interaction::OwnerActionPurpose,
+    ) -> Result<serde_json::Value> {
+        bail!("Fixed owner action requires the configured Linux owner")
+    }
+}
 mod questions;
 mod rename;
 mod routing;
 mod scoped_maintenance;
 mod session_requests;
+mod steer_modes;
 mod stopping;
 mod support;
 mod telegram_ingress;
@@ -58,6 +82,7 @@ mod tribu;
 mod turns;
 mod voice;
 mod workflows;
+mod workspace_migration;
 
 use crate::{
     codex::{
@@ -105,9 +130,11 @@ struct AppShared {
     heartbeat_loop_started_at: std::sync::atomic::AtomicI64,
     heartbeat_owner_held: std::sync::atomic::AtomicBool,
     goal_recovery_wakeup: tokio::sync::Notify,
+    handoff_ready: tokio::sync::Notify,
     config: Config,
     store: Store,
     telegram: TelegramClient,
+    telegram_dispatchers: telegram_ingress::Dispatchers,
     codex: CodexRunner,
     bot_id: i64,
     bot_metadata: StdMutex<Option<crate::telegram::User>>,
@@ -118,6 +145,7 @@ struct AppShared {
     voice_shutdown: CancellationToken,
     session_defaults: SessionDefaults,
     limits_cache: Mutex<Option<CachedLimitsSnapshot>>,
+    claude_runtime_cache: Mutex<execution_status::ClaudeRuntimeCache>,
     history_page_cache: Mutex<HistoryPageCache>,
     pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pending_questions: Mutex<HashMap<String, questions::PendingDialogue>>,
@@ -129,6 +157,8 @@ struct AppShared {
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
     routing_runs: StdMutex<HashMap<SessionKey, routing::Run>>,
+    matrix_foreground_runs:
+        StdMutex<HashMap<String, (crate::interaction::ForegroundEngine, CancellationToken)>>,
     worker_budget: Arc<attention::WorkerBudget>,
     shutdown: CancellationToken,
 }
@@ -184,11 +214,24 @@ struct SessionWorkerHandle {
 
 #[derive(Clone)]
 struct ActiveTurnSteerHandle {
+    harness: crate::execution::Harness,
     turn_id: i64,
+    attributed_root: bool,
+    claude_goal_clear: Arc<StdMutex<Option<String>>>,
     physical_turn: Arc<StdMutex<Option<String>>>,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
     attachments: Arc<SteeredFiles>,
     controller_hint: Option<String>,
+    /// Shared by every clone of this turn's handle.
+    steer_gate: Arc<StdMutex<routing::SteerGate>>,
+    /// Aggressive steering modes the worker negotiated for this turn.
+    steer_modes: Arc<StdMutex<Option<steer_modes::SteerModes>>>,
+}
+
+impl ActiveTurnSteerHandle {
+    fn human_steer_allowed(&self, store: &Store, key: SessionKey, human: i64) -> Result<bool> {
+        store.human_steer_allowed(self.turn_id, key, human, self.attributed_root)
+    }
 }
 
 /// Keep downloaded steer inputs alive through their exact native execution.
@@ -377,6 +420,10 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
             external_bot_id,
+            config
+                .interaction
+                .as_ref()
+                .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled),
         )?;
         // A configured cold entry needs only owned metadata, never a priming turn.
         if let Some(profile) = &config.interaction {
@@ -470,9 +517,11 @@ impl App {
                 heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
                 heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
                 goal_recovery_wakeup: tokio::sync::Notify::new(),
+                handoff_ready: tokio::sync::Notify::new(),
                 config,
                 store,
                 telegram,
+                telegram_dispatchers: Default::default(),
                 codex,
                 bot_id,
                 bot_metadata: StdMutex::new(me),
@@ -483,6 +532,7 @@ impl App {
                 voice_shutdown: CancellationToken::new(),
                 session_defaults,
                 limits_cache: Mutex::new(None),
+                claude_runtime_cache: Mutex::new(execution_status::ClaudeRuntimeCache::default()),
                 history_page_cache: Mutex::new(HistoryPageCache::default()),
                 pending_approvals: Mutex::new(HashMap::new()),
                 pending_questions: Mutex::new(HashMap::new()),
@@ -494,6 +544,7 @@ impl App {
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
                 routing_runs: StdMutex::new(HashMap::new()),
+                matrix_foreground_runs: StdMutex::new(HashMap::new()),
                 worker_budget,
                 shutdown: CancellationToken::new(),
             }),
@@ -501,34 +552,74 @@ impl App {
         })
     }
 
-    pub async fn run(self) -> Result<()> {
-        self.start_gateway().await?;
+    pub async fn run(
+        self,
+        os_shutdown: impl std::future::Future<Output = ()>,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
+        let owner_shutdown = self.shared.shutdown.clone();
+        let shutdown = async move {
+            tokio::select! {
+                _ = os_shutdown => {}
+                _ = owner_shutdown.cancelled() => {}
+            }
+        };
+        tokio::pin!(shutdown);
+        self.start_gateway(
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let telegram = (self.shared.telegram.is_available()
             && !self.shared.config.telegram.external_polling)
             .then(|| self.clone());
         if let Some(adapter) = telegram {
-            if let Err(error) = adapter.run_telegram_ingress().await {
+            if let Err(error) = adapter.run_telegram_ingress(shutdown.as_mut()).await {
                 if self.shared.config.interaction.is_none() {
                     return Err(error);
                 }
                 tracing::error!(
                     "Telegram ingress stopped; DaimonGateway remains available: {error:#}"
                 );
-                shutdown_signal(self.shared.shutdown.clone()).await;
+                shutdown.await;
             }
         } else {
             tracing::info!("DaimonGateway running without embedded Telegram ingress");
-            shutdown_signal(self.shared.shutdown.clone()).await;
+            shutdown.await;
         }
         Ok(())
     }
 
-    async fn start_gateway(&self) -> Result<()> {
+    async fn start_gateway(
+        &self,
+        #[cfg(unix)] inherited_owner: Option<tokio::net::UnixListener>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(crate::interaction::InteractionConfig::resident_recovery_enabled)
+        {
+            for recovery in self.shared.store.resident_recoveries()? {
+                if routing::reserve_resident_recovery(&self.shared, &recovery.instruction) {
+                    self.worker_for_start(recovery.instruction.target, Some(recovery))
+                        .await?;
+                }
+            }
+        }
         artifact_outputs::recover(self.shared.clone())?;
         tribu::start(self.clone()).await?;
         nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
-        stopping::start_control_socket(self.clone()).await?;
+        backend::recover_rollout_originals(self).await;
+        stopping::start_control_socket(
+            self.clone(),
+            #[cfg(unix)]
+            inherited_owner,
+        )
+        .await?;
         let maintenance_app = self.clone();
         tokio::spawn(async move {
             if scoped_maintenance::recover(maintenance_app, maintenance_pending)
@@ -552,6 +643,11 @@ impl App {
         });
         let heartbeat_app = self.clone();
         let heartbeat_loop = tokio::spawn(async move {
+            // Reattach retained Codex output as soon as the new Gateway owns
+            // the store. The periodic maintenance loop remains its fallback.
+            if native_recovery::startup(&heartbeat_app).await.is_err() {
+                tracing::warn!("Startup native output recovery remains pending");
+            }
             heartbeat_app.run_instance_heartbeat_loop().await;
         });
         *self
@@ -581,6 +677,7 @@ impl App {
             self,
             &self.shared.shutdown,
             Duration::from_secs((Self::BACKGROUND_MAINTENANCE_INTERVAL_SECONDS / 2).max(1)),
+            &self.shared.handoff_ready,
         )
         .await;
     }
@@ -675,6 +772,9 @@ impl App {
             self.process_callback_query(callback).await?;
             return Ok(());
         }
+        let direct_human_text = update.direct_human_text;
+        let direct_human_attachment = update.direct_human_attachment;
+        let forwarded = update.forwarded_origin.is_some();
         let Some(message) = update.message else {
             return Ok(());
         };
@@ -758,8 +858,125 @@ impl App {
         {
             return Ok(());
         }
-        if voice::handle(self, &message, from.id).await? {
+        if voice::handle(self, &message, from.id, direct_human_attachment).await? {
             return Ok(());
+        }
+        if direct_human_text
+            && !message.has_own_attachment()
+            && routing::handle_telegram_handoff_reply(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                update.update_id,
+                text,
+            )?
+        {
+            return Ok(());
+        }
+        if let Some((engine, profile)) = routing::portable_topic(&self.shared, topic_key) {
+            if !forwarded
+                && !message.has_own_attachment()
+                && is_foreign_bot_command(text, self.shared.bot_username().as_deref())
+            {
+                return Ok(());
+            }
+            if direct_human_text
+                && self
+                    .shared
+                    .config
+                    .interaction
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.human_id == from.id)
+            {
+                if text.starts_with("/interaction") {
+                    routing::handle(self, &message, from.id, text).await?;
+                    return Ok(());
+                }
+                if let Some((command, args)) =
+                    normalize_command(text, self.shared.bot_username().as_deref())
+                {
+                    if matches!(
+                        command.as_str(),
+                        "/status" | "/interrupt" | "/stop" | "/new" | "/rename"
+                    ) {
+                        self.dispatch_command_text(&user, &message, text, None)
+                            .await?;
+                        return Ok(());
+                    }
+                    if matches!(command.as_str(), "/model" | "/effort" | "/think") {
+                        let value = (!args.trim().is_empty()).then(|| args.trim().to_owned());
+                        if command == "/model" {
+                            self.portable_model_command(
+                                &message, topic_key, from.id, engine, profile, value,
+                            )
+                            .await?;
+                        } else {
+                            self.portable_effort_command(
+                                &message, topic_key, from.id, engine, profile, value,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                    if engine == crate::interaction::ForegroundEngine::Claude && command == "/topic"
+                    {
+                        self.handle_new_topic(
+                            &user,
+                            &message,
+                            (!args.is_empty()).then_some(args),
+                            Some(update.update_id),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if engine == crate::interaction::ForegroundEngine::Claude
+                        && matches!(command.as_str(), "/cd" | "/pwd")
+                    {
+                        self.shared
+                            .store
+                            .conversation_request_binding(from.id, topic_key)?;
+                        let session = self
+                            .shared
+                            .store
+                            .get_session(topic_key)?
+                            .context("Selected topic is unavailable")?;
+                        let reply = if command == "/pwd" {
+                            self.topic_workspace_description(&session, from.id)?
+                        } else {
+                            match validate_directory(&args) {
+                                Ok(path) => {
+                                    self.shared
+                                        .store
+                                        .set_owned_session_cwd(topic_key, from.id, &path)?;
+                                    self.shared.store.audit(
+                                        Some(from.id),
+                                        "session_cd",
+                                        serde_json::json!({"chat_id": topic_key.chat_id,
+                                            "thread_id": topic_key.thread_id, "cwd":path}),
+                                    )?;
+                                    format!("Workspace set to {}.", path.display())
+                                }
+                                Err(error) => error.to_string(),
+                            }
+                        };
+                        self.send_plain_status(message.chat.id, message.message_thread_id, &reply)
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            return routing::handle_portable_topic(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                (direct_human_text, direct_human_attachment),
+                forwarded,
+                engine,
+                profile,
+            )
+            .await;
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {
             return Ok(());
@@ -791,7 +1008,15 @@ impl App {
         if routing::handle(self, &message, from.id, text).await? {
             return Ok(());
         }
-        if self.dispatch_command_text(&user, &message, text).await? {
+        if self
+            .dispatch_command_text(
+                &user,
+                &message,
+                text,
+                direct_human_text.then_some(update.update_id),
+            )
+            .await?
+        {
             return Ok(());
         }
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
@@ -1002,7 +1227,7 @@ impl App {
         }
         if let Some(command_text) = data.strip_prefix("cmd:") {
             let _ = self
-                .dispatch_command_text(&user, &message, command_text)
+                .dispatch_command_text(&user, &message, command_text, None)
                 .await?;
         }
         Ok(())
@@ -1054,6 +1279,7 @@ impl App {
         user: &crate::models::UserRecord,
         message: &Message,
         text: &str,
+        update: Option<i64>,
     ) -> Result<bool> {
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
         let Some((command, args)) = normalize_command(text, self.shared.bot_username().as_deref())
@@ -1089,7 +1315,7 @@ impl App {
             )
             .await?;
         }
-        self.handle_command(user, message, session_key, parsed)
+        self.handle_command(user, message, session_key, parsed, update)
             .await?;
         Ok(true)
     }
@@ -1100,8 +1326,20 @@ impl App {
         message: &Message,
         session_key: SessionKey,
         parsed: ParsedInput,
+        update: Option<i64>,
     ) -> Result<()> {
         match parsed {
+            ParsedInput::Forward(text)
+                if crate::interaction::arbiter::refused_control(&text)
+                    && goals::arbiter_goal_refused(&self.shared, session_key) =>
+            {
+                self.send_plain_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    goals::ARBITER_GOAL_REFUSAL,
+                )
+                .await?;
+            }
             ParsedInput::Forward(text) => {
                 let session = self.ensure_session(session_key, user.tg_user_id)?;
                 let request = TurnRequest {
@@ -1188,7 +1426,7 @@ impl App {
                     }
                 }
                 BridgeCommand::Topic { title } => {
-                    self.handle_new_topic(user, message, title).await?;
+                    self.handle_new_topic(user, message, title, update).await?;
                 }
                 BridgeCommand::Rename { title } => {
                     self.rename_session(user, message, &title, true).await?;
@@ -1283,10 +1521,10 @@ impl App {
                 }
                 BridgeCommand::Pwd => {
                     let session = self.ensure_session(session_key, user.tg_user_id)?;
-                    self.send_status(
+                    self.send_plain_status(
                         message.chat.id,
                         message.message_thread_id,
-                        &format!("`{}`", session.cwd.display()),
+                        &self.topic_workspace_description(&session, user.tg_user_id)?,
                     )
                     .await?;
                 }
@@ -1442,6 +1680,85 @@ impl App {
                         )
                         .await?;
                     } else {
+                        if let Some(profile) = self.shared.config.interaction.as_ref()
+                            && let Some((engine, _)) =
+                                routing::portable_topic(&self.shared, session_key)
+                        {
+                            let session = self.ensure_session(session_key, user.tg_user_id)?;
+                            let (started, queued) = self.shared.store.routed_portable_status(
+                                session.id,
+                                user.tg_user_id,
+                                engine.name(),
+                            )?;
+                            let harness = match engine {
+                                crate::interaction::ForegroundEngine::Claude => "Claude Code",
+                                crate::interaction::ForegroundEngine::Antigravity => "Antigravity",
+                                crate::interaction::ForegroundEngine::Goose => "Goose",
+                                crate::interaction::ForegroundEngine::Muse => "Muse Code",
+                                crate::interaction::ForegroundEngine::Qwen => "Qwen Code",
+                                crate::interaction::ForegroundEngine::MiniMax => "MiniMax Code",
+                            };
+                            let activity = if started.is_some() {
+                                "working on a message"
+                            } else {
+                                "idle"
+                            };
+                            let mut text =
+                                format!("{harness} is {activity}. Messages waiting: {queued}.");
+                            if let Some(started) = started
+                                .as_deref()
+                                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                            {
+                                let age =
+                                    (chrono::Utc::now().timestamp() - started.timestamp()).max(0);
+                                text.push_str(&format!(" Elapsed: {}m {}s.", age / 60, age % 60));
+                            }
+                            let runtime =
+                                execution_status::portable_runtime(&self.shared, profile, engine)
+                                    .await
+                                    .for_topic(Some(session.id));
+                            let next = model_selection::next_turn(
+                                &self.shared,
+                                session_key,
+                                session.id,
+                                engine,
+                            )
+                            .await?;
+                            if let Some(model) = next.model.as_deref() {
+                                text.push_str(&format!("\nNext turn: {model}"));
+                                if let Some(effort) = next.effort.as_deref() {
+                                    text.push_str(&format!(" · {effort}"));
+                                }
+                                if next.model_selected || next.effort_selected {
+                                    text.push_str(" (selected in this topic)");
+                                }
+                            }
+                            if let Some(observed) =
+                                self.shared.store.last_native_model(session.id)?
+                            {
+                                text.push_str(&format!("\nLast reply came from: {observed}"));
+                            }
+                            if let Some(weekly) = runtime["weekly_available_percent"].as_f64() {
+                                text.push_str(&format!("\n{weekly:.0}% weekly left"));
+                            }
+                            if let Some(available) = runtime["session_available_percent"].as_f64() {
+                                text.push_str(&format!(
+                                    "\n{available:.0}% left in the 5-hour window"
+                                ));
+                                if let Some(reset) = runtime["session_resets_at"]
+                                    .as_i64()
+                                    .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
+                                {
+                                    text.push_str(&format!(
+                                        " · resets {} UTC",
+                                        reset.format("%H:%M")
+                                    ));
+                                }
+                            }
+                            self.send_status(message.chat.id, message.message_thread_id, &text)
+                                .await?;
+                            return Ok(());
+                        }
                         let session = self.ensure_resolved_session(session_key, user.tg_user_id)?;
                         let uncertain = self
                             .shared
@@ -1516,8 +1833,13 @@ impl App {
                     self.send_plain_status(message.chat.id, message.message_thread_id, &text)
                         .await?;
                 }
-                BridgeCommand::Stop => {
-                    if self.stop_session(session_key).await {
+                command @ (BridgeCommand::Stop | BridgeCommand::Interrupt) => {
+                    let requested = if matches!(command, BridgeCommand::Interrupt) {
+                        self.interrupt_session(session_key).await
+                    } else {
+                        self.stop_session(session_key).await
+                    };
+                    if requested {
                         self.send_status(
                             message.chat.id,
                             message.message_thread_id,
@@ -2080,7 +2402,23 @@ impl App {
         };
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
         let session = self.ensure_session(session_key, user.tg_user_id)?;
-        self.shared.store.clear_session_conversation(session_key)?;
+        if routing::portable_topic(&self.shared, session_key).is_some() {
+            if !self
+                .shared
+                .store
+                .clear_idle_portable_conversation(session_key, user.tg_user_id)?
+            {
+                self.send_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    "This topic is busy or held. Use /new when it is ready for a new session.",
+                )
+                .await?;
+                return Ok(());
+            }
+        } else {
+            self.shared.store.clear_session_conversation(session_key)?;
+        }
         if let Some(title) = title {
             // Reuse /rename for both surfaces after clearing only this binding.
             // An unbound native session receives its saved title at first start.
@@ -2090,7 +2428,7 @@ impl App {
             message.chat.id,
             message.message_thread_id,
             &format!(
-                "Fresh Codex session armed for this topic.\ncwd=`{}`",
+                "The next message will start a fresh session in this topic.\ncwd=`{}`",
                 session.cwd.display()
             ),
         )
@@ -2098,11 +2436,130 @@ impl App {
         Ok(())
     }
 
+    fn validate_independent_topic_workspace(path: &Path) -> Result<PathBuf> {
+        let path = validate_directory(path.to_str().context("Invalid topic workspace")?)?;
+        anyhow::ensure!(
+            path.to_str().is_some_and(|value| value.len() <= 4096),
+            "Invalid canonical topic workspace"
+        );
+        Ok(path)
+    }
+
+    fn allocate_topic_workspace(
+        &self,
+        root: &Path,
+        title: &str,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<PathBuf> {
+        self.reserve_topic_workspace(root, title, key, human, None)
+    }
+
+    fn reserve_topic_workspace(
+        &self,
+        root: &Path,
+        title: &str,
+        key: SessionKey,
+        human: i64,
+        existing_session: Option<i64>,
+    ) -> Result<PathBuf> {
+        let mut label = String::new();
+        for ch in title.chars() {
+            if label.len() + ch.len_utf8() > 96 {
+                break;
+            }
+            label.push(if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            });
+        }
+        let label = label.trim_matches([' ', '_', '-']);
+        let label = if label.is_empty() { "Topic" } else { label };
+        let (path, claim) = if let Some((path, claim)) =
+            self.shared
+                .store
+                .topic_folder_claim_for(key, human, existing_session)?
+        {
+            anyhow::ensure!(
+                path.parent() == Some(root),
+                "Topic folder is outside its retained root"
+            );
+            (path, claim)
+        } else {
+            let path = root.join(format!("{label}--{}-{}", key.chat_id, key.thread_id));
+            match fs::symlink_metadata(&path) {
+                Ok(_) => bail!("The new topic folder is already in use"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Could not inspect the topic folder"),
+            }
+            if existing_session.is_none() {
+                self.ensure_session(key, human)?;
+            }
+            let claim =
+                self.shared
+                    .store
+                    .reserve_topic_folder(key, human, &path, existing_session)?;
+            (path, claim)
+        };
+        anyhow::ensure!(
+            path.to_str().is_some_and(|value| value.len() <= 4096),
+            "Allocated topic workspace path is too long"
+        );
+        if let Some(expected) = existing_session {
+            anyhow::ensure!(
+                self.shared
+                    .store
+                    .topic_folder_claim_for(key, human, Some(expected))?
+                    == Some((path.clone(), claim.clone())),
+                "Topic ownership or binding changed during adoption"
+            );
+        }
+        creation::publish_workspace_folder(root, &path, &claim)?;
+        Ok(path)
+    }
+
+    fn apply_independent_topic_workspace(
+        &self,
+        template: &mut crate::models::SessionRecord,
+        cwd: PathBuf,
+    ) {
+        template.cwd = cwd;
+        template.add_dirs = self.shared.session_defaults.add_dirs.clone();
+        template.session_prompt = self.shared.session_defaults.session_prompt.clone();
+    }
+
+    fn topic_workspace_description(
+        &self,
+        session: &crate::models::SessionRecord,
+        human: i64,
+    ) -> Result<String> {
+        let cwd = session.cwd.display();
+        Ok(match self.shared.store.topic_folder(session.key, human)? {
+            Some(folder) => format!(
+                "Conversation folder: {}\nWorking directory: {cwd}",
+                folder.display()
+            ),
+            None => cwd.to_string(),
+        })
+    }
+
     fn initialize_topic_session(
         &self,
         key: SessionKey,
         user_id: i64,
         template: &crate::models::SessionRecord,
+    ) -> Result<()> {
+        self.initialize_topic_session_with_folder(key, user_id, template, None, None)
+    }
+
+    fn initialize_topic_session_with_folder(
+        &self,
+        key: SessionKey,
+        user_id: i64,
+        template: &crate::models::SessionRecord,
+        folder: Option<&Path>,
+        creation: Option<&str>,
     ) -> Result<()> {
         let destination = self.ensure_session(key, user_id)?;
         if destination.busy || destination.codex_thread_id.is_some() {
@@ -2124,9 +2581,23 @@ impl App {
             inherited.model = self.shared.session_defaults.model.clone();
             inherited.reasoning_effort = self.shared.session_defaults.reasoning_effort.clone();
         }
-        self.shared
-            .store
-            .apply_empty_session_template(key, &inherited, user_id)?;
+        if let Some(folder) = folder {
+            if destination.cwd != self.shared.session_defaults.cwd && destination.cwd != folder {
+                inherited.cwd = destination.cwd.clone();
+            }
+            self.shared.store.apply_new_topic_folder_template(
+                key,
+                &inherited,
+                user_id,
+                folder,
+                &destination.cwd,
+                creation,
+            )?;
+        } else {
+            self.shared
+                .store
+                .apply_empty_session_template(key, &inherited, user_id)?;
+        }
         Ok(())
     }
 
@@ -2424,6 +2895,7 @@ impl App {
         user: &crate::models::UserRecord,
         message: &Message,
         title: Option<String>,
+        update: Option<i64>,
     ) -> Result<()> {
         let target_chat_id = self
             .shared
@@ -2455,12 +2927,63 @@ impl App {
 
         let current_key = SessionKey::new(message.chat.id, message.message_thread_id);
         let current = self.ensure_session(current_key, user.tg_user_id)?;
-        let topic_name = title
+        let title = title
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty());
+        let topic_name = title
             .map(str::to_string)
             .unwrap_or_else(|| format!("Telecodex {}", Utc::now().format("%Y-%m-%d %H:%M:%S")));
+        let workspace_profile = self.shared.config.interaction.as_ref().filter(|profile| {
+            profile.human_id == user.tg_user_id && profile.chat_id == target_chat_id
+        });
+        let workspace_root = workspace_profile
+            .and_then(|profile| profile.topic_workspace_root.as_deref())
+            .map(Self::validate_independent_topic_workspace)
+            .transpose()?;
+        if workspace_root.is_some() && update.is_none() {
+            self.send_plain_status(
+                message.chat.id,
+                message.message_thread_id,
+                "Send /topic directly as a text message to create a conversation.",
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some(update) = update
+            && let Some((operation, claimed)) = self.shared.store.prepare_direct_topic(
+                current_key,
+                user.tg_user_id,
+                update,
+                (&topic_name, title.is_none()),
+                target_chat_id,
+                workspace_root.as_deref(),
+            )?
+        {
+            let id = operation["id"].as_str().context("Missing creation ID")?;
+            if claimed {
+                if let Err(error) =
+                    creation::complete_direct_topic(self, user.tg_user_id, &operation).await
+                {
+                    tracing::warn!(%id, %error, "Direct topic creation paused");
+                    self.send_plain_status(message.chat.id, message.message_thread_id,
+                        "I couldn't finish setting up the new conversation. I'll keep the original request for recovery.").await?;
+                    return Ok(());
+                }
+            } else {
+                self.send_plain_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    "I already have that conversation request.",
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        let workspace = workspace_profile
+            .and_then(|profile| profile.independent_topic_workspace.as_deref())
+            .map(Self::validate_independent_topic_workspace)
+            .transpose()?;
         let topic = self
             .create_catalogued_topic(target_chat_id, &topic_name)
             .await
@@ -2470,6 +2993,9 @@ impl App {
         template.session_title = Some(topic.name.clone());
         template.codex_thread_id = None;
         template.force_fresh_thread = true;
+        if let Some(workspace) = workspace {
+            self.apply_independent_topic_workspace(&mut template, workspace);
+        }
         self.initialize_topic_session(session_key, user.tg_user_id, &template)?;
         self.send_status(
             target_chat_id,
@@ -2723,6 +3249,9 @@ impl App {
         let Some(active) = active else {
             return Ok(false);
         };
+        if !active.human_steer_allowed(&self.shared.store, session_key, from_user_id)? {
+            return Ok(false);
+        }
         let admission_epoch = stopping::input_epoch(&self.shared, session_key)?;
 
         let update_id = HUMAN_UPDATE_ID.try_with(|id| *id).ok();
@@ -2772,7 +3301,18 @@ impl App {
                     .collect(),
                 admission_check: Some({
                     let shared = self.shared.clone();
+                    let local = active.turn_id;
+                    let attributed_root = active.attributed_root;
                     crate::codex::SteerInputAdmission::Sync(Arc::new(move || {
+                        anyhow::ensure!(
+                            shared.store.human_steer_allowed(
+                                local,
+                                session_key,
+                                from_user_id,
+                                attributed_root
+                            )?,
+                            "Human steering admission changed"
+                        );
                         shared
                             .store
                             .voice_validate(update_id, session_key, from_user_id)
@@ -2837,6 +3377,15 @@ impl App {
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
+        self.worker_for_start(key, None).await
+    }
+
+    async fn worker_for_start(
+        &self,
+        key: SessionKey,
+        #[cfg(target_os = "linux")] recovery: Option<crate::store::ResidentRecovery>,
+        #[cfg(not(target_os = "linux"))] _recovery: Option<()>,
+    ) -> Result<SessionWorkerHandle> {
         let mut workers = self.workers.lock().await;
         if let Some(existing) = workers.get(&key).cloned() {
             return Ok(existing);
@@ -2854,7 +3403,39 @@ impl App {
 
         let shared = self.shared.clone();
         let workers = Arc::downgrade(&self.workers);
+        #[cfg(target_os = "linux")]
+        let recovered_sender = tx.clone();
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(recovery) = recovery
+                && let Some(recovery_workers) = workers.upgrade()
+            {
+                let recovery_app = App {
+                    shared: shared.clone(),
+                    workers: recovery_workers,
+                };
+                let key = recovery.instruction.target;
+                let human = recovery.instruction.human_id;
+                let id = recovery.instruction.id.clone();
+                let outcome =
+                    foreground::recover_resident_turn(&recovery_app, recovery, &cancel).await;
+                *cancel.lock().expect("cancel mutex poisoned") = None;
+                match outcome {
+                    Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
+                        &recovery_app,
+                        key,
+                        &id,
+                        human,
+                        None,
+                        &recovered_sender,
+                    ),
+                    Ok(()) => {}
+                    Err(_) => {
+                        routing::suspend_resident_recovery(&shared, key, &id);
+                        tracing::warn!("Resident turn is retained for reconciliation");
+                    }
+                }
+            }
             let mut pending = std::collections::VecDeque::new();
             loop {
                 let turn = match pending.pop_front() {
@@ -2881,7 +3462,12 @@ impl App {
                             })
                         })
                 {
-                    continue; // A pending copy may already have joined a native turn.
+                    // A pending copy may already have joined a native turn. If
+                    // instead it left a reservation with no turn, release it.
+                    if let Some(id) = turn.interaction.as_deref() {
+                        routing::release_unstarted(&app, key, id, turn.request.from_user_id, &tx);
+                    }
+                    continue;
                 }
                 // A routed capacity wait must not occupy the native writer's
                 // input queue. A later ordinary input can start that writer;
@@ -2914,6 +3500,28 @@ impl App {
                 let nexus_id = turn.nexus.clone();
                 let merge_id = turn.merge.clone();
                 let conversation_input_id = turn.conversation_input.clone();
+                let portable = conversation_input_id
+                    .as_deref()
+                    .and_then(|id| {
+                        shared
+                            .store
+                            .conversation_input_read(requester, target, id)
+                            .ok()
+                    })
+                    .is_some_and(|input| input.portable.is_some());
+                let portable = portable
+                    || turn
+                        .interaction
+                        .as_deref()
+                        .and_then(|id| {
+                            shared
+                                .store
+                                .interaction_instruction(id, requester)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|input| input.target_execution)
+                        .is_some_and(|binding| binding.harness.is_portable());
                 if let Some(id) = conversation_input_id.as_deref() {
                     let _slot = steer.lock().expect("steer mutex poisoned");
                     match shared
@@ -3017,9 +3625,10 @@ impl App {
                 // A context return may have started a distinct physical turn
                 // just as this collector completed. Attach that exact writer
                 // now; waiting for maintenance would leave its tools unanswered.
-                if native_recovery::attach_foreground(&app, requester, target)
-                    .await
-                    .is_err()
+                if !portable
+                    && native_recovery::attach_foreground(&app, requester, target)
+                        .await
+                        .is_err()
                 {
                     tracing::warn!("Exact foreground collector remains pending; no input replayed");
                 }
@@ -3039,6 +3648,10 @@ impl App {
             tracing::warn!("Local dependency withdrawal could not be confirmed");
             return false;
         }
+        self.interrupt_session(key).await
+    }
+
+    async fn interrupt_session(&self, key: SessionKey) -> bool {
         let handle = self.workers.lock().await.get(&key).cloned();
         let Some(handle) = handle else {
             return false;
@@ -3168,37 +3781,27 @@ impl App {
 
 /// Returns whether a Telegram message can safely be appended to an in-flight text turn.
 fn is_text_only_steer_candidate(message: &Message, text: &str) -> bool {
-    !text.is_empty()
-        && message.photo.is_empty()
-        && message.document.is_none()
-        && message.audio.is_none()
-        && message.voice.is_none()
-        && message.video.is_none()
-        && message.sticker.is_none()
-        && message
-            .reply_to_message
-            .as_ref()
-            .is_none_or(|reply| reply.sticker.is_none())
+    !text.is_empty() && message.is_text_only()
 }
 
-pub(crate) async fn shutdown_signal(shutdown: CancellationToken) {
+pub(crate) fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
         let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-            _ = shutdown.cancelled() => {}
+            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = shutdown.cancelled() => {}
-        }
+    async {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

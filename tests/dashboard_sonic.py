@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from dashboard.app import create_app
@@ -106,18 +107,45 @@ topic_id=8
         response=self.client.get(url,headers=self.owner)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['items'][0]['text'],'Retained worker result')
+        api='/api/gateway/v1/topics/'+worker['id']
+        self.assertEqual(self.client.get(api+'/history').status_code,401)
+        first=self.client.get(api+'/history',headers=self.owner).json()
+        self.assertEqual(first['items'],response.json()['items'])
+        with history.open('a') as stream:
+            stream.write(json.dumps({'type':'response_item','payload':{'type':'message','role':'assistant',
+                'content':[{'type':'output_text','text':'The next result'}]}})+'\n')
+
+        async def one_change(_paths):
+            yield {'conversation'}
+
+        with patch('dashboard.gateway_client.changes',one_change):
+            initial=self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':first['resume']})
+            self.assertEqual(initial.status_code,200,initial.text)
+            self.assertIn('The next result',initial.text)
+            self.assertNotIn('Retained worker result',initial.text)
+            event_id=next(line.removeprefix('id: ') for line in initial.text.splitlines() if line.startswith('id: '))
+            repeated=self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':event_id})
+            self.assertNotIn('event: history',repeated.text)
         self.assertIsNone(self.provider.native,'Reading a selected history must not open native processes')
+        for failure in (ConnectionResetError(),sqlite3.OperationalError('database is locked')):
+            with self.subTest(failure=type(failure).__name__), patch.object(self.provider,'session_view',side_effect=failure):
+                self.assertEqual(self.client.get(url,headers=self.owner).status_code,503)
+        self.assertEqual(self.client.get(url,headers=self.owner).json()['items'][0],response.json()['items'][0])
         self.assertEqual(self.client.get('/api/interaction/sessions/'+'f'*24,headers=self.owner).status_code,409)
         grants=Grants(self.config,self.provider);output=self.root/'history-device.json'
         enrolled=grants.enroll('History device',output,3600)
         device=json.loads(output.read_text());headers={'authorization':device['authorization']}
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,403)
         grants.workspace(enrolled['grant_id'],True)
         self.assertEqual(self.client.get(url,headers=headers).status_code,200)
+        self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,200)
         grants.workspace(enrolled['grant_id'],False)
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        self.assertEqual(self.client.get(api+'/events',headers={**headers,'Last-Event-ID':event_id}).status_code,403)
         history.write_text(json.dumps({'type':'session_meta','payload':{'id':'foreign'}})+'\n')
         self.assertEqual(self.client.get(url,headers=self.owner).status_code,409)
+        self.assertEqual(self.client.get(api+'/events',headers={**self.owner,'Last-Event-ID':event_id}).status_code,409)
         history.unlink();history.symlink_to(self.root/'outside.jsonl')
         history.resolve().write_text(json.dumps({'type':'session_meta','payload':{'id':'worker'}})+'\n')
         self.assertEqual(self.client.get(url,headers=self.owner).status_code,409)
@@ -135,6 +163,7 @@ topic_id=8
         reply={'source':'session:2','revision':'b'*64}
         body={'id':str(uuid.uuid4()),'binding':'a'*64,'text':'Frozen original','reply':reply}
         self.assertEqual(self.client.post('/api/interaction/inputs',json=body,headers=headers).status_code,403)
+        self.assertEqual(self.client.post('/api/gateway/v1/originals',json=body,headers=headers).status_code,403)
         voice={**headers,'content-type':'audio/wav','x-input-id':str(uuid.uuid4()),'x-input-binding':'a'*64,'x-audio-sha256':'c'*64,'x-reply-source':reply['source'],'x-reply-revision':reply['revision']}
         self.assertEqual(self.client.post('/api/interaction/voice',content=b'RIFF',headers=voice).status_code,403)
         self.assertFalse(permitted('GET','/api/interaction/sessions','monitor_readonly',workspace_access=True))
@@ -150,10 +179,85 @@ topic_id=8
                 with TestClient(create_app(self.config,self.provider,lambda raw,bot:int(raw)),base_url=self.config['origin']) as client:
                     client.cookies.set('__Host-home','h'*43)
                     self.assertEqual(client.get('/api/interaction/sessions').status_code,expected)
+                    self.assertEqual(client.get('/api/interaction/sessions?projection=holodeck').status_code,expected)
             identity['actor']['ref']='human:telegram:101'
             with TestClient(create_app(self.config,self.provider,lambda raw,bot:int(raw)),base_url=self.config['origin']) as client:
                 client.cookies.set('__Host-home','h'*43)
                 self.assertEqual(client.get('/api/interaction/sessions').status_code,403)
+
+    def test_topic_rooms_resolve_current_owned_topics_without_native_history(self):
+        self.destinations=[{'audio_key':'100:7','destination':{'source':'session:2','revision':'b'*64}},
+                           {'audio_key':'100:8','destination':{'source':'session:3','revision':'c'*64}}]
+        url='/api/interaction/sessions?projection=holodeck'
+        self.assertEqual(self.client.get(url).status_code,401)
+        with patch.object(self.provider,'topic_rooms',wraps=self.provider.topic_rooms) as project_read:
+            response=self.client.get(url,headers=self.owner)
+        project_read.assert_called_once_with(None)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+        self.assertEqual(response.json()['schema'],'daimon.topic-rooms/v1')
+        rooms={row['title']:row for row in response.json()['rooms']}
+        self.assertEqual(set(rooms),{'Entry','Worker'})
+        worker=rooms['Worker']
+        self.assertEqual(set(worker),{'title','room','general','direct_available'})
+        self.assertTrue(worker['direct_available'])
+        self.assertTrue(rooms['Entry']['general'])
+        foreign=self.provider.logical_topic_ref(101,3,100,8)
+        self.assertEqual(self.client.get(url+'&room='+foreign,headers=self.owner).status_code,404)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE sessions SET codex_thread_id='new-harness-thread' WHERE id=2")
+            db.commit()
+        opened=self.client.get(url+'&room='+worker['room'],headers=self.owner)
+        self.assertEqual(opened.json()['rooms'],[worker])
+        target={'chat_id':100,'thread_id':7}
+        repositories=[{'project':str(uuid.uuid4()),'repository':str(uuid.uuid4()),'label':'Story','commit':'a'*40}]
+        def with_projects(command):
+            if command.startswith('input topic-projects '):
+                self.assertEqual(command,'input topic-projects {"chat_id":100,"thread_id":7}')
+                return {'schema':'daimon.topic-projects/v1','target':target,'repositories':repositories}
+            return self.presentation(command)
+        self.provider.presentation.side_effect=with_projects
+        self.assertEqual(self.provider.topic_rooms(worker['room'],include_projects=True)['rooms'][0]['projects'],
+                         {'repositories':repositories,'next':None,'restarted':False})
+        initial=self.provider.topic_rooms(worker['room'],include_projects=True)['rooms'][0]
+        self.assertEqual(initial['work'],{'execution':'unknown','question':False,'result':False})
+        self.observation['observations']['100:7']['native']='new-harness-thread'
+        self.observation['observations']['100:7']['observed_at']=time.time()
+        self.save()
+        self.assertEqual(self.provider.topic_rooms(worker['room'],include_projects=True)['rooms'][0]['work'],
+                         {'execution':'working','question':True,'result':False})
+        self.destinations[0]['result_available']=True
+        # The actual retained-result reader joins canonical items in the owned session.
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript('''ALTER TABLE turns ADD COLUMN id INTEGER;
+                CREATE TABLE interaction_native_messages(item_id TEXT, local_turn INTEGER,
+                    native_thread TEXT, phase TEXT);
+                INSERT INTO turns VALUES(2,100,'2026-11-28T10:00:00Z',1);
+                INSERT INTO interaction_native_messages VALUES('receipt',1,'new-harness-thread','final_answer');''')
+        self.observation['observations']['100:7']['observed_at']=time.time()-30
+        self.save()
+        self.assertEqual(self.provider.topic_rooms(worker['room'],include_projects=True)['rooms'][0]['work'],
+                         {'execution':'unknown','question':False,'result':True})
+        catalog=self.provider.topic_rooms(include_projects=True)['rooms']
+        self.assertTrue(all('projects' not in room and 'work' not in room for room in catalog))
+        row=repositories[0]
+        historical={**row,'commit':'b'*40}
+        selection={key:row[key] for key in ('project','repository')}
+        selection['evidence']=[{'repository':row['repository'],'commit':historical['commit']}]
+        def with_evidence(command):
+            if command.startswith('input topic-projects '):
+                self.assertEqual(json.loads(command.removeprefix('input topic-projects ')),{**target,**selection})
+                return {'schema':'daimon.topic-projects/v1','target':target,'project':row['project'],
+                        'repositories':repositories,'evidence':[historical]}
+            return self.presentation(command)
+        self.provider.presentation.side_effect=with_evidence
+        evidence=self.provider.topic_rooms(worker['room'],include_projects=True,project_selection=selection)
+        self.assertEqual(evidence['rooms'][0]['projects']['evidence'],[historical])
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute('UPDATE sessions SET creator_user_id=101 WHERE id=2')
+            db.commit()
+        self.assertEqual(self.client.get(url+'&room='+worker['room'],headers=self.owner).status_code,404)
+        self.assertIsNone(self.provider.native)
 
     def test_workspace_joins_only_native_owned_destination_references_and_validates_shape(self):
         self.destinations=[{'audio_key':'100:7','destination':{'source':'session:2','revision':'b'*64}},

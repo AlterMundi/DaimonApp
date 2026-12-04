@@ -1,8 +1,31 @@
 //! Attributed, bounded local session dependencies, separate from human speech.
 use super::*;
-use crate::interaction::{Instruction, RequestRelation, SourceInput};
+use crate::interaction::session_hold::{
+    HoldCondition, HoldPhase, HoldReceipt, HoldSpec, HoldStart,
+};
+use crate::interaction::{InputReference, Instruction, RequestRelation, SourceInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub(super) mod acknowledgements;
+pub(super) mod arbiter;
+pub(super) mod holds;
+
+pub(crate) const MAX_LOCAL_SESSION_DEPENDENCIES: i64 = 16;
+
+#[derive(Debug)]
+pub(crate) struct SessionDependencyLimit;
+
+impl std::fmt::Display for SessionDependencyLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The original reached its limit of {MAX_LOCAL_SESSION_DEPENDENCIES} local dependencies"
+        )
+    }
+}
+
+impl std::error::Error for SessionDependencyLimit {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRequest {
@@ -15,7 +38,230 @@ pub struct SessionRequest {
     pub target_instruction: String,
     pub epoch: String,
     pub return_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_to_topic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hold: Option<HoldReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admitted_instruction: Option<String>,
     pub phase: String,
+}
+
+impl SessionRequest {
+    pub(crate) fn held_terminal_result(&self) -> Option<Value> {
+        let hold = self.hold.as_ref()?;
+        let state = match hold.phase {
+            HoldPhase::Canceled => "hold_canceled",
+            HoldPhase::Expired => "hold_expired",
+            _ => return None,
+        };
+        Some(json!({
+            "kind":"session_result",
+            "origin":"gateway_hold",
+            "status":state,
+            "request_id":self.id,
+            "result_id":hold.result_id?,
+            "settled_at":hold.settled_at?,
+            "return_instruction":self.return_instruction,
+            "cancellation_original":hold.cancellation_original,
+        }))
+    }
+}
+
+pub(super) fn progress_event(request: &str, result: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("local-progress:{request}:{result}").as_bytes(),
+    )
+    .to_string()
+}
+
+fn result_status_on(
+    conn: &Connection,
+    delivery: &crate::interaction::Delivery,
+    result: &str,
+    helper: &Instruction,
+) -> Result<Option<&'static str>> {
+    if delivery.internal == Some(true)
+        && !delivery.declared
+        && helper.phase == crate::interaction::TransportPhase::Accepted
+        && helper.native_input_accepted
+        && let Some(receipt) = helper.claude_goal_control.as_ref()
+            .and_then(|control| control["receipt"].as_str())
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results
+               WHERE id=?1 AND local_turn=?2 AND native_thread=?3 AND native_turn=?4 AND item_id=?5)",
+            params![result, helper.local_turn, helper.native_thread, helper.native_turn,
+                format!("claude-correction:{}:{receipt}", helper.id)],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Some("goal_control_confirmed"));
+    }
+    let (current, correction) = super::routing::delivery_freshness(conn, delivery)?;
+    if correction || (delivery.declared && (!current || !delivery.covered.contains(&helper.id))) {
+        return Ok(None);
+    }
+    if delivery.completed {
+        return Ok(current.then_some("completed"));
+    }
+    if delivery.declared {
+        let deferred = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results r
+             JOIN json_each(r.claim,'$.deferred') f ON f.value=?2 WHERE r.id=?1)",
+            params![result, helper.id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if deferred {
+            return Ok(Some("progress"));
+        }
+    }
+    // A native final item can inform its caller without claiming task completion.
+    // Without a coverage claim it must match the helper's exact accepted turn.
+    let exact = delivery.internal == Some(true)
+        && helper.phase == crate::interaction::TransportPhase::Accepted
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results
+             WHERE id=?1 AND local_turn=?2 AND native_thread=?3 AND native_turn=?4
+               AND length(trim(body))>0)",
+            params![
+                result,
+                helper.local_turn,
+                helper.native_thread,
+                helper.native_turn
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+    Ok(exact.then_some("final_unconfirmed"))
+}
+
+// An exact completed pin can qualify the same read without admitting a turn.
+pub(super) fn pinned_portable_returns_ready_on(
+    conn: &Connection,
+    caller: SessionKey,
+    human: i64,
+    pinned_turn: i64,
+    returns: &[String],
+) -> Result<bool> {
+    for id in returns {
+        let Some(call) = session_requests_on(conn, caller, human, Some(id))?.pop() else {
+            return Ok(false);
+        };
+        if portable_result_on(conn, &call, pinned_turn, "completed")?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(!returns.is_empty())
+}
+
+fn portable_result_on(
+    conn: &Connection,
+    selected: &SessionRequest,
+    current_local: i64,
+    phase: &str,
+) -> Result<Option<Value>> {
+    if !matches!(selected.phase.as_str(), "requested" | "returned")
+        || current_epoch(conn, selected.human)? != selected.epoch
+    {
+        return Ok(None);
+    }
+    let parent = instruction_on(conn, &selected.parent_instruction, selected.human)?;
+    if parent.target != selected.caller
+        || !(parent.phase == crate::interaction::TransportPhase::Accepted
+            || (parent.phase == crate::interaction::TransportPhase::Uncertain
+                && parent.native_input_accepted)
+            || (parent.phase == crate::interaction::TransportPhase::Submitting
+                && phase == "running"
+                && parent.local_turn == Some(current_local)))
+    {
+        return Ok(None);
+    }
+    let bound: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns old JOIN turns live ON live.id=?1
+            JOIN sessions s ON s.id=old.session_id
+            JOIN conversation_entry_generations g ON g.session_id=s.id
+            JOIN users h ON h.tg_user_id=s.creator_user_id
+            JOIN interaction_session_requests request ON request.id=?8 AND request.human_id=h.tg_user_id
+              AND request.caller_chat=s.chat_id AND request.caller_topic=s.thread_id
+              AND request.parent_instruction=?7 AND request.target_instruction=?9
+              AND request.phase IN ('requested','returned')
+            WHERE old.id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND h.tg_user_id=?5
+              AND h.allowed=1 AND old.from_user_id=?5 AND live.from_user_id=?5
+              AND old.session_id=live.session_id AND old.execution_generation=g.generation
+              AND live.execution_generation=g.generation AND live.status=?10
+                  AND (?10='running' OR live.native_thread_id=old.native_thread_id)
+              AND old.execution_harness='claude' AND live.execution_harness='claude'
+              AND json_extract(old.execution_body,'$.beingRef')=json_extract(live.execution_body,'$.beingRef')
+              AND json_extract(old.execution_body,'$.embodimentId')=json_extract(live.execution_body,'$.embodimentId')
+              AND json_extract(old.execution_body,'$.incarnationId')=json_extract(live.execution_body,'$.incarnationId')
+              AND old.native_thread_id=?6
+              AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=?7))",
+        params![current_local, parent.local_turn, selected.caller.chat_id, selected.caller.thread_id,
+            selected.human, selected.caller_native, selected.parent_instruction, selected.id, selected.target_instruction, phase],
+        |row| row.get(0),
+    )?;
+    if !bound
+        || coordination_root_with(conn, selected.human, &parent, current_return_parent_on)?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let helper = instruction_on(conn, &selected.target_instruction, selected.human)?;
+    let bound = current_bound_turn_on(conn, &helper)?;
+    if !bound && !bound_turn_on(conn, &helper, true)? {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT d.doc,r.id,r.native_thread,r.native_turn,r.item_id FROM interaction_deliveries d
+            JOIN interaction_results r ON r.id=d.result_id
+            WHERE d.request_id=?1 AND d.human_id=?2
+            ORDER BY json_extract(d.doc,'$.completed') DESC, d.rowid DESC LIMIT 16",
+    )?;
+    let mut rows = stmt.query(params![selected.target_instruction, selected.human])?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let delivery: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+        let result: String = row.get(1)?;
+        if !bound
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interaction_session_authors
+             WHERE json_extract(doc,'$.kind')='session_result'
+               AND json_extract(doc,'$.local_request')=?1
+               AND json_extract(doc,'$.canonical_result')=?2)",
+                params![selected.id, result],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            continue;
+        }
+        if let Some(status) = result_status_on(conn, &delivery, &result, &helper)? {
+            let text: String = delivery.body.chars().take(4000).collect();
+            return Ok(Some(json!({
+                "kind":"session_result",
+                "result_id":result,
+                "dependency_status":status,
+                "topic":delivery.target,
+                "native_thread":row.get::<_,String>(2)?,
+                "native_turn":row.get::<_,String>(3)?,
+                "item_id":row.get::<_,String>(4)?,
+                "text_truncated":text.len()<delivery.body.len(),
+                "text":text,
+            })));
+        }
+    }
+    Ok(None)
+}
+
+fn local_portable_route(
+    config: Option<&crate::interaction::InteractionConfig>,
+    target: SessionKey,
+) -> Result<Option<crate::interaction::ForegroundAdmission<'_>>> {
+    let route = config.and_then(|cfg| cfg.portable_route(target));
+    anyhow::ensure!(
+        route.is_none_or(|(engine, worker)| worker.supports_attributed_handoffs(engine)),
+        "This portable harness does not support attributed session dependencies"
+    );
+    Ok(route.map(|(engine, worker)| (engine, &worker.transport.source, worker.agy_cli)))
 }
 
 pub(super) fn author_on(conn: &Connection, input: &str) -> Result<Option<Value>> {
@@ -44,7 +290,7 @@ pub(super) fn interview_target_allowed_on(
     Ok(!protected)
 }
 
-fn instruction_on(conn: &Connection, id: &str, human: i64) -> Result<Instruction> {
+pub(super) fn instruction_on(conn: &Connection, id: &str, human: i64) -> Result<Instruction> {
     let (raw,phase):(String,String)=conn.query_row("SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2",params![id,human],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut i: Instruction = serde_json::from_str(&raw)?;
     i.phase = phase.as_str().try_into()?;
@@ -62,6 +308,76 @@ fn current_epoch(conn: &Connection, human: i64) -> Result<String> {
         .unwrap_or_else(|| "initial".into()))
 }
 
+pub(super) fn later_result_source_on(
+    conn: &Connection,
+    human: i64,
+    local: i64,
+    native: &str,
+    request: &str,
+    coverage: &crate::interaction::Coverage,
+) -> Result<Option<Instruction>> {
+    // A declaration selects one still-open dependency. Find the original
+    // accepted helper input, never derive authority from the result text alone.
+    let original: Option<String> = conn
+        .query_row(
+            "SELECT i.id FROM interaction_session_requests c
+             JOIN interaction_request_links l ON l.instruction_id=c.target_instruction
+             JOIN interaction_instructions i ON i.id=l.instruction_id
+             JOIN turns later ON later.id=?2 AND later.session_id=i.session_id
+             JOIN turns prior ON prior.id=json_extract(i.doc,'$.local_turn')
+             JOIN conversation_entry_generations generation ON generation.session_id=later.session_id
+             WHERE c.human_id=?1 AND c.phase='requested' AND l.request_id=?4
+               AND i.phase='accepted' AND prior.id<later.id AND prior.status='completed'
+               AND prior.session_id=later.session_id AND prior.from_user_id=?1
+               AND later.from_user_id=?1 AND later.native_thread_id=?3
+               AND later.execution_generation=generation.generation
+               AND prior.execution_generation=later.execution_generation
+               AND prior.execution_harness=later.execution_harness
+               AND json_extract(i.doc,'$.native_thread')=?3
+               AND (later.execution_harness='codex' OR (
+                   prior.execution_native_scope=later.execution_native_scope
+                   AND json_extract(prior.execution_body,'$.beingRef')=json_extract(later.execution_body,'$.beingRef')
+                   AND json_extract(prior.execution_body,'$.embodimentId')=json_extract(later.execution_body,'$.embodimentId')
+                   AND json_extract(prior.execution_body,'$.incarnationId')=json_extract(later.execution_body,'$.incarnationId')
+               ))
+               AND NOT EXISTS (
+                   SELECT 1 FROM interaction_session_withdrawals w
+                   WHERE w.parent_instruction=c.parent_instruction
+               )",
+            params![human, local, native, request],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(id) = original else { return Ok(None) };
+    let completed = coverage
+        .completed
+        .iter()
+        .any(|completed| completed == request);
+    if !coverage.covered.contains(&id) || completed == coverage.deferred.contains(&id) {
+        return Ok(None);
+    }
+    let input = instruction_on(conn, &id, human)?;
+    let portable = input
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable());
+    let (current, correction) = super::routing::freshness(conn, request, &coverage.covered, true)?;
+    if !current
+        || correction
+        || input.admission_epoch.as_deref() != Some(current_epoch(conn, human)?.as_str())
+        || !super::interaction::target_execution_matches_on(
+            conn,
+            &input,
+            (!portable).then_some(native),
+        )?
+        || super::stopping::fenced_on(conn, input.target)?
+        || super::maintenance_writer_held_on(conn, input.target)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(input))
+}
+
 fn save_epoch(conn: &Connection, i: &mut Instruction, epoch: &str) -> Result<()> {
     i.admission_epoch = Some(epoch.to_owned());
     conn.execute(
@@ -71,14 +387,779 @@ fn save_epoch(conn: &Connection, i: &mut Instruction, epoch: &str) -> Result<()>
     Ok(())
 }
 
+pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) -> Result<bool> {
+    let i = instruction_on(conn, id, human)?;
+    let Some(author) = author_on(conn, &i.input_id)? else {
+        return Ok(true);
+    };
+    if author["kind"] == "quota_recovery" {
+        return super::routed_portable::quota_continuation_allowed_on(conn, &i, &author);
+    }
+    if author["kind"] == "workflow_step" {
+        return super::workflows::input_allowed_on(conn, &author, &i);
+    }
+    if author["kind"] == "goal_continuation" {
+        return super::gateway_goals::continuation_allowed_on(conn, &i, &author);
+    }
+    let call = author["local_request"]
+        .as_str()
+        .context("Missing local request provenance")?;
+    let phase: Option<String> = conn
+        .query_row(
+            "SELECT phase FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+            params![call, human],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if author["kind"] == "session_request" && phase.as_deref() == Some("requested") {
+        let (parent, hold, selected): (String, Option<String>, String) = conn.query_row(
+            "SELECT parent_instruction,json_extract(doc,'$.hold.phase'),target_instruction
+             FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+            params![call, human],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if selected != id || hold.as_deref().is_some_and(|phase| phase != "released") {
+            return Ok(false);
+        }
+        let parent = instruction_on(conn, &parent, human)?;
+        return if author["claude_goal"] == true {
+            Ok(claude_goal_parent_on(conn, human, &parent, i.target)? || goal_root_on(conn, &i)?)
+        } else {
+            Ok(coordination_root_on(conn, human, &parent)?.is_some())
+        };
+    }
+    if author["kind"] == "session_result" && author["result_origin"] == "gateway_hold" {
+        let Some(raw): Option<String> = conn
+            .query_row(
+                "SELECT doc FROM interaction_session_requests
+             WHERE id=?1 AND human_id=?2 AND phase='returned'",
+                params![call, human],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let hold: SessionRequest = serde_json::from_str(&raw)?;
+        return holds::return_allowed_on(conn, &hold, &i, &author);
+    }
+    let progress = author["dependency_status"] == "progress";
+    if author["kind"] != "session_result"
+        || phase.as_deref() != Some(if progress { "requested" } else { "returned" })
+    {
+        return Ok(false);
+    }
+    let raw: String = conn.query_row(
+        "SELECT doc FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+        params![call, human],
+        |row| row.get(0),
+    )?;
+    let request: SessionRequest = serde_json::from_str(&raw)?;
+    if progress {
+        let result = author["canonical_result"]
+            .as_str()
+            .context("Missing progress result")?;
+        let event = progress_event(&request.id, result);
+        let selected: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_sources x JOIN interaction_deliveries d
+              ON d.human_id=x.human_id WHERE x.id=?1 AND x.event_id=?2
+              AND x.channel='local-session-result' AND d.request_id=?3 AND d.result_id=?4)",
+            params![i.input_id, event, request.target_instruction, result],
+            |row| row.get(0),
+        )?;
+        if !selected {
+            return Ok(false);
+        }
+    } else if request.return_instruction.as_deref() != Some(i.id.as_str()) {
+        return Ok(false);
+    }
+    for id in [&request.parent_instruction, &request.target_instruction] {
+        let execution = instruction_on(conn, id, human)?;
+        if execution.target_execution.is_some() && !current_return_parent_on(conn, &execution)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A running goal turn carries its paired human's authority to the end. Its
+/// chain was verified at admission (a paired `goal` set or a Gateway goal
+/// round); later expiry of that chain's turns must not orphan the goal.
+/// Nicolás, 2026-11-30: goals without limitations.
+pub(super) fn goal_root_on(conn: &Connection, i: &Instruction) -> Result<bool> {
+    let Some(author) = author_on(conn, &i.input_id)? else {
+        return Ok(false);
+    };
+    let claude_goal = author["kind"] == "session_request" && author["claude_goal"] == true;
+    let continuation = author["kind"] == "goal_continuation";
+    if !(claude_goal || continuation)
+        || author["authorized_human"].as_i64() != Some(i.human_id)
+        || i.phase != crate::interaction::TransportPhase::Submitting
+    {
+        return Ok(false);
+    }
+    if continuation && !super::gateway_goals::continuation_allowed_on(conn, i, &author)? {
+        return Ok(false);
+    }
+    if claude_goal {
+        let admitted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_session_requests
+             WHERE id=?1 AND human_id=?2 AND target_instruction=?3 AND phase='requested')",
+            params![author["local_request"].as_str(), i.human_id, i.id],
+            |r| r.get(0),
+        )?;
+        if !admitted {
+            return Ok(false);
+        }
+    }
+    let running: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND status='running')",
+        params![i.local_turn, i.target_session],
+        |r| r.get(0),
+    )?;
+    Ok(running && current_bound_turn_on(conn, i)?)
+}
+
+pub(super) fn current_bound_turn_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
+    bound_turn_on(conn, instruction, false)
+}
+
+/// The original remains selectable after a failed answer only when its direct
+/// input receipt has already been verified independently by the owner path.
+pub(super) fn bound_accepted_original_turn_on(
+    conn: &Connection,
+    instruction: &Instruction,
+) -> Result<bool> {
+    Ok(
+        instruction.phase == crate::interaction::TransportPhase::Accepted
+            && bound_turn_on(conn, instruction, true)?,
+    )
+}
+
+fn bound_turn_on(
+    conn: &Connection,
+    instruction: &Instruction,
+    include_failed: bool,
+) -> Result<bool> {
+    // A portable-only topic may still be marked fresh for Codex. Its actual
+    // native receipt and current generation establish the portable binding.
+    let portable = instruction
+        .target_execution
+        .as_ref()
+        .filter(|binding| binding.harness.is_portable() && instruction.native_input_accepted)
+        .map(|binding| binding.harness.name());
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t
+            JOIN sessions s ON s.id=t.session_id
+            JOIN conversation_entry_generations g ON g.session_id=s.id
+            WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
+              AND t.execution_generation=g.generation
+              AND (s.force_fresh_thread=0 OR t.execution_harness=?4)
+              AND (t.status IN ('running','completed') OR (?5 AND t.status='failed')))",
+        params![
+            instruction.local_turn,
+            instruction.target_session,
+            instruction.native_thread,
+            portable,
+            include_failed
+        ],
+        |row| row.get(0),
+    )? && super::interaction::target_execution_allowed_on(conn, instruction)?)
+}
+
+// A disconnected collector can fail locally after observing both the exact
+// original and its final native item. These receipts authorize returning
+// existing evidence only. They do not reopen the original for new work.
+fn current_return_parent_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
+    if current_bound_turn_on(conn, instruction)? {
+        return Ok(true);
+    }
+    if instruction.phase != crate::interaction::TransportPhase::Accepted {
+        return Ok(false);
+    }
+    let retained = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_direct_parents direct
+            JOIN interaction_instructions i ON i.id=direct.instruction
+            JOIN interaction_sources x ON x.id=i.input_id AND x.channel LIKE 'telegram:%'
+            JOIN incoming_updates u ON u.update_id=x.update_id AND u.turn_id=?2
+            JOIN native_input_receipts r ON r.update_id=u.update_id
+            JOIN turns t ON t.id=u.turn_id AND t.session_id=i.session_id
+            JOIN sessions s ON s.id=t.session_id AND s.codex_thread_id=t.native_thread_id
+            JOIN conversation_entry_generations g ON g.session_id=s.id
+            JOIN users h ON h.tg_user_id=s.creator_user_id
+            JOIN interaction_native_messages m ON m.local_turn=t.id
+               AND m.native_thread=r.native_thread AND m.native_turn=r.native_turn
+               AND m.phase='final_answer' AND length(trim(m.text))>0
+            WHERE i.id=?1 AND i.phase='accepted' AND u.status='undetermined'
+              AND r.native_thread=?3 AND r.native_turn=?4 AND t.native_thread_id=r.native_thread
+              AND t.execution_harness='codex' AND t.status='failed'
+              AND t.execution_generation=g.generation AND s.force_fresh_thread=0
+              AND s.creator_user_id=?5 AND t.from_user_id=?5 AND x.human_id=?5 AND h.allowed=1
+              AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+                              WHERE w.parent_instruction=i.id))",
+        params![
+            instruction.id,
+            instruction.local_turn,
+            instruction.native_thread,
+            instruction.native_turn,
+            instruction.human_id
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(retained && super::interaction::target_execution_allowed_on(conn, instruction)?)
+}
+
+type RelayedTelegramOriginal = (SourceInput, crate::telegram::Message, Value);
+
+/// Resolve the exact direct human original behind one pending, accepted first hop.
+pub(super) fn relayed_telegram_original_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    expected_origin: Option<SessionKey>,
+    reference: &InputReference,
+) -> Result<Option<RelayedTelegramOriginal>> {
+    let Some(update) = reference.update() else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT r.id,p.id,i.id,x.channel
+         FROM interaction_instructions p
+         JOIN interaction_sources x ON x.id=p.input_id
+         JOIN interaction_session_requests r ON r.parent_instruction=p.id AND r.human_id=x.human_id
+         JOIN interaction_instructions i ON i.id=r.target_instruction
+         JOIN interaction_session_authors a ON a.input_id=i.input_id
+         JOIN sessions e ON e.id=i.session_id
+         WHERE x.update_id=?1 AND x.human_id=?2 AND x.channel LIKE 'telegram:%'
+           AND x.origin_chat=?3 AND NOT (x.origin_chat=?5 AND x.origin_thread=?6)
+           AND (?4 IS NULL OR x.origin_thread=?4)
+           AND r.caller_chat=x.origin_chat AND r.caller_topic=x.origin_thread
+           AND e.chat_id=?5 AND e.thread_id=?6 AND e.creator_user_id=?2
+           AND (
+             (EXISTS(SELECT 1 FROM interaction_direct_parents direct WHERE direct.instruction=p.id)
+               AND EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=x.update_id
+                   AND n.native_thread=json_extract(p.doc,'$.native_thread')
+                   AND n.native_turn=json_extract(p.doc,'$.native_turn')))
+             OR (json_extract(p.doc,'$.native_input_accepted')=1
+               AND json_extract(p.doc,'$.target_execution.harness') IN ('claude','antigravity','qwen','minimax','muse','goose')
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors actor WHERE actor.input_id=p.input_id))
+           )
+           AND p.phase='accepted' AND i.phase='accepted' AND r.phase='requested'
+           AND json_extract(a.doc,'$.kind')='session_request'
+           AND json_extract(a.doc,'$.local_request')=r.id
+           AND json_extract(a.doc,'$.parent_instruction')=p.id
+           AND json_extract(a.doc,'$.authorized_human')=?2
+           AND json_extract(a.doc,'$.human_parent.input_ref')=?1
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w WHERE w.parent_instruction=p.id)
+         ORDER BY r.id LIMIT 2",
+    )?;
+    let candidates = stmt
+        .query_map(
+            params![
+                update,
+                human,
+                expected_origin.map_or(entry.chat_id, |origin| origin.chat_id),
+                expected_origin.map(|origin| origin.thread_id),
+                entry.chat_id,
+                entry.thread_id
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [(request, parent, received, channel)] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    let original = super::session_requests::instruction_on(conn, parent, human)?;
+    let relay = super::session_requests::instruction_on(conn, received, human)?;
+    if expected_origin.map_or(original.target.chat_id != entry.chat_id, |origin| {
+        original.target != origin
+    }) || relay.target != entry
+        || original.admission_epoch != relay.admission_epoch
+        || super::stopping::fenced_on(conn, original.target)?
+        || super::stopping::fenced_on(conn, entry)?
+        || super::maintenance_writer_held_on(conn, original.target)?
+        || super::maintenance_writer_held_on(conn, entry)?
+        || !super::session_requests::current_bound_turn_on(conn, &original)?
+        || !super::session_requests::current_bound_turn_on(conn, &relay)?
+    {
+        return Ok(None);
+    }
+    let portable = original
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable());
+    let (source, message) = if portable {
+        let source = super::routing::source_on(conn, &original.id, human)?;
+        if source.update_id != Some(update)
+            || source.channel != *channel
+            || source.origin.chat_id != original.target.chat_id
+            || source.origin.thread_id != original.target.thread_id
+            || !paired_original_on(conn, &original, &source)?
+            || original.admission_epoch.as_deref()
+                != Some(super::stopping::admission_epoch_on(conn, original.target)?.as_str())
+        {
+            return Ok(None);
+        }
+        let (raw, group): (String, Option<String>) = conn.query_row(
+            "SELECT payload_json,media_group_id FROM incoming_updates WHERE update_id=?1",
+            [update],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let message = crate::telegram::Update::from_journal(&raw, group)?
+            .message
+            .context("Relay original is not a Telegram message")?;
+        (source, message)
+    } else {
+        let (source, message) = super::dialogue::original_owned_on(
+            conn,
+            original.target,
+            human,
+            original
+                .native_thread
+                .as_deref()
+                .context("Relay original native binding missing")?,
+            reference,
+            channel,
+            false,
+        )?;
+        (
+            source,
+            message.context("Relay original is not a Telegram message")?,
+        )
+    };
+    if message
+        .from
+        .as_ref()
+        .is_none_or(|u| u.is_bot || u.id != human)
+        || author_on(conn, &relay.input_id)?
+            .is_none_or(|author| author["human_parent"]["origin"] != json!(source.origin))
+    {
+        anyhow::bail!("Actual human input required");
+    }
+    Ok(Some((
+        source,
+        message,
+        json!({"request":request,"parent":parent,"received":received}),
+    )))
+}
+
+pub(super) fn controller_parent_eligible_on(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+) -> Result<bool> {
+    let Some(author) = author_on(conn, &parent.input_id)? else {
+        return Ok(true);
+    };
+    if goal_root_on(conn, parent)? {
+        return Ok(true);
+    }
+    if author["kind"] == "session_result" {
+        return paired_result_parent_on(conn, parent);
+    }
+    if author["kind"] == "goal_continuation" {
+        return super::gateway_goals::continuation_allowed_on(conn, parent, &author);
+    }
+    if author["kind"] == "quota_recovery" {
+        // Permit retained-result reads without making a recovery a coordination root.
+        return Ok(human == parent.human_id
+            && parent.native_thread.is_some()
+            && author["pinned_native_session"].as_str() == parent.native_thread.as_deref()
+            && super::routed_portable::quota_continuation_allowed_on(conn, parent, &author)?);
+    }
+    Ok(coordination_root_on(conn, human, parent)?.is_some()
+        && paired_request_parent_on(conn, parent)?)
+}
+
+// One local helper may coordinate onward under its original human instruction.
+fn coordination_root_on(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+) -> Result<Option<Instruction>> {
+    coordination_root_with(conn, human, parent, current_bound_turn_on)
+}
+
+fn coordination_root_with(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+    root_allowed: fn(&Connection, &Instruction) -> Result<bool>,
+) -> Result<Option<Instruction>> {
+    let Some(author) = author_on(conn, &parent.input_id)? else {
+        return Ok(Some(parent.clone()));
+    };
+    if goal_root_on(conn, parent)? {
+        return Ok(Some(parent.clone()));
+    }
+    if author["kind"] != "session_request" {
+        return Ok(None);
+    }
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests
+         WHERE target_instruction=?1 AND human_id=?2 AND phase='requested'
+         AND NOT EXISTS (SELECT 1 FROM interaction_session_withdrawals
+                         WHERE parent_instruction=interaction_session_requests.parent_instruction)",
+            params![parent.id, human],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(root) = root else { return Ok(None) };
+    let root = instruction_on(conn, &root, human)?;
+    Ok((author_on(conn, &root.input_id)?.is_none()
+        && root.admission_epoch == parent.admission_epoch
+        && root_allowed(conn, &root)?
+        && current_bound_turn_on(conn, parent)?)
+    .then_some(root))
+}
+
+// Paired tools can be inherited only from the retained human source.
+pub(super) fn paired_request_parent_on(conn: &Connection, child: &Instruction) -> Result<bool> {
+    let human = child.human_id;
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests
+         WHERE target_instruction=?1 AND human_id=?2 AND phase='requested'
+         AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals
+                        WHERE parent_instruction=interaction_session_requests.parent_instruction)",
+            params![child.id, human],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let immediate = instruction_on(conn, &parent, human)?;
+    if author_on(conn, &child.input_id)?.is_some_and(|author| author["claude_goal"] == true) {
+        return claude_goal_parent_on(conn, human, &immediate, child.target);
+    }
+    let Some(parent) = coordination_root_on(conn, human, &immediate)? else {
+        return Ok(false);
+    };
+    paired_source_on(conn, &parent, child)
+}
+
+fn claude_goal_parent_on(
+    conn: &Connection,
+    human: i64,
+    parent: &Instruction,
+    target: SessionKey,
+) -> Result<bool> {
+    if goal_root_on(conn, parent)? {
+        return Ok(true);
+    }
+    if author_on(conn, &parent.input_id)?.is_some_and(|author| author["kind"] == "session_result") {
+        let _ = target;
+        return paired_result_parent_on(conn, parent);
+    }
+    let Some(root) = coordination_root_on(conn, human, parent)? else {
+        return Ok(false);
+    };
+    paired_source_on(conn, &root, parent)
+}
+
+pub(super) fn paired_result_parent_on(conn: &Connection, child: &Instruction) -> Result<bool> {
+    if !session_input_allowed_on(conn, &child.id, child.human_id)? {
+        return Ok(false);
+    }
+    let author = author_on(conn, &child.input_id)?.context("Missing result provenance")?;
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent_instruction FROM interaction_session_requests WHERE human_id=?1 AND id=?2",
+            params![child.human_id, author["local_request"].as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let parent = instruction_on(conn, &parent, child.human_id)?;
+    if parent.target != child.target
+        || !parent.target_execution.as_ref().is_some_and(|selection| {
+            use crate::execution::Harness;
+            matches!(
+                selection.harness,
+                Harness::Claude | Harness::Antigravity | Harness::Qwen | Harness::MiniMax
+            ) && child.target_execution.as_ref() == Some(selection)
+        })
+    {
+        return Ok(false);
+    }
+    let Some(root) = coordination_root_on(conn, child.human_id, &parent)? else {
+        return Ok(false);
+    };
+    paired_source_on(conn, &root, child)
+}
+
+fn paired_source_on(conn: &Connection, parent: &Instruction, child: &Instruction) -> Result<bool> {
+    if parent.admission_epoch != child.admission_epoch {
+        return Ok(false);
+    }
+    let human = child.human_id;
+    let source = super::routing::source_on(conn, &parent.id, human)?;
+    paired_original_on(conn, parent, &source)
+}
+
+fn paired_original_on(
+    conn: &Connection,
+    parent: &Instruction,
+    source: &SourceInput,
+) -> Result<bool> {
+    if source.channel == "conversation" {
+        let original =
+            super::conversation_inputs::read_on(conn, &source.event_id, parent.human_id)?;
+        return Ok(original.paired_actor
+            && original.tribu_source.is_none()
+            && source.tribu_source.is_none()
+            && super::conversation_inputs::eligible_binding_on(conn, &original).is_ok());
+    }
+    if source.channel.starts_with("telegram:") {
+        return Ok(super::routed_portable::telegram_original_epoch_for_parent(
+            conn, source, parent,
+        )?
+        .is_some_and(|epoch| Some(epoch) == parent.admission_epoch));
+    }
+    Ok(false)
+}
+
+fn session_requests_on(
+    conn: &Connection,
+    caller: SessionKey,
+    human: i64,
+    request_id: Option<&str>,
+) -> Result<Vec<SessionRequest>> {
+    let mut q=conn.prepare("SELECT doc,phase FROM interaction_session_requests WHERE human_id=?1 AND caller_chat=?2 AND caller_topic=?3 AND (?4 IS NULL OR id=?4) ORDER BY rowid DESC LIMIT 16")?;
+    q.query_map(
+        params![human, caller.chat_id, caller.thread_id, request_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?
+    .map(|r| {
+        let (raw, phase) = r?;
+        let mut call: SessionRequest = serde_json::from_str(&raw)?;
+        call.phase = phase;
+        Ok(call)
+    })
+    .collect()
+}
+
+pub(super) fn withdraw_local_requests_on(conn: &Connection, caller: SessionKey) -> Result<()> {
+    conn.execute("UPDATE interaction_session_requests SET phase='withdrawn' WHERE caller_chat=?1 AND caller_topic=?2 AND (phase='requested' OR (phase='returned' AND EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=json_extract(interaction_session_requests.doc,'$.return_instruction') AND i.phase IN ('queued','submitting','steering'))))",params![caller.chat_id,caller.thread_id])?;
+    conn.execute("UPDATE interaction_instructions SET phase='retained_unsent' WHERE phase='queued' AND input_id IN (SELECT a.input_id FROM interaction_session_authors a JOIN interaction_session_requests c ON json_extract(a.doc,'$.local_request')=c.id WHERE c.caller_chat=?1 AND c.caller_topic=?2 AND c.phase='withdrawn' AND json_extract(a.doc,'$.kind')='session_result')",params![caller.chat_id,caller.thread_id])?;
+    Ok(())
+}
+
 impl Store {
     pub(super) fn init_session_requests(&self) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute_batch(
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS interaction_session_requests(id TEXT PRIMARY KEY,human_id INTEGER NOT NULL,caller_chat INTEGER NOT NULL,caller_topic INTEGER NOT NULL,parent_instruction TEXT NOT NULL,target_instruction TEXT NOT NULL UNIQUE,phase TEXT NOT NULL,doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS interaction_session_authors(input_id TEXT PRIMARY KEY REFERENCES interaction_sources(id),doc TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS interaction_session_withdrawals(parent_instruction TEXT PRIMARY KEY);"
+             CREATE TABLE IF NOT EXISTS interaction_session_withdrawals(parent_instruction TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS interaction_direct_parents(instruction TEXT PRIMARY KEY REFERENCES interaction_instructions(id) ON DELETE CASCADE);"
         )?;
+        acknowledgements::init_on(&tx)?;
+        arbiter::init_on(&tx)?;
+        acknowledgements::recover_on(&tx, &self.instance_id)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Retain the accepted Telegram input and its eligible coordination parent
+    /// within the same journal transaction. The ordinary input receipt survives
+    /// ineligible provenance and isolated coordination metadata failures.
+    pub(crate) fn native_direct_input_receipt(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        physical: &str,
+        client: &str,
+        bot: i64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut tx = conn.transaction()?;
+        super::native_recovery::input_receipt_on(&tx, local, Some(client), physical)?;
+        self.retain_direct_parent(&mut tx, caller, human, local, physical, client, bot)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn retain_direct_parent(
+        &self,
+        tx: &mut rusqlite::Transaction<'_>,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        physical: &str,
+        client: &str,
+        bot: i64,
+    ) -> Result<()> {
+        let savepoint = tx.savepoint()?;
+        match self.record_direct_parent_on(&savepoint, caller, human, local, physical, client, bot)
+        {
+            Ok(()) => savepoint.commit()?,
+            Err(error) => {
+                tracing::warn!(%error, local, "Could not retain direct dependency parent");
+                savepoint.finish()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_direct_parent_on(
+        &self,
+        tx: &Connection,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        physical: &str,
+        client: &str,
+        bot: i64,
+    ) -> Result<()> {
+        use crate::interaction::{ReturnRoute, TransportPhase};
+
+        let binding: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT s.id,s.codex_thread_id FROM sessions s
+                JOIN users u ON u.tg_user_id=s.creator_user_id
+                JOIN turns t ON t.session_id=s.id
+                WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+                AND u.allowed=1 AND s.force_fresh_thread=0 AND t.id=?4
+                AND t.from_user_id=?3 AND t.native_thread_id=s.codex_thread_id
+                AND t.status='running' AND t.completed_at IS NULL AND (t.review_json IS NULL OR t.review_json='null')",
+                params![caller.chat_id, caller.thread_id, human, local],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((session, native)) = binding else {
+            return Ok(());
+        };
+        if physical.is_empty()
+            || super::stopping::fenced_on(tx, caller)?
+            || super::maintenance_writer_held_on(tx, caller)?
+        {
+            return Ok(());
+        }
+        let epoch = current_epoch(tx, human)?;
+        let mut source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription: None,
+            channel: "conversation".into(),
+            event_id: String::new(),
+            update_id: None,
+            human_id: human,
+            target_sessions: vec![session],
+            origin: ReturnRoute {
+                chat_id: caller.chat_id,
+                thread_id: caller.thread_id,
+                message_id: None,
+            },
+            text: String::new(),
+        };
+        let telegram_prefix = format!("telegram:{}:{human}:", caller.chat_id);
+        if let Some(update) = client
+            .strip_prefix(&telegram_prefix)
+            .and_then(|id| id.parse::<i64>().ok())
+        {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT i.payload_json FROM incoming_updates i
+                    JOIN native_input_receipts n ON n.update_id=i.update_id
+                    JOIN bot_state e ON e.key='stop_input_epoch:'||i.update_id
+                    WHERE i.update_id=?1 AND i.turn_id=?2 AND n.native_thread=?3
+                    AND n.native_turn=?4 AND e.value=?5",
+                    params![update, local, native, physical, epoch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else { return Ok(()) };
+            let original: crate::telegram::Update = serde_json::from_str(&raw)?;
+            let Some(message) = original.message.as_ref() else {
+                return Ok(());
+            };
+            if message.chat.id != caller.chat_id
+                || message.message_thread_id.unwrap_or_default() != caller.thread_id
+                || message
+                    .from
+                    .as_ref()
+                    .is_none_or(|user| user.id != human || user.is_bot)
+                || !(original.direct_human_text
+                    || (original.direct_human_attachment && message.voice.is_some()))
+            {
+                return Ok(());
+            }
+            let Ok((text, transcription)) = super::voice::content_on(tx, &original, human) else {
+                // Attachment-only direct messages have no text authority.
+                return Ok(());
+            };
+            source.channel = format!("telegram:{bot}");
+            source.event_id = update.to_string();
+            source.update_id = Some(update);
+            source.origin.message_id = Some(message.message_id);
+            source.text = text;
+            source.transcription = transcription;
+        } else if let Some(id) = client.strip_prefix("conversation:") {
+            let input = super::conversation_inputs::read_on(tx, id, human)?;
+            if input.entry != caller
+                || input.session != session
+                || input.native != native
+                || input.local_turn != Some(local)
+                || input.phase != "accepted"
+                || input.routing.is_some()
+                || input.foreground_dialogue.is_some()
+                || input.tribu_source.is_some()
+                || !input.paired_actor
+            {
+                return Ok(());
+            }
+            super::conversation_inputs::eligible_on(tx, &input)?;
+            source.event_id = input.id;
+            source.text = input.text;
+            source.transcription = input.voice.and_then(|voice| voice.transcription);
+        } else {
+            return Ok(());
+        }
+        if source.text.trim().is_empty() {
+            return Ok(());
+        }
+        let (mut parent, fresh) =
+            super::interaction::retain_direct_parent_on(tx, &source, caller, &self.instance_id)?;
+        if fresh {
+            parent.phase = TransportPhase::Accepted;
+            parent.local_turn = Some(local);
+            parent.native_turn = Some(physical.into());
+            save_epoch(tx, &mut parent, &epoch)?;
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+                [&parent.id],
+            )?;
+            tx.execute(
+                "INSERT INTO interaction_direct_parents VALUES(?1)",
+                [&parent.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn interaction_dependency_inputs(
+        &self,
+        local: i64,
+        human: i64,
+    ) -> Result<Vec<Instruction>> {
+        self.turn_inputs(local, human, true)
     }
 
     pub fn interaction_author(&self, instruction: &str, human: i64) -> Result<Option<Value>> {
@@ -88,8 +1169,9 @@ impl Store {
     }
 
     /// The caller's accepted human instruction is the causal grant. One level,
-    /// at most four dependencies per original instruction, and no self-addressing.
+    /// bounded dependencies per original instruction, and no self-addressing.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn interaction_session_request(
         &self,
         caller: SessionKey,
@@ -102,7 +1184,160 @@ impl Store {
         text: &str,
         closed: &tokio_util::sync::CancellationToken,
     ) -> Result<(SessionRequest, Instruction, bool)> {
-        if caller == target
+        self.interaction_session_request_scoped(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            text,
+            closed,
+            None,
+            None,
+            Some(false),
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interaction_session_request_scoped(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        text: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: Option<&crate::interaction::InteractionConfig>,
+        report_to_topic: Option<bool>,
+        hold: Option<HoldSpec>,
+        claude_goal: bool,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        self.session_request_admission(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            text,
+            closed,
+            portable_local,
+            config,
+            report_to_topic,
+            hold,
+            claude_goal,
+            None,
+        )
+    }
+
+    /// Admit one consultation of a consult-only arbiter topic. Reason, evidence,
+    /// quota, token cap, single answer and forced visibility are enforced here,
+    /// in the same transaction as the handoff, never by the arbiter's prompt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interaction_arbiter_request_scoped(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        question: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: &crate::interaction::InteractionConfig,
+        report_to_topic: Option<bool>,
+        hold: Option<HoldSpec>,
+        arbiter: &crate::interaction::arbiter::ArbiterRequest,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        anyhow::ensure!(
+            !crate::interaction::arbiter::refused_control(question),
+            "Goal and loop control are refused on a consult-only arbiter topic"
+        );
+        self.session_request_admission(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            &arbiter.compose(question),
+            closed,
+            portable_local,
+            Some(config),
+            report_to_topic,
+            hold,
+            false,
+            Some(arbiter),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session_request_admission(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        text: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: Option<&crate::interaction::InteractionConfig>,
+        report_to_topic: Option<bool>,
+        hold: Option<HoldSpec>,
+        claude_goal: bool,
+        arbiter: Option<&crate::interaction::arbiter::ArbiterRequest>,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        // Consult-only arbiter topics: refuse before any durable effect.
+        let arbiter_policy = config.and_then(|cfg| cfg.arbiter(target));
+        anyhow::ensure!(
+            config.is_none_or(|cfg| cfg.arbiter(caller).is_none()),
+            "A consult-only arbiter topic answers once and cannot start requests, goals or loops"
+        );
+        let report_to_topic = match (arbiter_policy, arbiter) {
+            (None, None) => report_to_topic,
+            (None, Some(_)) => return Err(anyhow!("The selected topic is not an arbiter topic")),
+            (Some(_), None) => {
+                return Err(anyhow!(
+                    "An arbiter consultation requires a reason and evidence; goal or loop control is refused"
+                ));
+            }
+            (Some(policy), Some(_)) => {
+                anyhow::ensure!(
+                    !claude_goal,
+                    "Goal and loop control are refused on a consult-only arbiter topic"
+                );
+                anyhow::ensure!(
+                    hold.is_none(),
+                    "Arbiter consultations are scheduled by the Gateway quota; omit hold"
+                );
+                anyhow::ensure!(
+                    report_to_topic != Some(false),
+                    "An arbiter consultation is always visible in both topics; report_to_topic cannot be false"
+                );
+                anyhow::ensure!(
+                    crate::interaction::arbiter::estimate_tokens(text) <= policy.max_request_tokens,
+                    "The consultation exceeds this arbiter's cap of {} request tokens",
+                    policy.max_request_tokens
+                );
+                Some(true)
+            }
+        };
+        if (caller == target && !claude_goal)
             || text.trim().is_empty()
             || text.len() > 16000
             || client.is_empty()
@@ -116,24 +1351,67 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let p = instruction_on(&tx, parent, human)?;
-        let caller_owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?;
+        let caller_owned = if let Some(local) = portable_local {
+            let root = instruction_on(&tx, turn, human)?;
+            let matches_root = p.id == root.id
+                || (p.phase == crate::interaction::TransportPhase::Accepted
+                    && p.local_turn == Some(local)
+                    && p.native_turn.as_deref() == Some(format!("gateway:claude:{turn}").as_str())
+                    && p.target_execution == root.target_execution
+                    && super::routed_portable::controller_parent_eligible_steer_on(
+                        &tx,
+                        &p,
+                        &self.instance_id,
+                    )?);
+            matches_root
+                && super::routed_portable::controller_parent_on(
+                    &tx,
+                    &root,
+                    caller,
+                    human,
+                    native,
+                    turn,
+                    local,
+                    &self.instance_id,
+                )?
+        } else {
+            p.phase == crate::interaction::TransportPhase::Accepted
+                && p.native_turn.as_deref() == Some(turn)
+                && tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?
+        };
         let withdrawn:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_session_withdrawals WHERE parent_instruction=?)",[parent],|r|r.get(0))?;
         if !caller_owned
             || withdrawn
             || p.target != caller
-            || p.phase != crate::interaction::TransportPhase::Accepted
             || p.native_thread.as_deref() != Some(native)
-            || p.native_turn.as_deref() != Some(turn)
-            || author_on(&tx, &p.input_id)?.is_some()
         {
             return Err(anyhow!(
                 "Local request has no current accepted human parent"
             ));
         }
+        let root = if claude_goal {
+            anyhow::ensure!(
+                portable_local.is_some()
+                    && crate::interaction::native_claude_goal(text)
+                    && claude_goal_parent_on(&tx, human, &p, target)?,
+                "A Claude goal requires an eligible paired parent and a /goal command"
+            );
+            coordination_root_on(&tx, human, &p)?.unwrap_or_else(|| p.clone())
+        } else {
+            coordination_root_on(&tx, human, &p)?
+                .context("Local coordination needs a current human original or its first helper")?
+        };
+        let onward = root.id != p.id;
+        anyhow::ensure!(
+            claude_goal || !onward || (target != root.target && report_to_topic != Some(true)),
+            "An onward handoff cannot target its origin or publish to a topic"
+        );
         // An interview receives historical evidence, not authority to resume or
         // steer the work it is explaining. Enforce this at durable admission,
         // independently of the interview model's output or role prompt.
-        if !interview_target_allowed_on(&tx, human, p.target_session, target)? {
+        if !interview_target_allowed_on(&tx, human, p.target_session, target)?
+            || (onward && !interview_target_allowed_on(&tx, human, root.target_session, target)?)
+        {
             return Err(anyhow!(
                 "An interview cannot activate its pinned source work"
             ));
@@ -145,13 +1423,73 @@ impl Store {
         if current_epoch(&tx, human)? != epoch || closed.is_cancelled() {
             return Err(anyhow!("Parent admission retired or closed"));
         }
-        let target_id:i64=tx.query_row("SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1 AND s.codex_thread_id IS NOT NULL",params![target.chat_id,target.thread_id,human],|r|r.get(0))?;
+        let route = local_portable_route(config, target)?;
+        anyhow::ensure!(
+            !claude_goal
+                || route.is_some_and(
+                    |(engine, _, _)| engine == crate::interaction::ForegroundEngine::Claude
+                ),
+            "The selected topic does not use Claude"
+        );
+        anyhow::ensure!(
+            route
+                .and_then(|(engine, _, agy_cli)| engine.attributed_handoff_text_limit(agy_cli))
+                .is_none_or(|limit| text.len() <= limit),
+            "The selected handoff is too large for its receiving adapter"
+        );
+        let target_id: i64 = tx.query_row(
+            "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
+             AND (?4 OR s.codex_thread_id IS NOT NULL)",
+            params![target.chat_id, target.thread_id, human, route.is_some()],
+            |r| r.get(0),
+        )?;
         let raw: String = tx.query_row(
             "SELECT doc FROM interaction_sources WHERE id=?",
             [&p.input_id],
             |r| r.get(0),
         )?;
         let original: SourceInput = serde_json::from_str(&raw)?;
+        if route.is_some_and(|(engine, _, agy_cli)| {
+            agy_cli
+                || matches!(
+                    engine,
+                    crate::interaction::ForegroundEngine::Muse
+                        | crate::interaction::ForegroundEngine::Goose
+                        | crate::interaction::ForegroundEngine::Qwen
+                        | crate::interaction::ForegroundEngine::MiniMax
+                )
+        }) {
+            let root_source = super::routing::source_on(&tx, &root.id, human)?;
+            anyhow::ensure!(
+                goal_root_on(&tx, &root)? || paired_original_on(&tx, &root, &root_source)?,
+                "The selected portable handoff requires a paired human original"
+            );
+        }
+        // A handoff between two topics of the paired human is visible by
+        // default when the destination supports it (Codex-served or a portable
+        // adapter with selected reports). `report_to_topic: false` remains a
+        // private opt-out.
+        let requested_report = report_to_topic;
+        let report_to_topic = match requested_report {
+            Some(true) => {
+                anyhow::ensure!(
+                    config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
+                        && caller.chat_id == target.chat_id
+                        && paired_original_on(&tx, &p, &original)?,
+                    "A selected topic report requires a paired local request and a supported receiving adapter"
+                );
+                true
+            }
+            Some(false) => false,
+            None => {
+                !claude_goal
+                    && !onward
+                    && config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
+                    && caller.chat_id == target.chat_id
+                    && paired_original_on(&tx, &p, &original)?
+            }
+        };
         let id = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!(
@@ -162,6 +1500,8 @@ impl Store {
         )
         .to_string();
         let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: None,
             transcription: None,
             channel: "local-session".into(),
@@ -169,7 +1509,7 @@ impl Store {
             update_id: None,
             human_id: human,
             target_sessions: vec![target_id],
-            origin: original.origin,
+            origin: original.origin.clone(),
             text: text.to_owned(),
         };
         let existing: Option<(String, String)> = tx
@@ -180,31 +1520,49 @@ impl Store {
             )
             .optional()?;
         let count: i64 = tx.query_row(
-            "SELECT count(*) FROM interaction_session_requests WHERE parent_instruction=?",
-            [parent],
+            "SELECT count(*) FROM interaction_session_requests
+             WHERE parent_instruction=?1 OR parent_instruction IN (
+                 SELECT target_instruction FROM interaction_session_requests WHERE parent_instruction=?1)",
+            [&root.id],
             |r| r.get(0),
         )?;
-        if existing.is_none() && count >= 4 {
-            return Err(anyhow!("Human parent dependency budget exhausted"));
+        if existing.is_none() && count >= MAX_LOCAL_SESSION_DEPENDENCIES {
+            return Err(SessionDependencyLimit.into());
         }
-        let (mut i, fresh) = super::interaction::admit_on(
+        let (mut i, fresh) = super::interaction::admit_local_session_on(
             &tx,
             &source,
             target,
             RequestRelation::New,
             &self.instance_id,
+            route,
+            epoch,
         )?;
         if let Some((raw, phase)) = existing {
             let mut call: SessionRequest = serde_json::from_str(&raw)?;
             call.phase = phase;
             if call.caller_native != native
                 || call.caller_turn != turn
-                || call.target_instruction != i.id
+                || call
+                    .admitted_instruction
+                    .as_ref()
+                    .unwrap_or(&call.target_instruction)
+                    != &i.id
+                || requested_report.is_some_and(|report| report != call.report_to_topic)
+                || author_on(&tx, &i.input_id)?.is_some_and(|a| a["claude_goal"] == true)
+                    != claude_goal
+                || call
+                    .hold
+                    .as_ref()
+                    .filter(|receipt| !receipt.automatic)
+                    .map(|receipt| &receipt.spec)
+                    != hold.as_ref()
             {
                 return Err(anyhow!("Local request identity is immutable"));
             }
+            let selected = instruction_on(&tx, &call.target_instruction, human)?;
             tx.commit()?;
-            return Ok((call, i, false));
+            return Ok((call, selected, false));
         }
         if !fresh {
             return Err(anyhow!(
@@ -212,6 +1570,64 @@ impl Store {
             ));
         }
         save_epoch(&tx, &mut i, epoch)?;
+        // An arbiter consultation is charged to now or, over quota, held by
+        // the Gateway until its first window with room. It is never dropped.
+        let quota_hold = match (arbiter_policy, arbiter) {
+            (Some(policy), Some(request)) => {
+                let now = Utc::now();
+                let slot = arbiter::admit_on(
+                    &tx,
+                    human,
+                    caller,
+                    target,
+                    policy,
+                    request,
+                    &id,
+                    parent,
+                    crate::interaction::arbiter::estimate_tokens(text),
+                    now,
+                )?;
+                (slot > now).then(|| HoldSpec {
+                    start: HoldStart::Single(HoldCondition::Time { not_before: slot }),
+                    expires_at: crate::interaction::arbiter::quota_hold_expiry(now, slot),
+                })
+            }
+            _ => None,
+        };
+        let automatic = hold.is_none() && quota_hold.is_some();
+        let hold = if let Some(spec) = hold.or(quota_hold) {
+            let now = Utc::now();
+            spec.validate(now)?;
+            for condition in spec.conditions() {
+                match condition {
+                    HoldCondition::Dependency { after_request } => {
+                        let reference = after_request.request_id.to_string();
+                        anyhow::ensure!(
+                            session_requests_on(&tx, caller, human, Some(&reference))?.len() == 1,
+                            "The prerequisite must be a retained request from this conversation"
+                        );
+                    }
+                    HoldCondition::Capacity { .. } | HoldCondition::Time { .. } => {}
+                }
+            }
+            i.phase = crate::interaction::TransportPhase::RetainedUnsent;
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent',doc=?2 WHERE id=?1",
+                params![i.id, serde_json::to_string(&i)?],
+            )?;
+            Some(HoldReceipt {
+                spec,
+                phase: HoldPhase::Held,
+                held_at: now,
+                settled_at: None,
+                cancellation_original: None,
+                result_id: None,
+                quota: None,
+                automatic,
+            })
+        } else {
+            None
+        };
         let call = SessionRequest {
             id: id.clone(),
             human,
@@ -222,9 +1638,28 @@ impl Store {
             target_instruction: i.id.clone(),
             epoch: epoch.into(),
             return_instruction: None,
+            report_to_topic,
+            hold,
+            admitted_instruction: None,
             phase: "requested".into(),
         };
-        let author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human});
+        let mut author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human, "human_parent":{"channel":original.channel,"input_ref":super::dialogue::source_reference(&original),"origin":original.origin}});
+        if claude_goal {
+            author["claude_goal"] = json!(true);
+        }
+        if report_to_topic {
+            author["report_to_topic"] = json!(true);
+        }
+        if let Some(policy) = arbiter_policy {
+            // Attribution for the arbiter: one answer, bounded by the Gateway.
+            author["arbiter_consultation"] = json!({
+                "single_answer": true,
+                "max_answer_tokens": policy.max_answer_tokens,
+            });
+        }
+        if route.is_some() {
+            crate::interaction::portable_handoff_packet(&i, &author)?;
+        }
         tx.execute(
             "INSERT INTO interaction_session_authors VALUES(?1,?2)",
             params![i.input_id, author.to_string()],
@@ -241,6 +1676,10 @@ impl Store {
                 serde_json::to_string(&call)?
             ],
         )?;
+        if report_to_topic {
+            // A portable destination shows the request through its own report.
+            super::topic_publications::handoff_admitted_on(&tx, &call, route.is_none())?;
+        }
         if closed.is_cancelled() {
             return Err(anyhow!("Local request closed before commit"));
         }
@@ -259,43 +1698,162 @@ impl Store {
         if !owned {
             return Err(anyhow!("Local caller binding changed"));
         }
-        let mut q=conn.prepare("SELECT doc,phase FROM interaction_session_requests WHERE human_id=?1 AND caller_chat=?2 AND caller_topic=?3 ORDER BY rowid DESC LIMIT 16")?;
-        q.query_map(params![human, caller.chat_id, caller.thread_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .map(|r| {
-            let (raw, phase) = r?;
-            let mut call: SessionRequest = serde_json::from_str(&raw)?;
-            call.phase = phase;
-            Ok(call)
-        })
-        .collect()
+        session_requests_on(&conn, caller, human, None)
+    }
+
+    pub(crate) fn routed_portable_session_requests(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        parent: &str,
+        local: i64,
+        request_id: Option<&str>,
+    ) -> Result<Vec<SessionRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let input = instruction_on(&conn, parent, human)?;
+        anyhow::ensure!(
+            super::routed_portable::controller_parent_on(
+                &conn,
+                &input,
+                caller,
+                human,
+                native,
+                parent,
+                local,
+                &self.instance_id
+            )?,
+            "Portable caller binding changed"
+        );
+        session_requests_on(&conn, caller, human, request_id)
+    }
+
+    pub(crate) fn interaction_session_parent_eligible(&self, id: &str, human: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let parent = instruction_on(&conn, id, human)?;
+        Ok(coordination_root_on(&conn, human, &parent)?.is_some())
     }
 
     pub fn interaction_session_input_allowed(&self, id: &str, human: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let i = instruction_on(&conn, id, human)?;
-        let Some(author) = author_on(&conn, &i.input_id)? else {
-            return Ok(true);
-        };
-        if author["kind"] == "workflow_step" {
-            return super::workflows::input_allowed_on(&conn, &author, &i);
-        }
-        let call = author["local_request"]
-            .as_str()
-            .context("Missing local request provenance")?;
-        let phase: Option<String> = conn
+        session_input_allowed_on(&conn, id, human)
+    }
+
+    pub(crate) fn retained_portable_preparation_failure(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .expect("store mutex poisoned")
             .query_row(
-                "SELECT phase FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
-                params![call, human],
-                |r| r.get(0),
+                "SELECT json_extract(i.doc,'$.preparation_failure') FROM interaction_instructions i
+             JOIN interaction_sources src ON src.id=i.input_id
+             WHERE i.id=?1 AND src.human_id=?2 AND i.phase='retained_unsent'",
+                params![id, human],
+                |row| row.get::<_, Option<String>>(0),
             )
-            .optional()?;
-        Ok(matches!(
-            (author["kind"].as_str(), phase.as_deref()),
-            (Some("session_request"), Some("requested"))
-                | (Some("session_result"), Some("returned"))
-        ))
+            .optional()?
+            .flatten())
+    }
+
+    /// Requeue an admitted, known-unsent handoff without changing its source,
+    /// destination, dependency budget or original admission generation.
+    pub(crate) fn interaction_session_recover_unsent(
+        &self,
+        human: i64,
+        id: &str,
+    ) -> Result<(Instruction, bool)> {
+        use crate::interaction::TransportPhase as Phase;
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (raw, phase): (String, String) = tx
+            .query_row(
+                "SELECT doc,phase FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+                params![id, human],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("Owned local handoff unavailable")?;
+        let call: SessionRequest = serde_json::from_str(&raw)?;
+        let mut helper = instruction_on(&tx, &call.target_instruction, human)?;
+        if helper.phase != Phase::RetainedUnsent || phase != "requested" {
+            return Ok((helper, false));
+        }
+
+        let parent = instruction_on(&tx, &call.parent_instruction, human)?;
+        let never_submitted = match helper.local_turn {
+            None => true,
+            Some(_)
+                if helper.native_thread.is_some() || helper.native_muse_command_id.is_some() =>
+            {
+                false
+            }
+            Some(local) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                  JOIN bot_state root ON root.key='execution_root:'||t.id
+                  WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3
+                    AND t.status='failed' AND t.completed_at IS NOT NULL
+                    AND t.execution_harness=?4 AND t.native_thread_id IS NULL
+                    AND t.execution_native_scope IS NULL AND json_extract(root.value,'$')=?5)",
+                params![
+                    local,
+                    helper.target_session,
+                    human,
+                    helper
+                        .target_execution
+                        .as_ref()
+                        .map(|target| target.harness.name()),
+                    helper.id
+                ],
+                |row| row.get(0),
+            )?,
+        };
+        let viable: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t
+                JOIN sessions s ON s.id=t.session_id
+                JOIN users u ON u.tg_user_id=s.creator_user_id
+                JOIN conversation_entry_generations g ON g.session_id=s.id
+                WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
+                  AND t.status IN ('running','completed') AND t.execution_generation=g.generation
+                  AND u.tg_user_id=?4 AND u.allowed=1 AND s.force_fresh_thread=0)",
+            params![
+                parent.local_turn,
+                parent.target_session,
+                call.caller_native,
+                human
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            viable
+                && parent.phase == Phase::Accepted
+                && parent.target == call.caller
+                && parent.admission_epoch.as_deref() == Some(&call.epoch)
+                && helper.admission_epoch.as_deref() == Some(&call.epoch)
+                && current_epoch(&tx, human)? == call.epoch
+                && !super::stopping::fenced_on(&tx, call.caller)?
+                && !super::stopping::fenced_on(&tx, helper.target)?
+                && !super::maintenance_writer_held_on(&tx, helper.target)?
+                && super::interaction::target_execution_allowed_on(&tx, &parent)?
+                && super::interaction::target_execution_allowed_on(&tx, &helper)?
+                && coordination_root_on(&tx, human, &parent)?.is_some()
+                && session_input_allowed_on(&tx, &helper.id, human)?
+                && never_submitted
+                && !helper.native_input_accepted
+                && helper.native_turn.is_none(),
+            "The original local handoff is no longer eligible for recovery"
+        );
+        helper.phase = Phase::Queued;
+        helper.local_turn = None;
+        tx.execute(
+            "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3 WHERE id=?1",
+            params![helper.id, serde_json::to_string(&helper)?, self.instance_id],
+        )?;
+        tx.commit()?;
+        Ok((helper, true))
     }
 
     /// Withdraw future dependency continuations synchronously with scoped controls.
@@ -304,8 +1862,7 @@ impl Store {
         let tx = conn.transaction()?;
         super::workflows::withdraw_on(&tx, caller)?;
         tx.execute("INSERT OR IGNORE INTO interaction_session_withdrawals SELECT i.id FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND i.phase='accepted'",params![caller.chat_id,caller.thread_id])?;
-        tx.execute("UPDATE interaction_session_requests SET phase='withdrawn' WHERE caller_chat=?1 AND caller_topic=?2 AND (phase='requested' OR (phase='returned' AND EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=json_extract(interaction_session_requests.doc,'$.return_instruction') AND i.phase IN ('queued','submitting','steering'))))",params![caller.chat_id,caller.thread_id])?;
-        tx.execute("UPDATE interaction_instructions SET phase='retained_unsent' WHERE phase='queued' AND input_id IN (SELECT a.input_id FROM interaction_session_authors a JOIN interaction_session_requests c ON json_extract(a.doc,'$.local_request')=c.id WHERE c.caller_chat=?1 AND c.caller_topic=?2 AND c.phase='withdrawn' AND json_extract(a.doc,'$.kind')='session_result')",params![caller.chat_id,caller.thread_id])?;
+        withdraw_local_requests_on(&tx, caller)?;
         tx.commit()?;
         Ok(())
     }
@@ -324,6 +1881,17 @@ impl Store {
         Ok(call)
     }
 
+    /// Read retained dependency evidence from the authenticated caller's current topic.
+    /// The old caller turn need not have completed. This read admits no input.
+    pub(crate) fn read_portable_session_result(
+        &self,
+        selected: &SessionRequest,
+        current_local: i64,
+    ) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        portable_result_on(&conn, selected, current_local, "running")
+    }
+
     /// Explicit recovery selects retained evidence, never another helper turn.
     pub fn interaction_session_recover(
         &self,
@@ -333,18 +1901,29 @@ impl Store {
         id: &str,
         closed: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Instruction>> {
-        self.interaction_session_selected(caller, human, native, id)?;
+        let selected = self.interaction_session_selected(caller, human, native, id)?;
+        self.recover_selected_session_result(&selected, closed, None)
+    }
+
+    pub(crate) fn recover_selected_session_result(
+        &self,
+        selected: &SessionRequest,
+        closed: &tokio_util::sync::CancellationToken,
+        config: Option<&crate::interaction::InteractionConfig>,
+    ) -> Result<Option<Instruction>> {
         if closed.is_cancelled() {
             return Err(anyhow!("Explicit local return request closed"));
         }
         let deliveries = {
             let conn = self.conn.lock().expect("store mutex poisoned");
             let mut q=conn.prepare("SELECT d.id FROM interaction_session_requests c JOIN interaction_deliveries d ON d.request_id=c.target_instruction WHERE c.id=?1 AND c.human_id=?2 AND c.phase='requested' ORDER BY d.rowid DESC LIMIT 16")?;
-            q.query_map(params![id, human], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
+            q.query_map(params![selected.id, selected.human], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
         };
         for delivery in deliveries {
-            if let Some(i) = self.session_return(&delivery, human, Some(closed))? {
+            if let Some(i) = self.session_return(&delivery, selected.human, Some(closed), config)? {
                 return Ok(Some(i));
             }
         }
@@ -353,12 +1932,22 @@ impl Store {
 
     /// A current worker-declared completed canonical result can become one
     /// attributed context input to the original logical caller, never human speech.
+    #[cfg(test)]
     pub fn interaction_session_return(
         &self,
         delivery: &str,
         human: i64,
     ) -> Result<Option<Instruction>> {
-        self.session_return(delivery, human, None)
+        self.session_return(delivery, human, None, None)
+    }
+
+    pub(crate) fn interaction_session_return_scoped(
+        &self,
+        delivery: &str,
+        human: i64,
+        config: &crate::interaction::InteractionConfig,
+    ) -> Result<Option<Instruction>> {
+        self.session_return(delivery, human, None, Some(config))
     }
 
     fn session_return(
@@ -366,6 +1955,7 @@ impl Store {
         delivery: &str,
         human: i64,
         closed: Option<&tokio_util::sync::CancellationToken>,
+        config: Option<&crate::interaction::InteractionConfig>,
     ) -> Result<Option<Instruction>> {
         if closed.is_some_and(|c| c.is_cancelled()) {
             return Err(anyhow!("Explicit local return request closed"));
@@ -381,44 +1971,107 @@ impl Store {
         }
         let mut call: SessionRequest = serde_json::from_str(&raw)?;
         let d: crate::interaction::Delivery = serde_json::from_str(&raw_delivery)?;
-        let (current, correction) = super::routing::delivery_freshness(&tx, &d)?;
-        if !d.completed || !current || correction || current_epoch(&tx, human)? != call.epoch {
+        if current_epoch(&tx, human)? != call.epoch {
             return Ok(None);
         }
+        let helper = instruction_on(&tx, &call.target_instruction, human)?;
+        let Some(result_status) = result_status_on(&tx, &d, &result_id, &helper)? else {
+            return Ok(None);
+        };
+        let goal_control = result_status == "goal_control_confirmed";
+        // A consult-only arbiter returns exactly one answer: its first result
+        // closes the request, whatever completion the worker declared.
+        let arbiter_policy = config.and_then(|cfg| cfg.arbiter(helper.target));
+        let progress = arbiter_policy.is_none() && !goal_control && result_status != "completed";
+        let event = if progress {
+            let event = progress_event(&call.id, &result_id);
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_sources WHERE channel='local-session-result' AND event_id=?1)",
+                [&event], |row| row.get::<_,bool>(0))? { return Ok(None); }
+            event
+        } else {
+            call.id.clone()
+        };
         let parent = instruction_on(&tx, &call.parent_instruction, human)?;
         let viable: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status IN ('running','completed'))",
             [parent.local_turn],
             |r| r.get(0),
         )?;
-        if !viable || parent.phase != crate::interaction::TransportPhase::Accepted {
+        let exposes_portable = parent.phase == crate::interaction::TransportPhase::Submitting
+            && parent
+                .target_execution
+                .as_ref()
+                .is_some_and(|binding| binding.harness.is_portable());
+        if (!viable && !current_return_parent_on(&tx, &parent)?)
+            || (parent.phase != crate::interaction::TransportPhase::Accepted && !exposes_portable)
+        {
             return Ok(None);
         }
-        let helper = instruction_on(&tx, &call.target_instruction, human)?;
+        if coordination_root_with(&tx, human, &parent, current_return_parent_on)?.is_none() {
+            return Ok(None);
+        }
+        if helper.target_execution.is_some() && !current_bound_turn_on(&tx, &helper)? {
+            return Ok(None);
+        }
+        let route = local_portable_route(config, call.caller)?;
+        let (body, answer) = match arbiter_policy {
+            Some(policy) => {
+                let (capped, truncated) = crate::interaction::arbiter::truncate_to_tokens(
+                    &d.body,
+                    policy.max_answer_tokens,
+                );
+                let tokens = crate::interaction::arbiter::estimate_tokens(&d.body);
+                (capped, Some((tokens, truncated)))
+            }
+            None => (d.body.clone(), None),
+        };
+        let result_text = if let Some(limit) =
+            route.and_then(|(engine, _, agy_cli)| engine.attributed_handoff_text_limit(agy_cli))
+        {
+            let end = body
+                .char_indices()
+                .find(|(index, ch)| index + ch.len_utf8() > limit)
+                .map_or(body.len(), |(index, _)| index);
+            body[..end].to_owned()
+        } else {
+            body.chars().take(16000).collect()
+        };
+        let status = match result_status {
+            _ if answer.is_some() => {
+                "Arbiter answer: the single answer to this consultation. No follow-up is accepted on this request; a new question needs a new human original."
+            }
+            "goal_control_confirmed" => "Gateway verified the exact native goal control receipt.",
+            "progress" => "Worker reported progress and left this dependency open.",
+            "final_unconfirmed" => {
+                "Native final answer retained. Task completion was not declared and the dependency stays open."
+            }
+            _ => "Worker-declared current completed coverage.",
+        };
         let text = format!(
-            "Selected local session dependency returned. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Canonical result: {}. Worker-declared current completed coverage.\n\n{}",
-            call.id,
-            helper.id,
-            result_id,
-            d.body.chars().take(16000).collect::<String>()
+            "Selected local session dependency returned. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Canonical result: {}. {status}\n\n{}",
+            call.id, helper.id, result_id, result_text
         );
         let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
             tribu_source: None,
             transcription: None,
             channel: "local-session-result".into(),
-            event_id: call.id.clone(),
+            event_id: event,
             update_id: None,
             human_id: human,
             target_sessions: vec![parent.target_session],
             origin: parent.origin.clone(),
             text,
         };
-        let (mut i, fresh) = super::interaction::admit_on(
+        let (mut i, fresh) = super::interaction::admit_local_session_on(
             &tx,
             &source,
             call.caller,
             RequestRelation::Context(parent.requests),
             &self.instance_id,
+            route,
+            &call.epoch,
         )?;
         if !fresh {
             return Err(anyhow!("Unattributed local result source"));
@@ -429,17 +2082,36 @@ impl Store {
             [&result_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let author = json!({"kind":"session_result","session":helper.target,"native_thread":result_native,"native_turn":result_turn,"parent_instruction":call.parent_instruction,"local_request":call.id,"canonical_result":result_id,"authorized_human":human});
+        let mut author = json!({"kind":"session_result","session":helper.target,"native_thread":result_native,"native_turn":result_turn,"parent_instruction":call.parent_instruction,"local_request":call.id,"canonical_result":result_id,"authorized_human":human});
+        if goal_control {
+            author["result_origin"] = json!("native_goal_control");
+        }
+        if let Some((tokens, truncated)) = answer {
+            author["arbiter_answer"] = json!({"answer_tokens": tokens, "truncated": truncated});
+            arbiter::record_answer_on(&tx, &call.id, tokens, truncated, Utc::now())?;
+        }
+        if progress {
+            author["dependency_status"] = json!("progress");
+            author["result_status"] = json!(result_status);
+        }
+        if route.is_some() {
+            crate::interaction::portable_handoff_packet(&i, &author)?;
+        }
         tx.execute(
             "INSERT INTO interaction_session_authors VALUES(?1,?2)",
             params![i.input_id, author.to_string()],
         )?;
-        call.return_instruction = Some(i.id.clone());
-        call.phase = "returned".into();
-        tx.execute(
-            "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
-            params![call.id, serde_json::to_string(&call)?],
-        )?;
+        if !progress {
+            call.return_instruction = Some(i.id.clone());
+            call.phase = "returned".into();
+            tx.execute(
+                "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
+                params![call.id, serde_json::to_string(&call)?],
+            )?;
+            if call.report_to_topic {
+                super::topic_publications::handoff_result_on(&tx, &call, &result_id)?;
+            }
+        }
         if closed.is_some_and(|c| c.is_cancelled()) {
             return Err(anyhow!(
                 "Explicit local return request closed before commit"
@@ -489,6 +2161,8 @@ mod tests {
         let i = s
             .interaction_admit(
                 &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
                     tribu_source: None,
                     transcription: None,
                     channel: "fixture".into(),
@@ -532,6 +2206,3219 @@ mod tests {
         .unwrap()
         .remove(0)
     }
+    #[test]
+    fn a_due_local_hold_releases_once_when_two_drivers_race() {
+        use crate::interaction::session_hold::HoldStart;
+        use chrono::TimeDelta;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let admitted = Store::open(file.path(), &[100], &defaults).unwrap();
+        let a = setup(&admitted, 7);
+        let b = setup(&admitted, 8);
+        let parent = parent(&admitted, &a);
+        let now = Utc::now();
+        let start = now + TimeDelta::minutes(3);
+        let hold = HoldSpec {
+            start: HoldStart::Single(HoldCondition::Time { not_before: start }),
+            expires_at: now + TimeDelta::hours(1),
+        };
+        let (request, child, fresh) = admitted
+            .interaction_session_request_scoped(
+                a.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "later",
+                b.key,
+                "One scheduled test request",
+                &Default::default(),
+                None,
+                None,
+                Some(false),
+                Some(hold),
+                false,
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(child.phase, P::RetainedUnsent);
+        assert!(
+            !admitted
+                .interaction_session_input_allowed(&child.id, 100)
+                .unwrap()
+        );
+        assert!(
+            admitted
+                .release_session_hold(100, &request.id, now, false, false)
+                .unwrap()
+                .is_none()
+        );
+        let origin_local = parent.local_turn.unwrap();
+        {
+            let conn = admitted.conn.lock().unwrap();
+            super::super::execution::pin_codex_turn_on(&conn, origin_local).unwrap();
+        }
+        admitted
+            .record_turn_finished(origin_local, "completed", None)
+            .unwrap();
+        drop(admitted);
+
+        let reopened = Store::open(file.path(), &[100], &defaults).unwrap();
+        assert_eq!(
+            reopened
+                .session_hold(100, &request.id)
+                .unwrap()
+                .hold
+                .unwrap()
+                .phase,
+            HoldPhase::Held
+        );
+        let barrier = std::sync::Barrier::new(2);
+        let released = std::thread::scope(|scope| {
+            let compete = || {
+                barrier.wait();
+                reopened
+                    .release_session_hold(100, &request.id, start, false, false)
+                    .unwrap()
+            };
+            let first = scope.spawn(compete);
+            let second = scope.spawn(compete);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(released.iter().flatten().count(), 1);
+        assert_eq!(
+            reopened
+                .session_hold(100, &request.id)
+                .unwrap()
+                .hold
+                .unwrap()
+                .phase,
+            HoldPhase::Released
+        );
+        assert_eq!(
+            reopened
+                .interaction_instruction(&child.id, 100)
+                .unwrap()
+                .unwrap()
+                .phase,
+            P::Queued
+        );
+    }
+
+    #[test]
+    fn confirmed_claude_quota_hold_retains_the_failed_attempt_and_waits_for_capacity() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let target = store
+            .ensure_session(SessionKey::new(100, Some(8)), 100, &defaults)
+            .unwrap();
+        let parent = parent(&store, &caller);
+        {
+            let conn = store.conn.lock().unwrap();
+            super::super::execution::pin_codex_turn_on(&conn, parent.local_turn.unwrap()).unwrap();
+        }
+        let config: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":7,
+            "targets":[{"topic_id":8,"name":"Claude","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let send = || {
+            store
+                .interaction_session_request_scoped(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    "quota-fixture",
+                    target.key,
+                    "Hold only if the provider proves no work started.",
+                    &Default::default(),
+                    None,
+                    Some(&config),
+                    Some(false),
+                    None,
+                    false,
+                )
+                .unwrap()
+        };
+        let (call, original, _) = send();
+        let native = "b071d66b-b2a1-4f12-b659-3d20901d863a";
+        let body = json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"});
+        let request = TurnRequest {
+            session_key: target.key,
+            from_user_id: 100,
+            prompt: original.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store
+            .begin_routed_portable(&original, &request)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .expose_routed_portable(
+                    &original,
+                    local,
+                    &body,
+                    &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+                    false,
+                    Default::default(),
+                )
+                .unwrap()
+        );
+        let reset = Utc::now().timestamp() + 600;
+        let no_work = json!({
+            "phase":"subscription_limited", "sessionId":native, "terminalObserved":true,
+            "workObserved":false, "quotaResumeBound":true, "steerSubmitted":[],
+            "gatewayHandoffQuotaProfile":"selected-profile",
+            "limit":{"window":"five_hour","resets_at":reset},
+        });
+        assert!(
+            store
+                .finish_routed_portable(&original, local, &no_work, None, None)
+                .unwrap()
+                .is_empty()
+        );
+        let failed = store
+            .interaction_instruction(&original.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.phase, P::Rejected);
+        assert_eq!(failed.local_turn, Some(local));
+        assert_eq!(failed.subscription_limit.unwrap().resets_at, Some(reset));
+        let selected = store.session_hold(100, &call.id).unwrap();
+        assert_ne!(selected.target_instruction, original.id);
+        let hold = selected.hold.unwrap();
+        assert_eq!(hold.phase, HoldPhase::Held);
+        assert_eq!(hold.quota.unwrap().predecessor, original.id);
+        let (_, same, fresh) = send();
+        assert!(!fresh);
+        assert_eq!(same.id, selected.target_instruction);
+        let boundary = chrono::DateTime::from_timestamp(reset, 0).unwrap();
+        assert!(
+            store
+                .release_session_hold(100, &call.id, boundary, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .release_session_hold(
+                    100,
+                    &call.id,
+                    boundary - chrono::TimeDelta::seconds(1),
+                    false,
+                    true
+                )
+                .unwrap()
+                .is_none()
+        );
+        let released = store
+            .release_session_hold(100, &call.id, boundary, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(released.id, same.id);
+        assert!(
+            !store
+                .interaction_session_input_allowed(&failed.id, 100)
+                .unwrap()
+        );
+        assert!(
+            store
+                .interaction_session_input_allowed(&released.id, 100)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn attributed_dependency_can_target_a_portable_topic_without_telegram() {
+        for paired in [false, true] {
+            check_portable_dependency(paired, false, false, None, false);
+        }
+    }
+
+    #[test]
+    fn a_later_claude_turn_must_keep_the_original_native_scope_to_return() {
+        check_portable_dependency(false, true, false, None, false);
+    }
+
+    #[test]
+    fn paired_claude_recovers_a_completed_canonical_dependency_once() {
+        check_portable_dependency(true, false, true, None, false);
+    }
+
+    #[test]
+    fn selected_report_accepts_an_exact_settled_telegram_parent() {
+        check_portable_dependency(true, false, false, Some(41), false);
+    }
+
+    #[test]
+    fn a_known_unsent_early_report_uses_the_completion_format_after_cooldown() {
+        check_portable_dependency(true, false, false, None, true);
+    }
+
+    fn check_portable_dependency(
+        paired: bool,
+        later: bool,
+        recover_onward: bool,
+        update: Option<i64>,
+        cooldown: bool,
+    ) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let target = store
+            .ensure_session(
+                SessionKey::new(100, Some(8)),
+                100,
+                &super::super::tests::defaults(),
+            )
+            .unwrap();
+        let event = update.map_or_else(|| Uuid::now_v7().to_string(), |id| id.to_string());
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if update.is_none() {
+            store
+                .conversation_input_capture_files(
+                    100,
+                    caller.key,
+                    &binding,
+                    &event,
+                    "Human task",
+                    None,
+                    None,
+                    None,
+                    vec![],
+                    None,
+                    paired,
+                )
+                .unwrap();
+        }
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: if update.is_some() {
+                        "telegram:55"
+                    } else {
+                        "conversation"
+                    }
+                    .into(),
+                    event_id: event.clone(),
+                    update_id: update,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: update.map(|_| 10),
+                    },
+                    text: "Human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, "initial")
+            .unwrap();
+        let parent_local = accept(&store, &caller, &instruction, "parent-turn");
+        if let Some(update) = update {
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":10,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":"Human task"
+            }});
+            store
+                .save_bot_state("telegram_identity", r#"{"id":55}"#)
+                .unwrap();
+            store
+                .save_bot_state(&format!("stop_input_epoch:{update}"), "initial")
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute("INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,turn_id,updated_at)
+                VALUES(?1,?2,'settled','fixture',?3,'2026-11-28')", params![update,raw.to_string(),parent_local+1]).unwrap();
+            conn.execute("INSERT OR IGNORE INTO original_ingress_order(channel,event_id) VALUES('telegram',?1)", [&event]).unwrap();
+        }
+        let profile: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":7,
+            "targets":[{"topic_id":8,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        assert_eq!(
+            store.interaction_target_labels(&profile).unwrap()[0]["visible_handoff"],
+            true
+        );
+        let send = |id, text, report_to_topic| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &instruction.id,
+                id,
+                target.key,
+                text,
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(report_to_topic),
+                None,
+                false,
+            )
+        };
+        let oversized = "任".repeat(
+            crate::interaction::ForegroundEngine::Claude
+                .attributed_handoff_text_limit(false)
+                .unwrap()
+                / 3
+                + 1,
+        );
+        assert!(send("oversized", &oversized, false).is_err());
+        if !paired {
+            assert!(send("companion", "Must stay private", true).is_err());
+        }
+        if let Some(update) = update {
+            assert!(send("wrong-turn", "Must stay private", true).is_err());
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE incoming_updates SET turn_id=?1 WHERE update_id=?2",
+                    params![parent_local, update],
+                )
+                .unwrap();
+        }
+        let (call, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
+        let authorship = store
+            .interaction_author(&delivered.id, 100)
+            .unwrap()
+            .unwrap();
+        let packet = crate::interaction::portable_handoff_packet(&delivered, &authorship).unwrap();
+        assert!(packet.contains("A scoped context handoff"));
+        assert!(packet.contains("session_request"));
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM interaction_session_requests",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        assert!(fresh);
+        // A portable destination keeps its own report for the destination
+        // side; the selected handoff adds only the caller-topic notice.
+        assert_eq!(
+            handoff_kinds(&store, caller.id),
+            if paired {
+                vec!["handoff_request"]
+            } else {
+                vec![]
+            }
+        );
+        assert!(handoff_kinds(&store, target.id).is_empty());
+        let restart_fixture = paired && !later && !recover_onward && update.is_none() && !cooldown;
+        if restart_fixture {
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET instance_id='predecessor-fixture' WHERE id=?1",
+                [&delivered.id],
+            ).unwrap();
+            store.init_interaction(true).unwrap();
+            assert_eq!(
+                store
+                    .interaction_instruction(&delivered.id, 100)
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                crate::interaction::TransportPhase::RetainedUnsent
+            );
+            let resumed = store.requeue_rollout_originals(100, 16).unwrap();
+            assert_eq!(resumed.len(), 1);
+            assert_eq!(resumed[0].id, delivered.id);
+            assert_eq!(resumed[0].target_execution, delivered.target_execution);
+            assert_eq!(resumed[0].admission_epoch, delivered.admission_epoch);
+            assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+        }
+        assert_eq!(
+            delivered.target_execution.as_ref().unwrap().harness,
+            crate::execution::Harness::Claude
+        );
+        assert_eq!(delivered.admission_epoch.as_deref(), Some("initial"));
+        assert_eq!(
+            store
+                .interaction_author(&delivered.id, 100)
+                .unwrap()
+                .unwrap()["kind"],
+            "session_request"
+        );
+        let begin = |input: &Instruction| {
+            store
+                .begin_routed_portable(
+                    input,
+                    &TurnRequest {
+                        session_key: target.key,
+                        from_user_id: 100,
+                        prompt: input.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        if paired && !recover_onward {
+            let (failed, _) = begin(&delivered);
+            store
+                .finish_routed_portable(
+                    &delivered,
+                    failed,
+                    &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .retained_portable_preparation_failure(&delivered.id, 100)
+                    .unwrap()
+                    .as_deref(),
+                Some("gateway_submission_not_recorded")
+            );
+            let (retry, requeued) = store
+                .interaction_session_recover_unsent(100, &call.id)
+                .unwrap();
+            assert!(requeued);
+            assert_eq!(retry.id, delivered.id);
+            assert!(retry.local_turn.is_none());
+            assert_eq!(
+                store.turn_status(failed).unwrap().as_deref(),
+                Some("failed")
+            );
+        }
+        let (local, host_access) = begin(&delivered);
+        assert_eq!(host_access, paired);
+        let native = Uuid::now_v7().to_string();
+        let mut prepared =
+            json!({"native_session_id": native, "native_session_scope": "a".repeat(64)});
+        if restart_fixture {
+            prepared["residentAttempt"] = json!(Uuid::now_v7());
+            prepared["residentOutputCursor"] = json!(1);
+        }
+        let body = json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"});
+        assert!(
+            store
+                .expose_routed_portable(
+                    &delivered,
+                    local,
+                    &body,
+                    &prepared,
+                    paired,
+                    Default::default()
+                )
+                .unwrap()
+        );
+        if restart_fixture {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1",
+                    [&call.id],
+                )
+                .unwrap();
+            assert!(
+                !store
+                    .interaction_session_input_allowed(&delivered.id, 100)
+                    .unwrap()
+            );
+            let mut recovery = store.resident_recoveries().unwrap().pop().unwrap();
+            assert_eq!(recovery.instruction.id, delivered.id);
+            recovery.cursor += 1;
+            assert!(!store.adopt_resident_recovery(&recovery, &[], &[]).unwrap());
+            recovery.cursor -= 1;
+            assert!(store.adopt_resident_recovery(&recovery, &[], &[]).unwrap());
+            assert!(
+                !store
+                    .interaction_session_input_allowed(&delivered.id, 100)
+                    .unwrap()
+            );
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_session_requests SET phase='requested' WHERE id=?1",
+                    [&call.id],
+                )
+                .unwrap();
+        }
+        let early_handoff = paired && !recover_onward;
+        let visible_early = || {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM visible_portable_handoff_inputs WHERE source=?",
+                    [&delivered.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(visible_early(), 0);
+        let early_sent = early_handoff && update.is_some();
+        let mut early_claim = None;
+        if early_handoff {
+            assert!(
+                !store
+                    .record_routed_input_acceptance(
+                        &delivered,
+                        local,
+                        "another-session",
+                        None,
+                        None
+                    )
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .record_routed_input_acceptance(&delivered, local, &native, None, None)
+                    .unwrap()
+            );
+            let observed = store
+                .interaction_instruction(&delivered.id, 100)
+                .unwrap()
+                .unwrap();
+            assert!(observed.native_input_accepted);
+            assert_eq!(observed.phase, P::Submitting);
+            assert_eq!(visible_early(), 1);
+            assert_eq!(
+                handoff_kinds(&store, caller.id),
+                ["handoff_request", "handoff_running"]
+            );
+            assert!(handoff_kinds(&store, target.id).is_empty());
+            assert!(
+                !store
+                    .record_routed_input_acceptance(&delivered, local, &native, None, None)
+                    .unwrap()
+            );
+            let handoff = store
+                .topic_publication_claim(target.key, 100)
+                .unwrap()
+                .unwrap();
+            assert_eq!(handoff.kind, "portable_handoff_input");
+            assert_eq!(handoff.source, delivered.id);
+            assert!(handoff.body.starts_with("Handoff from #"));
+            assert!(handoff.body.ends_with("A scoped context handoff"));
+            store
+                .topic_publication_parts(handoff.id, &[handoff.body])
+                .unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO interaction_session_withdrawals VALUES(?)",
+                    [&instruction.id],
+                )
+                .unwrap();
+            assert_eq!(visible_early(), 0);
+            assert!(!store.topic_publication_reserve(handoff.id, 0).unwrap());
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM interaction_session_withdrawals WHERE parent_instruction=?",
+                    [&instruction.id],
+                )
+                .unwrap();
+            store
+                .save_bot_state("stop_admission_epoch:100", "later")
+                .unwrap();
+            assert_eq!(visible_early(), 0);
+            assert!(!store.topic_publication_reserve(handoff.id, 0).unwrap());
+            store
+                .save_bot_state("stop_admission_epoch:100", "initial")
+                .unwrap();
+            assert_eq!(visible_early(), 1);
+            if early_sent || cooldown {
+                assert!(store.topic_publication_reserve(handoff.id, 0).unwrap());
+            }
+            if early_sent {
+                store
+                    .topic_publication_receipt(handoff.id, 0, Some(42), false)
+                    .unwrap();
+                store.topic_publication_finish(handoff.id).unwrap();
+            }
+            early_claim = Some(handoff.id);
+        }
+        assert_eq!(
+            store
+                .routed_portable_session_requests(
+                    target.key,
+                    100,
+                    &native,
+                    &delivered.id,
+                    local,
+                    None
+                )
+                .is_ok(),
+            paired
+        );
+        let onward_owner = setup(&store, 9);
+        let onward = store.interaction_session_request_scoped(
+            target.key,
+            100,
+            &native,
+            &delivered.id,
+            &delivered.id,
+            "onward",
+            onward_owner.key,
+            "A second scoped lookup",
+            &Default::default(),
+            Some(local),
+            Some(&profile),
+            Some(false),
+            None,
+            false,
+        );
+        assert_eq!(onward.is_ok(), paired);
+        if !later && !recover_onward && update.is_none() && !cooldown {
+            let own_goal_as = |id, text, operation| {
+                store.interaction_session_request_scoped(
+                    target.key,
+                    100,
+                    &native,
+                    &delivered.id,
+                    &delivered.id,
+                    id,
+                    target.key,
+                    text,
+                    &Default::default(),
+                    Some(local),
+                    Some(&profile),
+                    Some(false),
+                    None,
+                    operation,
+                )
+            };
+            let own_goal = |text, operation| own_goal_as("own-goal", text, operation);
+            assert!(own_goal("/goal", false).is_err());
+            // A paired session may also clear its own goal.
+            assert_eq!(
+                own_goal_as("own-goal-clear", "/goal clear", true).is_ok(),
+                paired
+            );
+            let selected = own_goal("/goal", true);
+            assert_eq!(selected.is_ok(), paired);
+            if let Ok((first, child, fresh)) = selected {
+                assert!(fresh);
+                assert!(
+                    store
+                        .interaction_session_input_allowed(&child.id, 100)
+                        .unwrap()
+                );
+                assert_eq!(
+                    store.interaction_author(&child.id, 100).unwrap().unwrap()["claude_goal"],
+                    true
+                );
+                let (retry, _, fresh) = own_goal("/goal", true).unwrap();
+                assert_eq!(retry.id, first.id);
+                assert!(!fresh);
+            }
+        }
+        if recover_onward {
+            let (call, helper, _) = onward.unwrap();
+            assert!(
+                store
+                    .routed_portable_session_requests(
+                        target.key,
+                        100,
+                        "another-native-session",
+                        &delivered.id,
+                        local,
+                        Some(&call.id),
+                    )
+                    .is_err()
+            );
+            let chosen = store
+                .routed_portable_session_requests(
+                    target.key,
+                    100,
+                    &native,
+                    &delivered.id,
+                    local,
+                    Some(&call.id),
+                )
+                .unwrap()
+                .pop()
+                .unwrap();
+            let closed = tokio_util::sync::CancellationToken::new();
+            assert!(
+                store
+                    .recover_selected_session_result(&chosen, &closed, Some(&profile))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .read_portable_session_result(&chosen, local)
+                    .unwrap()
+                    .is_none()
+            );
+            result(&store, &onward_owner, &helper);
+            let helper_generation = |new_generation: Option<&str>| {
+                let conn = store.conn.lock().unwrap();
+                let old: String = conn
+                    .query_row(
+                        "SELECT generation FROM conversation_entry_generations WHERE session_id=?",
+                        [onward_owner.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if let Some(next) = new_generation {
+                    conn.execute("UPDATE conversation_entry_generations SET generation=?1 WHERE session_id=?2",
+                        params![next, onward_owner.id]).unwrap();
+                }
+                old
+            };
+            let canonical = store
+                .read_portable_session_result(&chosen, local)
+                .unwrap()
+                .unwrap();
+            {
+                let conn = store.conn.lock().unwrap();
+                let requests = [call.id.clone()];
+                assert!(
+                    !pinned_portable_returns_ready_on(&conn, target.key, 100, local, &requests)
+                        .unwrap()
+                );
+                conn.execute_batch("SAVEPOINT fixture_terminal").unwrap();
+                conn.execute(
+                    "UPDATE interaction_instructions SET phase='accepted',
+                     doc=json_set(doc,'$.native_input_accepted',json('true')) WHERE id=?1",
+                    [&delivered.id],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE turns SET status='completed', native_thread_id=?2 WHERE id=?1",
+                    params![local, native],
+                )
+                .unwrap();
+                assert!(
+                    pinned_portable_returns_ready_on(&conn, target.key, 100, local, &requests)
+                        .unwrap()
+                );
+                assert!(
+                    !pinned_portable_returns_ready_on(&conn, target.key, 100, -1, &requests)
+                        .unwrap()
+                );
+                conn.execute_batch("ROLLBACK TO fixture_terminal; RELEASE fixture_terminal")
+                    .unwrap();
+            }
+            let original_generation = helper_generation(Some("replacement"));
+            assert!(
+                store
+                    .read_portable_session_result(&chosen, local)
+                    .unwrap()
+                    .is_none()
+            );
+            helper_generation(Some(&original_generation));
+            assert_eq!(canonical["kind"], "session_result");
+            assert!(canonical["result_id"].is_string());
+            assert!(
+                store
+                    .read_portable_session_result(&chosen, -1)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.read_portable_session_result(&chosen, local).unwrap(),
+                Some(canonical)
+            );
+            let resumed = store
+                .recover_selected_session_result(&chosen, &closed, Some(&profile))
+                .unwrap()
+                .unwrap();
+            assert_eq!(resumed.target, target.key);
+            assert_eq!(
+                resumed.target_execution.as_ref().unwrap().harness,
+                crate::execution::Harness::Claude
+            );
+            assert_eq!(
+                store.interaction_author(&resumed.id, 100).unwrap().unwrap()["kind"],
+                "session_result"
+            );
+            assert!(
+                store
+                    .recover_selected_session_result(&chosen, &closed, Some(&profile))
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
+        let text = format!(
+            "Worked on the rig\n<daimon-result>{}</daimon-result>",
+            json!({"requests":delivered.requests, "covered":[delivered.id], "completed":delivered.requests})
+        );
+        if later {
+            let partial = format!(
+                "Work remains open\n<daimon-result>{}</daimon-result>",
+                json!({"requests":delivered.requests, "covered":[delivered.id], "completed":[]})
+            );
+            let partial = store
+                .finish_routed_portable(
+                    &delivered,
+                    local,
+                    &json!({"phase":"completed","sessionId":native,"text":partial}),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(!partial[0].completed);
+            let evidence = store
+                .interaction_session_return(&partial[0].id, 100)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store
+                    .interaction_author(&evidence.id, 100)
+                    .unwrap()
+                    .unwrap()["result_status"],
+                "final_unconfirmed"
+            );
+            for (key, scope, allowed) in [("wrong-scope", "b", false), ("same-scope", "a", true)] {
+                let (_, next, _) = send(key, "Continue existing work", false).unwrap();
+                let (next_local, _) = begin(&next);
+                let selected =
+                    json!({"native_session_id":native, "native_session_scope":scope.repeat(64)});
+                assert!(
+                    store
+                        .expose_routed_portable(
+                            &next,
+                            next_local,
+                            &body,
+                            &selected,
+                            false,
+                            Default::default()
+                        )
+                        .unwrap()
+                );
+                let deliveries = store
+                    .finish_routed_portable(
+                        &next,
+                        next_local,
+                        &json!({"phase":"completed","sessionId":native,"text":text}),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(deliveries.len(), usize::from(allowed));
+                if let Some(delivery) = deliveries.first() {
+                    assert_eq!(delivery.internal, Some(true));
+                    assert_eq!(delivery.request_id, delivered.id);
+                    assert!(
+                        store
+                            .interaction_session_return(&delivery.id, 100)
+                            .unwrap()
+                            .is_some()
+                    );
+                    assert!(
+                        store
+                            .interaction_session_return(&delivery.id, 100)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+            return;
+        }
+        let deliveries = store
+            .finish_routed_portable(
+                &delivered,
+                local,
+                &json!({"phase":"completed", "sessionId":native, "text":text}),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(deliveries[0].internal, Some(true));
+        assert_eq!(
+            store
+                .interaction_instruction(&delivered.id, 100)
+                .unwrap()
+                .unwrap()
+                .native_input_accepted,
+            paired
+        );
+        let handoff: Option<(i64, String)> = store.conn.lock().unwrap().query_row(
+            "SELECT id,source FROM topic_publications WHERE local_turn=?1 AND kind='portable_report_request'",
+            [local],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().unwrap();
+        assert_eq!(handoff.is_some(), paired);
+        if let Some((handoff_id, result_source)) = handoff {
+            let visible_handoffs = || {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM visible_portable_report_requests WHERE id=?",
+                        [handoff_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(visible_handoffs(), 1);
+            if let Some(update) = update {
+                let generation: String = store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT generation FROM conversation_entry_generations WHERE session_id=?",
+                        [caller.id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                for (current, visible) in [("later-generation", 0), (generation.as_str(), 1)] {
+                    store.conn.lock().unwrap().execute(
+                        "UPDATE conversation_entry_generations SET generation=?1 WHERE session_id=?2",
+                        params![current, caller.id],
+                    ).unwrap();
+                    assert_eq!(visible_handoffs(), visible);
+                }
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET force_fresh_thread=1 WHERE id=?",
+                    [caller.id],
+                )
+                .unwrap();
+                drop(conn);
+                assert_eq!(visible_handoffs(), 0);
+                let conn = store.conn.lock().unwrap();
+                conn.execute("UPDATE turns SET execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?1) WHERE id=?2", params![caller.id,parent_local]).unwrap();
+                drop(conn);
+                assert_eq!(visible_handoffs(), 1);
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET force_fresh_thread=0 WHERE id=?",
+                    [caller.id],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE interaction_instructions SET phase='submitting' WHERE id=?",
+                    [&instruction.id],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE interaction_session_requests SET doc=json_set(doc,'$.caller_turn',?1)
+                              WHERE target_instruction=?2",
+                    params![instruction.id, delivered.id],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE incoming_updates SET status='handled' WHERE update_id=?",
+                    [update],
+                )
+                .unwrap();
+                drop(conn);
+                assert_eq!(visible_handoffs(), 1);
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE interaction_instructions SET phase='accepted' WHERE id=?",
+                    [&instruction.id],
+                )
+                .unwrap();
+                conn.execute("UPDATE interaction_session_requests SET doc=json_set(doc,'$.caller_turn','parent-turn')
+                              WHERE target_instruction=?", [&delivered.id]).unwrap();
+                conn.execute(
+                    "UPDATE incoming_updates SET status='settled' WHERE update_id=?",
+                    [update],
+                )
+                .unwrap();
+            }
+            for (retired, expected) in [(1, 0), (0, 1)] {
+                if update.is_some() {
+                    store
+                        .save_bot_state(
+                            "stop_admission_epoch:100",
+                            if retired == 1 { "later" } else { "initial" },
+                        )
+                        .unwrap();
+                } else {
+                    store
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE conversation_inputs SET retired=?1 WHERE id=?2",
+                            params![retired, event],
+                        )
+                        .unwrap();
+                }
+                assert_eq!(visible_handoffs(), expected);
+            }
+            if !early_sent {
+                if let Some(early) = early_claim {
+                    if cooldown {
+                        store.topic_publication_retry(early, 0).unwrap();
+                    }
+                    assert!(!store.topic_publication_reserve(early, 0).unwrap());
+                }
+                let handoff = store
+                    .topic_publication_claim(target.key, 100)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(handoff.id, handoff_id);
+                assert_eq!(handoff.kind, "portable_report_request");
+                assert!(handoff.body.ends_with("A scoped context handoff"));
+                store
+                    .topic_publication_parts(handoff.id, &[handoff.body])
+                    .unwrap();
+                assert!(store.topic_publication_reserve(handoff.id, 0).unwrap());
+                store
+                    .topic_publication_receipt(handoff.id, 0, Some(42), false)
+                    .unwrap();
+                store.topic_publication_finish(handoff.id).unwrap();
+            }
+            let report = store
+                .topic_publication_claim(target.key, 100)
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.kind, "portable_report");
+            assert_eq!(report.source, result_source);
+            assert_eq!(report.body, "Worked on the rig");
+            store
+                .topic_publication_parts(report.id, &[report.body, "Second part".into()])
+                .unwrap();
+            assert!(store.topic_publication_reserve(report.id, 0).unwrap());
+            store
+                .topic_publication_receipt(report.id, 0, None, false)
+                .unwrap();
+            let (_, stale, _) = send("superseded", "Report before correction", true).unwrap();
+            let (stale_local, _) = begin(&stale);
+            assert!(
+                store
+                    .expose_routed_portable(
+                        &stale,
+                        stale_local,
+                        &json!({}),
+                        &prepared,
+                        true,
+                        Default::default()
+                    )
+                    .unwrap()
+            );
+
+            let correction = Uuid::now_v7().to_string();
+            let binding = store
+                .interaction_presentation_list(100, caller.key, 0, 0)
+                .unwrap()["binding"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            store
+                .conversation_input_capture_files(
+                    100,
+                    caller.key,
+                    &binding,
+                    &correction,
+                    "New human correction",
+                    None,
+                    None,
+                    None,
+                    vec![],
+                    None,
+                    true,
+                )
+                .unwrap();
+            let mut source = store.interaction_source(&instruction.id, 100).unwrap();
+            source.channel = "conversation".into();
+            source.event_id = correction;
+            source.update_id = None;
+            source.origin.message_id = None;
+            source.text = "New human correction".into();
+            store
+                .interaction_admit(
+                    &source,
+                    caller.key,
+                    RequestRelation::Amends(instruction.requests.clone()),
+                )
+                .unwrap();
+            assert_eq!(visible_handoffs(), 0);
+
+            let stale_text = format!(
+                "Superseded work\n<daimon-result>{}</daimon-result>",
+                json!({
+                    "requests":stale.requests, "covered":[stale.id], "completed":stale.requests,
+                })
+            );
+            let result = store
+                .finish_routed_portable(
+                    &stale,
+                    stale_local,
+                    &json!({"phase":"completed","sessionId":native,"text":stale_text}),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result[0].internal, Some(true));
+            assert!(!store.topic_publication_reserve(report.id, 1).unwrap());
+            store.topic_publication_finish(report.id).unwrap();
+            assert!(
+                store
+                    .topic_publication_claim(target.key, 100)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if paired {
+            let (_, delivered, _) = send("revoked", "Retire before exposure", true).unwrap();
+            let (local, _) = begin(&delivered);
+            if let Some(update) = update {
+                store
+                    .save_bot_state(&format!("stop_input_epoch:{update}"), "revoked")
+                    .unwrap();
+            } else {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE conversation_inputs SET retired=1 WHERE id=?1",
+                        [&event],
+                    )
+                    .unwrap();
+            }
+            assert!(!store.expose_routed_portable(
+                &delivered,
+                local,
+                &json!({}),
+                &json!({"native_session_id": Uuid::now_v7().to_string(), "native_session_scope": "a".repeat(64)}),
+                true,
+                Default::default(),
+            ).unwrap());
+        }
+        assert!(
+            store
+                .interaction_author(&delivered.id, 100)
+                .unwrap()
+                .is_some()
+        );
+        let graph = |store: &Store| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(
+                        100,
+                        100,
+                        Some(target.key),
+                        serde_json::from_value(json!({"request_id":call.id})).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let before = graph(&store);
+        assert_eq!(before["edges"][0]["request_id"], call.id);
+        assert!(before["edges"][0]["receipts"]["canonical_result"].is_string());
+        assert_eq!(before["edges"][0]["receipts"]["native_harness"], "claude");
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let after = graph(&reopened);
+        assert_eq!(
+            after["edges"][0]["receipts"]["canonical_result"],
+            before["edges"][0]["receipts"]["canonical_result"]
+        );
+    }
+
+    #[test]
+    fn coordination_graph_reads_retained_stages_and_scope_across_restart() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let target = setup(&store, 8);
+        let other = setup(&store, 9);
+        let p = parent(&store, &caller);
+        let send = |key| {
+            store
+                .interaction_session_request(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &p.id,
+                    key,
+                    target.key,
+                    "Content is outside the projection",
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        let (call, helper, _) = send("first");
+        let query = |store: &Store, human, topic, args| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(human, 100, topic, serde_json::from_value(args).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let args = json!({"request_id":call.id});
+        let edge = |expected: Option<&str>| {
+            let page = query(&store, 100, Some(target.key), args.clone());
+            assert_eq!(page["edges"][0]["state"], json!(expected));
+            assert_eq!(page["task_counts"][expected.unwrap_or("unknown")], 1);
+            assert!(!page.to_string().contains("Content is outside"));
+        };
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        edge(None);
+        assert_eq!(
+            query(&store, 100, None, args.clone())["edges"][0]["projection_gap"],
+            "rejection_reason_unavailable"
+        );
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        let recoverable = query(&store, 100, None, args.clone());
+        assert_eq!(recoverable["edges"][0]["delivery"], "known_unsent");
+        assert_eq!(recoverable["edges"][0]["actions"][0], "recover_unsent");
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        }
+        let local = accept(&store, &target, &helper, "work");
+        edge(Some("TASK_STATE_WORKING"));
+        store.record_turn_finished(local, "failed", None).unwrap();
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+            db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit',json(?2),'$.native_input_accepted',json('true')) WHERE id=?1",
+                params![helper.id, json!({"window":"five_hour","resets_at":1000}).to_string()]).unwrap();
+        }
+        edge(Some("TASK_STATE_FAILED"));
+        store
+            .record_turn_finished(local, "completed", None)
+            .unwrap();
+        edge(Some("TASK_STATE_COMPLETED"));
+        let completed = query(&store, 100, None, args.clone());
+        assert_eq!(completed["edges"][0]["return"], "none");
+
+        let (with_result, work, _) = send("returns");
+        let delivery = result(&store, &target, &work);
+        let retained = query(
+            &store,
+            100,
+            Some(caller.key),
+            json!({"request_id":with_result.id}),
+        );
+        assert_eq!(retained["edges"][0]["return"], "retained");
+        assert_eq!(retained["edges"][0]["actions"][0], "redeliver_outcome");
+        let returned = store
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        accept(&store, &caller, &returned, "return");
+        let args = json!({"request_id":with_result.id});
+        let latest = query(&store, 100, None, args.clone());
+        assert_eq!(latest["edges"][0]["return"], "delivered");
+        assert_eq!(latest["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(query(&store, 101, None, args.clone())["edges"], json!([]));
+        assert_eq!(
+            query(&store, 100, Some(other.key), args.clone())["edges"],
+            json!([])
+        );
+        let page = query(&store, 100, None, json!({"limit":1}));
+        let previous = query(&store, 100, None, json!({"before":page["next_before"]}));
+        assert_eq!(previous["edges"][0]["request_id"], call.id);
+        drop(store);
+        let reopened = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let after = query(&reopened, 100, None, args);
+        // Restart marks unfinished native work failed but keeps the confirmed return
+        // and result identity. The read follows both receipts independently.
+        assert_eq!(after["edges"][0]["return"], latest["edges"][0]["return"]);
+        assert_eq!(
+            after["edges"][0]["receipts"]["canonical_result"],
+            latest["edges"][0]["receipts"]["canonical_result"]
+        );
+        assert_eq!(
+            after["edges"][0]["receipts"]["return_instruction"],
+            latest["edges"][0]["receipts"]["return_instruction"]
+        );
+        assert_eq!(after["edges"][0]["state"], "TASK_STATE_COMPLETED");
+    }
+
+    #[test]
+    fn owner_recovers_only_the_known_unsent_admitted_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let s = Store::open(file.path(), &[100], &defaults).unwrap();
+        let a = setup(&s, 7);
+        let b = setup(&s, 8);
+        let p = parent(&s, &a);
+        let (call, helper, _) = s
+            .interaction_session_request(
+                a.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &p.id,
+                "recover-me",
+                b.key,
+                "A retained handoff",
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap();
+        // Emulate the existing writer rollover: transport changes, original stays frozen.
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        assert!(s.interaction_session_recover_unsent(101, &call.id).is_err());
+        let (recovered, changed) = s.interaction_session_recover_unsent(100, &call.id).unwrap();
+        assert!(changed);
+        assert_eq!(recovered.id, helper.id);
+        assert_eq!(recovered.input_id, helper.input_id);
+        assert_eq!(recovered.admission_epoch, helper.admission_epoch);
+        assert_eq!(recovered.phase, P::Queued);
+        assert!(
+            !s.interaction_session_recover_unsent(100, &call.id)
+                .unwrap()
+                .1
+        );
+
+        for phase in ["uncertain", "cancelled", "accepted"] {
+            s.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET phase=?2 WHERE id=?1",
+                    params![helper.id, phase],
+                )
+                .unwrap();
+            assert!(
+                !s.interaction_session_recover_unsent(100, &call.id)
+                    .unwrap()
+                    .1
+            );
+        }
+
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='retained_unsent' WHERE id=?1",
+                [&helper.id],
+            )
+            .unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_admission_epoch:100','later')",
+                [],
+            )
+            .unwrap();
+        assert!(s.interaction_session_recover_unsent(100, &call.id).is_err());
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM bot_state WHERE key='stop_admission_epoch:100'",
+                [],
+            )
+            .unwrap();
+        s.clear_session_conversation(a.key).unwrap();
+        assert!(
+            !s.interaction_session_recover_unsent(100, &call.id)
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn same_owner_coordination_can_continue_once_and_return_through_both_topics() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let a = setup(&s, 7);
+        let b = setup(&s, 8);
+        let c = setup(&s, 9);
+        let p = parent(&s, &a);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let send =
+            |caller: &SessionRecord, turn: &str, parent: &Instruction, client: &str, target| {
+                s.interaction_session_request(
+                    caller.key,
+                    100,
+                    caller.codex_thread_id.as_deref().unwrap(),
+                    turn,
+                    &parent.id,
+                    client,
+                    target,
+                    "Attributed coordination",
+                    &closed,
+                )
+            };
+        let (_, first, _) = send(&a, "parent-turn", &p, "first", b.key).unwrap();
+        accept(&s, &b, &first, "first-turn");
+        assert!(send(&b, "first-turn", &first, "cycle", a.key).is_err());
+        let (_, second, _) = send(&b, "first-turn", &first, "onward", c.key).unwrap();
+        assert_eq!(
+            s.interaction_author(&second.id, 100).unwrap().unwrap()["parent_instruction"],
+            first.id
+        );
+        for n in 2..MAX_LOCAL_SESSION_DEPENDENCIES {
+            assert!(send(&b, "first-turn", &first, &format!("onward-{n}"), c.key).is_ok());
+        }
+        assert!(send(&a, "parent-turn", &p, "exhausted", c.key).is_err());
+
+        let delivery = result(&s, &c, &second);
+        let second_turn = format!("helper-turn-{}", second.id);
+        assert!(send(&c, &second_turn, &second, "too-deep", a.key).is_err());
+        let returned = s
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.target, b.key);
+        assert_eq!(returned.requests, first.requests);
+
+        let local = accept(&s, &b, &returned, "return-turn");
+        let text = format!(
+            "Coordinated result\n<daimon-result>{}</daimon-result>",
+            json!({"requests":first.requests,"covered":[first.id,returned.id],"completed":first.requests})
+        );
+        let delivery = s
+            .interaction_record_result(
+                &returned.id,
+                100,
+                local,
+                "native-8",
+                "return-turn",
+                "coordinated-result",
+                &text,
+                false,
+            )
+            .unwrap()
+            .remove(0);
+        let final_return = s
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_return.target, a.key);
+        assert_eq!(final_return.requests, p.requests);
+    }
+
+    #[test]
+    fn unreported_helper_final_returns_once_without_completing_the_dependency() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let helper = setup(&store, 8);
+        let parent = parent(&store, &caller);
+        let (request, child, _) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "unreported",
+                helper.key,
+                "Inspect the retained work.",
+                &Default::default(),
+            )
+            .unwrap();
+        let local = accept(&store, &helper, &child, "helper-turn");
+        let delivery = store
+            .interaction_record_result(
+                &child.id,
+                100,
+                local,
+                "native-8",
+                "helper-turn",
+                "final",
+                "Here are the observed effects.",
+                false,
+            )
+            .unwrap()
+            .remove(0);
+        assert!(!delivery.declared && !delivery.completed);
+        let returned = store
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        let author = store
+            .interaction_author(&returned.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(author["local_request"], request.id);
+        assert_eq!(author["result_status"], "final_unconfirmed");
+        accept(&store, &caller, &returned, "progress-return");
+        let graph = serde_json::to_value(
+            store
+                .coordination_graph(
+                    100,
+                    100,
+                    Some(caller.key),
+                    serde_json::from_value(json!({"request_id":request.id})).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(graph["edges"][0]["return"], "none");
+        assert_eq!(graph["edges"][0]["receipts"]["disposition"], "progress");
+        assert_eq!(
+            graph["edges"][0]["receipts"]["return_instruction"],
+            returned.id
+        );
+        assert!(
+            store
+                .interaction_session_input_allowed(&returned.id, 100)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .interaction_session_selected(caller.key, 100, "native-7", &request.id)
+                .unwrap()
+                .phase,
+            "requested"
+        );
+        assert!(
+            store
+                .interaction_session_return(&delivery.id, 100)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A paired Conversation original in the caller topic with the parent
+    /// turn accepted, plus a profile where t8 is Codex-served and t10 Claude.
+    fn paired_codex_handoff_fixture(
+        store: &Store,
+    ) -> (
+        SessionRecord,
+        SessionRecord,
+        Instruction,
+        crate::interaction::InteractionConfig,
+    ) {
+        paired_codex_handoff_from(store, 7)
+    }
+
+    fn paired_codex_handoff_from(
+        store: &Store,
+        caller_topic: i64,
+    ) -> (
+        SessionRecord,
+        SessionRecord,
+        Instruction,
+        crate::interaction::InteractionConfig,
+    ) {
+        let caller = setup(store, caller_topic);
+        let target = setup(store, 8);
+        let event = Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                caller.key,
+                &binding,
+                &event,
+                "Human task",
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                true,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: caller_topic,
+                        message_id: None,
+                    },
+                    text: "Human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, "initial")
+            .unwrap();
+        accept(store, &caller, &instruction, "parent-turn");
+        let profile = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"SysOps"},{"topic_id":8,"name":"DMK"},
+                {"topic_id":10,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let instruction = store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap();
+        (caller, target, instruction, profile)
+    }
+
+    fn arbiter_limits(
+        topic: i64,
+        daily: u32,
+        weekly: u32,
+        request_tokens: u32,
+        answer_tokens: u32,
+    ) -> crate::interaction::arbiter::ArbiterTopic {
+        crate::interaction::arbiter::ArbiterTopic {
+            topic_id: topic,
+            daily_requests_per_caller: daily,
+            weekly_requests_per_caller: weekly,
+            max_request_tokens: request_tokens,
+            max_answer_tokens: answer_tokens,
+        }
+    }
+
+    /// Another directly captured human original in the caller topic, accepted
+    /// in its own native turn.
+    fn paired_original(store: &Store, caller: &SessionRecord, turn: &str) -> Instruction {
+        let event = Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, caller.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                caller.key,
+                &binding,
+                &event,
+                "Another human task",
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                true,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![caller.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: caller.key.thread_id,
+                        message_id: None,
+                    },
+                    text: "Another human task".into(),
+                },
+                caller.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, "initial")
+            .unwrap();
+        accept(store, caller, &instruction, turn);
+        store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn arbiter_evidence() -> crate::interaction::arbiter::ArbiterRequest {
+        crate::interaction::arbiter::ArbiterRequest::new(
+            Some("Two designs disagree"),
+            Some(&["benchmark: 41ms vs 55ms".to_owned()]),
+        )
+        .unwrap()
+    }
+
+    fn consultations(store: &Store) -> Vec<Value> {
+        store.arbiter_usage_log(100, 50).unwrap()["consultations"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn arbiter_consultation_requires_reason_evidence_cap_and_forced_visibility() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 3, 10, 60, 100)];
+        let profile = profile;
+        let arbiter = arbiter_evidence();
+        let consult = |id: &str, question: &str, report: Option<bool>, hold: Option<HoldSpec>| {
+            store.interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                target.key,
+                question,
+                &Default::default(),
+                None,
+                &profile,
+                report,
+                hold,
+                &arbiter,
+            )
+        };
+        // Without reason and evidence the ordinary path refuses the arbiter.
+        let plain = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "plain",
+            target.key,
+            "Which design?",
+            &Default::default(),
+            None,
+            Some(&profile),
+            None,
+            None,
+            false,
+        );
+        assert!(
+            plain
+                .unwrap_err()
+                .to_string()
+                .contains("reason and evidence")
+        );
+        let private = consult("private", "Which design?", Some(false), None).unwrap_err();
+        assert!(
+            private
+                .to_string()
+                .contains("report_to_topic cannot be false")
+        );
+        let hold = HoldSpec {
+            start: HoldStart::Single(HoldCondition::Capacity {
+                capacity: crate::interaction::session_hold::HoldCapacity::Target,
+            }),
+            expires_at: Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        assert!(consult("held", "Which design?", None, Some(hold)).is_err());
+        for control in ["/goal ship it", "/loop 5m check", "  /goal"] {
+            let refused = consult("control", control, None, None).unwrap_err();
+            assert!(
+                refused.to_string().contains("Goal and loop control"),
+                "{control}"
+            );
+        }
+        let oversized = consult("oversized", &"long question ".repeat(40), None, None);
+        assert!(
+            oversized
+                .unwrap_err()
+                .to_string()
+                .contains("60 request tokens")
+        );
+        // Nothing was retained by any refusal.
+        assert!(consultations(&store).is_empty());
+        assert!(handoff_notices(&store).is_empty());
+
+        let (call, child, fresh) = consult("visible", "Which design?", None, None).unwrap();
+        assert!(fresh && call.report_to_topic && call.hold.is_none());
+        assert!(
+            child
+                .text
+                .starts_with("[Arbiter consultation]\nReason: Two designs disagree")
+        );
+        let notices = handoff_notices(&store);
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().any(|(topic, kind, body)| *topic == 7
+            && kind == "handoff_request"
+            && body.contains("Evidence:\n- benchmark: 41ms vs 55ms")));
+        assert!(notices.iter().any(|(topic, kind, body)| *topic == 8
+            && kind == "handoff_request"
+            && body.contains("Question:\nWhich design?")));
+        // An exact replay keeps its identity and is not charged twice.
+        assert!(!consult("visible", "Which design?", None, None).unwrap().2);
+        // A second question from the same original is a follow-up: refused.
+        let follow_up = consult("follow-up", "And now?", None, None).unwrap_err();
+        assert!(follow_up.to_string().contains("one arbiter consultation"));
+        let log = consultations(&store);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["request_id"], call.id);
+        assert_eq!(log[0]["reason"], "Two designs disagree");
+        assert_eq!(log[0]["evidence"], json!(["benchmark: 41ms vs 55ms"]));
+        assert_eq!(log[0]["answered_at"], Value::Null);
+        // A non-arbiter destination does not accept arbiter fields.
+        let mut ordinary = profile.clone();
+        ordinary.arbiter_topics.clear();
+        let not_arbiter = store.interaction_arbiter_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "not-arbiter",
+            target.key,
+            "Which design?",
+            &Default::default(),
+            None,
+            &ordinary,
+            None,
+            None,
+            &arbiter,
+        );
+        assert!(
+            not_arbiter
+                .unwrap_err()
+                .to_string()
+                .contains("not an arbiter topic")
+        );
+    }
+
+    #[test]
+    fn arbiter_topic_cannot_start_requests_or_goal_loops() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        // The caller topic itself is the consult-only arbiter.
+        profile.arbiter_topics = vec![arbiter_limits(7, 3, 10, 500, 500)];
+        let onward = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "onward",
+            target.key,
+            "Please also check this",
+            &Default::default(),
+            None,
+            Some(&profile),
+            None,
+            None,
+            false,
+        );
+        assert!(
+            onward
+                .unwrap_err()
+                .to_string()
+                .contains("consult-only arbiter")
+        );
+        let goal = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "own-goal",
+            caller.key,
+            "/goal keep going",
+            &Default::default(),
+            Some(1),
+            Some(&profile),
+            None,
+            None,
+            true,
+        );
+        assert!(
+            goal.unwrap_err()
+                .to_string()
+                .contains("consult-only arbiter")
+        );
+        assert!(handoff_notices(&store).is_empty());
+    }
+
+    #[test]
+    fn arbiter_returns_exactly_one_answer_capped_at_its_token_limit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 3, 10, 200, 3)];
+        let (call, child, _) = store
+            .interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "capped",
+                target.key,
+                "Which design?",
+                &Default::default(),
+                None,
+                &profile,
+                None,
+                None,
+                &arbiter_evidence(),
+            )
+            .unwrap();
+        let delivery = result(&store, &target, &child);
+        let returned = store
+            .interaction_session_return_scoped(&delivery.id, 100, &profile)
+            .unwrap()
+            .expect("one answer returns");
+        assert!(returned.text.contains("Arbiter answer: the single answer"));
+        // "Selected dependency answer" keeps three tokens (twelve characters).
+        assert!(returned.text.ends_with(&format!(
+            "Selected dep{}",
+            crate::interaction::arbiter::TRUNCATION_MARKER
+        )));
+        let author = store
+            .interaction_author(&returned.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(author["arbiter_answer"]["truncated"], true);
+        assert!(author.get("dependency_status").is_none());
+        // The request is closed: the same or any later result returns nothing.
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_none()
+        );
+        let selected = store
+            .interaction_session_selected(caller.key, 100, "native-7", &call.id)
+            .unwrap();
+        assert_eq!(selected.phase, "returned");
+        let log = consultations(&store);
+        assert_eq!(log[0]["answer_truncated"], true);
+        assert!(log[0]["answered_at"].is_string());
+        assert!(log[0]["answer_tokens"].as_i64().unwrap() > 3);
+        // Both topics show the visible result.
+        let results: Vec<_> = handoff_notices(&store)
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "handoff_result")
+            .map(|(topic, _, _)| topic)
+            .collect();
+        assert_eq!(results, vec![7, 8]);
+    }
+
+    #[test]
+    fn arbiter_quota_holds_excess_until_the_next_window_instead_of_dropping() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, first_parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 1, 5, 200, 200)];
+        let tomorrow =
+            crate::interaction::arbiter::day_start(Utc::now()) + chrono::TimeDelta::days(1);
+        let consult = |parent: &Instruction, turn: &str, id: &str| {
+            store.interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                turn,
+                &parent.id,
+                id,
+                target.key,
+                "Which design?",
+                &Default::default(),
+                None,
+                &profile,
+                None,
+                None,
+                &arbiter_evidence(),
+            )
+        };
+        let (first, _, _) = consult(&first_parent, "parent-turn", "first").unwrap();
+        assert!(first.hold.is_none());
+        let second_parent = paired_original(&store, &caller, "second-turn");
+        let (second, held, fresh) = consult(&second_parent, "second-turn", "second").unwrap();
+        assert!(fresh);
+        let receipt = second
+            .hold
+            .as_ref()
+            .expect("over quota is held, not dropped");
+        assert!(receipt.automatic && receipt.phase == HoldPhase::Held);
+        assert_eq!(
+            receipt.spec.start,
+            HoldStart::Single(HoldCondition::Time {
+                not_before: tomorrow
+            })
+        );
+        assert_eq!(held.phase, P::RetainedUnsent);
+        // The Gateway-created hold does not break exact replay.
+        assert!(!consult(&second_parent, "second-turn", "second").unwrap().2);
+        let usage = store.arbiter_usage(100, caller.key, &profile).unwrap();
+        assert_eq!(usage[0]["day_used"], 1);
+        assert_eq!(consultations(&store).len(), 2);
+        // Another caller topic has its own quota.
+        assert_eq!(
+            store
+                .arbiter_usage(100, SessionKey::new(100, Some(10)), &profile)
+                .unwrap()[0]["day_used"],
+            0
+        );
+        // Canceling the held consultation releases its reserved window.
+        store
+            .settle_session_hold(100, &second.id, Utc::now(), false, None, &profile)
+            .unwrap();
+        let third_parent = paired_original(&store, &caller, "third-turn");
+        let (third, _, _) = consult(&third_parent, "third-turn", "third").unwrap();
+        assert_eq!(
+            third.hold.as_ref().unwrap().spec.start,
+            HoldStart::Single(HoldCondition::Time {
+                not_before: tomorrow
+            })
+        );
+        // The ordinary hold driver releases it once its window opens.
+        let early = tomorrow - chrono::TimeDelta::seconds(1);
+        assert!(
+            store
+                .release_session_hold(100, &third.id, early, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .release_session_hold(100, &third.id, tomorrow, false, false)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn handoff_kinds(store: &Store, session: i64) -> Vec<String> {
+        let conn = store.conn.lock().unwrap();
+        let mut query = conn
+            .prepare(
+                "SELECT kind FROM topic_publications
+                 WHERE session_id=?1 AND kind LIKE 'handoff_%' ORDER BY id",
+            )
+            .unwrap();
+        query
+            .query_map([session], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn handoff_notices(store: &Store) -> Vec<(i64, String, String)> {
+        let conn = store.conn.lock().unwrap();
+        let mut query = conn
+            .prepare(
+                "SELECT s.thread_id,p.kind,p.body FROM topic_publications p
+                 JOIN sessions s ON s.id=p.session_id WHERE p.kind LIKE 'handoff_%' ORDER BY p.id",
+            )
+            .unwrap();
+        query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Claim each ready publication in a topic as the drain would and mark
+    /// it sent. Invalid ones are retired by the claim and never returned.
+    fn drain_topic(store: &Store, topic: i64) -> Vec<(String, String)> {
+        let mut sent = Vec::new();
+        while let Some(p) = store
+            .topic_publication_claim(SessionKey::new(100, Some(topic)), 100)
+            .unwrap()
+        {
+            let parts = store
+                .topic_publication_parts(p.id, std::slice::from_ref(&p.body))
+                .unwrap();
+            assert_eq!(parts.len(), 1);
+            // The per-part send reservation applies the same scope again.
+            assert!(store.topic_publication_reserve(p.id, 0).unwrap());
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE topic_publications SET phase='sent' WHERE id=?1",
+                    [p.id],
+                )
+                .unwrap();
+            sent.push((p.kind, p.body));
+        }
+        sent
+    }
+
+    #[test]
+    fn claude_live_reply_returns_only_its_accepted_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let (second_caller, _, second_parent, _) = paired_codex_handoff_from(&store, 9);
+        let target = SessionKey::new(100, Some(10));
+        let target_session = store
+            .ensure_session(target, 100, &super::super::tests::defaults())
+            .unwrap();
+        let send = |caller: &SessionRecord, parent: &Instruction, id: &str, visible: bool| {
+            store
+                .interaction_session_request_scoped(
+                    caller.key,
+                    100,
+                    caller.codex_thread_id.as_deref().unwrap(),
+                    "parent-turn",
+                    &parent.id,
+                    id,
+                    target,
+                    "Scoped detail",
+                    &Default::default(),
+                    None,
+                    Some(&profile),
+                    Some(visible),
+                    None,
+                    false,
+                )
+                .unwrap()
+        };
+        let (_, root, _) = send(&caller, &parent, "long-running", true);
+        let (call, detail, _) = send(&caller, &parent, "detail", false);
+        let (other_call, other, _) = send(&second_caller, &second_parent, "other-detail", false);
+        let (local, _) = store
+            .begin_routed_portable(
+                &root,
+                &TurnRequest {
+                    session_key: target,
+                    from_user_id: 100,
+                    prompt: root.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &root, local,
+            &json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"}),
+            &json!({"native_session_id":Uuid::now_v7(),"native_session_scope":"a".repeat(64)}),
+            true, Default::default(),
+        ).unwrap());
+        for input in [&detail, &other] {
+            store
+                .interaction_transport(&input.id, 100, local, P::Steering, None)
+                .unwrap();
+            assert!(
+                store
+                    .routed_worker_steer_allowed(
+                        &root,
+                        local,
+                        &input.id,
+                        &target_session.cwd,
+                        false,
+                    )
+                    .unwrap()
+            );
+        }
+        store
+            .acknowledge_claude_steer(&root, local, &[&detail.id, &other.id], None, false)
+            .unwrap();
+        for (selected, request, origin) in [
+            (detail, call, caller.key),
+            (other, other_call, second_caller.key),
+        ] {
+            let reply = format!(
+                "The detail.\n<daimon-result>{}</daimon-result>",
+                json!({"requests":selected.requests,"covered":[selected.id],
+                    "completed":selected.requests,"deferred":[]})
+            );
+            let correction = Uuid::parse_str(&selected.id).unwrap();
+            let reply_id = Uuid::now_v7();
+            let results = store
+                .record_live_claude_correction(&root, local, correction, reply_id, &reply)
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].completed);
+            assert!(results[0].internal == Some(true));
+            assert_eq!(results[0].request_id, request.target_instruction);
+            let returned = store
+                .interaction_session_return_scoped(&results[0].id, 100, &profile)
+                .unwrap()
+                .unwrap();
+            assert_eq!(returned.target, origin);
+            assert!(
+                store
+                    .record_live_claude_correction(&root, local, correction, reply_id, &reply,)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store.turn_status(local).unwrap().as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM interaction_native_messages WHERE local_turn=?1
+                 AND item_id LIKE 'claude-correction:%' AND internal_handoff=1",
+                    [local],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn visible_handoff_explains_wait_to_its_caller_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let (call, _, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "waiting-handoff",
+                target.key,
+                "Keep this exact request text",
+                &Default::default(),
+                None,
+                Some(&profile),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .describe_queued_handoff(&call, "waiting for the active turn to finish")
+                .unwrap();
+        }
+        let notices = handoff_notices(&store);
+        assert_eq!(notices.len(), 2);
+        assert!(
+            notices
+                .iter()
+                .all(|(_, _, body)| { body.ends_with("\n\nKeep this exact request text") })
+        );
+        assert!(notices.iter().any(|(topic, _, body)| {
+            *topic == caller.key.thread_id && body.contains("waiting for the active turn to finish")
+        }));
+        assert!(notices.iter().any(|(topic, _, body)| {
+            *topic == target.key.thread_id && body.contains(" · queued\n")
+        }));
+    }
+
+    #[test]
+    fn visible_handoff_terminal_outcomes_post_only_their_state_in_both_topics() {
+        use crate::interaction::session_hold::HoldStart;
+        use chrono::TimeDelta;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let send = |id: &str, hold: Option<HoldSpec>| {
+            store
+                .interaction_session_request_scoped(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    id,
+                    target.key,
+                    "Private helper detail",
+                    &Default::default(),
+                    None,
+                    Some(&profile),
+                    None,
+                    hold,
+                    false,
+                )
+                .unwrap()
+        };
+        let outcomes = |store: &Store| -> Vec<(i64, String)> {
+            handoff_notices(store)
+                .into_iter()
+                .filter(|(_, kind, _)| kind == "handoff_outcome")
+                .map(|(topic, _, body)| (topic, body))
+                .collect()
+        };
+        let started = |child: &Instruction| {
+            let local = store
+                .record_turn_started(
+                    target.id,
+                    &TurnRequest {
+                        session_key: target.key,
+                        from_user_id: 100,
+                        prompt: child.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap();
+            store
+                .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
+                .unwrap();
+            store
+                .interaction_transport(&child.id, 100, local, P::Submitting, None)
+                .unwrap();
+            local
+        };
+
+        // Rejected before work: failed.
+        let (_, rejected, _) = send("rejected", None);
+        let local = started(&rejected);
+        store
+            .interaction_transport(&rejected.id, 100, local, P::Rejected, None)
+            .unwrap();
+        store.record_turn_finished(local, "failed", None).unwrap();
+        assert_eq!(
+            outcomes(&store),
+            vec![
+                (
+                    7,
+                    "✕ Request to #t8 · failed without a completed result".into()
+                ),
+                (
+                    8,
+                    "✕ Request from #t7 · failed without a completed result".into()
+                ),
+            ]
+        );
+        for topic in [7, 8] {
+            assert_eq!(
+                drain_topic(&store, topic).last().unwrap().0,
+                "handoff_outcome"
+            );
+        }
+
+        // Unknown submission: uncertain.
+        let (_, uncertain, _) = send("uncertain", None);
+        let local = started(&uncertain);
+        store
+            .interaction_transport(&uncertain.id, 100, local, P::Uncertain, None)
+            .unwrap();
+        assert!(
+            outcomes(&store)[2]
+                .1
+                .ends_with("will not be replayed automatically")
+        );
+        assert_eq!(outcomes(&store).len(), 4);
+
+        // Accepted, then the native turn failed.
+        let (_, failed, _) = send("failed", None);
+        let local = accept(&store, &target, &failed, "failed-turn");
+        assert_eq!(outcomes(&store).len(), 4);
+        store.record_turn_finished(local, "failed", None).unwrap();
+        assert_eq!(outcomes(&store).len(), 6);
+
+        // A rejected input that is requeued is no longer terminal: its notice
+        // is retired at claim time instead of reporting a false failure.
+        let (_, requeued, _) = send("requeued", None);
+        let local = started(&requeued);
+        store
+            .interaction_transport(&requeued.id, 100, local, P::Rejected, None)
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1",
+                [&requeued.id],
+            )
+            .unwrap();
+        assert_eq!(outcomes(&store).len(), 8);
+
+        // Hold cancellation and expiration.
+        let now = Utc::now();
+        let hold = || HoldSpec {
+            start: HoldStart::Single(HoldCondition::Time {
+                not_before: now + TimeDelta::minutes(30),
+            }),
+            expires_at: now + TimeDelta::hours(1),
+        };
+        send("canceled", Some(hold()));
+        send("expired", Some(hold()));
+        assert!(
+            handoff_notices(&store)
+                .iter()
+                .any(|(_, _, body)| body.contains("held until its start condition"))
+        );
+        let by_client = |client: &str| {
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("local-session-request:{}:{}:{client}", caller.id, parent.id).as_bytes(),
+            )
+            .to_string()
+        };
+        store
+            .settle_session_hold(100, &by_client("canceled"), now, false, None, &profile)
+            .unwrap();
+        store
+            .settle_session_hold(
+                100,
+                &by_client("expired"),
+                now + TimeDelta::hours(2),
+                true,
+                None,
+                &profile,
+            )
+            .unwrap();
+        let bodies: Vec<String> = outcomes(&store).into_iter().map(|(_, body)| body).collect();
+        assert_eq!(bodies.len(), 12);
+        assert!(bodies[8].ends_with("canceled before it started"));
+        assert!(bodies[10].ends_with("expired before it started"));
+        assert!(bodies.iter().all(|body| !body.contains("helper detail")));
+
+        let sent7: Vec<_> = drain_topic(&store, 7)
+            .into_iter()
+            .filter(|(kind, _)| kind == "handoff_outcome")
+            .collect();
+        // uncertain, failed, canceled and expired; the requeued one is retired.
+        assert_eq!(sent7.len(), 4);
+        let sent8: Vec<_> = drain_topic(&store, 8)
+            .into_iter()
+            .filter(|(kind, _)| kind == "handoff_outcome")
+            .collect();
+        assert_eq!(sent8.len(), 4);
+    }
+
+    #[test]
+    fn handoff_acknowledgement_keeps_the_original_unsent_and_fences_work() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let target = setup(&store, 10);
+        let admission = |name, text, visible| -> Result<(Instruction, TurnRequest)> {
+            let (_, input, _) = store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                name,
+                target.key,
+                text,
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(visible),
+                None,
+                false,
+            )?;
+            let request = TurnRequest {
+                session_key: target.key,
+                from_user_id: 100,
+                prompt: input.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            Ok((input, request))
+        };
+        let (first, request) = admission("ask-before-work", "Summarize the project.", true)?;
+        let (local, paired) = store
+            .begin_routed_portable_mode(&first, &request, true)?
+            .unwrap();
+        assert!(paired);
+        let native = Uuid::new_v4().to_string();
+        let prepared = json!({"native_session_id":native,"native_session_scope":"a".repeat(64)});
+        assert!(store.expose_routed_portable(
+            &first,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        assert_eq!(
+            store
+                .interaction_instruction(&first.id, 100)?
+                .unwrap()
+                .phase,
+            P::Queued
+        );
+        let outcome = json!({"phase":"completed","sessionId":native,"text":"I will read the project.",
+            "handoffAcknowledgement":{"question":"Which workspace?"}});
+        store.finish_routed_handoff_acknowledgement(&first, local, &outcome, true)?;
+        let observed =
+            serde_json::to_value(store.handoff_acknowledgement(&first.id, 100)?.unwrap())?;
+        assert_eq!(observed["phase"], "answered");
+        assert_eq!(observed["native_session"], native);
+        // A worker question is ordinary acknowledgement text; it does not gate work.
+        assert!(observed["question"].is_null());
+        assert_eq!(
+            store
+                .interaction_instruction(&first.id, 100)?
+                .unwrap()
+                .phase,
+            P::RetainedUnsent
+        );
+        assert!(store.handoff_acknowledgement(&first.id, 101)?.is_none());
+        assert!(
+            store
+                .finish_routed_handoff_acknowledgement(&first, local, &outcome, true)
+                .is_err()
+        );
+
+        let send = |topic| -> Result<Vec<(String, bool)>> {
+            let mut seen = vec![];
+            let key = SessionKey::new(100, Some(topic));
+            while let Some(p) = store.topic_publication_claim(key, 100)? {
+                let parts = store.topic_publication_parts(p.id, std::slice::from_ref(&p.body))?;
+                assert_eq!(parts.len(), 1);
+                assert!(store.topic_publication_reserve(p.id, 0)?);
+                store.topic_publication_receipt(p.id, 0, Some(1000 + p.id), false)?;
+                store.topic_publication_finish(p.id)?;
+                if p.kind == "handoff_acknowledgement" {
+                    seen.push((p.body, p.direct));
+                }
+            }
+            Ok(seen)
+        };
+        let destination = send(target.key.thread_id)?;
+        assert_eq!(destination.len(), 1);
+        assert!(destination[0].0.starts_with("← Response to request from #"));
+        assert!(destination[0].0.ends_with("I will read the project."));
+        let origin = send(caller.key.thread_id)?;
+        assert_eq!(origin.len(), 1);
+        assert!(origin[0].0.starts_with("→ Response from #"));
+        assert!(send(target.key.thread_id)?.is_empty());
+        assert!(send(caller.key.thread_id)?.is_empty());
+
+        // Both publications are confirmed, so the original is admitted once.
+        let released = store.requeue_acknowledged_handoffs(100, &[])?;
+        assert_eq!(
+            released.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str()]
+        );
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+
+        let (ready, work_request) = admission("ready-to-work", "Read the project.", true)?;
+        let (ready_ack, _) = store
+            .begin_routed_portable_mode(&ready, &work_request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &ready,
+            ready_ack,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        let mut no_question = outcome.clone();
+        no_question["handoffAcknowledgement"]["question"] = Value::Null;
+        store.finish_routed_handoff_acknowledgement(&ready, ready_ack, &no_question, true)?;
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert_eq!(send(target.key.thread_id)?.len(), 1);
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert_eq!(send(caller.key.thread_id)?.len(), 1);
+
+        let (private, request) = admission("private-ack", "Read only the draft.", false)?;
+        let (local, _) = store
+            .begin_routed_portable_mode(&private, &request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &private,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        store.finish_routed_handoff_acknowledgement(&private, local, &no_question, true)?;
+        // Leave the destination's private acknowledgement exposed but without
+        // a Telegram receipt. The other topic must never get a copy.
+        let attempted = store.topic_publication_claim(target.key, 100)?.unwrap();
+        assert_eq!(attempted.kind, "handoff_acknowledgement");
+        assert_eq!(
+            store
+                .topic_publication_parts(attempted.id, std::slice::from_ref(&attempted.body))?
+                .len(),
+            1,
+        );
+        assert!(store.topic_publication_reserve(attempted.id, 0)?);
+        assert!(send(caller.key.thread_id)?.is_empty());
+
+        let (_, app, _) = store.interaction_session_request_scoped(
+            caller.key,
+            100,
+            "native-7",
+            "parent-turn",
+            &parent.id,
+            "no-telegram-work",
+            target.key,
+            "Read without Telegram.",
+            &Default::default(),
+            None,
+            Some(&profile),
+            Some(true),
+            None,
+            false,
+        )?;
+        let (app_ack, _) = store
+            .begin_routed_portable_mode(&app, &work_request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &app,
+            app_ack,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            },
+        )?);
+        let mut app_outcome = no_question.clone();
+        app_outcome["text"] = json!("I can read this from the app.");
+        store.finish_routed_handoff_acknowledgement(&app, app_ack, &app_outcome, false)?;
+        {
+            let conn = store.conn.lock().unwrap();
+            let published: i64 = conn.query_row(
+                "SELECT count(*) FROM visible_handoff_acknowledgements
+                 WHERE body LIKE '%I can read this from the app.%' AND phase='ready'
+                 AND wait_for_telegram=0",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(published, 2);
+        }
+        let (second, request) = admission("wait-for-native-proof", "Read the notes.", false)?;
+        let (local, _) = store
+            .begin_routed_portable_mode(&second, &request, true)?
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &second,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            crate::store::RoutedStartupEvidence {
+                handoff_acknowledgement: true,
+                ..Default::default()
+            }
+        )?);
+        // The next writer may inspect the durable record, but cannot claim the
+        // submitted acknowledgement again or convert it into work.
+        let path = file.path();
+        drop(store);
+        let store = Store::open(path, &[100], &defaults)?;
+        let conn = store.conn.lock().unwrap();
+        assert!(acknowledgements::exists_on(&conn, &second.id)?);
+        assert!(!acknowledgements::submit_on(
+            &conn,
+            &second.id,
+            local,
+            &store.instance_id,
+            &native
+        )?);
+        assert_eq!(
+            conn.query_row(
+                "SELECT phase FROM topic_publications WHERE id=?1",
+                [attempted.id],
+                |row| row.get::<_, String>(0)
+            )?,
+            "uncertain"
+        );
+        let app_publications: i64 = conn.query_row(
+            "SELECT count(*) FROM visible_handoff_acknowledgements
+             WHERE wait_for_telegram=0 AND phase='ready'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(app_publications, 2);
+        drop(conn);
+        let observed =
+            serde_json::to_value(store.handoff_acknowledgement(&second.id, 100)?.unwrap())?;
+        assert_eq!(observed["phase"], "uncertain");
+
+        let entry_page = store.interaction_presentation_list(100, caller.key, 0, 0)?;
+        let ack = entry_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| {
+                source["kind"] == "integrator_handoff_acknowledgement"
+                    && source["preview"]
+                        .as_str()
+                        .unwrap()
+                        .contains("I can read this from the app.")
+            })
+            .unwrap();
+        assert_eq!(ack["completed"], Value::Null);
+        let inputs = store.requeue_acknowledged_handoffs(100, &[])?;
+        assert_eq!(
+            inputs.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [ready.id.as_str(), app.id.as_str()]
+        );
+        // The earlier release belonged to the replaced writer; use one admitted now.
+        let work = &inputs[0];
+        assert_eq!(work.text, ready.text);
+        assert!(work.local_turn.is_none());
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        assert!(
+            store
+                .begin_routed_portable_mode(work, &work_request, true)?
+                .is_none()
+        );
+        let (local, _) = store.begin_routed_portable(work, &work_request)?.unwrap();
+        assert_ne!(local, ready_ack);
+        let wrong_scope = json!({"native_session_id":native,"native_session_scope":"b".repeat(64)});
+        assert!(!store.expose_routed_portable(
+            work,
+            local,
+            &json!({}),
+            &wrong_scope,
+            true,
+            Default::default(),
+        )?);
+        assert!(store.expose_routed_portable(
+            work,
+            local,
+            &json!({}),
+            &prepared,
+            true,
+            Default::default(),
+        )?);
+        let submitted = store.interaction_instruction(&work.id, 100)?.unwrap();
+        assert_eq!(submitted.phase, P::Submitting);
+        assert_eq!(submitted.native_thread.as_deref(), Some(native.as_str()));
+        assert!(store.requeue_acknowledged_handoffs(100, &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn portable_handoff_result_is_announced_only_in_the_caller_topic() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let (call, child, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "result",
+                target.key,
+                "Scoped request",
+                &Default::default(),
+                None,
+                Some(&profile),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(call.report_to_topic);
+        // Stand in for a portable worker turn: its report owns the destination.
+        let delivery = {
+            let helper_turn = format!("helper-turn-{}", child.id);
+            let local = accept(&store, &target, &child, &helper_turn);
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turns SET execution_harness='claude' WHERE id=?1",
+                    [local],
+                )
+                .unwrap();
+            let text = format!(
+                "Portable answer\n<daimon-result>{}</daimon-result>",
+                json!({"requests":child.requests,"covered":[child.id],"completed":child.requests})
+            );
+            store
+                .interaction_record_result(
+                    &child.id,
+                    100,
+                    local,
+                    target.codex_thread_id.as_deref().unwrap(),
+                    &helper_turn,
+                    "answer",
+                    &text,
+                    true,
+                )
+                .unwrap()
+                .remove(0)
+        };
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_some()
+        );
+        let results: Vec<_> = handoff_notices(&store)
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "handoff_result")
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 7);
+        assert!(
+            results[0]
+                .2
+                .starts_with("← Result from #t8\n\nPortable answer")
+        );
+    }
+
+    #[test]
+    fn codex_target_handoff_is_visible_in_both_topics_by_default() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        assert!(profile.supports_visible_handoff(target.key));
+        assert!(profile.codex_visible_handoff(target.key));
+        assert!(!profile.codex_visible_handoff(SessionKey::new(100, Some(10))));
+        assert!(!profile.codex_visible_handoff(SessionKey::new(200, Some(8))));
+        let labels = store.interaction_target_labels(&profile).unwrap();
+        assert_eq!(labels[1]["visible_handoff"], true);
+        let send = |id: &str, report: Option<bool>| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                target.key,
+                "Check the DMK index",
+                &Default::default(),
+                None,
+                Some(&profile),
+                report,
+                None,
+                false,
+            )
+        };
+        // An explicit opt-out stays private and queues no notice.
+        let (private, _, _) = send("private", Some(false)).unwrap();
+        assert!(!private.report_to_topic);
+        assert!(handoff_notices(&store).is_empty());
+
+        let (call, child, fresh) = send("visible", None).unwrap();
+        assert!(fresh && call.report_to_topic);
+        // Reusing the same request without the flag keeps its identity.
+        assert!(!send("visible", None).unwrap().2);
+        assert!(send("visible", Some(false)).is_err());
+        assert_eq!(
+            handoff_notices(&store),
+            vec![
+                (
+                    7,
+                    "handoff_request".into(),
+                    "→ Request to #t8 · queued\n\nCheck the DMK index".into()
+                ),
+                (
+                    8,
+                    "handoff_request".into(),
+                    "← Request from #t7 · queued\n\nCheck the DMK index".into()
+                ),
+            ]
+        );
+        assert_eq!(drain_topic(&store, 7).len(), 1);
+        assert_eq!(drain_topic(&store, 8).len(), 1);
+
+        let delivery = result(&store, &target, &child);
+        let running: Vec<_> = handoff_notices(&store)
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "handoff_running")
+            .collect();
+        assert_eq!(running.len(), 2);
+        assert!(running[0].2.contains("#t8 started the request · running"));
+        assert!(running[1].2.contains("request from #t7 · running"));
+        // The result is published only after the canonical completed return.
+        assert_eq!(drain_topic(&store, 7)[0].0, "handoff_running");
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_some()
+        );
+        let caller_sent = drain_topic(&store, 7);
+        assert_eq!(caller_sent.len(), 1);
+        assert_eq!(caller_sent[0].0, "handoff_result");
+        assert!(
+            caller_sent[0]
+                .1
+                .starts_with("← Result from #t8\n\nSelected dependency answer")
+        );
+        let target_sent = drain_topic(&store, 8);
+        assert_eq!(
+            target_sent
+                .iter()
+                .map(|(kind, _)| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["handoff_running", "handoff_result"]
+        );
+        assert!(target_sent[1].1.starts_with("→ Result for #t7\n\n"));
+        // The internal return keeps its private audience: no native or input
+        // projection of the helper turn reaches either topic.
+        let conn = store.conn.lock().unwrap();
+        let other: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM topic_publications WHERE kind NOT LIKE 'handoff_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other, 0);
+    }
+
+    #[test]
+    fn handoff_notices_stay_private_to_the_owner_and_portable_targets_announce_only_the_caller() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store =
+            Store::open(file.path(), &[100, 101], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        // A topic owned by another participant cannot receive a request at all.
+        let foreign = SessionKey::new(100, Some(9));
+        store
+            .ensure_session(foreign, 101, &super::super::tests::defaults())
+            .unwrap();
+        store.set_session_codex_thread(foreign, "native-9").unwrap();
+        let send = |id: &str, to: SessionKey, report: Option<bool>| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                to,
+                "Scoped request",
+                &Default::default(),
+                None,
+                Some(&profile),
+                report,
+                None,
+                false,
+            )
+        };
+        assert!(send("foreign", foreign, None).is_err());
+        assert!(send("foreign-visible", foreign, Some(true)).is_err());
+        assert!(handoff_notices(&store).is_empty());
+        // A portable destination is also visible by default, but its own
+        // report owns the destination side: only the caller is announced.
+        let portable = store
+            .ensure_session(
+                SessionKey::new(100, Some(10)),
+                100,
+                &super::super::tests::defaults(),
+            )
+            .unwrap();
+        let (call, _, _) = send("portable", portable.key, None).unwrap();
+        assert!(call.report_to_topic);
+        assert_eq!(handoff_kinds(&store, caller.id), ["handoff_request"]);
+        assert!(handoff_kinds(&store, portable.id).is_empty());
+        let (call, _, _) = send("portable-private", portable.key, Some(false)).unwrap();
+        assert!(!call.report_to_topic);
+        assert_eq!(handoff_kinds(&store, caller.id).len(), 1);
+        assert!(drain_topic(&store, 7).len() == 1);
+        // The owned Codex destination becomes visible by default.
+        let (call, _, _) = send("visible", target.key, None).unwrap();
+        assert!(call.report_to_topic);
+        assert_eq!(handoff_notices(&store).len(), 3);
+        // If the target topic changes owner before delivery, its notice is
+        // retired at claim time and never reaches the other participant.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET creator_user_id=101 WHERE id=?1",
+                [target.id],
+            )
+            .unwrap();
+        assert!(drain_topic(&store, 8).is_empty());
+        assert!(
+            store
+                .topic_publication_claim(SessionKey::new(100, Some(8)), 101)
+                .unwrap()
+                .is_none()
+        );
+        let phase: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT p.phase FROM topic_publications p WHERE p.session_id=?1",
+                [target.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "retired");
+        // The request no longer has an owned destination, so its caller
+        // notice is fenced as well instead of announcing a foreign topic.
+        assert!(drain_topic(&store, 7).is_empty());
+    }
+
+    #[test]
+    fn unpaired_parent_keeps_a_codex_handoff_private() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let helper = setup(&store, 8);
+        let parent = parent(&store, &caller);
+        let profile = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":8,"name":"DMK"}]
+        }))
+        .unwrap();
+        let send = |id: &str, report: Option<bool>| {
+            store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                helper.key,
+                "Scoped request",
+                &Default::default(),
+                None,
+                Some(&profile),
+                report,
+                None,
+                false,
+            )
+        };
+        assert!(send("explicit", Some(true)).is_err());
+        let (call, _, _) = send("default", None).unwrap();
+        assert!(!call.report_to_topic);
+        assert!(handoff_notices(&store).is_empty());
+    }
+
+    #[test]
+    fn codex_dependency_return_does_not_inherit_a_paired_claude_controller() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let helper = setup(&store, 8);
+        let parent = parent(&store, &caller);
+        let (_, child, _) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "question",
+                helper.key,
+                "Check this result.",
+                &Default::default(),
+            )
+            .unwrap();
+        let reply = result(&store, &helper, &child);
+        let profile = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let returned = store
+            .interaction_session_return_scoped(&reply.id, 100, &profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            returned.target_execution.as_ref().unwrap().harness,
+            crate::execution::Harness::Claude,
+        );
+        let conn = store.conn.lock().unwrap();
+        assert!(session_input_allowed_on(&conn, &returned.id, 100).unwrap());
+        assert!(!paired_result_parent_on(&conn, &returned).unwrap());
+        assert!(!controller_parent_eligible_on(&conn, 100, &returned).unwrap());
+    }
+
     #[test]
     fn local_dependency_is_attributed_idempotent_bounded_and_returns_to_logical_caller() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -594,10 +5481,14 @@ mod tests {
             )
             .is_err()
         );
-        for client in ["second", "third", "fourth"] {
-            send(client, "Another selected dependency").unwrap();
+        for n in 1..MAX_LOCAL_SESSION_DEPENDENCIES {
+            send(&format!("dependency-{n}"), "Another selected dependency").unwrap();
         }
-        assert!(send("fifth", "No unbounded fanout").is_err());
+        assert!(
+            send("exhausted", "No unbounded fanout")
+                .unwrap_err()
+                .is::<SessionDependencyLimit>()
+        );
         let d = result(&s, &b, &i);
         assert!(
             s.interaction_session_request(
@@ -705,6 +5596,141 @@ mod tests {
         assert!(s.interaction_session_return(&d.id, 100).unwrap().is_none());
         assert!(send("new-after-retire").is_err());
     }
+    #[test]
+    fn onward_result_survives_loss_of_the_original_collector() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let a = setup(&s, 7);
+        let b = setup(&s, 8);
+        let c = setup(&s, 9);
+        let original: crate::telegram::Update = serde_json::from_value(json!({
+            "update_id": 10, "direct_human_text": true,
+            "message": {"message_id":10, "message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"private"}, "text":"Coordinate the current task."}
+        }))
+        .unwrap();
+        s.admit_update(&original).unwrap();
+        let local = s
+            .record_turn_started(
+                a.id,
+                &TurnRequest {
+                    session_key: a.key,
+                    from_user_id: 100,
+                    prompt: "Coordinate the current task.".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        s.record_turn_native_thread(local, "native-7").unwrap();
+        s.begin_update(10).unwrap();
+        s.begin_update_steer(10, local).unwrap();
+        s.native_direct_input_receipt(a.key, 100, local, "paired-turn", "telegram:100:100:10", 55)
+            .unwrap();
+        s.accept_update_steer(10).unwrap();
+        let parent_id: String = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT instruction FROM interaction_direct_parents",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let open = tokio_util::sync::CancellationToken::new();
+        let (_, hop, _) = s
+            .interaction_session_request(
+                a.key,
+                100,
+                "native-7",
+                "paired-turn",
+                &parent_id,
+                "first-hop",
+                b.key,
+                "Coordinate the task.",
+                &open,
+            )
+            .unwrap();
+        accept(&s, &b, &hop, "first-hop-turn");
+        let (call, helper, _) = s
+            .interaction_session_request(
+                b.key,
+                100,
+                "native-8",
+                "first-hop-turn",
+                &hop.id,
+                "onward-hop",
+                c.key,
+                "Check the result.",
+                &open,
+            )
+            .unwrap();
+        let delivery = result(&s, &c, &helper);
+        s.record_turn_finished(local, "failed", None).unwrap();
+        s.finish_update_turn(10, false).unwrap();
+        s.record_native_message(
+            local,
+            "native-7",
+            "other-turn",
+            "unrelated-final",
+            Some("final_answer"),
+            "Different native turn.",
+        )
+        .unwrap();
+        assert!(
+            s.interaction_session_return(&delivery.id, 100)
+                .unwrap()
+                .is_none()
+        );
+        s.record_native_message(
+            local,
+            "native-7",
+            "paired-turn",
+            "paired-final",
+            Some("final_answer"),
+            "The accepted original reached a final answer.",
+        )
+        .unwrap();
+        let returned = s
+            .interaction_session_return(&delivery.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.target, b.key);
+        assert_eq!(
+            s.interaction_session_selected(b.key, 100, "native-8", &call.id)
+                .unwrap()
+                .phase,
+            "returned"
+        );
+        assert!(
+            s.interaction_session_input_allowed(&returned.id, 100)
+                .unwrap()
+        );
+        assert!(
+            s.interaction_session_return(&delivery.id, 100)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.interaction_session_request(
+                b.key,
+                100,
+                "native-8",
+                "first-hop-turn",
+                &hop.id,
+                "new-hop",
+                c.key,
+                "Do new work.",
+                &open,
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn completed_canonical_dependency_recovers_after_restart_without_replaying_helper() {
         let file = tempfile::NamedTempFile::new().unwrap();

@@ -121,7 +121,10 @@ def revisions_and_originals(binary):
         j.admit('A new factual correction: retain rate 17.',topic=7)
         j.wait(lambda:'native-topic-7' in j.holding)
         j.wait(lambda:j.row("SELECT t.status FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=7 ORDER BY t.id DESC LIMIT 1") == [('running',)])
-        assert j.row("SELECT count(*) FROM interaction_instructions") == [(0,)], 'Observer eligibility must not capture direct native input'
+        assert j.row("""SELECT count(*) FROM interaction_instructions i
+            WHERE NOT EXISTS (
+                SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id
+            )""") == [(0,)], 'Observer eligibility must not route direct native input'
         j.block_summary = True
         j.admit('/interaction observe #Alpha', topic=1)
         j.wait(j.summary_held.is_set)
@@ -370,18 +373,54 @@ def oversized_active_source(binary):
 
 
 def owner_observer_commands(binary):
+    import signal
     import subprocess
     j = Observer(binary)
+    startup_blocked = threading.Event()
+    release_startup = threading.Event()
+    blocked_method = 'setMyCommands'
+
+    def hold_startup(method):
+        if method == blocked_method:
+            startup_blocked.set()
+            release_startup.wait()
+
+    def stop_during_startup(sig):
+        process = j.process
+        process.send_signal(sig)
+        _, stderr = process.communicate(timeout=5)
+        release_startup.set()
+        j.process = None
+        assert process.returncode == 0, (process.returncode, stderr)
+        assert j.row('SELECT instance_id FROM app_instance_lock') == []
+
     try:
         j.prepare(); j.stop()
         socket = j.root / 'observer-control.sock'
         j.config.write_text(j.config.read_text() + f'\n[session_control]\nsocket_path="{socket}"\nhuman_id=101\n')
         def control(*args):
             return subprocess.run([binary,'--control',str(j.config),'observer',*args],capture_output=True,text=True,timeout=15)
-        j.start(); j.wait_control_socket(socket)
+        j.before_telegram_startup_reply = hold_startup
+        j.start()
+        j.wait_control_socket(socket)
+        assert startup_blocked.wait(timeout=5), 'Telegram setup did not reach the held menu request'
         assert control('observe','#Alpha').returncode != 0
         assert j.summaries == 0, 'Different configured owner reached the observer'
-        j.stop(); j.config.write_text(j.config.read_text().replace('human_id=101','human_id=100'))
+
+        # This stop follows a real owner command before Telegram can poll.
+        stop_during_startup(signal.SIGINT)
+
+        # A separate stop while bootstrap holds the journal but has not
+        # verified Telegram identity must also leave the lock available.
+        blocked_method = 'getMe'
+        startup_blocked.clear()
+        release_startup.clear()
+        j.start()
+        assert startup_blocked.wait(timeout=5), 'Bootstrap did not reach the held identity request'
+        assert j.row('SELECT count(*) FROM app_instance_lock') == [(1,)]
+        stop_during_startup(signal.SIGTERM)
+        del j.before_telegram_startup_reply
+        j.config.write_text(j.config.read_text().replace('human_id=101','human_id=100'))
         j.start(); j.wait_control_socket(socket)
         before = j.row('SELECT thread_id,codex_thread_id FROM sessions ORDER BY thread_id')
         before_turns = j.row('SELECT count(*) FROM turns')
@@ -415,8 +454,9 @@ def owner_observer_commands(binary):
             assert inspected['model_call'] is False and notice in inspected['text']
         assert j.summaries == 2 and j.row('SELECT count(*) FROM turns') == before_turns
         assert j.row('SELECT thread_id,codex_thread_id FROM sessions ORDER BY thread_id') == before
-        print('PASS owner observer commands enforce human/source scope, retain uncertainty, allow explicit retry and never dispatch source work')
+        print('PASS owner observer commands enforce human/source scope, clean startup shutdown, retain uncertainty, allow explicit retry and never dispatch source work')
     finally:
+        release_startup.set()
         j.close()
 
 

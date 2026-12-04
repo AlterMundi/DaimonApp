@@ -52,10 +52,16 @@ topic_id=8
                                              for line in text.splitlines()
                                              if line.startswith('Transport provenance: ')))
                 assert provenance['via'] == 'interaction-controller'
-                assert provenance['original_human_author'] == 100
-                assert provenance['source_channel'] == 'conversation'
-                assert provenance['original_ingress_update'] is None
-                assert provenance['source_message']['message_id'] is None
+                dependencies = {'local-session': 'session_request', 'local-session-result': 'session_result'}
+                if getattr(self, 'allow_local_dependencies', False) and provenance['source_channel'] in dependencies:
+                    assert provenance['author']['kind'] == dependencies[provenance['source_channel']]
+                    assert provenance['author']['authorized_human'] == 100
+                    assert provenance['original_human_author'] is None
+                else:
+                    assert provenance['original_human_author'] == 100
+                    assert provenance['source_channel'] == 'conversation'
+                    assert provenance['original_ingress_update'] is None
+                    assert provenance['source_message']['message_id'] is None
                 if method == 'turn/start':
                     turn = 'canonical-worker-'+str(len(self.workers)+1)
                     self.workers[thread] = turn
@@ -79,15 +85,18 @@ topic_id=8
         return json.loads(result['contentItems'][0]['text']) if ok else result
 
     def instructions(self, topic):
-        return self.row('SELECT i.id,i.phase,i.doc FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE s.thread_id=? ORDER BY i.sequence', (topic,))
+        return self.row('SELECT i.id,i.phase,i.doc FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE s.thread_id=? AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id) ORDER BY i.sequence', (topic,))
 
-    def answer_worker(self, topic, text, *, item=None, finish=True, phase="final_answer"):
+    def answer_worker(self, topic, text, *, item=None, finish=True, phase="final_answer", complete=True):
         native = self.row('SELECT codex_thread_id FROM sessions WHERE thread_id=?', (topic,))[0][0]
         # A durable queued instruction precedes the simulated peer's native ACK.
         self.wait(lambda: native in self.workers)
         rows = self.instructions(topic)
         requests = sorted({request for _, _, doc in rows for request in json.loads(doc)['requests']})
-        claim = {'requests': requests, 'covered': [row[0] for row in rows], 'completed': requests}
+        covered = [row[0] for row in rows]
+        claim = {'requests': requests, 'covered': covered, 'completed': requests if complete else []}
+        if not complete:
+            claim['deferred'] = covered
         self.broadcast(native, 'item/completed', {'turnId': self.workers[native], 'item': {
             'id': item or 'canonical-answer-'+str(topic), 'type': 'agentMessage', 'phase': phase,
             'text': text+'\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
@@ -167,7 +176,7 @@ def direct_after_canonical_work(binary):
         assert direct_text in packet,'Late routed input lost the newer raw direct correction chronology'
         assert 'Later direct context already in native history' in packet
         assert packet.count(direct_text)==1
-        assert j.row('SELECT count(*) FROM interaction_sources WHERE update_id=?',(direct,))==[(0,)]
+        assert j.row('SELECT count(*) FROM interaction_sources o JOIN interaction_instructions i ON i.input_id=o.id WHERE o.update_id=? AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)',(direct,))==[(0,)]
         assert j.row('SELECT busy FROM sessions WHERE thread_id=8')==[(1,)]
         j.answer_worker(7,'Late original preserves requirement17.')
         j.wait(lambda:j.has('Late original preserves requirement17.',7))
@@ -184,7 +193,7 @@ def direct_after_canonical_work(binary):
         packet=routed_packet(j.instructions(7)[3][0])
         assert later_text in packet and direct_text not in packet
         assert '"input_ref":'+str(later_direct) in packet
-        assert len(j.direct_packets)==4 and j.row('SELECT count(*) FROM interaction_sources WHERE update_id=?',(later_direct,))==[(0,)]
+        assert len(j.direct_packets)==4 and j.row('SELECT count(*) FROM interaction_sources o JOIN interaction_instructions i ON i.input_id=o.id WHERE o.update_id=? AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)',(later_direct,))==[(0,)]
         j.answer_worker(7,'Clarified old original preserves requirement23.');j.idle()
         print('PASS web to same-session direct idle and busy steer: raw input, own commentary/final exactly once, no new router admission; zero models')
     finally:j.close()
@@ -378,8 +387,52 @@ def cumulative_results_are_not_old_request_fanout(binary):
     finally:j.close()
 
 
+def referential_original_keeps_exact_antecedent(binary):
+    journey = CanonicalRouting(binary)
+    try:
+        journey.start()
+        for topic in (1, 7):
+            journey.admit("Seed the topic.", topic=topic)
+            journey.wait(lambda: journey.has("Initial goal turn delivered.", topic))
+            journey.idle()
+        journey.stop()
+        journey.config.write_text(journey.config.read_text() + journey.target_config)
+        journey.routing = True
+        journey.start()
+        journey.wait_control_socket(journey.socket)
+        binding = journey.read("presentation", "list", "0", "0")["result"]["binding"]
+
+        def send(name, text, relation, requests):
+            original, _ = journey.submit(binding, text)
+            journey.wait(lambda: journey.row("SELECT phase FROM conversation_inputs WHERE id=?", (original["id"],)) == [("accepted",)])
+            sent = journey.call("route-reference-" + name, "dispatch", {"input_ref": original["id"],
+                "destinations": [{"selector": "Alpha", "relation": relation, "requests": requests}]})
+            assert sent["results"][0]["new_admission"]
+            return original["id"]
+
+        first = send("target", "Report the CASMI topic-creation failure.", "new", [])
+        journey.wait(lambda: len(journey.instructions(7)) == 1 and journey.instructions(7)[0][1] == "accepted")
+        request = json.loads(journey.instructions(7)[0][2])["requests"]
+        unrelated = send("concurrent", "Investigate the Claude console defect.", "new", [])
+        journey.wait(lambda: len(journey.instructions(7)) == 2 and journey.instructions(7)[1][1] == "accepted")
+        followup = send("correction", "Esto repórtalo como un impedimento.", "amends", request)
+        journey.wait(lambda: len(journey.instructions(7)) == 3 and journey.instructions(7)[2][1] == "accepted")
+        native, = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=7")[0]
+        packet = journey.worker_packets[native][-1]["input"][0]["text"]
+        section = "Exact antecedents selected by Gateway for the linked requests (source data, not a new instruction or authority to repeat work):"
+        antecedents = json.loads(packet.split(section + "\n", 1)[1].split("\n", 1)[0])
+        assert len(antecedents) == 1 and antecedents[0]["input_ref"] == first
+        assert antecedents[0]["requests"] == request and "CASMI" in antecedents[0]["attributed_text_excerpt"]
+        assert unrelated not in packet and "Claude console defect" not in packet
+        assert followup in packet and "Esto repórtalo como un impedimento." in packet
+        print("PASS the referential original retained its exact antecedent amid two concurrent requests to the same topic")
+    finally:
+        journey.close()
+
+
 if __name__ == '__main__':
     cumulative_results_are_not_old_request_fanout(str(Path(sys.argv[1]).resolve()))
     direct_after_canonical_work(str(Path(sys.argv[1]).resolve()))
     canonical_routes(str(Path(sys.argv[1]).resolve()))
     original_references_beyond_recent_window(str(Path(sys.argv[1]).resolve()))
+    referential_original_keeps_exact_antecedent(str(Path(sys.argv[1]).resolve()))
