@@ -266,6 +266,44 @@ class Worker(unittest.TestCase):
             self.assertTrue(console.ready(code_mode=True))
             self.assertEqual([call.args for call in key.call_args_list], [("Down",), ("Enter",)])
 
+    def test_goal_correction_reply_settles_while_the_goal_continues(self):
+        # A correction answered inside a running native goal is released as soon
+        # as Claude confirms the goal continues, never held until the goal ends.
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        native, correction = str(uuid4()), str(uuid4())
+        condition = "Finish the synthetic goal."
+        packet = "Check-in: is the synthetic goal still waiting?"
+
+        def journal(met=False, goal=condition):
+            prompt, answer, feedback, status, summary = [str(uuid4()) for _ in range(5)]
+            reply = f"[Gateway reply {correction}]\nStill working.\n[Gateway end reply {correction}]"
+            return answer, [
+                dict(type="user", uuid=prompt, parentUuid=str(uuid4()), message={"content": packet}),
+                dict(type="assistant", uuid=answer, parentUuid=prompt, requestId="req_fixture",
+                     message={"content": [{"type": "text", "text": reply}], "stop_reason": "end_turn"}),
+                dict(type="user", uuid=feedback, parentUuid=answer, isMeta=True,
+                     message={"content": "Stop hook feedback: the goal is not met yet."}),
+                dict(type="attachment", uuid=status, parentUuid=feedback,
+                     attachment={"type": "goal_status", "met": met, "condition": goal}),
+                dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=status,
+                     preventedContinuation=False),
+            ]
+
+        answer, rows = journal()
+        observer = console.GoalCorrectionReply()
+        seen = [observer.observe(dict(sessionId=native, **row), native, condition, {packet: correction})
+                for row in rows]
+        self.assertEqual(seen[:-1], [None] * 4)
+        self.assertEqual(seen[-1], (correction, answer, "Still working."))
+        # A met goal or another goal is the turn's end, not a live correction reply.
+        for met, goal in ((True, condition), (False, "Another goal.")):
+            observer = console.GoalCorrectionReply()
+            _, rows = journal(met, goal)
+            self.assertEqual([observer.observe(dict(sessionId=native, **row), native, condition,
+                                               {packet: correction}) for row in rows], [None] * 5)
+
     def test_console_retained_terminal_matches_exact_original_and_stop_chain(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         console = importlib.util.module_from_spec(spec)
