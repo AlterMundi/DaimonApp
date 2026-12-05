@@ -582,10 +582,176 @@ def revert(p, receipts, console_dir, execute=False, owner=None):
     return {'migration_id': p['migration_id'], 'phase': 'reverted'}
 
 
+# A Codex MCP server and the console profile field that provides the same
+# tools in a Claude console. Other servers are carried verbatim in the
+# profile's mcpServers, or excluded by an explicit owner decision.
+CODEX_SERVER_FIELDS = {'hmk': 'sharedDmk', 'matrix_foundation': 'matrixFoundation', 'matrix': 'matrixMessaging'}
+CONSOLE_DERIVED = frozenset({'hmk', 'matrix_foundation', 'matrix_chat', 'matrix', 'gateway'})
+
+
+def skill_names(root):
+    root = Path(root) if root else None
+    if not root or not root.is_dir():
+        return set()
+    return {p.name for p in root.iterdir() if (p / 'SKILL.md').is_file()}
+
+
+def codex_servers(codex_config):
+    return tomllib.loads(Path(codex_config).read_text()).get('mcp_servers', {})
+
+
+def carried_server(server):
+    """The console form of one Codex server, or the reason it cannot be carried."""
+    if 'url' in server:
+        url = server['url']
+        return ({'type': 'http', 'url': url}, None) if isinstance(url, str) and url.startswith('https://') \
+            else (None, 'remote_server_not_https')
+    command = server.get('command')
+    if not isinstance(command, str) or not os.path.isabs(command):
+        command = shutil.which(command) if isinstance(command, str) else None
+        if not command:
+            return None, 'command_not_absolute'
+    out = {'command': command, 'args': [str(a) for a in server.get('args', [])]}
+    if server.get('env'):
+        out['env'] = {str(k): str(v) for k, v in server['env'].items()}
+    return out, None
+
+
+def parity(codex_config, profile, skill_roots=(), exclude=()):
+    """Compare the Codex profile's MCP servers and skills with a console
+    profile. Names only: commands, bindings and environment stay private."""
+    servers = codex_servers(codex_config)
+    extra = profile.get('mcpServers') or {}
+    rows, gaps = [], []
+    for name in sorted(servers):
+        server = servers[name]
+        field = CODEX_SERVER_FIELDS.get(name)
+        if server.get('enabled') is False:
+            state = 'disabled_in_codex'
+        elif name in exclude:
+            state = 'excluded_by_owner'
+        elif field:
+            state = 'mapped' if profile.get(field) else 'missing'
+        elif name in extra:
+            state = 'carried'
+        else:
+            state = 'missing'
+            reason = carried_server(server)[1]
+            if reason:
+                state = 'missing:' + reason
+        rows.append({'codex': name, 'console_field': field or ('mcpServers.' + name), 'state': state})
+        if state.startswith('missing'):
+            gaps.append('mcp:' + name)
+    codex_skills = set().union(*(skill_names(r) for r in skill_roots)) if skill_roots else set()
+    console_skills = skill_names(profile.get('sharedSkillsDirectory'))
+    missing_skills = sorted(codex_skills - console_skills)
+    gaps += ['skill:' + s for s in missing_skills]
+    strict = profile.get('strictMcpConfig') is True
+    if not strict:
+        gaps.append('strict_mcp_config_off')
+    return {'servers': rows, 'skills': {'codex': len(codex_skills), 'console': len(console_skills),
+                                        'missing': missing_skills},
+            'strict_mcp_config': strict, 'gaps': gaps, 'parity': not gaps}
+
+
+def carry_servers(codex_config, exclude=()):
+    """mcpServers for the console profile: every enabled Codex server not
+    already provided by a dedicated profile field."""
+    out = {}
+    for name, server in sorted(codex_servers(codex_config).items()):
+        if (server.get('enabled') is False or name in exclude or name in CODEX_SERVER_FIELDS
+                or name in CONSOLE_DERIVED):
+            continue
+        carried, reason = carried_server(server)
+        if carried is None:
+            raise ValueError(f'server_not_carriable:{name}:{reason}')
+        out[name] = carried
+    return out
+
+
+def entry_readiness(gw, profile=None, codex_config=None, skill_roots=(), exclude=()):
+    """What moving the integrating conversation to a Claude console would keep
+    and lose, from the journal and the selected profiles. Read-only; it plans,
+    seeds and stages nothing. Gateway-side duties are qualified separately."""
+    topic = gw.entry_topic
+    inv = {t['topic']: t for t in inventory(gw)['topics']}
+    if topic not in inv:
+        raise ValueError('entry_session_unavailable')
+    entry = inv[topic]
+    checks = {}
+    with gw.connect() as conn:
+        conn.row_factory = None
+        session, thread, cwd = conn.execute('SELECT id,codex_thread_id,cwd FROM sessions WHERE chat_id=? AND thread_id=?',
+                                            (gw.chat, topic)).fetchone()
+        card = observer_card(conn, session, thread) if thread else None
+        exchanges, pending, truncated = delta(conn, session, card['observed_at'] if card else None)
+        size = conn.execute("SELECT coalesce(sum(length(coalesce(prompt,''))+length(coalesce(assistant_text,''))),0) "
+                            'FROM turns WHERE session_id=?', (session,)).fetchone()[0]
+        try:
+            loop = conn.execute('SELECT status,rounds FROM gateway_goals WHERE chat_id=? AND thread_id=?',
+                                (gw.chat, topic)).fetchone()
+        except sqlite3.OperationalError:
+            loop = None
+    goal = gw.goals({thread}).get(thread) if thread else None
+    checks['goal'] = {
+        'codex_goal': goal and {k: goal[k] for k in ('status', 'tokens_used', 'token_budget', 'time_used_seconds')},
+        'gateway_goal_loop': loop and {'status': loop[0], 'rounds': loop[1]},
+        'ok': not goal or goal['status'] != 'active',
+        'note': 'A Codex goal stays on the archived thread with its accounting; Claude /goal starts separate '
+                'accounting and has no native pause.'}
+    preview = {'migration_id': 'readiness-preview', 'session': session, 'from': {'native_thread': thread},
+               'to': {'workspace': cwd}, 'goal': goal}
+    seed = seed_text(gw, preview).encode()
+    checks['continuity_seed'] = {
+        'history_turns': entry['turns'], 'history_bytes': size, 'observer_card': bool(card),
+        'seed_bytes': len(seed), 'bound': SEED_MAX, 'within_bound': len(seed) <= SEED_MAX,
+        'exchanges_in_seed': len(exchanges), 'exchanges_omitted': pending - len(exchanges),
+        'ok': len(seed) <= SEED_MAX and (bool(card) or not truncated),
+        'note': None if card or not truncated else
+        'No Observer card covers this session, so older history is omitted from the seed; it stays readable '
+        'through the controller conversation/conversation_part reads.'}
+    identity = gw.config.get('identity_prompt') or {}
+    selected = bool(identity) and (identity.get('claude_all_topics') is True or session in identity.get('claude_topics', []))
+    checks['standing_identity'] = {'selected': selected,
+                                   'identity_first': session in identity.get('claude_identity_first_topics', []),
+                                   'ok': selected}
+    worker = gw.config.get('interaction', {}).get('claude_foreground', {})
+    command = worker.get('worker_command', [])
+    checks['claude_worker'] = {'names_topic': '--topic-models-v1' in command,
+                               'session_selection': '--session-selection-v1' in command,
+                               'interaction_direct': worker.get('interaction_direct') is True,
+                               'ok': '--topic-models-v1' in command and worker.get('interaction_direct') is True}
+    checks['console_selection'] = {'topics_key': str(session), 'selected': str(session) in gw.console_topics,
+                                   'ok': True, 'note': 'Selected only at activation; never by this check.'}
+    if profile is not None:
+        checks['console_profile'] = {
+            'topic_matches_session': str(profile.get('topicId')) == str(session),
+            'code_mode': profile.get('codeMode') is True,
+            'workspace_matches': profile.get('workspace') == cwd,
+            'account_pool': 'accountPoolFile' in profile,
+            'pinned_account': 'accountPoolFile' not in profile and bool(profile.get('configurationDirectory')),
+        }
+        checks['console_profile']['ok'] = all(checks['console_profile'][k] for k in
+                                              ('topic_matches_session', 'code_mode', 'workspace_matches')) \
+            and (checks['console_profile']['account_pool'] or checks['console_profile']['pinned_account'])
+        if codex_config:
+            checks['tools_parity'] = parity(codex_config, profile, skill_roots, exclude)
+            checks['tools_parity']['ok'] = checks['tools_parity']['parity']
+    checks['quiescence'] = {'busy': entry['busy'] or bool(entry['open_turns']),
+                            'uncertain_inputs': len(entry['uncertain_inputs']),
+                            'ok': not entry['uncertain_inputs'],
+                            'note': 'Uncertain originals are inspected and settled by their owner first; never replayed.'}
+    return {'schema': SCHEMA + '#entry-readiness', 'config': gw.config_digest, 'observed_at': now(),
+            'topic': topic, 'session': session, 'classification': entry['classification'],
+            'busy': entry['busy'] or bool(entry['open_turns']), 'uncertain_inputs': entry['uncertain_inputs'],
+            'checks': checks, 'gaps': sorted(k for k, v in checks.items() if not v['ok'])}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('inventory', 'plan', 'apply', 'activate', 'verify', 'revert'))
-    parser.add_argument('--config', required=True)
+    parser.add_argument('command', choices=('inventory', 'plan', 'apply', 'activate', 'verify', 'revert',
+                                            'parity', 'carry-servers', 'entry-readiness'))
+    parser.add_argument('--config')
     parser.add_argument('--codex-home', default=str(Path.home() / '.codex'))
     parser.add_argument('--console-dir', default=str(Path.home() / '.config/dm-claude-console'))
     parser.add_argument('--keep-codex', type=int, action='append', default=[])
@@ -601,9 +767,32 @@ def main(argv=None):
     parser.add_argument('--pool-slots', help='private JSON: slot name -> configurationDirectory and account')
     parser.add_argument('--gateway-bin', help='Gateway executable for the owner control operation (activate, revert)')
     parser.add_argument('--execute', action='store_true', help='perform the phase; default is a dry run')
+    parser.add_argument('--profile', help='console profile to check (parity, entry-readiness)')
+    parser.add_argument('--codex-config', help='Codex config.toml whose MCP servers the console must match')
+    parser.add_argument('--skills-root', action='append', default=[], help='Codex skill root (repeatable)')
+    parser.add_argument('--exclude-server', action='append', default=[],
+                        help='Codex MCP server the owner decided not to carry')
+    parser.add_argument('--output', help='carry-servers: private file for the mcpServers JSON')
     args = parser.parse_args(argv)
+    profile = json.loads(Path(args.profile).read_text()) if args.profile else None
+    if args.command == 'carry-servers':
+        # Writes commands and environment to a private file, never to stdout.
+        servers = carry_servers(args.codex_config, args.exclude_server)
+        private_write(args.output, json.dumps(servers, indent=2, sort_keys=True) + '\n')
+        json.dump({'written': args.output, 'servers': sorted(servers)}, sys.stdout, indent=2)
+        sys.stdout.write('\n')
+        return
+    if args.command == 'parity':
+        json.dump(parity(args.codex_config, profile, args.skills_root, args.exclude_server), sys.stdout,
+                  indent=2, sort_keys=True)
+        sys.stdout.write('\n')
+        return
+    if not args.config:
+        parser.error('--config is required for ' + args.command)
     gw = Gateway(args.config, args.codex_home, Path(args.console_dir) / 'topics.json')
-    if args.command == 'inventory':
+    if args.command == 'entry-readiness':
+        result = entry_readiness(gw, profile, args.codex_config, args.skills_root, args.exclude_server)
+    elif args.command == 'inventory':
         result = inventory(gw, args.keep_codex)
     elif args.command == 'plan':
         result = plan(gw, args.topic, args.keep_codex, args.model, args.effort, args.pool_slot)

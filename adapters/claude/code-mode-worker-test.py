@@ -1475,6 +1475,67 @@ def load_console():
     return module
 
 
+class ConsoleEntryProfile(unittest.TestCase):
+    """The general conversation's console: identity rank, MCP parity and strict selection."""
+
+    def test_identity_first_becomes_the_system_prompt(self):
+        console = load_console()
+        start = dict(standingIdentity="Fixture identity.", sessionInstructions="Fixture startup.")
+        self.assertEqual(console.system_prompt_options(start),
+                         ["--append-system-prompt", "Fixture identity.\n\nFixture startup."])
+        self.assertEqual(console.system_prompt_options(dict(start, standingIdentityFirst=True)),
+                         ["--system-prompt", "Fixture identity.", "--append-system-prompt", "Fixture startup."])
+        self.assertEqual(console.system_prompt_options(dict(standingIdentity="Only.", standingIdentityFirst=True)),
+                         ["--system-prompt", "Only."])
+        self.assertEqual(console.system_prompt_options(dict(standingIdentityFirst=True)), [])
+
+    def test_extra_servers_and_strict_selection_reach_the_console(self):
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-entry-") as root:
+            state = Path(root)
+            skills = state / "skills"
+            (skills / "daimon-chat").mkdir(parents=True)
+            extra = {"docs": {"type": "http", "url": "https://docs.example.invalid/mcp"},
+                     "tool": {"command": "/usr/bin/true", "args": ["mcp"], "env": {"A": "b"}}}
+            profile = dict(binary="/usr/bin/claude", home=root, workspace=root, topicId="28", model="fixture",
+                           subscriptionEmail="fixture@example.invalid", body={}, mcpServers=extra,
+                           strictMcpConfig=True, sharedSkillsDirectory=str(skills),
+                           matrixStatusCommand=["/usr/bin/true"])
+            command = console.launch_command(profile, str(uuid4()), False, state,
+                                             dict(standingIdentity="Fixture identity.", standingIdentityFirst=True),
+                                             True)
+            self.assertIn("--strict-mcp-config", command)
+            self.assertEqual(command[command.index("--system-prompt") + 1], "Fixture identity.")
+            self.assertTrue((state / "shared-skills" / "skills" / "daimon-chat").is_dir())
+            servers = json.loads((state / "mcp.json").read_text())["mcpServers"]
+            self.assertEqual(set(servers), {"docs", "tool", "matrix", "gateway"})
+            self.assertEqual(servers["tool"], {"type": "stdio", **extra["tool"]})
+            self.assertEqual(servers["docs"], extra["docs"])
+            del profile["strictMcpConfig"]
+            self.assertNotIn("--strict-mcp-config", console.launch_command(profile, str(uuid4()), False, state, {}, False))
+
+    def test_profile_refuses_unsafe_extra_servers(self):
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-entry-") as root:
+            path = Path(root) / "profile.json"
+            base = dict(binary="/usr/bin/claude", home=root, workspace=root, topicId="28", model="fixture",
+                        subscriptionEmail="fixture@example.invalid", body={})
+
+            def load(**extra):
+                path.write_text(json.dumps(dict(base, **extra)))
+                path.chmod(0o600)
+                return console.load_profile(path)[0]
+            self.assertEqual(load(strictMcpConfig=True, mcpServers={"docs": {"type": "http",
+                             "url": "https://docs.example.invalid/mcp"}})["strictMcpConfig"], True)
+            for bad in ({"hmk": {"command": "/usr/bin/true"}}, {"gateway": {"command": "/usr/bin/true"}},
+                        {"x": {"command": "relative"}}, {"x": {"type": "http", "url": "http://plain"}},
+                        {"x": {"command": "/usr/bin/true", "cwd": "/"}}, {"x": {"type": "ws", "url": "https://a"}}):
+                with self.assertRaises(ValueError):
+                    load(mcpServers=bad)
+            with self.assertRaises(ValueError):
+                load(strictMcpConfig="yes")
+
+
 class ConsoleQuota(unittest.TestCase):
     def run_quota_turn(self, scenario, root, native, prior=None, start_extra=None, decide=True):
         coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
