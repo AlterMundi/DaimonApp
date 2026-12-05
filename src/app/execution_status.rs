@@ -464,7 +464,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
                 .execution_binding(key, human)?
                 .map(|binding| binding.conversation_id);
             *runtime = current.for_topic(topic_id);
-            if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
+            if let Some(selected) = app
+                .shared
+                .store
+                .empty_topic_profile(key, human)?
+                .filter(|selected| selected.harness == engine.harness())
+            {
                 if let Some(model) = selected.model {
                     runtime["model"] = json!(model);
                 }
@@ -530,7 +535,12 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
             (None, _) => "queued",
         };
         let mut status = runtime.for_topic(Some(binding.conversation_id));
-        if let Some(selected) = app.shared.store.empty_topic_profile(key, human)? {
+        if let Some(selected) = app
+            .shared
+            .store
+            .empty_topic_profile(key, human)?
+            .filter(|selected| selected.harness == engine.harness())
+        {
             if let Some(model) = selected.model {
                 status["model"] = json!(model);
             }

@@ -15,9 +15,12 @@ python3 -B scripts/topic_harness_migration.py inventory --config "$gateway_toml"
   --keep-codex "$firefighter_topic"
 ```
 
-The harness is resolved the way Gateway routes a topic: the creation's
-`empty_profile`, then a configured `interaction.targets` harness, otherwise the
-Codex default. Each Codex topic is classified with its evidence:
+The harness is resolved the way Gateway routes a topic: an explicit
+`interaction.targets` harness, then the creation's `empty_profile`, otherwise
+the Codex default. After activation the owner-configured target harness is the
+current choice; a creation profile for another harness (for example
+`{"harness":"codex"}`) no longer applies to the topic's turns, its workspace
+check or its displayed model and effort. Each Codex topic is classified with its evidence:
 
 | Class | Meaning |
 | --- | --- |

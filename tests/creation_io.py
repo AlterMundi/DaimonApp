@@ -604,7 +604,9 @@ resume_key = 'resumeNativeSessionId' if harness == 'antigravity' else 'resume'
 resume = first.get(resume_key)
 session = resume or first['sessionId']
 if harness == 'claude':
-    assert first['subscriptionRequired'] is True
+    owner_moved = first['text'] == 'Owner moved this topic to Claude.'
+    # A topic created for Codex and moved by its owner runs the owner-configured worker.
+    assert first.get('subscriptionRequired') is (None if owner_moved else True), first
     session = resume['sessionId'] if resume else first['freshNativeSessionId']
     if first['text'] == 'Continue the missing session.':
         assert resume and resume['sessionId'] == session
@@ -617,6 +619,8 @@ if harness == 'claude':
         assert resume is None
         completion = 'Fresh session received the handoff.'
         (Path(first['workspace']) / 'fresh-native-session').write_text(session)
+    elif owner_moved:
+        completion = 'Owner-configured Claude ran the moved topic.'
     elif first['text'] in ('Fable first', 'Fable last', 'Standing profile'):
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
@@ -1067,6 +1071,38 @@ timeout_seconds=5
                 assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
                 print('PASS missing Claude session retains the original, explains /new, logs the reason, and starts fresh only on the later handoff')
                 print('PASS Claude Code creates empty and restores Opus medium after two Fable turns on one native thread')
+                # Owner migration (Moia Trek, 2026-12-05): the topic was created with a
+                # Codex creation profile and its owner later configured it for Claude.
+                # Before the fix every turn retained its original with "Select an
+                # owner-configured direct worker ... Claude requires the paired
+                # subscription worker". The owner harness supersedes the creation profile.
+                import sqlite3
+                j.stop()
+                with sqlite3.connect(j.root / 'state.sqlite') as db:
+                    db.execute("""UPDATE interaction_creations SET doc=json_set(doc,
+                        '$.context.empty_profile',json('{"harness":"codex"}'))""")
+                j.config.write_text(j.config.read_text()
+                                    + '\n[[interaction.targets]]\nname="MovedClaude"\ntopic_id=77\nharness="claude"\n')
+                j.start()
+                j.wait_control_socket(j.socket)
+                moved = j.admit('Owner moved this topic to Claude.', topic=77)
+                outcome = (
+                    "SELECT i.phase FROM interaction_instructions i "
+                    "JOIN interaction_sources s ON s.id=i.input_id WHERE s.update_id=?"
+                )
+                j.wait(lambda: j.has('Owner-configured Claude ran the moved topic.', 77)
+                       or j.row(outcome, (moved,)) == [('retained_unsent',)])
+                if not j.has('Owner-configured Claude ran the moved topic.', 77):
+                    ready, _, _ = select([j.process.stdout, j.process.stderr], [], [], 1)
+                    logs = b''.join(os.read(stream.fileno(), 65536) for stream in ready).decode(errors='replace')
+                    raise AssertionError('Owner-configured Claude retained the original: '
+                                         + next((line for line in logs.splitlines()
+                                                 if 'owner-configured direct worker' in line), logs[-2000:]))
+                assert j.row(
+                    "SELECT count(*) FROM turns WHERE session_id=? AND status='completed' AND execution_harness='claude'",
+                    (binding['conversation_id'],),
+                )[0][0] >= 5
+                print('PASS owner-configured Claude supersedes a Codex creation profile for direct human input')
                 return
             prompt = first_prompt + ' Hold the final for Telegram ingress projection.'
             if restart_resident:
