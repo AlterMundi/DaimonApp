@@ -86,10 +86,16 @@ pub(super) fn preserve_restart_queue_on(conn: &Connection, writer: &str) -> Resu
     conn.execute(
         "INSERT OR IGNORE INTO bot_state(key,value)
          SELECT ?1||i.id, i.instance_id FROM interaction_instructions i
-         JOIN interaction_session_requests r ON r.target_instruction=i.id
-         JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=r.human_id
-         WHERE i.instance_id<>?2 AND i.phase='queued' AND r.phase='requested'
-           AND s.channel='local-session' AND json_extract(r.doc,'$.hold') IS NULL
+         JOIN interaction_sources s ON s.id=i.input_id
+         WHERE i.instance_id<>?2 AND i.phase='queued'
+           AND (
+               (s.channel GLOB 'telegram:*' AND s.update_id IS NOT NULL)
+               OR (s.channel='local-session' AND EXISTS (
+                   SELECT 1 FROM interaction_session_requests r
+                   WHERE r.target_instruction=i.id AND r.human_id=s.human_id
+                     AND r.phase='requested' AND json_extract(r.doc,'$.hold') IS NULL
+               ))
+           )
            AND json_extract(i.doc,'$.target_execution.harness')<>'codex'
            AND json_extract(i.doc,'$.local_turn') IS NULL
            AND json_extract(i.doc,'$.native_thread') IS NULL
@@ -244,7 +250,7 @@ mod tests {
             "CREATE TABLE bot_state(key TEXT PRIMARY KEY,value TEXT);
              CREATE TABLE interaction_instructions(id,input_id,instance_id,phase,doc);
              CREATE TABLE interaction_session_requests(target_instruction,human_id,phase,doc);
-             CREATE TABLE interaction_sources(id,human_id,channel);",
+             CREATE TABLE interaction_sources(id,human_id,channel,update_id);",
         )?;
         for (id, writer, phase, channel, hold, local, accepted, harness) in [
             (
@@ -328,6 +334,36 @@ mod tests {
                 "claude",
             ),
             (
+                "telegram",
+                "old",
+                "queued",
+                "telegram:42",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
+                "telegram-reserved",
+                "old",
+                "queued",
+                "telegram:42",
+                false,
+                Some(8),
+                false,
+                "claude",
+            ),
+            (
+                "telegram-missing-update",
+                "old",
+                "queued",
+                "telegram:42",
+                false,
+                None,
+                false,
+                "claude",
+            ),
+            (
                 "codex",
                 "old",
                 "queued",
@@ -350,9 +386,16 @@ mod tests {
                 ],
             )?;
             db.execute(
-                "INSERT INTO interaction_sources VALUES (?1,100,?2)",
-                params![id, channel],
+                "INSERT INTO interaction_sources VALUES (?1,100,?2,?3)",
+                params![
+                    id,
+                    channel,
+                    matches!(id, "telegram" | "telegram-reserved").then_some(42)
+                ],
             )?;
+            if channel != "local-session" {
+                continue;
+            }
             db.execute(
                 "INSERT INTO interaction_session_requests VALUES (?1,100,'requested',?2)",
                 params![
@@ -367,14 +410,18 @@ mod tests {
         }
         preserve_restart_queue_on(&db, "next")?;
         preserve_restart_queue_on(&db, "next")?;
-        let (count, key, writer): (i64, String, String) = db.query_row(
-            "SELECT count(*),min(key),min(value) FROM bot_state",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let mut markers = db.prepare("SELECT key,value FROM bot_state ORDER BY key")?;
+        let rows = markers
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(
-            (count, key, writer),
-            (1, format!("{DEFERRED}queue"), "old".into())
+            rows,
+            vec![
+                (format!("{DEFERRED}queue"), "old".into()),
+                (format!("{DEFERRED}telegram"), "old".into()),
+            ]
         );
         Ok(())
     }

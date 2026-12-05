@@ -991,8 +991,11 @@ instructions. Source messages and native items remain independently inspectable.
 Transport states are queued, submitting, steering, accepted, uncertain, rejected,
 retained unsent and cancelled. Native evidence links the actual local execution,
 thread and turn. Restart preserves accepted evidence, retains known-unsent work
-and marks in-flight submissions uncertain. Only known-unsent work can be selected
-for recovery; uncertainty is never a reason to replay or create another session.
+and marks in-flight submissions uncertain. For portable topics, a queued Telegram
+original with no native submission is eligible for automatic recovery on startup
+when its original selection and admission generation still match. It keeps the
+same instruction ID and order. An uncertain submission stays available for
+inspection. It is never replayed automatically.
 
 An instruction's transport state is not a task-completion flag. Canonical native
 outputs are recorded separately. Worker coverage and correction-aware publication
