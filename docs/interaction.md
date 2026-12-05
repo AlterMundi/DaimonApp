@@ -1118,14 +1118,16 @@ previous session and its receipts. It starts no inference. Release the
 selected handoff with `hold release UUID` and verify the new Claude session
 in the worker receipt. Do not resubmit old inputs.
 
-For a stalled direct Telegram input in an idle Claude topic, the local owner can
+For a stalled direct Telegram input in a Claude topic, the local owner can
 select its exact journal instruction with
 `--control CONFIG input recover-retained-telegram INSTRUCTION`. Select the oldest
 eligible original. The operation accepts queued and retained-unsent inputs when the
-current topic generation has a completed, accepted Claude session or one with
-a confirmed interruption and an accepted input. It retains the
-original, wakes the existing topic worker, and requires that exact native session
-at submission. Inputs with native acceptance or uncertain exposure cannot be
+idle topic's current generation has a completed, accepted Claude session or one
+with a confirmed interruption and an accepted input. A known-unsent original may
+also be recovered into a running resident turn whose root has a native acceptance
+receipt. It uses the existing steer path if available and otherwise waits for a
+turn boundary. Both paths require the pinned native session at submission.
+Inputs with native acceptance or uncertain exposure cannot be
 recovered this way. Check native acceptance before selecting the next original.
 Queue admission and Telegram delivery have separate receipts.
 

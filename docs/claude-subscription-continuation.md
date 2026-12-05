@@ -150,6 +150,26 @@ retired attempt and release the resume fence for future inputs. The original
 goal's result remains uncertain. The command neither repeats it nor changes
 the native goal.
 
+For a collector reaped after an exact targeted abort with only a committed
+preparation and no steer writes, use the owner control
+`input reconcile-claude-aborted-collector INSTRUCTION_UUID`. The original
+remains uncertain. The receipt permits distinct known-unsent inputs to use
+the same native binding. Moving between accounts still requires a verified
+copy of the latest session and a retired or idle native writer.
+
+A new direct original from the paired human checks these exact recovery
+receipts during ordinary Claude admission. It uses the same owner and native
+binding checks as the operator control. With no matching evidence the
+older effect stays uncertain and the new original stays retained. A signed
+handoff or an automatic continuation cannot invoke this path.
+
+For a released goal collector that timed out after native acceptance, the
+same command requires a receipt for every submitted steer and a later
+successful native `/goal` status read in the same session, body, scope and
+topic generation. This permits later originals without settling the old
+result or replaying the goal or steers. Recover separately verified unsent
+Telegram originals in capture order using the existing owner recovery.
+
 For a resident turn that has stalled, the owner socket accepts
 `topics interrupt-turn THREAD_ID LOCAL_TURN_ID`. It targets the exact
 running collector and reports whether it requested interruption. Check

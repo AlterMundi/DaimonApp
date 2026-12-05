@@ -747,7 +747,7 @@ pub(super) fn recover_on(
         "SELECT i.doc,i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
          JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id
          WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1
-         AND (NOT ?3 OR t.busy=0)
+         AND (NOT ?3 OR t.busy=0 OR i.phase='retained_unsent')
          AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued'))",
         params![id,human,owner_recovery],|r|Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
@@ -818,7 +818,7 @@ pub(super) fn recover_on(
                         let previous: Option<String> = conn
                             .query_row(
                                 "SELECT t.native_thread_id FROM turns t
-                             JOIN sessions s ON s.id=t.session_id AND s.busy=0
+                             JOIN sessions s ON s.id=t.session_id
                              JOIN conversation_entry_generations g ON g.session_id=t.session_id
                              WHERE t.id=(SELECT MAX(p.id) FROM turns p WHERE p.session_id=?1 AND p.native_thread_id IS NOT NULL
                                AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
@@ -826,7 +826,7 @@ pub(super) fn recover_on(
                                AND t.from_user_id=?2 AND t.execution_harness='claude'
                                AND t.execution_generation=g.generation
                                AND t.native_thread_id IS NOT NULL
-                               AND (t.status='completed' OR (t.status='failed' AND EXISTS(
+                               AND ((s.busy=0 AND (t.status='completed' OR (t.status='failed' AND EXISTS(
                                  SELECT 1 FROM interaction_instructions root
                                  WHERE root.session_id=t.session_id
                                  AND json_extract(root.doc,'$.local_turn')=t.id
@@ -836,8 +836,19 @@ pub(super) fn recover_on(
                                       AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
                                       AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
                                    OR (root.phase='uncertain'
+                                      AND json_extract(root.doc,'$.native_claude_collector_abort_boundary.native')=t.native_thread_id
+                                      AND json_extract(root.doc,'$.native_claude_collector_abort_boundary.turn')=t.id)
+                                   OR (root.phase='uncertain'
                                       AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
-                                      AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))))
+                                      AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=t.id))))))
+                                OR (s.busy=1 AND t.status='running' AND t.resident_attempt IS NOT NULL
+                                    AND EXISTS(SELECT 1 FROM interaction_instructions root
+                                      JOIN bot_state b ON b.key='execution_root:'||t.id
+                                        AND b.value=json_quote(root.id)
+                                      WHERE root.session_id=s.id AND root.phase='submitting'
+                                        AND json_extract(root.doc,'$.local_turn')=t.id
+                                        AND json_extract(root.doc,'$.native_thread')=t.native_thread_id
+                                        AND json_extract(root.doc,'$.native_input_accepted')=1)))
 
                                AND t.id>COALESCE((SELECT max(r.predecessor_turn) FROM claude_native_renewals r
                                  WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
@@ -846,12 +857,17 @@ pub(super) fn recover_on(
                                  AND json_extract(i.doc,'$.local_turn')=t.id
                                  AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
                                  AND (i.phase='accepted'
+                                    OR (t.status='running' AND i.phase='submitting'
+                                        AND json_extract(i.doc,'$.native_input_accepted')=1)
                                     OR (i.phase='cancelled' AND json_extract(i.doc,'$.native_interrupt_confirmed')=1)
                                     OR (i.phase='uncertain'
                                       AND json_extract(i.doc,'$.native_input_accepted')=1
                                       AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
                                       AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
                                     OR (i.phase='uncertain'
+                                      AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.native')=t.native_thread_id
+                                      AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn')=t.id)
+                                   OR (i.phase='uncertain'
                                       AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
                                       AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))",
                                 params![instruction.target_session, human],

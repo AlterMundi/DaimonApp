@@ -2361,10 +2361,34 @@ pub(super) async fn recover_claude_console(
         .resident_worker
         .as_ref()
         .context("Resident console is unavailable")?;
+    if receipt_flag == "--aborted-collector-boundary" {
+        let scope = store.claude_sdk_abort_scope(&input, local, native)?;
+        resident::verify_aborted_claude_collector(resident, attempt, id, native, &scope)?;
+        store.reconcile_retired_claude(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            "native_claude_collector_abort_boundary",
+        )?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
     if receipt_flag == "--console-goal-boundary" {
         let scope = store.claude_sdk_abort_scope(&input, local, native)?;
-        resident::verify_unconfirmed_claude_goal(resident, attempt, id, native, &scope)?;
-        store.reconcile_unconfirmed_claude_goal(&input, local, attempt, native, &scope)?;
+        let require_later_status =
+            resident::verify_unconfirmed_claude_goal(resident, attempt, id, native, &scope)?;
+        store.reconcile_unconfirmed_claude_goal(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            require_later_status,
+        )?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"uncertain",
             "native_session":native,"goal":"unconfirmed","resume_fence":"reconciled"}),
@@ -2451,7 +2475,18 @@ pub(super) async fn recover_claude_console(
         } else {
             resident::verify_retired_claude_sdk(resident, attempt, id, native, &scope)?;
         }
-        store.reconcile_retired_claude_sdk(&input, local, attempt, native, &scope, sdk_quota)?;
+        store.reconcile_retired_claude(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            if sdk_quota {
+                "native_claude_quota_resume_observed"
+            } else {
+                "native_claude_sdk_abort_observed"
+            },
+        )?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"uncertain",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
@@ -3136,6 +3171,33 @@ pub(super) async fn run_routed_portable(
         )
         .to_string()
     });
+    #[cfg(target_os = "linux")]
+    if engine == ForegroundEngine::Claude
+        && author.is_none()
+        && !crate::interaction::native_claude_goal(&input.text)
+        && !cancel.is_cancelled()
+        && store.interaction_paired_original(&input.id, input.human_id)?
+        && let Some(resident) = config.resident_worker.as_ref()
+        && let Some((root, attempt, native, scope, accepted)) =
+            store.pending_claude_resume_boundary(input.target_session, input.human_id)?
+    {
+        // A new original can repair the writer boundary. It never resubmits
+        // the old root or uses this receipt to decide its outcome.
+        let boundary = if accepted {
+            resident::verify_unconfirmed_claude_goal(resident, attempt, &root, &native, &scope)
+                .is_ok_and(|deadline| deadline)
+                .then_some("--console-goal-boundary")
+        } else {
+            resident::verify_aborted_claude_collector(resident, attempt, &root, &native, &scope)
+                .is_ok()
+                .then_some("--aborted-collector-boundary")
+        };
+        if let Some(boundary) = boundary
+            && let Err(error) = recover_claude_console(app, input.human_id, &root, boundary).await
+        {
+            tracing::debug!(%error, "Claude writer boundary still requires recovery");
+        }
+    }
     let begun = if handoff_acknowledgement {
         store.begin_routed_portable_mode(input, request, true)?
     } else {

@@ -430,6 +430,74 @@ fn interrupted_console_steers(
         .collect()
 }
 
+/// A targeted abort after the submission decision does not settle the
+/// original. It does prove the collector ended without any correction writes.
+pub(super) fn verify_aborted_claude_collector(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let read = |sql: &str| -> Result<Vec<Value>> {
+        let mut stmt = db.prepare(sql)?;
+        let rows = stmt.query_map([BROKER_FRAME_BYTES], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(serde_json::from_slice(&row?)?)).collect()
+    };
+    let input = read(
+        "SELECT CAST(frame AS BLOB) FROM input
+        WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 4",
+    )?;
+    let output = read(
+        "SELECT CAST(frame AS BLOB) FROM output
+        WHERE length(frame)<=?1 ORDER BY seq LIMIT 2",
+    )?;
+    let retired: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM input)=3 AND (SELECT count(*) FROM output)=1
+             AND (SELECT count(*) FROM terminal)=1
+             AND EXISTS(SELECT 1 FROM terminal WHERE status='explicit_abort' AND code=-9)",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        retired,
+        "No exact targeted abort for the retired Claude collector"
+    );
+    let ([start, decision, interrupt], [prepared]) = (input.as_slice(), output.as_slice()) else {
+        anyhow::bail!("The retired collector has missing or additional frames");
+    };
+    let attempt = attempt.to_string();
+    ensure!(
+        input
+            .iter()
+            .chain(&output)
+            .all(|frame| frame["schema"] == "daimon-gateway.claude-turn/v2"
+                && frame["inputId"] == root
+                && frame["sessionId"] == attempt)
+            && start["type"] == "start"
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && decision["observeAcceptance"] == true
+            && decision["targetedInterrupt"] == true
+            && interrupt["type"] == "interrupt"
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && prepared["targetedInterrupt"] == true,
+        "The aborted collector does not match the existing native session"
+    );
+    Ok(())
+}
+
 /// An SDK worker was killed and reaped after the original reached Claude,
 /// with no other writes. Its reply remains uncertain; its writer is retired.
 pub(super) fn verify_retired_claude_sdk(
@@ -494,9 +562,108 @@ pub(super) fn verify_unconfirmed_claude_goal(
     root: &str,
     native: &str,
     scope: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let (input, output) = retired_console_frames(config, attempt, root)?;
-    unconfirmed_claude_goal(&input, &output, native, scope)
+    if output
+        .last()
+        .is_some_and(|frame| frame["outcome"]["reason"] == "console_turn_deadline")
+    {
+        accepted_goal_deadline(&input, &output, native, scope)?;
+        return Ok(true);
+    }
+    unconfirmed_claude_goal(&input, &output, native, scope)?;
+    Ok(false)
+}
+
+fn accepted_goal_deadline(
+    input: &[Value],
+    output: &[Value],
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let ([start, decision, steers @ ..], [prepared, ready, accepted, events @ .., terminal]) =
+        (input, output)
+    else {
+        anyhow::bail!("No accepted native goal deadline");
+    };
+    ensure!(
+        start["type"] == "start"
+            && start["nativeGoalCommand"] == true
+            && start["resume"] == json!({"sessionId": native, "scope": scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && ready["type"] == "steer_ready"
+            && accepted["type"] == "input_accepted"
+            && accepted["nativeSessionId"] == native
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "uncertain"
+            && terminal["outcome"]["reason"] == "console_turn_deadline"
+            && terminal["outcome"]["sessionId"] == native,
+        "Goal deadline does not match the accepted native turn"
+    );
+    let mut submitted = Vec::new();
+    for steer in steers {
+        let id = steer["id"].as_str().context("Missing steer ID")?;
+        ensure!(
+            steer["type"] == "steer"
+                && uuid::Uuid::parse_str(id).is_ok()
+                && !submitted.contains(&id),
+            "Unexpected input during the goal deadline"
+        );
+        submitted.push(id);
+    }
+    let mut confirmed = Vec::new();
+    for event in events {
+        match event["type"].as_str() {
+            Some("steer_accepted") => {
+                for id in event["ids"].as_array().context("Missing steer receipts")? {
+                    let id = id.as_str().context("Invalid steer receipt")?;
+                    ensure!(
+                        submitted.contains(&id) && !confirmed.contains(&id),
+                        "Unexpected steer receipt"
+                    );
+                    confirmed.push(id);
+                }
+            }
+            Some("steer_reply")
+                if event["id"]
+                    .as_str()
+                    .is_some_and(|id| confirmed.contains(&id)) => {}
+            _ => anyhow::bail!("Unreconciled event during the goal deadline"),
+        }
+    }
+    ensure!(
+        submitted.len() == confirmed.len()
+            && terminal["outcome"]["steerSubmitted"] == json!(submitted),
+        "Goal deadline contains an unconfirmed steer"
+    );
+    Ok(())
+}
+
+#[test]
+fn accepted_goal_deadline_requires_every_submitted_steer_receipt() -> Result<()> {
+    let steer = "670730ef-6863-5b34-9b2a-47496a36147f";
+    let input = [
+        json!({"type":"start","nativeGoalCommand":true,"resume":{"sessionId":"native","scope":"scope"}}),
+        json!({"type":"submission_decision","committed":true}),
+        json!({"type":"steer","id":steer}),
+    ];
+    let mut output = [
+        json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope"}),
+        json!({"type":"steer_ready"}),
+        json!({"type":"input_accepted","nativeSessionId":"native"}),
+        json!({"type":"steer_accepted","ids":[steer]}),
+        json!({"type":"outcome","outcome":{"phase":"uncertain","reason":"console_turn_deadline",
+            "sessionId":"native","steerSubmitted":[steer]}}),
+    ];
+    accepted_goal_deadline(&input, &output, "native", "scope")?;
+    assert!(accepted_goal_deadline(&input, &output, "native", "other_scope").is_err());
+    output[3]["ids"] = json!([]);
+    assert!(accepted_goal_deadline(&input, &output, "native", "scope").is_err());
+    Ok(())
 }
 
 fn unconfirmed_claude_goal(
@@ -1299,6 +1466,55 @@ mod unreleased_console_tests {
             [frame(json!({"type":"outcome"}))],
         )?;
         assert!(verify_retired_claude_sdk(&config, attempt, "root", "native", "scope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_collector_proof_rejects_a_steer_or_changed_scope() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = uuid::Uuid::new_v4();
+        let directory = root.path().join(attempt.simple().to_string());
+        std::fs::create_dir(&directory)?;
+        let db = rusqlite::Connection::open(directory.join("journal.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE input(seq INTEGER,frame BLOB,status TEXT);
+             CREATE TABLE output(seq INTEGER,frame BLOB);
+             CREATE TABLE terminal(status TEXT,code INTEGER);",
+        )?;
+        let frame = |event: Value| {
+            let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+                "inputId":"root","sessionId":attempt});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(event.as_object().unwrap().clone());
+            frame.to_string()
+        };
+        db.execute("INSERT INTO input VALUES(1,?1,'written'),(2,?2,'written'),(3,?3,'written')", [
+            frame(json!({"type":"start","resume":{"sessionId":"native","scope":"scope"}})),
+            frame(json!({"type":"submission_decision","committed":true,"observeAcceptance":true,"targetedInterrupt":true})),
+            frame(json!({"type":"interrupt"})),
+        ])?;
+        db.execute("INSERT INTO output VALUES(1,?1)", [
+            frame(json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope","targetedInterrupt":true})),
+        ])?;
+        db.execute("INSERT INTO terminal VALUES('explicit_abort',-9)", [])?;
+        let config = ResidentWorkerConfig {
+            state_root: root.path().into(),
+            broker_command: vec![],
+            systemd_run: PathBuf::new(),
+        };
+        verify_aborted_claude_collector(&config, attempt, "root", "native", "scope")?;
+        assert!(
+            verify_aborted_claude_collector(&config, attempt, "root", "native", "other").is_err()
+        );
+        db.execute(
+            "INSERT INTO input VALUES(4,?1,'written')",
+            [frame(json!({"type":"steer"}))],
+        )?;
+        assert!(
+            verify_aborted_claude_collector(&config, attempt, "root", "native", "scope").is_err()
+        );
         Ok(())
     }
 

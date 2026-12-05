@@ -317,6 +317,9 @@ fn authorized_claude_arm_on(
     .context("No unclaimed armed Claude resume with fresh paired authorization")
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type ClaudeResumeBoundary = (String, Uuid, String, String, bool);
+
 impl Store {
     pub(crate) fn authorized_claude_arm(
         &self,
@@ -2434,6 +2437,8 @@ impl Store {
                           OR (exposed.status='failed' AND i.phase='uncertain'
                               AND (json_extract(i.doc,'$.native_claude_sdk_abort_observed.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn') IS NOT exposed.id)
+                              AND (json_extract(i.doc,'$.native_claude_collector_abort_boundary.native') IS NOT exposed.native_thread_id
+                                   OR json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn') IS NOT exposed.id)
                               AND (json_extract(i.doc,'$.native_claude_goal_boundary.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_goal_boundary.turn') IS NOT exposed.id)
                               AND NOT EXISTS (
@@ -2464,6 +2469,9 @@ impl Store {
                         OR (i.phase='uncertain'
                             AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=ranked.id)
+                        OR (i.phase='uncertain'
+                            AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.native')=ranked.native_thread_id
+                            AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn')=ranked.id)
                         OR (i.phase='retained_unsent'
                             AND json_extract(i.doc,'$.preparation_failure')='claude_resume_session_missing')
                         OR (i.phase IN ('rejected','uncertain')
@@ -3118,6 +3126,10 @@ impl Store {
             && next.target_execution == active.target_execution
             && active.native_thread.is_some()
             && active.native_thread == next.native_thread
+            && next
+                .recovered_claude_session
+                .as_ref()
+                .is_none_or(|pinned| active.native_thread.as_ref() == Some(pinned))
             && (if goal_control {
                 crate::interaction::ClaudeGoalClear::from_command(&next.text).is_some()
                     && live_claude_goal_clear_allowed_on(&conn, &next)?
@@ -3569,6 +3581,50 @@ impl Store {
         )
     }
 
+    /// Root instruction, resident attempt, native session, scope and whether
+    /// the root's native acceptance was observed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_claude_resume_boundary(
+        &self,
+        session: i64,
+        human: i64,
+    ) -> Result<Option<ClaudeResumeBoundary>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let candidate: Option<(String, String, String, String, bool)> = conn
+            .query_row(
+                "SELECT i.id,t.resident_attempt,t.native_thread_id,t.execution_native_scope,
+                        coalesce(json_extract(i.doc,'$.native_input_accepted'),0)
+                 FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
+                 JOIN turns latest ON latest.id=(SELECT max(x.id) FROM turns x
+                     WHERE x.session_id=s.id AND x.native_thread_id IS NOT NULL)
+                 JOIN turns t ON t.session_id=s.id AND t.execution_generation=g.generation
+                 JOIN bot_state b ON b.key='execution_root:'||t.id
+                 JOIN interaction_instructions i ON i.session_id=s.id AND b.value=json_quote(i.id)
+                 WHERE s.id=?1 AND s.creator_user_id=?2 AND s.busy=0 AND t.from_user_id=?2
+                   AND t.execution_harness='claude' AND t.status='failed'
+                   AND t.resident_attempt IS NOT NULL AND t.execution_native_scope IS NOT NULL
+                   AND t.native_thread_id=latest.native_thread_id
+                   AND t.execution_native_scope=latest.execution_native_scope
+                   AND t.execution_generation=latest.execution_generation
+                   AND i.phase='uncertain' AND json_extract(i.doc,'$.local_turn')=t.id
+                   AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+                   AND json_type(i.doc,'$.native_claude_resume_fenced') IS NULL
+                   AND json_type(i.doc,'$.native_claude_collector_abort_boundary') IS NULL
+                   AND json_type(i.doc,'$.native_claude_goal_boundary') IS NULL
+                   AND (latest.id=t.id OR (latest.status='completed' AND latest.prompt='/goal'
+                       AND json_extract(i.doc,'$.native_input_accepted')=1))
+                 ORDER BY t.id DESC LIMIT 1",
+                params![session, human],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        candidate
+            .map(|(root, attempt, native, scope, accepted)| {
+                Ok((root, Uuid::parse_str(&attempt)?, native, scope, accepted))
+            })
+            .transpose()
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn claude_console_recovery_binding(
         &self,
@@ -3688,6 +3744,7 @@ impl Store {
         attempt: Uuid,
         native: &str,
         scope: &str,
+        require_later_status: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3705,6 +3762,21 @@ impl Store {
              WHERE id=?1 AND phase='uncertain' AND session_id=?2
                AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
                AND json_type(doc,'$.native_claude_goal_boundary') IS NULL
+               AND (NOT ?8 OR (
+                   json_extract(doc,'$.native_input_accepted')=1
+                   AND EXISTS(SELECT 1 FROM turns status JOIN turns prior ON prior.id=?3
+                       JOIN bot_state root ON root.key='execution_root:'||status.id
+                       JOIN interaction_instructions si ON root.value=json_quote(si.id)
+                       WHERE status.session_id=?2 AND status.id>?3
+                         AND status.from_user_id=prior.from_user_id
+                         AND status.native_thread_id=?4 AND status.execution_native_scope=?7
+                         AND status.execution_generation=prior.execution_generation
+                         AND status.execution_body=prior.execution_body
+                         AND status.execution_harness='claude' AND status.status='completed'
+                         AND status.prompt='/goal' AND length(trim(status.assistant_text))>0
+                         AND status.resident_attempt IS NOT NULL
+                         AND si.session_id=?2 AND si.phase='accepted'
+                         AND json_extract(si.doc,'$.local_turn')=status.id)))
                AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
                AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
                AND EXISTS(SELECT 1 FROM turns t
@@ -3717,7 +3789,7 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
                    AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL
                      AND (t.native_thread_id<>?4 OR t.execution_native_scope IS NOT ?7))))",
-            params![input.id,input.target_session,local,native,attempt.to_string(),self.instance_id,scope],
+            params![input.id,input.target_session,local,native,attempt.to_string(),self.instance_id,scope,require_later_status],
         )?;
         anyhow::ensure!(
             changed == 1,
@@ -3728,14 +3800,14 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn reconcile_retired_claude_sdk(
+    pub(crate) fn reconcile_retired_claude(
         &self,
         input: &Instruction,
         local: i64,
         attempt: Uuid,
         native: &str,
         scope: &str,
-        quota: bool,
+        boundary: &str,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3744,18 +3816,18 @@ impl Store {
                 && !super::maintenance_writer_held_on(&tx, input.target)?,
             "Topic is held"
         );
-        let marker = if quota {
-            "$.native_claude_quota_resume_observed"
-        } else {
-            "$.native_claude_sdk_abort_observed"
-        };
+        let marker = format!("$.{boundary}");
         let changed = tx.execute(
             "UPDATE interaction_instructions AS i
              SET doc=json_set(doc,?8,json_object('native',?4,'turn',?3,'attempt',?5))
              WHERE id=?1 AND phase='uncertain' AND session_id=?2
                AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
-               AND ((?9 AND json_type(doc,'$.subscription_limit')='object')
-                 OR (NOT ?9 AND json_extract(doc,'$.native_input_accepted')=1))
+               AND CASE ?9
+                 WHEN 'native_claude_quota_resume_observed' THEN json_type(doc,'$.subscription_limit')='object'
+                 WHEN 'native_claude_sdk_abort_observed' THEN json_extract(doc,'$.native_input_accepted')=1
+                 WHEN 'native_claude_collector_abort_boundary' THEN coalesce(json_extract(doc,'$.native_input_accepted'),0)=0
+                     AND json_extract(doc,'$.native_turn') IS NULL
+                 ELSE 0 END
                AND json_type(doc,?8) IS NULL
                AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
                AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
@@ -3768,7 +3840,7 @@ impl Store {
                        AND t.status='failed' AND s.busy=0)
                AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
                    AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
-            params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope,marker,quota],
+            params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope,marker,boundary],
         )?;
         anyhow::ensure!(changed == 1, "SDK turn or selected topic changed");
         tx.commit()?;
@@ -5403,6 +5475,26 @@ mod tests {
         assert!(store.interaction_requeue_rejected(&later.id, 100)?);
         store.interaction_unfinished(&later.id, 100)?;
         assert!(!store.interaction_recover_telegram_owner(&later.id, 100)?);
+        let live_recovery = admit(49)?;
+        store.interaction_unfinished(&live_recovery.id, 100)?;
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(doc,'$.native_input_accepted',json('true')) WHERE id=?1",
+            [&first.id],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+            params![format!("execution_root:{local}"), first.id],
+        )?;
+        drop(conn);
+        assert!(store.interaction_recover_telegram_owner(&live_recovery.id, 100)?);
+        let pinned = store
+            .interaction_instruction(&live_recovery.id, 100)?
+            .unwrap();
+        assert_eq!(pinned.recovered_claude_session.as_deref(), Some(native));
+        assert_eq!(pinned.phase, Phase::Queued);
+        assert!(!store.interaction_recover_telegram_owner(&live_recovery.id, 100)?);
         #[cfg(target_os = "linux")]
         {
             store.finish_routed_portable(
@@ -5412,6 +5504,17 @@ mod tests {
                 None,
                 None,
             )?;
+            let candidate = store
+                .pending_claude_resume_boundary(session.id, 100)?
+                .unwrap();
+            assert_eq!(candidate.0, first.id);
+            assert_eq!(candidate.1, attempt);
+            assert_eq!(candidate.2, native);
+            assert!(
+                store
+                    .pending_claude_resume_boundary(session.id, 101)?
+                    .is_none()
+            );
             let blocked = admit(45)?;
             let (blocked_turn, _) = store.begin_routed_portable(&blocked, &request)?.unwrap();
             store.finish_routed_portable(
