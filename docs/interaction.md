@@ -1705,9 +1705,13 @@ existing work threads follows the same existing enrolled-session lifecycle.
 ## Creating a distinct work session
 
 Set `interaction.topic_workspace_root` to an existing owner-selected
-directory for conversation folders. Independent Telegram and controller topic
-creation allocate one child using a filesystem-safe form of the confirmed title
-and the stable chat and topic IDs. The shared creation journal freezes the
+directory for conversation folders. Managed Telegram `/topic`, `/fork`,
+`/merge --new` and controller creation require that root before creating the destination. Allocate one
+owned child from the confirmed title and stable chat and topic IDs. Its
+initial execution directory is inside that child. A fixed-directory portable
+worker cannot create an empty topic until it supports a directory selected
+per topic. A selected Claude console must match the topic directory supplied
+by Gateway before accepting input. The shared creation journal freezes the
 root before either external operation and reuses its confirmed topic ID on
 recovery. A direct Telegram command is retained by its original update ID. It
 binds the new topic without sending a model prompt. Use the owner creation

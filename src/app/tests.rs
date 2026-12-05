@@ -1178,11 +1178,21 @@ fn topic_workspace_allocation_is_idempotent_and_title_safe() {
         .unwrap();
     let mut recovered = app.shared.store.get_session(key).unwrap().unwrap();
     recovered.cwd = a.clone();
+    assert!(
+        app.initialize_topic_session_with_folder(key, 100, &recovered, Some(&a), None)
+            .is_err()
+    );
+    let checkout = a.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    app.shared
+        .store
+        .set_owned_session_cwd(key, 100, &checkout)
+        .unwrap();
     app.initialize_topic_session_with_folder(key, 100, &recovered, Some(&a), None)
         .unwrap();
     assert_eq!(
         app.shared.store.get_session(key).unwrap().unwrap().cwd,
-        project.path()
+        checkout
     );
     assert_eq!(app.shared.store.topic_folder(key, 100).unwrap(), Some(a));
 }
