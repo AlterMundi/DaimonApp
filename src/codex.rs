@@ -2300,6 +2300,11 @@ where
     let mut authorized_provider_attempts = HashMap::<String,u32>::new();
     let mut seen_provider_usage = HashMap::<String,(NativeProviderAttemptUsage,bool)>::new();
     let mut provider_owner_fenced = false;
+    // Unified-exec processes started by commandExecution items of this run and not
+    // yet completed, keyed by item ID: (turn ID, native process ID).
+    let mut turn_processes = HashMap::<String, (String, String)>::new();
+    let mut interrupted_turn: Option<String> = None;
+    let mut interrupt_confirmed = false;
     loop {
         // A heartbeat allowance owns one physical execution. An unrelated active
         // ordinary goal must not keep its completed collector open for the next
@@ -2365,6 +2370,7 @@ where
                     Ok(UserInputDecision::Cancel) | Err(_) => {
                         if let Some(turn_id) = active_turn_id.as_deref() {
                             interrupt_request_id = Some(process.send_request("turn/interrupt", json!({"threadId":thread_id,"turnId":turn_id})).await?);
+                            interrupted_turn = Some(turn_id.to_owned());
                             cancelled = true;
                             cancel_deadline = Some(Instant::now()+Duration::from_secs(5));
                         } else { cancelled = true; break; }
@@ -2374,7 +2380,7 @@ where
           }
           _=cancel.cancelled(), if interrupt_request_id.is_none() => {
             for (_,closed) in open_tools.values() {closed.cancel();}
-            if let Some(turn_id)=active_turn_id.as_deref(){interrupt_request_id=Some(process.send_request("turn/interrupt",json!({"threadId":thread_id,"turnId":turn_id})).await?); cancelled=true; cancel_deadline=Some(Instant::now()+Duration::from_secs(5)); let _ = on_event(CodexEvent::Progress("Interrupt requested.".to_string())).await?;} else {cancelled=true; break;}
+            if let Some(turn_id)=active_turn_id.as_deref(){interrupt_request_id=Some(process.send_request("turn/interrupt",json!({"threadId":thread_id,"turnId":turn_id})).await?); interrupted_turn=Some(turn_id.to_owned()); cancelled=true; cancel_deadline=Some(Instant::now()+Duration::from_secs(5)); let _ = on_event(CodexEvent::Progress("Interrupt requested.".to_string())).await?;} else {cancelled=true; break;}
           }
           _=async{if let Some(deadline)=cancel_deadline{sleep_until(deadline).await;}}, if cancel_deadline.is_some() => {cancelled=true; break;}
           steer=steer_rx.recv(), if steering_open => {
@@ -2536,7 +2542,14 @@ where
                 }
               }
               RpcMessage::Notification{method,params}=>{
-                if !event_matches_run(&thread_id,active_turn_id.as_deref(),&method,&params,shared_app_server){continue;}
+                if !event_matches_run(&thread_id,active_turn_id.as_deref(),&method,&params,shared_app_server){
+                    // Code Mode cells can finish nested commands after their turn
+                    // completed. Keep those results out of the next turn's view.
+                    if let Some(turn)=closed_turn_item(&thread_id,active_turn_id.as_deref(),&method,&params) {
+                        tracing::debug!(thread=%thread_id,turn=%turn,method=%method,item_type=%params["item"]["type"].as_str().unwrap_or("delta"),"Late native item of a closed turn kept in diagnostics");
+                    }
+                    continue;
+                }
                 // The reserved successor is already pinned from thread/start.
                 // A delayed announcement must not invoke the ordinary binding writer.
                 if cold_project && method == "thread/started" {
@@ -2570,6 +2583,12 @@ where
                         }
                     }
                 } else {
+                    track_turn_process(&mut turn_processes,&method,&params);
+                    if method=="turn/completed" && interrupted_turn.is_some()
+                        && native_event_turn(&params)==interrupted_turn.as_deref()
+                        && params.pointer("/turn/status").and_then(Value::as_str)==Some("interrupted") {
+                        interrupt_confirmed=true;
+                    }
                     handle_notification(&method,&params,&mut summary,&mut active_turn_id,&mut turn_error,&mut turn_completed,&mut assistant_message_completed,on_event).await?;
                     for (turn,closed) in open_tools.values() {if active_turn_id.as_deref()!=Some(turn.as_str()) {closed.cancel();}}
                     let retired:Vec<_>=open_inputs.iter().filter(|(_, (turn,_))|active_turn_id.as_deref()!=Some(turn.as_str())).map(|(id,_)|id.clone()).collect();
@@ -2748,6 +2767,9 @@ where
     }
     // Dropping deferred receivers tells the presentation task to retire its UI.
     drop(pending_approvals);
+    if interrupt_confirmed && let Some(turn) = interrupted_turn.as_deref() {
+        terminate_interrupted_turn_processes(&mut process, &thread_id, turn, &turn_processes).await;
+    }
     summary.stderr_text = process.shutdown().await?;
     if let Some(error) = turn_error {
         bail!("{error}");
@@ -2805,6 +2827,106 @@ fn event_matches_run(
         (None, _) => !require_scope || !method.starts_with("turn/") && !method.starts_with("item/"),
     }
 }
+/// A native item event for the selected thread that belongs to a turn other than
+/// the active one. Code Mode can complete a nested command after its turn ended
+/// (observed 16 s after turn/completed); that result is diagnostic, never progress
+/// of the next turn.
+fn closed_turn_item<'a>(
+    thread_id: &str,
+    active_turn_id: Option<&str>,
+    method: &str,
+    params: &'a Value,
+) -> Option<&'a str> {
+    if !method.starts_with("item/")
+        || params.get("threadId").and_then(Value::as_str) != Some(thread_id)
+    {
+        return None;
+    }
+    let turn = params.get("turnId").and_then(Value::as_str)?;
+    (active_turn_id != Some(turn)).then_some(turn)
+}
+
+/// Bound on tracked unified-exec processes per native run.
+const TRACKED_TURN_PROCESSES: usize = 256;
+
+/// Records unified-exec processes that commandExecution items of this run started
+/// and forgets them when their item completes.
+fn track_turn_process(
+    processes: &mut HashMap<String, (String, String)>,
+    method: &str,
+    params: &Value,
+) {
+    let item = &params["item"];
+    if item["type"] != "commandExecution" {
+        return;
+    }
+    let Some(item_id) = item["id"].as_str() else {
+        return;
+    };
+    match method {
+        "item/started" => {
+            if let (Some(turn), Some(process)) =
+                (params["turnId"].as_str(), item["processId"].as_str())
+                && processes.len() < TRACKED_TURN_PROCESSES
+            {
+                processes.insert(item_id.to_owned(), (turn.to_owned(), process.to_owned()));
+            }
+        }
+        "item/completed" => {
+            processes.remove(item_id);
+        }
+        _ => {}
+    }
+}
+
+/// turn/interrupt ends Code Mode cells, but in an ordinary (non-bounded) turn a
+/// unified-exec process launched by a cell keeps running. After this client's
+/// confirmed interruption, end exactly the uncompleted processes of the
+/// interrupted turn through the app-server's own terminal owner. Background work
+/// of other turns is left alone. Outcomes are diagnostics only.
+async fn terminate_interrupted_turn_processes(
+    process: &mut AppServerProcess,
+    thread_id: &str,
+    turn_id: &str,
+    processes: &HashMap<String, (String, String)>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut selected: Vec<&str> = processes
+        .values()
+        .filter(|(turn, _)| turn == turn_id)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    selected.sort_unstable();
+    selected.dedup();
+    for process_id in selected {
+        let Ok(id) = process
+            .send_request(
+                "thread/backgroundTerminals/terminate",
+                json!({"threadId":thread_id,"processId":process_id}),
+            )
+            .await
+        else {
+            tracing::warn!(thread=%thread_id,turn=%turn_id,"Interrupted turn process cleanup could not be sent");
+            return;
+        };
+        match tokio::time::timeout_at(deadline, process.await_response(id)).await {
+            Ok(Ok(result)) => tracing::info!(
+                thread=%thread_id,turn=%turn_id,process=%process_id,
+                terminated=result["terminated"].as_bool().unwrap_or(false),
+                "Interrupted turn process cleanup"
+            ),
+            Ok(Err(error)) => tracing::warn!(
+                thread=%thread_id,turn=%turn_id,process=%process_id,%error,
+                "Interrupted turn process cleanup failed"
+            ),
+            Err(_) => {
+                tracing::warn!(thread=%thread_id,turn=%turn_id,"Interrupted turn process cleanup timed out");
+                return;
+            }
+        }
+    }
+}
+
 fn native_event_turn(params: &Value) -> Option<&str> {
     params.get("turnId").and_then(Value::as_str).or_else(|| {
         params
@@ -4540,6 +4662,255 @@ mod tests {
             session.codex_thread_id = summary.codex_thread_id;
         }
         server.await.unwrap();
+    }
+
+    /// Recorded Code Mode sequence (ids shortened): a nested command finished
+    /// 16 s after its turn completed and arrived while the next turn was starting.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_code_mode_command_of_closed_turn_stays_out_of_next_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let late = |method: &str| -> String {
+                let params = if method == "item/commandExecution/outputDelta" {
+                    json!({"threadId":"cm-thread","turnId":"turn-1","itemId":"exec-2c8a","delta":"BG_DONE\n"})
+                } else {
+                    json!({"threadId":"cm-thread","turnId":"turn-1","item":{"type":"commandExecution","id":"exec-2c8a","source":"unifiedExecStartup","processId":"45310","command":"/bin/bash -lc 'sleep 20; echo BG_DONE'","status":"completed","aggregatedOutput":"BG_DONE\n","exitCode":0}})
+                };
+                json!({"method":method,"params":params}).to_string()
+            };
+            let mut methods = Vec::new();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let Some(method) = request["method"].as_str() else {
+                    continue;
+                };
+                methods.push(method.to_owned());
+                let result = match method {
+                    "initialized" => continue,
+                    "config/read" => json!({"config":{}}),
+                    "thread/start" => {
+                        json!({"thread":{"id":"cm-thread"},"model":"synthetic-model"})
+                    }
+                    "thread/goal/get" => json!({"goal":null}),
+                    "turn/start" => {
+                        let id = request["id"].clone();
+                        let send = |text: String| WsMessage::Text(text.into());
+                        socket
+                            .send(send(late("item/commandExecution/outputDelta")))
+                            .await
+                            .unwrap();
+                        socket
+                            .send(send(
+                                json!({"id":id,"result":{"turn":{"id":"turn-2"}}}).to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        socket.send(send(late("item/completed"))).await.unwrap();
+                        socket.send(send(json!({"method":"turn/started","params":{"threadId":"cm-thread","turn":{"id":"turn-2","status":"inProgress"}}}).to_string())).await.unwrap();
+                        socket.send(send(late("item/completed"))).await.unwrap();
+                        socket.send(send(json!({"method":"item/completed","params":{"threadId":"cm-thread","turnId":"turn-2","item":{"type":"agentMessage","id":"answer","phase":"final_answer","text":"Script completed"}}}).to_string())).await.unwrap();
+                        socket.send(send(json!({"method":"turn/completed","params":{"threadId":"cm-thread","turn":{"id":"turn-2","status":"completed"}}}).to_string())).await.unwrap();
+                        continue;
+                    }
+                    _ => json!({}),
+                };
+                socket
+                    .send(WsMessage::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            methods
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed = seen.clone();
+        let runner = CodexRunner::new(binary).with_shared_app_server(true);
+        let mut request = review_request();
+        request.review_mode = None;
+        let (_, steer) = mpsc::unbounded_channel();
+        let summary = runner
+            .run_turn(
+                &session_with_sandbox("read-only"),
+                &request,
+                CancellationToken::new(),
+                steer,
+                move |event| {
+                    observed.lock().unwrap().push(format!("{event:?}"));
+                    async { Ok(CodexEventOutcome::None) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.assistant_text, "Script completed");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|event| event.contains("Script completed")));
+        assert!(
+            !seen
+                .iter()
+                .any(|event| event.contains("BG_DONE") || event.contains("sleep 20")),
+            "late result of a closed turn reached the next turn: {seen:?}"
+        );
+        let methods = server.await.unwrap();
+        assert!(
+            !methods
+                .iter()
+                .any(|m| m.starts_with("thread/backgroundTerminals/"))
+        );
+        let late =
+            json!({"threadId":"cm-thread","turnId":"turn-1","item":{"type":"commandExecution"}});
+        assert_eq!(
+            closed_turn_item("cm-thread", Some("turn-2"), "item/completed", &late),
+            Some("turn-1")
+        );
+        assert_eq!(
+            closed_turn_item("cm-thread", None, "item/completed", &late),
+            Some("turn-1")
+        );
+        assert_eq!(
+            closed_turn_item("cm-thread", Some("turn-1"), "item/completed", &late),
+            None
+        );
+        assert_eq!(
+            closed_turn_item("other", Some("turn-2"), "item/completed", &late),
+            None
+        );
+        assert_eq!(
+            closed_turn_item("cm-thread", Some("turn-2"), "turn/completed", &late),
+            None
+        );
+    }
+
+    /// turn/interrupt ends the Code Mode cell but not the unified-exec process it
+    /// launched (observed alive 10 s later in an ordinary turn). After a confirmed
+    /// interruption the run ends exactly the interrupted turn's open processes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confirmed_interrupt_terminates_only_open_processes_of_interrupted_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut terminated = Vec::new();
+            let mut interrupted = false;
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let Some(method) = request["method"].as_str() else {
+                    continue;
+                };
+                let send = |text: String| WsMessage::Text(text.into());
+                let result = match method {
+                    "initialized" => continue,
+                    "config/read" => json!({"config":{}}),
+                    "thread/start" => {
+                        json!({"thread":{"id":"cm-thread"},"model":"synthetic-model"})
+                    }
+                    "thread/goal/get" => json!({"goal":null}),
+                    "turn/start" => {
+                        socket
+                            .send(send(
+                                json!({"id":request["id"],"result":{"turn":{"id":"cm-turn"}}})
+                                    .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        let item = |id: &str, process: &str, command: &str| json!({"type":"commandExecution","id":id,"source":"unifiedExecStartup","processId":process,"command":command,"status":"inProgress"});
+                        socket.send(send(json!({"method":"item/started","params":{"threadId":"cm-thread","turnId":"cm-turn","item":item("exec-done","777","true")}}).to_string())).await.unwrap();
+                        socket.send(send(json!({"method":"item/completed","params":{"threadId":"cm-thread","turnId":"cm-turn","item":item("exec-done","777","true")}}).to_string())).await.unwrap();
+                        socket.send(send(json!({"method":"item/started","params":{"threadId":"cm-thread","turnId":"cm-turn","item":item("exec-open","34166","sleep 90")}}).to_string())).await.unwrap();
+                        continue;
+                    }
+                    "turn/interrupt" => {
+                        assert_eq!(request["params"]["turnId"], "cm-turn");
+                        interrupted = true;
+                        socket
+                            .send(send(json!({"id":request["id"],"result":{}}).to_string()))
+                            .await
+                            .unwrap();
+                        socket.send(send(json!({"method":"turn/completed","params":{"threadId":"cm-thread","turn":{"id":"cm-turn","status":"interrupted"}}}).to_string())).await.unwrap();
+                        continue;
+                    }
+                    "thread/backgroundTerminals/terminate" => {
+                        assert!(
+                            interrupted,
+                            "cleanup must follow the confirmed interruption"
+                        );
+                        assert_eq!(request["params"]["threadId"], "cm-thread");
+                        terminated
+                            .push(request["params"]["processId"].as_str().unwrap().to_owned());
+                        json!({"terminated":true})
+                    }
+                    _ => json!({}),
+                };
+                socket
+                    .send(WsMessage::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            terminated
+        });
+        let cancel = CancellationToken::new();
+        let control = cancel.clone();
+        let (running, started) = oneshot::channel();
+        let run = tokio::spawn(async move {
+            let runner = CodexRunner::new(binary).with_shared_app_server(true);
+            let mut request = review_request();
+            request.review_mode = None;
+            let (_, steer) = mpsc::unbounded_channel();
+            let mut running = Some(running);
+            runner
+                .run_turn(
+                    &session_with_sandbox("read-only"),
+                    &request,
+                    cancel,
+                    steer,
+                    move |event| {
+                        if matches!(&event, CodexEvent::Progress(text) if text.contains("sleep 90"))
+                            && let Some(running) = running.take()
+                        {
+                            let _ = running.send(());
+                        }
+                        async { Ok(CodexEventOutcome::None) }
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        control.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        let terminated = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminated, vec!["34166".to_owned()]);
     }
 
     #[cfg(unix)]
