@@ -969,7 +969,7 @@ def launch_command(profile, native, resume, state, start):
     plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
                if profile.get("accountPoolFile") else None)
     settings = write_settings(state, plugins)
-    options = system_prompt_options(start)
+    options = system_prompt_options(start, profile["binary"])
     skills = profile.get("sharedSkillsDirectory")
     if skills:
         plugin = state / "shared-skills"
@@ -993,16 +993,18 @@ def launch_command(profile, native, resume, state, start):
 
 
 
-def system_prompt_options(start):
+def system_prompt_options(start, binary):
     """The standing identity at the rank Gateway selected. Identity-first
-    topics get it as the system prompt itself, as the SDK and Code Mode
-    workers do; otherwise it leads the appended instructions."""
+    topics get it as the system prompt itself, followed by the reviewed
+    operational appendix, as the SDK and Code Mode workers do; otherwise it
+    leads the appended instructions."""
     identity = start.get("standingIdentity")
     identity = identity if isinstance(identity, str) and identity.strip() else None
     instructions = start.get("sessionInstructions")
     instructions = instructions if isinstance(instructions, str) and instructions.strip() else None
     if identity and start.get("standingIdentityFirst") is True:
-        return ["--system-prompt", identity, *(["--append-system-prompt", instructions] if instructions else [])]
+        return ["--system-prompt", cmw.identity_first_prompt(identity, binary),
+                *(["--append-system-prompt", instructions] if instructions else [])]
     parts = [part for part in (identity, instructions) if part]
     return ["--append-system-prompt", "\n\n".join(parts)] if parts else []
 

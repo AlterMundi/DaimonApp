@@ -22,8 +22,28 @@ pub(crate) struct IdentityPromptConfig {
     claude_topics: Vec<i64>,
     #[serde(default)]
     claude_all_topics: bool,
+    /// Legacy opt-in list from before identity first became the default. It
+    /// still selects Claude topics when `identity_first = false`.
     #[serde(default)]
     claude_identity_first_topics: Vec<i64>,
+    /// Identity first: the standing identity replaces the harness's own base
+    /// prompt, followed by that harness's reviewed operational appendix, for
+    /// every selected topic of a harness that can replace its base prompt
+    /// (Claude, Codex). `false` keeps the append placement for this
+    /// being (rollback switch).
+    #[serde(default = "default_identity_first")]
+    identity_first: bool,
+    /// Per-topic rollback: these Gateway session record IDs keep the append
+    /// placement while identity first is on.
+    #[serde(default)]
+    identity_first_disabled_topics: Vec<i64>,
+    /// Gateway session record IDs whose native Codex threads carry the
+    /// standing identity (as base instructions when identity first applies,
+    /// otherwise at the start of the developer instructions).
+    #[serde(default)]
+    codex_topics: Vec<i64>,
+    #[serde(default)]
+    codex_all_topics: bool,
     #[serde(default)]
     claude_matrix: bool,
     /// Gateway session record IDs whose Antigravity (agy ACP) topics carry the
@@ -47,6 +67,40 @@ pub(crate) enum IdentityHarness {
     Claude,
     Antigravity,
     Muse,
+    Codex,
+}
+
+/// Off until the paired human confirms the reviewed appendix texts; the
+/// follow-up switch makes identity first the default.
+fn default_identity_first() -> bool {
+    false
+}
+
+/// Reviewed Codex operational appendices: the installed base instructions
+/// minus their role framing, captured per Codex version and model. The first
+/// entry also serves a session without an explicit model. Refresh and check
+/// them with `scripts/harness_identity_appendix.py`.
+const CODEX_APPENDICES: &[(&str, &str)] = &[(
+    "gpt-6.1-sol",
+    include_str!("../adapters/codex/identity-first/codex-0.167.0-gpt-6.1-sol.md"),
+)];
+
+/// Codex base instructions for identity first: the standing identity, then the
+/// operational appendix for this model. `None` when no reviewed appendix
+/// matches the model; the caller then keeps Codex's own base instructions.
+pub(crate) fn codex_base_instructions(identity: &str, model: Option<&str>) -> Option<String> {
+    let appendix = match model {
+        None => CODEX_APPENDICES.first().map(|(_, text)| *text),
+        Some(model) => CODEX_APPENDICES
+            .iter()
+            .find(|(slug, _)| *slug == model)
+            .map(|(_, text)| *text),
+    }?;
+    Some(format!(
+        "{}\n\n{}",
+        identity.trim_end(),
+        appendix.trim_end()
+    ))
 }
 
 impl IdentityHarness {
@@ -55,8 +109,17 @@ impl IdentityHarness {
             "claude" => Some(Self::Claude),
             "antigravity" => Some(Self::Antigravity),
             "muse" => Some(Self::Muse),
+            "codex" => Some(Self::Codex),
             _ => None,
         }
+    }
+
+    /// Whether Gateway replaces the harness's own base prompt. Antigravity's
+    /// ACP accepts only `_meta.antigravity.systemPrompt.append`. Muse exposes
+    /// `run.system_prompt`, but its replacement and durable readback are not
+    /// yet verified against a real provider, so Muse keeps the append rank.
+    pub(crate) fn replaces_base_prompt(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
     }
 }
 
@@ -88,6 +151,8 @@ impl IdentityPromptConfig {
                 && self.claude_topics.iter().all(|id| *id > 0)
                 && self.antigravity_topics.iter().all(|id| *id > 0)
                 && self.muse_topics.iter().all(|id| *id > 0)
+                && self.codex_topics.iter().all(|id| *id > 0)
+                && self.identity_first_disabled_topics.iter().all(|id| *id > 0)
                 && self.claude_identity_first_topics.iter().all(
                     |id| *id > 0 && (self.claude_all_topics || self.claude_topics.contains(id))
                 ),
@@ -107,6 +172,7 @@ impl IdentityPromptConfig {
                 (self.antigravity_all_topics, &self.antigravity_topics, false)
             }
             IdentityHarness::Muse => (self.muse_all_topics, &self.muse_topics, false),
+            IdentityHarness::Codex => (self.codex_all_topics, &self.codex_topics, false),
         };
         match topic {
             Some(id) => id > 0 && (all || topics.contains(&id)),
@@ -160,12 +226,35 @@ impl IdentityPromptConfig {
         );
         Ok(Some(StandingIdentity {
             text: self.read()?,
-            identity_first: harness == IdentityHarness::Claude && self.identity_first(topic),
+            identity_first: self.identity_first(harness, topic),
         }))
     }
 
-    fn identity_first(&self, topic: Option<i64>) -> bool {
-        topic.is_some_and(|id| self.claude_identity_first_topics.contains(&id))
+    /// Codex runs as this Gateway's own native harness, without a signed
+    /// worker body to compare; selection is by Gateway session record ID.
+    pub(crate) fn for_codex(&self, topic: i64) -> Result<Option<StandingIdentity>> {
+        if !self.selects(IdentityHarness::Codex, Some(topic)) {
+            return Ok(None);
+        }
+        Ok(Some(StandingIdentity {
+            text: self.read()?,
+            identity_first: self.identity_first(IdentityHarness::Codex, Some(topic)),
+        }))
+    }
+
+    /// Identity first applies to topics (never the Matrix route) of a harness
+    /// that can replace its base prompt, unless rolled back for the being or
+    /// the topic.
+    fn identity_first(&self, harness: IdentityHarness, topic: Option<i64>) -> bool {
+        let Some(id) = topic else {
+            return false;
+        };
+        if !harness.replaces_base_prompt() || self.identity_first_disabled_topics.contains(&id) {
+            return false;
+        }
+        self.identity_first
+            || (harness == IdentityHarness::Claude
+                && self.claude_identity_first_topics.contains(&id))
     }
 
     #[cfg(test)]
@@ -182,16 +271,17 @@ impl IdentityPromptConfig {
             return Ok(None);
         }
         let text = self.read()?;
+        let first = self.identity_first(harness, topic);
         Ok(Some(IdentityPreview {
             file: &self.file,
             revision_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
             position: match harness {
-                IdentityHarness::Claude if self.identity_first(topic) => {
-                    "claude_code.system_prompt.custom.first"
-                }
+                IdentityHarness::Claude if first => "claude_code.system_prompt.custom.first",
                 IdentityHarness::Claude => "claude_code.system_prompt.append.first",
                 IdentityHarness::Antigravity => "antigravity.acp._meta.system_prompt.append",
                 IdentityHarness::Muse => "muse.run.system_prompt_append",
+                IdentityHarness::Codex if first => "codex.base_instructions.first",
+                IdentityHarness::Codex => "codex.developer_instructions.first",
             },
             text,
         }))
@@ -213,6 +303,10 @@ mod tests {
             claude_topics: vec![7],
             claude_all_topics: false,
             claude_identity_first_topics: vec![7],
+            identity_first: false,
+            identity_first_disabled_topics: vec![],
+            codex_topics: vec![],
+            codex_all_topics: false,
             claude_matrix: true,
             antigravity_topics: vec![],
             antigravity_all_topics: false,
@@ -337,5 +431,79 @@ mod tests {
         ))
         .unwrap();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn identity_first_switch_with_being_and_topic_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("standing.md");
+        std::fs::write(&file, "Standing identity.\n").unwrap();
+        let load = |extra: &str| -> IdentityPromptConfig {
+            let config: IdentityPromptConfig = toml::from_str(&format!(
+                "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\nclaude_matrix = true\nmuse_all_topics = true\nantigravity_all_topics = true\ncodex_topics = [5, 6]\n{extra}",
+                file
+            ))
+            .unwrap();
+            config.validate().unwrap();
+            config
+        };
+        let body = json!({"beingRef": "dm:being:v1:fixture"});
+        let first = |config: &IdentityPromptConfig, harness, topic| {
+            config
+                .for_harness(harness, topic, &body)
+                .unwrap()
+                .unwrap()
+                .identity_first
+        };
+        let default = load("");
+        assert!(!first(&default, IdentityHarness::Claude, Some(5)));
+        assert!(!default.for_codex(5).unwrap().unwrap().identity_first);
+        let on = load("identity_first = true\n");
+        assert!(first(&on, IdentityHarness::Claude, Some(5)));
+        assert!(!first(&on, IdentityHarness::Muse, Some(5)));
+        assert!(!first(&on, IdentityHarness::Antigravity, Some(5)));
+        assert!(!first(&on, IdentityHarness::Claude, None));
+        assert!(on.for_codex(5).unwrap().unwrap().identity_first);
+        assert!(on.for_codex(7).unwrap().is_none());
+        assert_eq!(
+            on.preview(IdentityHarness::Codex, Some(6))
+                .unwrap()
+                .unwrap()
+                .position,
+            "codex.base_instructions.first"
+        );
+
+        let topic_off = load("identity_first = true\nidentity_first_disabled_topics = [5]\n");
+        assert!(!first(&topic_off, IdentityHarness::Claude, Some(5)));
+        assert!(!first(&topic_off, IdentityHarness::Muse, Some(5)));
+        assert!(!topic_off.for_codex(5).unwrap().unwrap().identity_first);
+        assert!(topic_off.for_codex(6).unwrap().unwrap().identity_first);
+
+        let being_off = load("identity_first = false\nclaude_identity_first_topics = [6]\n");
+        assert!(!first(&being_off, IdentityHarness::Claude, Some(5)));
+        assert!(first(&being_off, IdentityHarness::Claude, Some(6)));
+        assert!(!first(&being_off, IdentityHarness::Muse, Some(6)));
+        assert!(!being_off.for_codex(6).unwrap().unwrap().identity_first);
+        assert_eq!(
+            being_off
+                .preview(IdentityHarness::Codex, Some(6))
+                .unwrap()
+                .unwrap()
+                .position,
+            "codex.developer_instructions.first"
+        );
+    }
+
+    #[test]
+    fn codex_base_instructions_need_a_reviewed_appendix_for_the_model() {
+        let identity = "Identity.\n";
+        let default = codex_base_instructions(identity, None).unwrap();
+        assert!(default.starts_with("Identity.\n\n"));
+        assert!(default.len() > identity.len() + 2);
+        for (model, appendix) in CODEX_APPENDICES {
+            let composed = codex_base_instructions(identity, Some(model)).unwrap();
+            assert!(composed.ends_with(appendix.trim_end()));
+        }
+        assert!(codex_base_instructions(identity, Some("unreviewed-model")).is_none());
     }
 }

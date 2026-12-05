@@ -2416,7 +2416,11 @@ being_ref = "dm:being:v1:example"
 file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
 claude_topics = [123] # Gateway session record IDs
 claude_all_topics = false # true opts in all owned Claude topics, including future ones
-claude_identity_first_topics = [123] # optional subset, custom SDK prompt
+claude_identity_first_topics = [123] # legacy subset, custom system prompt
+identity_first = false # true: identity first for every selected Claude/Codex topic
+identity_first_disabled_topics = [] # per-topic rollback while identity_first = true
+codex_topics = [] # native Codex topics carrying the same file
+codex_all_topics = false
 claude_matrix = false
 ```
 
@@ -2430,9 +2434,28 @@ existing body guidance before assembly. Tools, turn authority and Claude native
 session selection use their existing inputs. Each new SDK invocation, including
 native resume, carries the same selected source independently of chat history.
 
-The optional identity-first subset replaces the Claude Code preset with a
-custom SDK system prompt. The standing identity opens the Gateway-supplied
-text, followed by Gateway's Claude operating guidance. The installed SDK still
+Identity first replaces the harness's own base prompt. The standing identity
+opens it, followed by that harness's reviewed operational appendix: the
+installed default prompt minus its role framing, versioned per harness release
+in `adapters/claude/identity-first/`, `adapters/codex/identity-first/` and
+`adapters/muse/identity-first/`. Each appendix has a `.source.json` with every
+captured block tagged keep or drop. `scripts/harness_identity_appendix.py`
+recaptures the installed Claude Code or Codex prompt inertly (loopback server,
+placeholder key) and fails when it no longer matches, so a CLI upgrade is
+noticed. Claude's three workers (SDK, console, Code Mode) compose identity,
+appendix and then Gateway's guidance; the newest appendix not newer than the
+installed CLI applies. Codex receives identity plus appendix as
+`baseInstructions` on thread start and resume; a model without a reviewed
+appendix keeps Codex's base instructions and gets the identity at the start of
+its developer instructions. Antigravity exposes only an append slot. Muse
+exposes `run.system_prompt`, but it stays at `run.system_prompt_append` until
+replacement and readback are verified on a real provider.
+
+`identity_first = true` selects identity first for every selected topic;
+`identity_first_disabled_topics` and `identity_first = false` roll it back for
+a topic or the whole being. The legacy `claude_identity_first_topics` subset
+still selects Claude topics. For Claude, the identity-first prompt is followed
+by Gateway's Claude operating guidance. The installed SDK still
 prepends its own short platform banner on the provider request. Remove the
 session ID from this subset to restore preset plus append, or remove it from
 both lists to withdraw the standing file when all-topic selection is disabled. The Matrix route remains
