@@ -114,6 +114,51 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_console_counts_the_latest_usage_for_each_native_request(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native, first, final = (str(uuid4()) for _ in range(3))
+        rows = [
+            dict(type="assistant", sessionId=native, requestId="one", uuid=first,
+                 message={"usage": {"input_tokens": 2, "output_tokens": 1}}),
+            dict(type="assistant", sessionId=native, requestId="one", uuid=final,
+                 message={"usage": {"input_tokens": 2, "output_tokens": 5,
+                                    "cache_read_input_tokens": 7}}),
+        ]
+        self.assertEqual(module.turn_usage(rows, native),
+                         {"resultId": final, "inputTokens": 2, "outputTokens": 5,
+                          "cacheReadInputTokens": 7, "cacheCreationInputTokens": 0})
+
+    def test_console_submits_a_new_visible_draft_once(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        console = module.Console.__new__(module.Console)
+        packet = "[Gateway original fixture]\nWork."
+        old_draft = "❯ [Pasted text #1 +2 lines]"
+        new_draft = "❯ [Pasted text #2 +2 lines]"
+        with TemporaryDirectory() as directory:
+            console.state = Path(directory)
+            with (
+                patch.object(console, "screen", side_effect=[old_draft, old_draft, new_draft, new_draft]),
+                patch.object(console, "tmux"),
+                patch.object(console, "key") as key,
+                patch.object(module.time, "sleep"),
+                patch.object(module.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2]),
+            ):
+                self.assertTrue(console.paste(packet))
+                key.assert_called_once_with("Enter")
+            with (
+                patch.object(console, "screen", return_value=old_draft),
+                patch.object(console, "tmux"),
+                patch.object(console, "key") as key,
+                patch.object(module.time, "sleep"),
+                patch.object(module.time, "monotonic", side_effect=[0, 0, 6]),
+            ):
+                self.assertFalse(console.paste(packet))
+                key.assert_not_called()
+
     def test_console_confirms_code_mode_only_when_selected(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)

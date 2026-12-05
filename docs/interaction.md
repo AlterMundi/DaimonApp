@@ -1127,6 +1127,16 @@ at submission. Inputs with native acceptance or uncertain exposure cannot be
 recovered this way. Check native acceptance before selecting the next original.
 Queue admission and Telegram delivery have separate receipts.
 
+The persistent Claude console uses the socket owned by its systemd unit for
+both liveness checks and input. It confirms a newly visible terminal draft
+before pressing Enter and requires native acceptance evidence. An idle console
+that cannot confirm the draft or acceptance returns an uncertain outcome so the
+owning turn can release its worker. Keep the original and inspect its native
+receipt before attempting recovery. The same rules apply in Code Mode and the
+ordinary console. The SDK validates an older restricted turn against its exact
+account, body, workspace and instructions even when the topic and worker
+directories are already the same.
+
 A legacy Code Mode attempt can retain an uncertain reply after the console
 has confirmed a targeted interruption. The local owner can run
 `--control CONFIG input reconcile-claude-console-interrupt INSTRUCTION` for the

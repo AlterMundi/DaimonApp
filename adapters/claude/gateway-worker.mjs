@@ -1006,8 +1006,7 @@ async function main() {
     // Gateway supplies the eligible native binding and verifies it again
     // before exposure. Keep the native directory so the SDK finds its history.
     const restrictedScopes = new Set();
-    if (!previous && first.humanOriginal === true && workspace !== undefined
-      && workspace !== profileCwd && !nativeGoalCommand) {
+    if (!previous && first.humanOriginal === true && workspace !== undefined && !nativeGoalCommand) {
       const legacyProfile = { ...profile, cwd: profileCwd };
       restrictedScopes.add(turnScope(legacyProfile, binding ?? '', selectedSkillRevision,
         foundation, [], false, false, sessionInstructions, undefined));

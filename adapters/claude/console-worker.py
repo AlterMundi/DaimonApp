@@ -42,12 +42,17 @@ STEER_LIMIT = 8
 GOAL_CLEAR = {"clear", "stop", "off", "reset", "none", "cancel"}
 QUOTA_NOTICE = re.compile(r"You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)")
 USAGE_PHASES = ("completed", "interrupted", "uncertain", "subscription_limited")
+USAGE_FIELDS = (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
+                ("cacheReadInputTokens", "cache_read_input_tokens"),
+                ("cacheCreationInputTokens", "cache_creation_input_tokens"))
 TERMINAL_DIALOG_TOOLS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode")
 FULL_REPLY_NAME = "respuesta-completa.md"
 REPLY_FIELDS_LIMIT = 480 * 1024
 COMPLETE_TEXT_LIMIT = 256 * 1024
 REPLY_LIMIT = 65000
 PROGRESS_INTERVAL_SECONDS = 600
+PASTE_DRAFT_TIMEOUT = 5
+NATIVE_ACCEPTANCE_TIMEOUT = 20
 
 
 def load_profile(path):
@@ -125,11 +130,12 @@ class Console:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(topic)):
             raise ValueError("Invalid console topic")
         self.name = f"dm-claude-console-{topic}"
+        self.socket = Path(f"/tmp/tmux-{os.getuid()}") / self.name
         self.state = STATE_ROOT / str(topic)
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def tmux(self, *args, check=True, capture=False):
-        return subprocess.run(["/usr/bin/tmux", "-L", self.name, *args], check=check,
+        return subprocess.run(["/usr/bin/tmux", "-N", "-S", str(self.socket), *args], check=check,
                               capture_output=capture, text=True, timeout=10)
 
     def server_alive(self):
@@ -236,13 +242,30 @@ class Console:
 
 
     def paste(self, text):
+        marker = text.split("\n", 1)[0]
+        draft_before = self.screen().rsplit("❯", 1)[-1]
         buffer = self.state / "paste"
         buffer.write_text(text)
         buffer.chmod(0o600)
         self.tmux("load-buffer", "-b", "gw", str(buffer))
         self.tmux("paste-buffer", "-p", "-d", "-b", "gw", "-t", "main")
-        time.sleep(.3)
-        self.tmux("send-keys", "-t", "main", "Enter")
+        deadline = time.monotonic() + PASTE_DRAFT_TIMEOUT
+        observed_at = None
+        while time.monotonic() < deadline:
+            screen = self.screen()
+            draft = screen.rsplit("❯", 1)[-1]
+            if "❯" in screen and draft != draft_before and (marker in draft or "[Pasted text" in draft):
+                now = time.monotonic()
+                # Claude can paint the paste label while still decoding the batch.
+                if observed_at is None:
+                    observed_at = now
+                elif now - observed_at >= .6:
+                    self.key("Enter")
+                    return True
+            else:
+                observed_at = None
+            time.sleep(.1)
+        return False
 
     def key(self, name):
         self.tmux("send-keys", "-t", "main", name)
@@ -1455,13 +1478,6 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     else:
         goal_marker.unlink(missing_ok=True)
     screen_before = console.screen()
-    if command_turn:
-        console.command(packet)
-    else:
-        console.paste(packet)
-    pasted_at = time.monotonic()
-    if steering:
-        cmw.send(coordinates, "steer_ready")
 
     root_seen = False
     goal_verified = False
@@ -1484,6 +1500,18 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     interrupted_at = 0.0
     deadline = time.monotonic() + 6 * 3600
     try:
+        try:
+            if command_turn:
+                console.command(packet)
+            elif console.paste(packet) is False:
+                return outcome({"phase": "uncertain", "sessionId": native,
+                                "reason": "console_draft_unconfirmed"})
+        except (OSError, subprocess.SubprocessError):
+            return outcome({"phase": "uncertain", "sessionId": native,
+                            "reason": "console_original_write_unconfirmed"})
+        pasted_at = time.monotonic()
+        if steering:
+            cmw.send(coordinates, "steer_ready")
         while time.monotonic() < deadline:
             clear = None
             # Gateway frames: interrupt, steer, controller replies (via bridge).
@@ -1535,7 +1563,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         # A failed paste may still have crossed the PTY boundary.
                         submitted_steers.append(sid)
                         try:
-                            console.paste(steer_packet)
+                            if console.paste(steer_packet) is False:
+                                return outcome({"phase": "uncertain", "sessionId": native,
+                                                "reason": "console_correction_write_unconfirmed"})
                             if decider and (verdict == "urgent" or (mode in ("on", "reactive") and verdict == "normal")):
                                 decider.steer(sid)
                         except (OSError, subprocess.SubprocessError):
@@ -1660,6 +1690,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 console.key("Escape")
                 return outcome({"phase": "completed", "sessionId": native,
                                 **full_reply(body or "(no output)", start)})
+            if (not command_turn and not root_seen and
+                    time.monotonic() - pasted_at > NATIVE_ACCEPTANCE_TIMEOUT and idle_now(console)):
+                return outcome({"phase": "uncertain", "sessionId": native,
+                                "reason": "console_native_acceptance_unconfirmed"})
             due = time.monotonic() - checkpoint_at >= PROGRESS_INTERVAL_SECONDS
             if progress and root_seen and due and last_text and last_text != checkpoint_text:
                 checkpoints += 1
