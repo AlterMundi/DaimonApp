@@ -96,7 +96,8 @@ pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
 mod workflows;
 pub(crate) use workflows::{
-    ReturnDispatch, WORKFLOW_CAPACITY_ERROR, rejection as workflow_rejection,
+    ReturnDispatch, WORKFLOW_CAPACITY_ERROR, WorkflowReturnSuperseded,
+    rejection as workflow_rejection,
 };
 pub use workflows::{WorkflowPlan, WorkflowStep};
 fn record_turn_started_on(

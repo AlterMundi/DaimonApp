@@ -20,6 +20,20 @@ fn retry_delay(attempts: u8) -> Option<i64> {
     }
 }
 const MAX_ENVELOPE_BYTES: usize = 2048;
+/// A heartbeat return whose offered source moved to a newer revision before
+/// native submission. It is retired durably and nothing reached the native
+/// session; the producer's next check offers the newer revision. This is an
+/// expected supersession, not a failed turn.
+#[derive(Debug)]
+pub(crate) struct WorkflowReturnSuperseded;
+impl std::fmt::Display for WorkflowReturnSuperseded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Workflow return source retired before native submission; superseded by a newer revision",
+        )
+    }
+}
+impl std::error::Error for WorkflowReturnSuperseded {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkflowReturn {
     pub id: String,
@@ -264,6 +278,46 @@ fn current_on(
                 .any(|event| event["revision"] == r.envelope["revision"]))
         }
     }
+}
+/// Retire a still-reserved heartbeat return whose admission holds but whose
+/// offered sources moved on. Paused, fenced or otherwise inadmissible returns
+/// are left untouched; they keep their existing retained-unsent handling.
+fn retire_superseded_on(
+    conn: &Connection,
+    context: &mut ReturnContext,
+    index: usize,
+    instance: &str,
+) -> Result<bool> {
+    let ReturnParent::Heartbeat(parent) = &context.parent else {
+        return Ok(false);
+    };
+    let r = &context.native_returns[index];
+    if r.phase != "reserved" || r.instance != instance || r.native_turn.is_some() {
+        return Ok(false);
+    }
+    let (Some(generation), Some(activation)) =
+        (r.attention_generation, r.attention_activation.as_ref())
+    else {
+        return Ok(false);
+    };
+    if !super::super::heartbeat::generation_current_on(
+        conn,
+        context.human,
+        context.entry,
+        generation,
+    )? || !super::super::heartbeat::lanes::current_on(
+        conn,
+        context.human,
+        context.entry,
+        activation,
+    )? || !super::super::heartbeat::producer::superseded(conn, parent, r)?
+    {
+        return Ok(false);
+    }
+    context.native_returns[index].phase = "retired_unsent".into();
+    context.native_returns[index].retry_after = None;
+    save_on(conn, context)?;
+    Ok(true)
 }
 fn save_on(conn: &Connection, context: &ReturnContext) -> Result<()> {
     match &context.parent {
@@ -781,8 +835,14 @@ impl Store {
         let (mut w, index) = selected_on(&tx, id)?;
         if w.native_returns[index].phase != "reserved"
             || w.native_returns[index].instance != self.instance_id
-            || !current_on(&tx, &w, index, true)?
         {
+            bail!("Workflow return source retired before native submission");
+        }
+        if !current_on(&tx, &w, index, true)? {
+            if retire_superseded_on(&tx, &mut w, index, &self.instance_id)? {
+                tx.commit()?;
+                return Err(anyhow::Error::new(WorkflowReturnSuperseded));
+            }
             bail!("Workflow return source retired before native submission");
         }
         w.native_returns[index].phase = "submitting".into();
@@ -831,6 +891,9 @@ impl Store {
                 "attention_failed" | "attention_interrupted"
             )
             || (r.phase == "rejected" && phase != "rejected")
+            // A superseded return was retired before any native write; a later
+            // known-unsent or uncertain callback must not revive it for retry.
+            || (r.phase == "retired_unsent" && !phase.starts_with("accepted"))
         {
             return Ok(());
         }
@@ -971,6 +1034,20 @@ pub(in crate::store) fn reconcile_on(conn: &Connection, local: i64, turns: &[Val
 }
 
 impl Store {
+    /// Retire a reserved heartbeat return whose sources already moved on, before
+    /// any local turn is recorded for it. Returns true when it was retired.
+    pub(crate) fn workflow_native_retire_superseded(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (mut w, index) = selected_on(&tx, id)?;
+        if current_on(&tx, &w, index, true)?
+            || !retire_superseded_on(&tx, &mut w, index, &self.instance_id)?
+        {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
     pub(crate) fn workflow_native_validate(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (w, index) = selected_on(&conn, id)?;

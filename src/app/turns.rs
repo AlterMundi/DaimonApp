@@ -44,6 +44,13 @@ pub(super) async fn process_turn(
         return super::foreground::run_portable_turn(&app, &queued.request, input, cancel_slot)
             .await;
     }
+    // A heartbeat return whose offered sources already moved on retires here,
+    // before a local turn is recorded or a native turn is started for it.
+    if let Some(id) = queued.workflow_return.as_deref()
+        && app.shared.store.workflow_native_retire_superseded(id)?
+    {
+        return Err(anyhow::Error::new(crate::store::WorkflowReturnSuperseded));
+    }
     if let Some(id) = queued.workflow_return.as_deref()
         && super::general::claude(&app.shared, queued.request.session_key).is_some()
     {
@@ -1605,8 +1612,7 @@ pub(super) async fn process_turn(
     {
         let status = match &run_result {
             Ok(_) => "completed",
-            Err(e) if e.to_string().contains("cancelled") => "cancelled",
-            Err(_) => "failed",
+            Err(e) => unsuccessful_turn_status(e),
         };
         let text = run_result.as_ref().ok().map(|s| s.assistant_text.as_str());
         let adopted = if status == "completed"
@@ -1713,12 +1719,15 @@ pub(super) async fn process_turn(
             }
             Err(error) => {
                 if error.is::<crate::codex::NativeInputNotSubmitted>() {shared.store.native_collection_rejected(turn_id)?;}
-                let status = if error.to_string().contains("cancelled") {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
+                let status = unsuccessful_turn_status(&error);
                 shared.store.set_session_busy(session.key, false)?;
+                if status == "superseded" {
+                    // Nothing reached the native session and the return is
+                    // already retired; the next check offers the newer revision.
+                    shared.store.record_turn_finished(turn_id, status, None)?;
+                    sink.lock().await.finish(None).await?;
+                    return Err(error);
+                }
                 let recovery_note = error.is::<crate::codex::MissingNativeRollout>().then(||
                     "The saved native thread is unavailable. Its binding and your input are preserved. Recover the native context or explicitly clear this topic to start a new context.".to_string());
                 finish_failed_turn(&shared.store, turn_id, &sink, status, &error, recovery_note, capacity_failure.load(std::sync::atomic::Ordering::Acquire))
@@ -1941,6 +1950,19 @@ where
     }
 
     Ok(())
+}
+
+/// The settled status of a turn that did not complete. A heartbeat return
+/// superseded before native submission is not a failure: nothing was sent and
+/// the newer revision is offered by the next check.
+fn unsuccessful_turn_status(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::store::WorkflowReturnSuperseded>() {
+        "superseded"
+    } else if error.to_string().contains("cancelled") {
+        "cancelled"
+    } else {
+        "failed"
+    }
 }
 
 async fn finish_failed_turn(
@@ -3306,6 +3328,22 @@ pub(super) fn mime_type_for_path(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::SearchMode;
+
+    #[test]
+    fn superseded_workflow_return_settles_as_a_quiet_non_failed_turn() {
+        // The submission callback error reaches the turn wrapped as not submitted.
+        let superseded = anyhow::Error::new(crate::store::WorkflowReturnSuperseded)
+            .context(crate::codex::NativeInputNotSubmitted);
+        assert!(superseded.is::<crate::codex::NativeInputNotSubmitted>());
+        assert_eq!(unsuccessful_turn_status(&superseded), "superseded");
+        let retired = anyhow!("Workflow return source retired before native submission")
+            .context(crate::codex::NativeInputNotSubmitted);
+        assert_eq!(unsuccessful_turn_status(&retired), "failed");
+        assert_eq!(
+            unsuccessful_turn_status(&anyhow!("codex turn cancelled")),
+            "cancelled"
+        );
+    }
 
     fn session_with_service_tier(service_tier: Option<&str>) -> crate::models::SessionRecord {
         crate::models::SessionRecord {

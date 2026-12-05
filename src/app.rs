@@ -3619,11 +3619,10 @@ impl App {
                     );
                 }
                 if let Some((id, attempt)) = workflow_return_id {
-                    let phase = if result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|e| e.is::<crate::codex::NativeInputNotSubmitted>())
-                    {
+                    let phase = if result.as_ref().err().is_some_and(|e| {
+                        e.is::<crate::codex::NativeInputNotSubmitted>()
+                            || e.is::<crate::store::WorkflowReturnSuperseded>()
+                    }) {
                         "retained_unsent"
                     } else {
                         "uncertain"
@@ -3661,8 +3660,14 @@ impl App {
                         tracing::error!("failed to record input turn outcome: {error:#}");
                     }
                 }
-                if let Err(error) = result {
-                    tracing::error!("turn failed for {:?}: {error:#}", key);
+                match result {
+                    // An expected supersession: retired before any native
+                    // write, so it is neither a failed turn nor lost work.
+                    Err(error) if error.is::<crate::store::WorkflowReturnSuperseded>() => {
+                        tracing::info!("workflow return superseded for {:?}: {error:#}", key);
+                    }
+                    Err(error) => tracing::error!("turn failed for {:?}: {error:#}", key),
+                    Ok(()) => {}
                 }
                 // A context return may have started a distinct physical turn
                 // just as this collector completed. Attach that exact writer
