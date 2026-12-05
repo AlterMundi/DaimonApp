@@ -405,7 +405,8 @@ class Receiver:
                 deliveries, _ = self.client.collection('/v1/deliveries', 'DeliveryPage',
                     adapter_id=self.adapter, state='pending')
                 handled, now = 0, time.time()
-                open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']) for r in incidents}
+                open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']): r['projection']
+                             for r in incidents}
                 for delivery in deliveries:
                     if self.closed.is_set() or handled >= 10:
                         break
@@ -460,19 +461,28 @@ class Receiver:
         value = delivery['projection']
         if value['processing_state'] == 'resolved':
             # A resolution note only follows an open notice the human may have seen.
+            # An interrupted withhold stays uncertain in the service; its local intent says it was never sent.
+            with self.database() as db:
+                withheld = {row[0] for row in db.execute('SELECT delivery_id FROM withheld')}
             shown = any(d['adapter_id'] == self.adapter and d['delivery_id'] != delivery['delivery_id']
                         and d['projection']['processing_state'] == 'open'
-                        and d['state'] in ('delivered', 'uncertain')
+                        and (d['state'] == 'delivered'
+                             or d['state'] == 'uncertain' and d['delivery_id'] not in withheld)
                         for d in self.incident_of(value)['deliveries'])
             return 'send' if shown else 'open_notice_not_shown'
-        if not self.notices.notify_human(value):
-            return 'daimon_handles'
         key = (value['producer_id'], value['incident_id'])
-        if key not in open_keys:
-            # Not in a complete open view: confirm before deciding.
-            if self.incident_of(value)['projection']['processing_state'] == 'resolved':
+        current = open_keys.get(key)
+        if current is None:
+            # Not in the open view (resolved or beyond a truncated view): confirm before deciding.
+            current = self.incident_of(value)['projection']
+            if (current['processing_state'] == 'resolved'
+                    and current['updated_at'] - delivery['created_at'] < self.grace):
                 return 'resolved_within_grace'
-        return 'wait' if now - delivery['created_at'] < self.grace else 'send'
+        # The current severity decides, so a later escalation still reaches the human.
+        waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < self.grace
+        if waiting:
+            return 'wait'
+        return 'send' if self.notices.notify_human(current) else 'daimon_handles'
 
     def report_to_daimon(self, incidents, truncated):
         """Owner report of daimon-handled open incidents for the heartbeat Reports source."""
@@ -509,6 +519,9 @@ class Receiver:
                 raise AlertsUnavailable('local_capacity_exceeded')
             fresh = db.execute('INSERT OR IGNORE INTO attempts VALUES(?,?,?,?,?)',
                 (delivery_id, request_id, 'claim_unconfirmed', None, int(time.time()))).rowcount == 1
+            if fresh and withhold:
+                # The withholding intent is durable before the claim, like a send intent.
+                db.execute('INSERT OR REPLACE INTO withheld VALUES(?,?,?)', (delivery_id, withhold, int(time.time())))
         if not fresh:
             return  # Restart or a parallel receiver can never repeat the send.
         claim = self.client.call('POST', f'/v1/deliveries/{delivery_id}/claim', 'Claim', {'request_id': request_id})
@@ -532,8 +545,6 @@ class Receiver:
         with self.database() as db:
             db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
                 (result['outcome'], json.dumps(result), int(time.time()), delivery_id))
-            if withhold:
-                db.execute('INSERT OR REPLACE INTO withheld VALUES(?,?,?)', (delivery_id, withhold, int(time.time())))
         self.receipt(delivery_id, result)
 
     def acknowledge(self, producer, incident, request_id):

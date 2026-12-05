@@ -66,9 +66,12 @@ no-action wording. A daimon-handled lower-severity incident is never sent to
 the human.
 
 Incidents that resolve within `alerts.human_grace_seconds` (default 180, bounded
-0–3600) never reach the human. A resolution note is sent only when its open notice
+0–3600) never reach the human. The current severity decides after the grace, so
+an escalation to critical still notifies; an outage longer than the grace that
+resolved before the receiver saw it is still told, followed by its resolution. A resolution note is sent only when its open notice
 was delivered or is uncertain. A notice not sent for these reasons is *withheld*:
-the receiver claims it as usual and records a final non-delivery, so it can never
+the receiver records the withholding intent before its claim, as for a send,
+and then a final non-delivery, so it can never
 be sent late or twice. v1 has no withheld outcome, so the service receipt is
 `failed` without a message reference; the local journal keeps the actual reason
 (`resolved_within_grace`, `daimon_handles`, `open_notice_not_shown`), and

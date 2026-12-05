@@ -523,6 +523,43 @@ class Receiving(unittest.TestCase):
         sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-2']
         self.assertEqual(sent, ['open', 'resolved'])
 
+    def test_escalation_within_grace_and_unnoticed_long_outage_reach_the_human(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-4', severity='warning'))
+        self.receiver.tick()
+        self.publish(self.attention_incident('attention-4', revision=2, severity='critical'))
+        self.receiver.grace = 0
+        self.receiver.tick()
+        self.assertIn('attention-4', [p['incident_id'] for p in self.sender.calls])
+        # Resolved before this receiver saw it, but it lasted longer than the grace period.
+        self.receiver.grace = 180
+        self.publish(self.attention_incident('attention-5'))
+        self.publish(self.attention_incident('attention-5', revision=2, processing_state='resolved'))
+        self.receiver.grace = -1  # Its duration exceeds the grace period.
+        self.receiver.tick()
+        sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-5']
+        self.assertEqual(sent, ['open', 'resolved'])
+
+    def test_interrupted_withhold_never_releases_a_resolution_note(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-6', severity='warning'))
+        original = self.client.call
+        target = self.deliveries_of('attention-6')[0]['delivery_id']
+        def lost(method, path, shape, value=None):
+            if path.endswith(f'{target}/receipt'): raise AlertsUnavailable('service_unavailable')
+            return original(method, path, shape, value)
+        self.client.call = lost
+        self.receiver.grace = 0
+        self.receiver.tick()
+        self.assertEqual(self.deliveries_of('attention-6')[0]['state'], 'uncertain')
+        self.client.call = original
+        self.publish(self.attention_incident('attention-6', revision=2, processing_state='resolved'))
+        self.make_receiver().tick()
+        self.assertNotIn('attention-6', [p['incident_id'] for p in self.sender.calls])
+        self.assertEqual([d['state'] for d in self.deliveries_of('attention-6')], ['failed', 'failed'])
+
     def test_daimon_handled_incident_goes_to_the_daimon_report_not_the_human(self):
         self.publish(self.attention_incident('attention-3', severity='warning'))
         self.receiver.tick()
