@@ -10,6 +10,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
+import { defaultConsoleSelection, validConsoleDefault } from './console-default.mjs';
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
 import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { quotaStoppedAgents, runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
@@ -136,7 +137,8 @@ async function ownerProfile(path) {
   const hostTools = Object.hasOwn(value ?? {}, 'hostTools') ? ['hostTools'] : [];
   const hostToolDirectory = Object.hasOwn(value ?? {}, 'hostToolDirectory') ? ['hostToolDirectory'] : [];
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
-  if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool,
+  const consoleDefault = Object.hasOwn(value ?? {}, 'consoleDefault') ? ['consoleDefault'] : [];
+  if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool, ...consoleDefault,
       'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
@@ -175,6 +177,7 @@ async function ownerProfile(path) {
         || value.displayName !== value.displayName.trim()
         || !/^[\p{L}\p{M}\p{N} .@·_-]{1,80}$/u.test(value.displayName)))
       || (budget.length > 0 && (!Number.isFinite(value.maxBudgetUsd) || value.maxBudgetUsd <= 0))
+      || (consoleDefault.length > 0 && !validConsoleDefault(value.consoleDefault))
       || ![value.cliVersion, value.model, ...Object.values(value.body)]
         .every(item => typeof item === 'string' && item.length > 0 && item.length <= 240)
       || !Array.isArray(value.matrixStatusCommand)
@@ -769,7 +772,8 @@ async function observeStatus(path, request) {
       throw new Error('Selected console does not match this topic');
     }
     status = {
-      mode: selected.codeMode === true ? 'code_mode' : 'console',
+      // Code Mode is the console default; a profile opts out with false.
+      mode: selected.codeMode !== false ? 'code_mode' : 'console',
       model: label(selected.model), effort: effort(selected.effort),
       cliVersion: await binaryVersion(selected.binary, selected.home),
       sameAccount: typeof base.subscriptionEmail === 'string'
@@ -870,7 +874,8 @@ async function main() {
       throw new Error('Invalid SDK topic receipt coordinates');
     }
     const consoleTopics = JSON.parse(await privateBytes(CONSOLE_TOPICS, 16 * 1024));
-    if (Object.hasOwn(consoleTopics, request.topicId)) {
+    // false keeps a topic on the SDK worker (an opt-out of the console default).
+    if (typeof consoleTopics[request.topicId] === 'string') {
       throw new Error('This topic is selected for an interactive console');
     }
     const profile = await ownerProfile(path);
@@ -936,8 +941,11 @@ async function main() {
   try {
     let profile = await ownerProfile(path);
     const first = (await input.next()).value;
-    // Topics selected for the persistent interactive console run there.
-    const consoleProfile = await consoleSelection(first?.topicId);
+    // Topics selected for the persistent interactive console run there. A new
+    // topic (no native session yet) is selected for a Code Mode console when
+    // the owner profile names a console template.
+    const consoleProfile = await consoleSelection(first?.topicId)
+      ?? await defaultConsoleSelection(profile, first, CONSOLE_TOPICS);
     if (consoleProfile) {
       clearTimeout(timeout);
       return await runConsole(consoleProfile, first, input);

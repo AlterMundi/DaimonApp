@@ -1384,10 +1384,12 @@ worker.main(sys.argv[3])
             console.STATE_ROOT = state
             held = console.workspace_lease(str(workspace))
             try:
-                # The lease is an owner opt-in: by default a busy workspace never refuses.
-                self.assertEqual(invoke(79, "79"), "fixture_reached_turn")
+                # The lease is the default: a human original is committed and
+                # waits for the workspace, never refused.
+                self.assertEqual(invoke(79, "79"), "fixture_reached_turn_after_workspace")
+                self.assertEqual(invoke(79, "79", human=False), "console_workspace_busy")
+                # A profile opts out with an explicit false and works concurrently.
                 self.assertEqual(invoke(79, "79", lease=False), "fixture_reached_turn")
-                # Opted in, a human original is committed and waits for the workspace.
                 self.assertEqual(invoke(79, "79", lease=True), "fixture_reached_turn_after_workspace")
                 # Other routed work waits only within the preparation deadline.
                 self.assertEqual(invoke(79, "79", lease=True, human=False), "console_workspace_busy")
@@ -1426,6 +1428,31 @@ worker.main(sys.argv[3])
                     "body": {}, "workspaceLease": "yes"}))
                 profile.chmod(0o600)
                 console.load_profile(str(profile))
+
+    def test_console_defaults_to_code_mode_and_the_workspace_lease(self):
+        console = self._modules()
+        with TemporaryDirectory(prefix="claude-console-defaults-") as root:
+            path = Path(root) / "profile.json"
+
+            def load(**extra):
+                path.write_text(json.dumps({"binary": "/bin/true", "home": root, "workspace": root,
+                    "topicId": "79", "model": "fixture", "subscriptionEmail": "fixture@example.invalid",
+                    "body": {}, **extra}))
+                path.chmod(0o600)
+                return console.load_profile(str(path))[0]
+
+            default = load()
+            self.assertTrue(console.code_mode_requested(default))
+            self.assertTrue(console.workspace_lease_requested(default))
+            opted_out = load(codeMode=False, workspaceLease=False)
+            self.assertFalse(console.code_mode_requested(opted_out))
+            self.assertFalse(console.workspace_lease_requested(opted_out))
+            self.assertTrue(console.code_mode_requested(load(codeMode=True)))
+            with self.assertRaises(ValueError):
+                load(codeMode="yes")
+            # The launch environment follows the same default.
+            env = console.cmw.launcher.environment(console.code_mode_requested(default))
+            self.assertEqual(env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
 
     def test_console_carries_the_continuity_block_and_defers_it_past_commands(self):
         harness = r"""import importlib.util, json, sys
