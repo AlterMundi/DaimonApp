@@ -898,7 +898,7 @@ async function main() {
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
         resumed: !!first.resume, scope: first.resume?.scope,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
-        allowHandoff: !relocation,
+        allowHandoff: !relocation && !handoffAcknowledgement,
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };
@@ -1020,6 +1020,7 @@ async function main() {
       const committed = prior && await subscriptionPool(profile, 'handoff', {
         home: profile.home, workspace: profile.cwd, native: prior.sessionId,
         origin: handoff.from.email, target: handoff.to.email,
+        reason: handoff.reason ?? 'quota',
       }, stop.signal);
       if (!committed || committed.reason || committed.email !== account.email
           || committed.configurationDirectory !== account.configurationDirectory) {
