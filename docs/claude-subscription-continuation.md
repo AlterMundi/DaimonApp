@@ -58,6 +58,27 @@ background poller. One authorized continuation per quota event defines the
 inference bound. Keep the operation until its ordinary interaction journal
 retention, with the source and attempt available to the existing status path.
 
+## Persistent console topics
+
+A topic selected for the persistent interactive console reports the same
+typed boundary as the SDK worker. The console writes a native refusal as a
+synthetic assistant row with the `rate_limit` error and the provider's
+structured window and reset. The console worker reports it as
+`subscription_limited` instead of returning the refusal text as an answer.
+It is bound for resumption only when the refusal answers the Gateway original
+directly, with no model work and no submitted correction in between.
+
+The living console also schedules its own continuation at the reset. When the
+Gateway continuation arrives, the worker first reads the native transcript.
+If the session already worked after its last refusal, or is working now, it
+submits nothing (`console_native_continued_after_quota` or
+`console_native_active_after_quota`), and the forwarder delivers the native
+reply. Otherwise the original is pasted again with the shared resume context.
+Background agents whose last reply was a quota refusal are listed by agent ID,
+so the session can resume them with `SendMessage` instead of starting that
+work again. A console restart loses the native timer, but not the Gateway
+continuation.
+
 ## Owner selection for a historical cut
 
 For an explicitly authorized continuation limited to reading retained helper

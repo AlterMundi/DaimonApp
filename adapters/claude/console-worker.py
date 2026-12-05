@@ -36,6 +36,15 @@ SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
 STEER_LIMIT = 8
+QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+QUOTA_TEXT = re.compile(
+    r"^You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)$")
+# The same historical context the SDK worker gives a quota continuation.
+QUOTA_BOUNDARY_CONTEXT = ("Gateway resume context. An earlier input ended at a quota boundary. It remains "
+                          "historical context. Follow the current input and do not repeat prior operations "
+                          "based solely on that earlier input.")
+AGENT_FILE = re.compile(r"agent-([0-9a-z]{6,64})\.jsonl")
+MAX_RESUMED_AGENTS = 8
 
 
 def load_profile(path):
@@ -624,6 +633,119 @@ def prompt_of(row):
     return None
 
 
+def native_quota_limit(row, now=None):
+    """The window of a native subscription-limit refusal on the main thread, or None.
+
+    The interactive console records the refusal as a synthetic assistant row
+    with the typed `rate_limit` error and the provider's structured limit.
+    Older builds carry only the fixed UTC text, read exactly as the SDK worker
+    does. Anything else is not a quota boundary.
+    """
+    message = row.get("message") or {}
+    if (row.get("type") != "assistant" or row.get("isSidechain") or row.get("error") != "rate_limit"
+            or message.get("model") != "<synthetic>"):
+        return None
+    limit = {}
+    info = row.get("quotaLimits")
+    if not isinstance(info, dict):
+        params = row.get("apiErrorParams")
+        info = params.get("rate_limit_info") if isinstance(params, dict) else None
+    if isinstance(info, dict) and info.get("status") == "rejected":
+        if info.get("rateLimitType") in QUOTA_WINDOWS:
+            limit["window"] = info["rateLimitType"]
+        reset = info.get("resetsAt")
+        if isinstance(reset, int) and not isinstance(reset, bool) and reset > 0:
+            limit["resets_at"] = reset
+    if "resets_at" in limit:
+        return limit
+    match = QUOTA_TEXT.match(text_of(row).strip())
+    if not match:
+        return limit
+    period, hour, minute, meridiem = match.groups()
+    window = "seven_day" if period == "weekly" else "five_hour"
+    if limit.get("window", window) != window:
+        return limit
+    now = time.time() if now is None else now
+    day = int(now // 86400) * 86400
+    reset = day + ((int(hour) % 12 + (12 if meridiem == "pm" else 0)) * 60 + int(minute or 0)) * 60
+    if reset <= now:
+        # A past clock time alone cannot establish the date of a weekly reset.
+        if window == "seven_day":
+            return {"window": window}
+        reset += 86400
+    return {"window": window, "resets_at": reset}
+
+
+def _tail_rows(path, limit=16 * 1024 * 1024):
+    try:
+        with open(path, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(max(0, size - limit))
+            data = stream.read()
+    except FileNotFoundError:
+        return []
+    if size > limit:
+        _, _, data = data.partition(b"\n")
+    rows = []
+    for line in data[:data.rfind(b"\n") + 1].splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def native_continued_after_quota(transcript, native):
+    """Whether the native session already worked again after its last quota refusal.
+
+    The interactive console arms its own continuation at the reset while its
+    process lives. A Gateway continuation must not repeat that work.
+    """
+    refused = False
+    for row in _tail_rows(transcript):
+        if row.get("sessionId") not in (None, native) or row.get("isSidechain"):
+            continue
+        if native_quota_limit(row) is not None:
+            refused = True
+        elif refused and row.get("type") == "assistant" and not row.get("error"):
+            return True
+    return False
+
+
+def quota_stopped_agents(transcript):
+    """Agent IDs of this session's subagents whose last reply was a quota refusal."""
+    folder = transcript.with_suffix("") / "subagents"
+    try:
+        entries = sorted(folder.iterdir(), key=lambda path: path.stat().st_mtime, reverse=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    stopped = []
+    for path in entries:
+        match = AGENT_FILE.fullmatch(path.name)
+        if not match or not path.is_file() or path.is_symlink():
+            continue
+        last = None
+        for row in _tail_rows(path, 1024 * 1024):
+            if row.get("type") == "assistant":
+                last = row
+        if last is not None and last.get("error") == "rate_limit":
+            stopped.append(match.group(1))
+            if len(stopped) == MAX_RESUMED_AGENTS:
+                break
+    return stopped
+
+
+def quota_continuation_packet(packet, transcript):
+    """A quota continuation: the original packet with the shared resume context."""
+    context = QUOTA_BOUNDARY_CONTEXT
+    agents = quota_stopped_agents(transcript)
+    if agents:
+        context += (" Background agents of this session stopped at that boundary: " + ", ".join(agents)
+                    + ". Resume the ones whose results are still needed by sending each a short continuation"
+                      " with SendMessage to its agent ID, instead of starting that work again.")
+    return f"{packet}\n\n[Gateway resume context]\n{context}"
+
+
 def retained_terminal_receipt(path, native, input_id):
     """Read a finished original from the pinned console's native transcript."""
     marker = f"[Gateway original {input_id}]"
@@ -922,6 +1044,9 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     packet = text.strip() if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
+    resumed = start.get("resume") if isinstance(start.get("resume"), dict) else {}
+    quota_resume = resumed.get("quotaBoundary") is True and resumed.get("sessionId") == native and not command_turn
+
     unit_active = console.unit_status().stdout.strip() == "active"
     recorded = console_workspace(console)
     if restart or console.running_session() != native or not unit_active or recorded not in (None, workspace):
@@ -938,6 +1063,16 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
             return
 
     ensure_forwarder(console, profile)
+    if quota_resume:
+        # A living console continues natively at the reset; its forwarder
+        # already delivers that reply. Never submit the same work twice.
+        if native_continued_after_quota(transcript, native):
+            outcome({"phase": "not_submitted", "reason": "console_native_continued_after_quota"})
+            return
+        if console.working():
+            outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
+            return
+        packet = quota_continuation_packet(packet, transcript)
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.
     full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
@@ -978,7 +1113,8 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     def finish(value):
         # Account for every correction written to the console; Gateway returns
         # the rest (including a withheld stop order) to its queue.
-        if steering and value.get("phase") in ("completed", "interrupted", "uncertain"):
+        if value.get("phase") == "subscription_limited" or (
+                steering and value.get("phase") in ("completed", "interrupted", "uncertain")):
             value = dict(value, steerSubmitted=list(submitted))
             if value["phase"] == "interrupted":
                 value["cancelled"] = [sid for sid in submitted if sid not in accepted_steers]
@@ -1006,6 +1142,11 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
         cmw.send(coordinates, "steer_ready")
 
     root_seen = False
+    root_uuid = None
+    throttle = None
+    throttle_parent = None
+    throttle_terminal = False
+    work_observed = False
     accepted_steers = set()
     pending_steers = {}
     last_text = ""
@@ -1062,6 +1203,8 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                                             or f"<command-name>{command_name}</command-name>" in prompt)):
                         if not root_seen and observe:
                             cmw.send(coordinates, "input_accepted", nativeSessionId=native)
+                        if not root_seen:
+                            root_uuid = row.get("uuid")
                         root_seen = True
                     elif (steer_id := next((sid for text_, sid in pending_steers.items()
                                             if text_.split("\n", 1)[0] in prompt), None)) \
@@ -1076,6 +1219,16 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
                     final_answer_id = final_summary_id = transcript_finished_at = None
+                quota = native_quota_limit(row) if root_seen and row.get("sessionId", native) == native else None
+                if quota is not None:
+                    throttle, throttle_parent, throttle_terminal = quota, row.get("parentUuid"), False
+                elif root_seen and row.get("type") == "assistant" and not row.get("isSidechain") \
+                        and not row.get("error"):
+                    work_observed = True
+                    throttle = None
+                if (throttle is not None and row.get("type") == "system" and not row.get("isSidechain")
+                        and row.get("subtype") == "turn_duration"):
+                    throttle_terminal = True
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
                     body = text_of(row).strip()
                     if body:
@@ -1124,6 +1277,14 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
             # A native terminal chain can arrive after the separate Stop hook
             # notification was consumed or missed. Side panels are not a reliable
             # completion signal for a normal prompt.
+            if throttle is not None and (throttle_terminal or stop_seen_at) and not interrupted:
+                # The native turn ended at a subscription limit. Report the
+                # typed boundary, never the refusal text as an answer.
+                bound = (not work_observed and not submitted and root_uuid is not None
+                         and throttle_parent == root_uuid)
+                return finish({"phase": "subscription_limited", "sessionId": native, "limit": throttle,
+                               "workObserved": work_observed, "terminalObserved": True,
+                               "quotaResumeBound": bound})
             finished_at = stop_seen_at or transcript_finished_at
             idle = finished_at is not None or (command_turn and not console.working())
             if root_seen and idle:
