@@ -3171,6 +3171,33 @@ pub(super) async fn run_routed_portable(
         )
         .to_string()
     });
+    #[cfg(target_os = "linux")]
+    if engine == ForegroundEngine::Claude
+        && author.is_none()
+        && !crate::interaction::native_claude_goal(&input.text)
+        && !cancel.is_cancelled()
+        && store.interaction_paired_original(&input.id, input.human_id)?
+        && let Some(resident) = config.resident_worker.as_ref()
+        && let Some((root, attempt, native, scope, accepted)) =
+            store.pending_claude_resume_boundary(input.target_session, input.human_id)?
+    {
+        // A new original can repair the writer boundary. It never resubmits
+        // the old root or uses this receipt to decide its outcome.
+        let boundary = if accepted {
+            resident::verify_unconfirmed_claude_goal(resident, attempt, &root, &native, &scope)
+                .is_ok_and(|deadline| deadline)
+                .then_some("--console-goal-boundary")
+        } else {
+            resident::verify_aborted_claude_collector(resident, attempt, &root, &native, &scope)
+                .is_ok()
+                .then_some("--aborted-collector-boundary")
+        };
+        if let Some(boundary) = boundary
+            && let Err(error) = recover_claude_console(app, input.human_id, &root, boundary).await
+        {
+            tracing::debug!(%error, "Claude writer boundary still requires recovery");
+        }
+    }
     let begun = if handoff_acknowledgement {
         store.begin_routed_portable_mode(input, request, true)?
     } else {

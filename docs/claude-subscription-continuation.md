@@ -157,6 +157,12 @@ remains uncertain. The receipt permits distinct known-unsent inputs to use
 the same native binding. Moving between accounts still requires a verified
 copy of the latest session and a retired or idle native writer.
 
+A new direct original from the paired human checks these exact recovery
+receipts during ordinary Claude admission. It uses the same owner and native
+binding checks as the operator control. With no matching evidence the
+older effect stays uncertain and the new original stays retained. A signed
+handoff or an automatic continuation cannot invoke this path.
+
 For a released goal collector that timed out after native acceptance, the
 same command requires a receipt for every submitted steer and a later
 successful native `/goal` status read in the same session, body, scope and

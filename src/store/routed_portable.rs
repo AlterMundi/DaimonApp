@@ -3579,6 +3579,48 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn pending_claude_resume_boundary(
+        &self,
+        session: i64,
+        human: i64,
+    ) -> Result<Option<(String, Uuid, String, String, bool)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let candidate: Option<(String, String, String, String, bool)> = conn
+            .query_row(
+                "SELECT i.id,t.resident_attempt,t.native_thread_id,t.execution_native_scope,
+                        coalesce(json_extract(i.doc,'$.native_input_accepted'),0)
+                 FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
+                 JOIN turns latest ON latest.id=(SELECT max(x.id) FROM turns x
+                     WHERE x.session_id=s.id AND x.native_thread_id IS NOT NULL)
+                 JOIN turns t ON t.session_id=s.id AND t.execution_generation=g.generation
+                 JOIN bot_state b ON b.key='execution_root:'||t.id
+                 JOIN interaction_instructions i ON i.session_id=s.id AND b.value=json_quote(i.id)
+                 WHERE s.id=?1 AND s.creator_user_id=?2 AND s.busy=0 AND t.from_user_id=?2
+                   AND t.execution_harness='claude' AND t.status='failed'
+                   AND t.resident_attempt IS NOT NULL AND t.execution_native_scope IS NOT NULL
+                   AND t.native_thread_id=latest.native_thread_id
+                   AND t.execution_native_scope=latest.execution_native_scope
+                   AND t.execution_generation=latest.execution_generation
+                   AND i.phase='uncertain' AND json_extract(i.doc,'$.local_turn')=t.id
+                   AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+                   AND json_type(i.doc,'$.native_claude_resume_fenced') IS NULL
+                   AND json_type(i.doc,'$.native_claude_collector_abort_boundary') IS NULL
+                   AND json_type(i.doc,'$.native_claude_goal_boundary') IS NULL
+                   AND (latest.id=t.id OR (latest.status='completed' AND latest.prompt='/goal'
+                       AND json_extract(i.doc,'$.native_input_accepted')=1))
+                 ORDER BY t.id DESC LIMIT 1",
+                params![session, human],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        candidate
+            .map(|(root, attempt, native, scope, accepted)| {
+                Ok((root, Uuid::parse_str(&attempt)?, native, scope, accepted))
+            })
+            .transpose()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn claude_console_recovery_binding(
         &self,
         input: &Instruction,
@@ -5457,6 +5499,17 @@ mod tests {
                 None,
                 None,
             )?;
+            let candidate = store
+                .pending_claude_resume_boundary(session.id, 100)?
+                .unwrap();
+            assert_eq!(candidate.0, first.id);
+            assert_eq!(candidate.1, attempt);
+            assert_eq!(candidate.2, native);
+            assert!(
+                store
+                    .pending_claude_resume_boundary(session.id, 101)?
+                    .is_none()
+            );
             let blocked = admit(45)?;
             let (blocked_turn, _) = store.begin_routed_portable(&blocked, &request)?.unwrap();
             store.finish_routed_portable(
