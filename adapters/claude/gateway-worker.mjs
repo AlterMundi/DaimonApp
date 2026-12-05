@@ -7,8 +7,7 @@ import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink,
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
@@ -47,10 +46,11 @@ function validSkillContinuity(value) {
   const fields = ['layoutRevision'];
   if (Object.hasOwn(value ?? {}, 'previousRevision')) fields.push('previousRevision');
   if (Object.hasOwn(value ?? {}, 'layoutMembers')) fields.push('layoutMembers');
+  if (Object.hasOwn(value ?? {}, 'inventoryRevision')) fields.push('inventoryRevision');
   if (!closed(value, fields) || typeof value.layoutRevision !== 'string'
     || !SCOPE_HASH.test(value.layoutRevision)
-    || (fields.includes('previousRevision') && (typeof value.previousRevision !== 'string'
-      || !SCOPE_HASH.test(value.previousRevision)))) return false;
+    || ['previousRevision', 'inventoryRevision'].some(field => fields.includes(field)
+      && (typeof value[field] !== 'string' || !SCOPE_HASH.test(value[field])))) return false;
   if (!fields.includes('layoutMembers')) return true;
   const members = value.layoutMembers;
   return members && typeof members === 'object' && !Array.isArray(members)
@@ -424,11 +424,15 @@ async function sharedSkillInventory(root) {
   return { names, revision: revision.digest('hex'), layoutRevision: layout.digest('hex'), layoutMembers };
 }
 
+function compatibleSkillLayout(continuity, inventory) {
+  return continuity && (continuity.layoutRevision === inventory.layoutRevision
+    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
+      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)));
+}
+
 function skillScopeRevision(profile, inventory) {
   const continuity = profile.skillContinuity;
-  if (continuity && (continuity.layoutRevision === inventory.layoutRevision
-    || (continuity.layoutMembers && Object.entries(continuity.layoutMembers)
-      .every(([name, hash]) => inventory.layoutMembers?.[name] === hash)))) {
+  if (compatibleSkillLayout(continuity, inventory)) {
     return continuity.previousRevision ?? 'skill-layout/v1:' + continuity.layoutRevision;
   }
   const anchor = profile.skillResumeAnchor;
@@ -631,7 +635,7 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
-  if (flag === '--console-terminal-receipt' && extra.length === 0) {
+  if (['--console-terminal-receipt', '--console-unanswered-receipt', '--console-correction-receipt'].includes(flag) && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
     if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
         || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
@@ -643,11 +647,30 @@ async function main() {
     const { topicId, ...coordinates } = request;
     const child = spawn('/usr/bin/python3', ['-B',
       join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'),
-      '--terminal-receipt', profile], { stdio: ['pipe', 'inherit', 'inherit'] });
+      flag.replace('--console-', '--'), profile],
+      { stdio: ['pipe', 'inherit', 'inherit'] });
     const finished = once(child, 'exit');
     child.stdin.end(JSON.stringify(coordinates) + '\n');
     const [code] = await finished;
     process.exitCode = code ?? 1;
+    return;
+  }
+  if (flag === '--sdk-topic-receipt' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
+        || !/^[1-9][0-9]{0,18}$/.test(request.topicId) || !UUID.test(request.inputId)
+        || !UUID.test(request.sessionId) || typeof request.workspace !== 'string'
+        || !isAbsolute(request.workspace)) {
+      throw new Error('Invalid SDK topic receipt coordinates');
+    }
+    const consoleTopics = JSON.parse(await privateBytes(CONSOLE_TOPICS, 16 * 1024));
+    if (Object.hasOwn(consoleTopics, request.topicId)) {
+      throw new Error('This topic is selected for an interactive console');
+    }
+    const profile = await ownerProfile(path);
+    if (!(await stat(request.workspace)).isDirectory()) throw new Error("Invalid SDK topic workspace");
+    await providerEnvironment(profile, AbortSignal.timeout(5000));
+    process.stdout.write(JSON.stringify({...request, mode: 'sdk'}) + '\n');
     return;
   }
   if (flag === '--check-profile' && extra.length === 0) {
@@ -932,10 +955,22 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const scopeInputs = [profile, binding ?? '', skillScopeRevision(profile, skills), foundation,
-      hostTools, fullAccess, scopeController, sessionInstructions];
-    const continuityScope = turnScope(...scopeInputs);
-    const activeScope = messaging ? turnScope(...scopeInputs, messaging) : continuityScope;
+    const forSkills = (revision, chat) => turnScope(profile, binding ?? '', revision,
+      foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
+    const selectedSkillRevision = skillScopeRevision(profile, skills);
+    const continuityScope = forSkills(selectedSkillRevision);
+    const activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
+    const resumeScopes = new Set([continuityScope, activeScope]);
+    // Topics started before an owner selected the compatible layout may be
+    // indexed by its exact inventory digest. Keep the original scope for
+    // those sessions. All other scope coordinates are still recomputed.
+    if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+      for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+        if (!revision) continue;
+        resumeScopes.add(forSkills(revision));
+        if (messaging) resumeScopes.add(forSkills(revision, messaging));
+      }
+    }
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
     let relocated;
@@ -970,6 +1005,7 @@ async function main() {
           scope: [beforeActive, activeScope].includes(prior.scope) && messaging ? activeScope : continuityScope };
       }
     }
+    const candidates = [first.resume, ...alternates];
     let handedOff;
     if (handoff) {
       // Prove that Gateway's retained scope was recorded under the pinned
@@ -979,7 +1015,7 @@ async function main() {
         hostTools, fullAccess, scopeController, sessionInstructions];
       const beforeContinuity = turnScope(...beforeInputs);
       const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
-      const prior = [first.resume, ...alternates].find(item => item?.sessionId === first.resume.sessionId
+      const prior = candidates.find(item => item?.sessionId === first.resume.sessionId
         && [beforeContinuity, beforeActive].includes(item.scope));
       const committed = prior && await subscriptionPool(profile, 'handoff', {
         home: profile.home, workspace: profile.cwd, native: prior.sessionId,
@@ -994,17 +1030,51 @@ async function main() {
       handedOff = { sessionId: prior.sessionId,
         scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
     }
-    const previous = handedOff ?? relocated ?? [first.resume, ...alternates].find(prior =>
-      prior?.scope === continuityScope || prior?.scope === activeScope);
-    if ((account || handoffAcknowledgement) && first.resume && previous?.sessionId !== first.resume.sessionId) {
+    // A missing pooled-account scope is refused below, after the restricted
+    // legacy and account-transition scopes have been considered.
+    const previous = handedOff ?? relocated ?? candidates.find(prior => resumeScopes.has(prior?.scope));
+    if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
         phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
       } }, stop.signal);
       return;
     }
-    const scope = previous?.scope ?? continuityScope;
-    const resume = previous !== undefined;
-    const nativeSessionId = previous?.sessionId ?? first.freshNativeSessionId;
+    // Earlier routed turns used the configured working directory and a
+    // restricted tool set. Recompute that exact scope for the same body,
+    // account, and instructions, only for a direct paired human original.
+    // Gateway supplies the eligible native binding and verifies it again
+    // before exposure. Keep the native directory so the SDK finds its history.
+    const restrictedScopes = new Set();
+    if (!previous && first.humanOriginal === true && workspace !== undefined && !nativeGoalCommand) {
+      const legacyProfile = { ...profile, cwd: profileCwd };
+      restrictedScopes.add(turnScope(legacyProfile, binding ?? '', selectedSkillRevision,
+        foundation, [], false, false, sessionInstructions, undefined));
+      if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+        for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+          if (revision) restrictedScopes.add(turnScope(legacyProfile, binding ?? '', revision,
+            foundation, [], false, false, sessionInstructions, undefined));
+        }
+      }
+    }
+    const legacy = candidates.find(prior => restrictedScopes.has(prior?.scope));
+    const legacyDirectory = legacy ? await directoryIdentity(profileCwd).catch(() => undefined) : undefined;
+    if (legacy && !legacyDirectory) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+        outcome: { phase: 'not_submitted', reason: 'claude_workspace_unavailable' },
+      }, stop.signal);
+      return;
+    }
+    const continuedAccount = account?.previousScope === first.resume?.scope && account?.previousScope !== undefined;
+    const retained = previous ?? legacy ?? (continuedAccount ? first.resume : undefined);
+    if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
+      await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+        outcome: { phase: 'not_submitted', reason: 'claude_pinned_subscription_scope_unavailable' },
+      }, stop.signal);
+      return;
+    }
+    const scope = continuedAccount ? continuityScope : (retained?.scope ?? continuityScope);
+    const resume = retained !== undefined;
+    const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
       if (subscriptionRequired && !current.subscriptionEmail) return false;
@@ -1012,7 +1082,7 @@ async function main() {
       if (account) {
         const latest = await subscriptionPool(current, 'select', poolSelection, stop.signal);
         if (latest.email !== account.email || latest.configurationDirectory !== account.configurationDirectory
-            || latest.binary !== account.binary) return false;
+            || latest.binary !== account.binary || latest.previousScope !== account.previousScope) return false;
         current = withSubscription(current, latest);
       }
       if (workspace !== undefined) {
@@ -1020,6 +1090,7 @@ async function main() {
           || await directoryIdentity(workspace).catch(() => undefined) !== selectedDirectory) return false;
         current = { ...current, cwd: workspace };
       }
+      if (legacy && await directoryIdentity(profileCwd).catch(() => undefined) !== legacyDirectory) return false;
       if (!Object.keys(expectedBody).every(key => current.body[key] === expectedBody[key])) return false;
       const [bytes, inventory, currentFoundation, currentGuidance, currentMessaging] = await Promise.all([
         sharedDmkBinding(current), sharedSkillInventory(current.sharedSkillsDirectory), matrixFoundation(current),
@@ -1180,10 +1251,15 @@ async function main() {
         historySeed: recoveredHistory,
         continuitySeed,
         interruption: resume ? undefined : interruption,
-        quotaBoundary: previous?.quotaBoundary === true,
+        quotaBoundary: retained?.quotaBoundary === true,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
-        binary: profile.binary, cwd: profile.cwd, cliVersion: profile.cliVersion,
+        binary: profile.binary, cwd: legacy ? profileCwd : profile.cwd, cliVersion: profile.cliVersion,
+        ...(!legacy ? {} : {
+          additionalDirectories: profile.cwd === profileCwd ? [] : [profile.cwd],
+          continuityNotice: 'Gateway resumed this exact Claude session from a legacy restricted turn. The current execution uses the paired human context and current instructions.' +
+            (profile.cwd === profileCwd ? '' : ` Your topic workspace is ${JSON.stringify(profile.cwd)}. Use that workspace for project work. Claude started from the original native directory to preserve its session history.`),
+        }),
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
@@ -1201,6 +1277,7 @@ async function main() {
         if (!await scopeStillActive()) return false;
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
+          ...(continuedAccount ? { previousSessionScope: account.previousScope } : {}),
           inputAcceptance: true, workAcceptance: true,
           ...(handoffAcknowledgement ? { handoffAcknowledgement: true } : {}),
           ...(progressOffered ? { progressStream: true } : {}),

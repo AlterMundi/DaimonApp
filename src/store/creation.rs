@@ -156,7 +156,9 @@ impl Store {
                 .iter_mut()
                 .find(|t| t.topic_id == target.topic_id)
             {
-                if target.harness.is_some() {
+                // The worker chosen at creation is a default. A harness the owner
+                // later selected explicitly in the profile is the current choice.
+                if current.harness.is_none() {
                     current.harness = target.harness;
                 }
             } else {
@@ -955,8 +957,9 @@ impl Store {
             "SELECT s.id FROM sessions s
             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
             AND s.codex_thread_id IS NULL AND s.force_fresh_thread=1
-            -- A new Claude topic with a permanent folder starts in that folder.
-            AND (s.cwd=?4 OR (?5 AND s.topic_folder_owner=?3 AND s.cwd=s.topic_folder))
+            AND ((NOT ?6 AND s.cwd=?4)
+                OR ((?5 OR ?6) AND s.cwd=s.topic_folder AND s.topic_folder_owner=?3
+                    AND s.topic_folder_claim IS NOT NULL))
             AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id)
             AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id)",
             params![
@@ -964,7 +967,8 @@ impl Store {
                 topic,
                 human,
                 d["context"]["empty_workspace"].as_str(),
-                selected.harness == crate::execution::Harness::Claude
+                selected.harness == crate::execution::Harness::Claude,
+                selected.harness == crate::execution::Harness::Codex
             ],
             |row| row.get(0),
         )?;
@@ -1254,7 +1258,7 @@ fn direct_creation_original_on(
             && !super::maintenance_writer_held_on(conn, entry)?,
         "Original topic is unavailable for owner creation"
     );
-    let parent: String = conn
+    let parent: Option<String> = conn
         .query_row(
             "SELECT i.id
          FROM interaction_direct_parents direct
@@ -1270,7 +1274,10 @@ fn direct_creation_original_on(
             params![update, human, origin.chat_id, origin.thread_id, channel],
             |row| row.get(0),
         )
-        .context("Direct original has no current accepted native receipt")?;
+        .optional()?;
+    let Some(parent) = parent else {
+        return direct_portable_creation_original_on(conn, origin, human, update, channel);
+    };
     let original = super::session_requests::instruction_on(conn, &parent, human)?;
     anyhow::ensure!(
         original.target == origin
@@ -1288,6 +1295,67 @@ fn direct_creation_original_on(
         "Actual human input required"
     );
     Ok((source, message))
+}
+
+/// A routed Claude root keeps durable native acceptance on its exact instruction
+/// and turn, rather than in the Codex direct-parent receipt tables.
+fn direct_portable_creation_original_on(
+    conn: &Connection,
+    origin: SessionKey,
+    human: i64,
+    update: i64,
+    channel: &str,
+) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
+    let (parent, payload): (String, String) = conn
+        .query_row(
+            "SELECT i.id, u.payload_json FROM interaction_sources x
+             JOIN interaction_instructions i ON i.input_id=x.id
+             JOIN incoming_updates u ON u.update_id=x.update_id
+             JOIN sessions s ON s.id=i.session_id AND s.creator_user_id=x.human_id
+             JOIN users h ON h.tg_user_id=s.creator_user_id AND h.allowed=1
+             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+               AND t.session_id=s.id AND t.from_user_id=s.creator_user_id
+             JOIN bot_state r ON r.key='execution_root:'||t.id AND r.value=json_quote(i.id)
+             WHERE x.update_id=?1 AND x.human_id=?2 AND x.channel=?3
+               AND x.origin_chat=?4 AND x.origin_thread=?5
+               AND s.chat_id=x.origin_chat AND s.thread_id=x.origin_thread
+               AND t.execution_harness='claude' AND i.phase='accepted'
+               AND json_extract(i.doc,'$.native_input_accepted')=1
+               AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
+               AND json_extract(u.payload_json,'$.direct_human_text')=1
+               AND u.forwarded_origin_json IS NULL AND u.media_group_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=x.id)
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+                              WHERE w.parent_instruction=i.id)",
+            params![update, human, channel, origin.chat_id, origin.thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("Direct original has no current accepted native receipt")?;
+    let instruction = super::session_requests::instruction_on(conn, &parent, human)?;
+    anyhow::ensure!(
+        instruction.target == origin
+            && super::session_requests::bound_accepted_original_turn_on(conn, &instruction)?,
+        "Original topic rebound after the retained input"
+    );
+    let source = super::routing::source_on(conn, &parent, human)?;
+    let captured = crate::telegram::Update::from_journal(&payload, None)?;
+    let message = captured.message.context("Original message missing")?;
+    anyhow::ensure!(
+        captured.update_id == update
+            && captured.direct_human_text
+            && captured.forwarded_origin.is_none()
+            && message
+                .from
+                .as_ref()
+                .is_some_and(|user| user.id == human && !user.is_bot)
+            && message.chat.id == origin.chat_id
+            && message.message_thread_id == Some(origin.thread_id)
+            && source.origin.message_id == Some(message.message_id)
+            && (source.transcription.is_some() || message.text.as_deref() == Some(&source.text)),
+        "Portable root does not match the captured human original"
+    );
+    super::matrix::unclaimed_on(conn, human, channel, &source.event_id, Some(update))?;
+    Ok((source, Some(message)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1723,6 +1791,96 @@ mod tests {
             assert_eq!(op["phase"], "uncertain");
             assert!(op["receipt_evidence"].is_null());
         }
+    }
+
+    #[test]
+    fn explicit_owner_harness_supersedes_the_worker_chosen_at_creation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        for topic in [1, 2, 3] {
+            store
+                .ensure_session(SessionKey::new(100, Some(topic)), 100, &defaults)
+                .unwrap();
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            for (update, topic) in [(1, 2), (2, 3)] {
+                let id = format!("creation-{topic}");
+                conn.execute(
+                    "INSERT INTO interaction_creations(id,human_id,entry_chat,entry_topic,input_update,phase,doc,topic,instance_id)
+                     VALUES(?1,100,100,1,?2,'committed',?3,?4,'test')",
+                    params![id, update, json!({"context":{"empty_profile":{"harness":"codex"}}}).to_string(), topic],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO interaction_enrollments(human_id,entry_chat,entry_topic,target_topic,session_id,name,creation_id)
+                     VALUES(100,100,1,?1,(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=?1),?2,?3)",
+                    params![topic, format!("t{topic}"), id],
+                )
+                .unwrap();
+            }
+        }
+        let mut cfg = InteractionConfig {
+            human_id: 100,
+            chat_id: 100,
+            topic_id: 1,
+            telegram_ingress: false,
+            telegram_projection: false,
+            telegram_entry_projection: false,
+            native_workflow_returns: false,
+            native_routed_returns: false,
+            artifact_store: None,
+            private_projection: None,
+            alerts_repair: None,
+            max_active_workers: 2,
+            arbiter_topics: vec![],
+            discover_owned_sessions: false,
+            observer_model: None,
+            independent_topic_workspace: None,
+            topic_workspace_root: None,
+            expression_pack: None,
+            observer_reasoning_effort: None,
+            matrix_targets: vec![],
+            matrix_transport: None,
+            claude_foreground: None,
+            claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
+            goose_foreground: None,
+            muse_foreground: None,
+            qwen_foreground: None,
+            minimax_foreground: None,
+            antigravity_foreground: None,
+            antigravity_matrix_foreground: None,
+            matrix_inbox_channel: None,
+            matrix_mailbox_observation: None,
+            matrix_publication: None,
+            targets: vec![Target {
+                name: "Selected".into(),
+                topic_id: 2,
+                harness: Some(crate::execution::Harness::Claude),
+            }],
+        };
+        let mut worker: crate::interaction::ForegroundConfig = serde_json::from_value(json!({
+            "transport":{"command":["/bin/true"],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/bin/true"]
+        }))
+        .unwrap();
+        worker.interaction_direct = true;
+        cfg.claude_foreground = Some(worker);
+        let merged = store.interaction_profile(&cfg).unwrap();
+        let harness = |topic| {
+            merged
+                .targets
+                .iter()
+                .find(|t| t.topic_id == topic)
+                .unwrap()
+                .harness
+        };
+        assert_eq!(harness(2), Some(crate::execution::Harness::Claude));
+        assert_eq!(harness(3), Some(crate::execution::Harness::Codex));
     }
 
     #[test]

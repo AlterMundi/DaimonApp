@@ -855,10 +855,28 @@ pub(in crate::app) async fn execute_worker(
                         .as_str()
                         .filter(|value| valid_claude_scope(value))
                         .context("Claude preparation omitted its authorization scope")?;
-                    let expected = resume
-                        .iter()
-                        .find(|prior| prior.scope == scope)
-                        .map_or(fresh_native.as_str(), |prior| prior.session_id.as_str());
+                    // The owner-selected worker can attest a new account scope
+                    // for a previously offered native session. The predecessor
+                    // must be one of this attempt's verified continuations.
+                    let prior_scope = frame.get("previousSessionScope");
+                    let expected = if let Some(previous) = prior_scope {
+                        resume
+                            .iter()
+                            .find(|prior| {
+                                previous.as_str() == Some(prior.scope.as_str())
+                                    && prior.scope != scope
+                            })
+                            .context(
+                                "Claude account transition did not match an offered native scope",
+                            )?
+                            .session_id
+                            .as_str()
+                    } else {
+                        resume
+                            .iter()
+                            .find(|prior| prior.scope == scope)
+                            .map_or(fresh_native.as_str(), |prior| prior.session_id.as_str())
+                    };
                     anyhow::ensure!(
                         observed.and_then(Value::as_str) == Some(expected),
                         "Claude preparation returned another native session"
@@ -2332,6 +2350,15 @@ pub(super) async fn recover_claude_console(
         .resident_worker
         .as_ref()
         .context("Resident console is unavailable")?;
+    if receipt_flag == "--console-goal-boundary" {
+        let scope = store.claude_sdk_abort_scope(&input, local, native)?;
+        resident::verify_unconfirmed_claude_goal(resident, attempt, id, native, &scope)?;
+        store.reconcile_unconfirmed_claude_goal(&input, local, attempt, native, &scope)?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            "native_session":native,"goal":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
     if receipt_flag == "--console-interrupt-receipt" {
         let accepted = resident::verify_interrupted_console(resident, attempt, id, native)?;
         store.reconcile_interrupted_claude_console(&input, local, attempt, native, &accepted)?;
@@ -3690,6 +3717,30 @@ pub(super) async fn run_routed_portable(
     }
     if let Some(steering) = steering {
         steering.resolve(&outcome)?;
+    }
+    #[cfg(target_os = "linux")]
+    if engine == ForegroundEngine::Claude
+        && config.resident_worker.is_some()
+        && human_authored
+        && !forwarded
+        && !super::routing::relayed(input)
+        && !input.text.trim_start().starts_with('/')
+        && outcome.is_null()
+        && deliveries.is_empty()
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+    {
+        // Reconcile an already finished native answer before advancing the
+        // topic. The owner receipt path requires the retired broker's exact
+        // original and the native terminal chain; it never submits input.
+        match recover_claude_console(app, input.human_id, &input.id, "--console-terminal-receipt")
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(local_turn=local, cause=%error, "No exact Claude terminal receipt for automatic recovery")
+            }
+        }
     }
     notice_routed_outcome(app, input, local, human_authored, direct_original)?;
     super::topic_publications::wake(app.shared.clone(), input.target);

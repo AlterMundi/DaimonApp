@@ -32,9 +32,11 @@ pub(super) async fn telegram_command(
         || args.starts_with("input reconcile-claude-console-interrupt ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
         || args.starts_with("input reconcile-claude-sdk-quota ")
+        || args.starts_with("input reconcile-claude-console-goal ")
         || args.starts_with("input recover-claude-console-correction ")
         || args.starts_with("input recover-unreleased-claude-console ")
         || args.starts_with("input topic-projects ")
+        || args.starts_with("topics interrupt-turn ")
     {
         bail!("Paired Conversation input controls require the local owner socket");
     }
@@ -122,6 +124,48 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("controller ") {
         return controller::command(app, human, selected).await;
+    }
+    if let Some(selection) = args.strip_prefix("topics interrupt-turn ") {
+        let cfg = super::routing::profile(&app.shared)?;
+        anyhow::ensure!(
+            cfg.human_id == human,
+            "Topic interruption requires its owner"
+        );
+        let mut fields = selection.split_whitespace();
+        let thread_id: i64 = fields.next().context("Missing topic thread ID")?.parse()?;
+        let local_turn: i64 = fields.next().context("Missing local turn ID")?.parse()?;
+        anyhow::ensure!(
+            fields.next().is_none(),
+            "Expected topic thread and local turn IDs"
+        );
+        let key = crate::models::SessionKey {
+            chat_id: cfg.entry().chat_id,
+            thread_id,
+        };
+        anyhow::ensure!(
+            app.shared.store.session_creator(key)? == human,
+            "Topic owner changed"
+        );
+        let worker = app.workers.lock().await.get(&key).cloned();
+        let requested = if let Some(worker) = worker {
+            let cancel = worker.cancel.lock().expect("cancel mutex poisoned");
+            let token = cancel.as_ref().filter(|token| !token.is_cancelled());
+            if let Some(token) = token
+                && app
+                    .shared
+                    .store
+                    .owned_topic_turn_running(key, human, local_turn)?
+            {
+                token.cancel();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        return Ok(json!({"thread_id": thread_id, "local_turn": local_turn,
+            "interruption_requested": requested}));
     }
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
@@ -385,6 +429,18 @@ pub(super) async fn command(
             human,
             &id,
             "--console-interrupt-receipt",
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console-goal ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-goal-boundary",
         )
         .await;
     }

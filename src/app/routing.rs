@@ -336,6 +336,7 @@ pub(super) fn portable_topic(
             .store
             .empty_topic_profile(key, profile.human_id)
             .ok()?
+            .filter(|selected| selected.harness.is_portable())
     {
         let engine = crate::interaction::ForegroundEngine::for_harness(selected.harness)?;
         let worker = profile
