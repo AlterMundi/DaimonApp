@@ -879,9 +879,10 @@ in Claude's MCP form (stdio with an absolute `command`, `args` and `env`, or
 own fields (`hmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
 are refused. `"strictMcpConfig": true` launches with `--strict-mcp-config`,
 so only the selected servers load, whichever pool slot serves the turn.
-A topic in `claude_identity_first_topics` receives the standing identity as
-the console's system prompt, with the session instructions appended, as the
-SDK and Code Mode workers do. See
+An identity-first topic receives the standing identity followed by the
+reviewed operational appendix for the installed CLI (`identity-first/`) as the
+console's system prompt, with the session instructions appended, as the SDK
+and Code Mode workers do. See
 [Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md#the-integrating-conversation).
 
 ### Topic status

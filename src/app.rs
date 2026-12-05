@@ -456,7 +456,8 @@ impl App {
         store.topic_projection_entry_selection(config.interaction.as_ref())?;
         let codex = CodexRunner::new(config.codex.binary.clone())
             .with_shared_app_server(config.codex.shared_app_server)
-            .with_session_profiles(config.codex.session_profiles.clone());
+            .with_session_profiles(config.codex.session_profiles.clone())
+            .with_standing_identity(config.identity_prompt.clone());
         for profile in &config.codex.session_profiles {
             let adoption: Result<()> = async {
                 let Some(session) = store.get_session(profile.key())? else {

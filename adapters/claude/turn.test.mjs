@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createHash } from 'node:crypto';
-import { runClaudeTurn, validContinuitySeed } from './turn.mjs';
+import { operatingAppendix, runClaudeTurn, validContinuitySeed } from './turn.mjs';
 
 const expectedBody = { beingRef: 'fixture-being', embodimentId: 'fixture-body', incarnationId: 'fixture-live', manifestHash: 'fixture-manifest' };
 const status = {
@@ -441,6 +441,23 @@ test('standing identity is first in the system append on fresh and resumed turns
   }
 });
 
+test('the identity-first appendix follows the installed Claude Code version', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'claude-appendix-'));
+  try {
+    for (const version of ['2.1.9', '2.1.300', '2.2.0']) {
+      await writeFile(join(directory, `claude-code-${version}.md`), version);
+    }
+    await writeFile(join(directory, 'claude-code-2.1.300.source.json'), '{}');
+    const url = pathToFileURL(directory + '/');
+    for (const [installed, expected] of [[[2, 1, 300], '2.1.300'], [[2, 1, 331], '2.1.300'],
+      [[2, 1, 10], '2.1.9'], [[1, 0, 0], '2.2.0'], [null, '2.2.0']]) {
+      assert.equal(operatingAppendix('unused', url, installed), expected);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('identity-first mode preserves the native tool options and replaces the preset on resume', async () => {
   let preset;
   let custom;
@@ -459,6 +476,8 @@ test('identity-first mode preserves the native tool options and replaces the pre
   assert.ok(custom.systemPrompt.startsWith('One exact identity.\n'));
   assert.equal(custom.systemPrompt.split('One exact identity.').length, 2);
   assert.match(custom.systemPrompt, /Use Glob and Grep/);
+  const appendix = operatingAppendix(options().profile.binary).trimEnd();
+  assert.ok(custom.systemPrompt.startsWith('One exact identity.\n\n' + appendix + '\n\n'));
   assert.equal(preset.systemPrompt.preset, 'claude_code');
   assert.equal(custom.resume, input.sessionId);
   for (const field of ['tools', 'allowedTools', 'mcpServers', 'permissionMode', 'settings']) {
