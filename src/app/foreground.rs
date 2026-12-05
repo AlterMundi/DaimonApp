@@ -3086,7 +3086,13 @@ pub(super) async fn run_routed_portable(
         .get_session(request.session_key)?
         .filter(|session| session.id == input.target_session)
         .context("Selected topic session changed")?;
-    let selected_profile = store.empty_topic_profile(input.target, input.human_id)?;
+    // The owner-configured target harness supersedes the creation profile. A
+    // topic created for one harness and later moved by its owner (for example
+    // Codex to Claude through the topic migration) keeps no selection from the
+    // harness it no longer runs on.
+    let selected_profile = store
+        .empty_topic_profile(input.target, input.human_id)?
+        .filter(|profile| profile.harness == engine.harness());
     if let Some(profile) = selected_profile.as_ref()
         && matches!(
             engine,
