@@ -93,19 +93,24 @@ pub(super) async fn tool(
     {
         bail!("This native execution has no effective goal delegation");
     }
-    let local = app
-        .workers
-        .lock()
-        .await
-        .get(&key)
-        .and_then(|w| {
-            w.steer
-                .lock()
-                .expect("steer mutex poisoned")
-                .as_ref()
-                .map(|s| s.turn_id)
-        })
-        .context("No current integrating controller execution")?;
+    // A Claude execution was authorized by its exact running turn; a Codex
+    // execution is the worker's current steerable turn.
+    let local = if request.harness.is_portable() {
+        request.local_turn
+    } else {
+        app.workers
+            .lock()
+            .await
+            .get(&key)
+            .and_then(|w| {
+                w.steer
+                    .lock()
+                    .expect("steer mutex poisoned")
+                    .as_ref()
+                    .map(|s| s.turn_id)
+            })
+            .context("No current integrating controller execution")?
+    };
     let actor = LiveTaskActor {
         key,
         human,
@@ -147,7 +152,7 @@ pub(super) async fn tool(
             );
             anyhow::ensure!(
                 super::goals::portable_goal_unavailable(&app.shared, target).is_none(),
-                "Goal controls are not connected for the selected harness"
+                "This target's harness has no native goal RPC: use the goal operation, which sends Claude's /goal or runs the Gateway goal loop"
             );
             let native = app
                 .shared
