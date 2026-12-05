@@ -1534,7 +1534,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if not provider.authorized(human):
             raise HTTPException(403, 'This account has no receiving alert grant')
         view = alerts.snapshot() if alerts is not None else {'state':'not_configured'}
-        result = attention_projection(view)
+        result = attention_projection(view, getattr(alerts, 'notices', None))
         check_binding()
         if not provider.authorized(human):
             raise HTTPException(403, 'Receiving grant unavailable')
@@ -1551,7 +1551,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         except (OSError, sqlite3.Error, ValueError):
             raise HTTPException(503, 'Alerts receiving state unavailable') from None
         authorize(request)
-        return {**result, 'attention':attention_projection(result), 'read_only':True}
+        return {**result, 'attention':attention_projection(result, getattr(alerts, 'notices', None)), 'read_only':True}
 
     @app.get('/api/alerts')
     def incidents(request: Request):
@@ -1561,7 +1561,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         except (OSError, sqlite3.Error, ValueError):
             raise HTTPException(503, 'Alerts receiving state unavailable') from None
         authorize(request)
-        return {**result, 'attention':attention_projection(result), 'csrf': session['csrf']}
+        return {**result, 'attention':attention_projection(result, getattr(alerts, 'notices', None)), 'csrf': session['csrf']}
 
     @app.post('/api/alerts/acknowledge')
     async def acknowledge(request: Request):

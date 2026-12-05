@@ -187,8 +187,9 @@ the existing operator authority after verifying the current binding and destinat
 
 The same `attention_projection` drives the Telegram menu, launcher card/banner
 and Sessions summary. Only open unacknowledged incidents contribute. The compact
-projection includes a count, at most three safe producer summaries and matching
-severity symbols. Resolved history and acknowledgment remain separate from recovery.
+projection includes a count, at most three plain headlines in the human's language
+(the alert lexicon's `headline` with whether the human needs to act) and matching
+severity symbols. Producer summaries stay in the Sessions incident disclosure. Resolved history and acknowledgment remain separate from recovery.
 
 An explicit `alerts.launcher_origins` list enables **only** the read-only
 `POST /api/alerts/attention` route for selected exact HTTPS origins. It validates
