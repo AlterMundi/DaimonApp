@@ -435,31 +435,36 @@ Select one authentication mode in the owner profile:
 Source content cannot select these settings. See
 [Claude plan usage with the Agent SDK](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
 
-For subscription rotation, the SDK worker and resident console accept an
-optional `accountPoolFile` in their owner profiles. Both should select the
-same private JSON with an absolute direct Claude binary, a private
-`stateDirectory` and an ordered `accounts` list. Each account records
-`email` and its private absolute `configurationDirectory`, or `null` for one
-default home login. Optional `drainingAt` and `expiresAt` are UNIX seconds.
-Drain excludes an account from fresh sessions. Expiry excludes it from
-future invocations, including resumed sessions. Neither interrupts an
-already running writer.
+For subscription pooling, the SDK worker accepts an optional
+`accountPoolFile` in its owner profile. It names one private JSON with an
+absolute direct Claude binary, a private `stateDirectory` and an ordered
+`accounts` list. Each account records `email`, its private absolute
+`configurationDirectory` (or `null` for the default home login) and an
+optional `slot` name such as `ai003`; reports use only slot names. Optional
+`drainingAt` and `expiresAt` are UNIX seconds. Drain excludes a slot from
+fresh sessions. Expiry excludes it from every future invocation. Neither
+interrupts an already running writer.
 
-Gateway workers probe first-party login with the selected binary before
-admitting input, record the cursor and native account binding together, and
-skip excluded or unauthenticated accounts. A structured quota receipt with a
-known reset excludes that account until the observed reset. Native sessions
-remain bound to their verified account and credential directory. If that
-account is unavailable, retain the input without submitting it. This
-selection does not qualify moving an existing native session across
-accounts. Keep the previous profile and worker on rollback.
+`account-pool.py` is the host's broker. Every adapter on the host serializes
+on its SQLite state. A fresh session takes the verified slot with the most
+headroom in its observed 5-hour and weekly windows, then the least live load,
+then rotation order. The worker records each provider `rate_limit_event`
+for the bound slot. A rejection with a known reset excludes the slot until
+that reset. A native session stays pinned to its slot.
 
-Log in to each isolated account as the worker user:
+With `"failover": true` in the pool file, a resumed session whose slot is
+limited, expired or logged out is offered the best other slot. The worker
+first proves that Gateway's retained scope was recorded under the pinned slot.
+Only then does the broker copy that session's transcript and session
+directory into the new slot on the same host, verify the copy, move the pin
+and record the transition. The original history stays in place. The broker
+replaces a target copy only when it is an earlier prefix of the same
+transcript. Any other case retains the input without submitting it. Failover
+never replays an uncertain input. It only chooses where the next admitted
+input runs. A pending workspace relocation disables failover for that turn.
 
-```sh
-CLAUDE_CONFIG_DIR="$private_account_directory" claude auth login --claudeai --email "$email"
-CLAUDE_CONFIG_DIR="$private_account_directory" claude auth status
-```
+See [the credential pool runbook](../../docs/claude-credential-pool.md) for
+the inventory, the per-slot report and how a human adds a plan.
 
 Leave `maxBudgetUsd` unset for ordinary use. Gateway then passes neither an
 SDK dollar estimate ceiling nor a maximum number of SDK turns. The provider's

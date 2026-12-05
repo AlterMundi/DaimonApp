@@ -864,15 +864,24 @@ async function main() {
     profile = selectedProfile(topicProfile(profile, topicId), selection);
     let account;
     let poolSelection;
+    let handoff;
     if (profile.accountPoolFile) {
       poolSelection = {
         home: profile.home, workspace: profile.cwd,
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
-        resumed: !!first.resume,
+        resumed: !!first.resume, scope: first.resume?.scope,
+        // A workspace relocation moves history inside one slot; do not combine it with a slot move.
+        allowHandoff: !relocation,
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };
       account = await subscriptionPool(profile, 'select', poolSelection, stop.signal);
+      if (account.reason && account.handoff && first.resume) {
+        // The pinned slot is unavailable and the owner enabled failover. Use
+        // the offered slot only after the retained scope is proven below.
+        handoff = account.handoff;
+        account = handoff.to;
+      }
       if (account.reason) {
         await writeFrame(process.stdout, { ...correlation, type: 'outcome',
           outcome: { phase: 'not_submitted', reason: account.reason,
@@ -957,7 +966,31 @@ async function main() {
           scope: [beforeActive, activeScope].includes(prior.scope) && messaging ? activeScope : continuityScope };
       }
     }
-    const previous = relocated ?? [first.resume, ...alternates].find(prior =>
+    let handedOff;
+    if (handoff) {
+      // Prove that Gateway's retained scope was recorded under the pinned
+      // slot before the broker copies its history into the offered slot.
+      const before = withSubscription(profile, handoff.from);
+      const beforeInputs = [before, binding ?? '', skillScopeRevision(before, skills), foundation,
+        hostTools, fullAccess, scopeController, sessionInstructions];
+      const beforeContinuity = turnScope(...beforeInputs);
+      const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
+      const prior = [first.resume, ...alternates].find(item => item?.sessionId === first.resume.sessionId
+        && [beforeContinuity, beforeActive].includes(item.scope));
+      const committed = prior && await subscriptionPool(profile, 'handoff', {
+        home: profile.home, workspace: profile.cwd, native: prior.sessionId,
+        origin: handoff.from.email, target: handoff.to.email,
+      }, stop.signal);
+      if (!committed || committed.reason || committed.email !== account.email
+          || committed.configurationDirectory !== account.configurationDirectory) {
+        await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: { phase: 'not_submitted',
+          reason: committed?.reason ?? 'claude_pinned_subscription_scope_unavailable' } }, stop.signal);
+        return;
+      }
+      handedOff = { sessionId: prior.sessionId,
+        scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
+    }
+    const previous = handedOff ?? relocated ?? [first.resume, ...alternates].find(prior =>
       prior?.scope === continuityScope || prior?.scope === activeScope);
     if ((account || handoffAcknowledgement) && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
@@ -1124,8 +1157,10 @@ async function main() {
         recoveredHistory = historySeed;
       }
     }
+    const rateLimits = [];
     const outcome = await runClaudeTurn({
       query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions, interruptSignal: targetedInterrupt.signal,
+      ...(account ? { onRateLimit(observation) { if (rateLimits.length < 64) rateLimits.push(observation); } } : {}),
       ...(progressOffered ? { async onProgress(progress) {
         if (!progressSelected) return;
         await writeFrame(process.stdout, { ...correlation, type: 'native_progress', progress }, stop.signal);
@@ -1188,6 +1223,10 @@ async function main() {
     });
     if (outcome.reason === 'claude_resume_session_missing' && previous) {
       outcome.resumeUnavailable = previous;
+    }
+    if (account && rateLimits.length) {
+      await subscriptionPool(profile, 'observe', { native: nativeSessionId, observations: rateLimits },
+        stop.signal).catch(() => {});
     }
     if (account && outcome.phase === 'subscription_limited' && outcome.limit?.resets_at) {
       await subscriptionPool(profile, 'limit', {
