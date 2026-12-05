@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dashboard.alerts import Client, Receiver, Sender, AlertsUnavailable
 from dashboard.alerts_contract import validate
+from dashboard.alert_notice import LEXICON_PATH, Notices, load as load_notices
 from dashboard.app import create_app
 from dashboard.provider import ProviderUnavailable
 from fastapi.testclient import TestClient
@@ -81,7 +82,8 @@ class Receiving(unittest.TestCase):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.config = dict(state_dir=str(self.root / 'receiving'), origin='https://example.test',
             prefix='/sessions', bot_id=123, alerts=dict(enabled=True, base_url=self.base,
-                token_file=str(self.token), receiving_scope='human', adapter_id='telegram', deliver=True))
+                token_file=str(self.token), receiving_scope='human', adapter_id='telegram', deliver=True,
+                human_grace_seconds=0))
         self.provider = NativeProvider()
         self.sender = NoticeSender()
         self.client = Client(self.config['alerts'])
@@ -425,6 +427,9 @@ class Receiving(unittest.TestCase):
         reply = {'ok': True, 'result': {'chat': {'id': 100}, 'message_id': 17}}
         self.assertEqual(sender.send(self.projection)['outcome'], 'delivered')
         self.assertEqual(calls[-1][1]['chat_id'], 100)
+        # The human reads a plain notice; producer text and identifiers stay diagnostic.
+        for diagnostic in (self.projection['summary'], self.projection['action'], 'fixture', 'payment_required'):
+            self.assertNotIn(diagnostic, calls[-1][1]['text'])
         self.assertNotIn('parse_mode', calls[-1][1])
         self.assertNotIn('message_thread_id', calls[-1][1])
         reply = {'ok': True, 'result': {'chat': 'malformed', 'message_id': 17}}
@@ -443,6 +448,97 @@ class Receiving(unittest.TestCase):
         with self.assertRaises(AlertsUnavailable): sender.send(self.projection)
         timer.join()
         self.assertEqual(len(calls), count)
+
+    def attention_incident(self, incident_id, **changes):
+        return {**self.projection, 'producer_id': 'fixture', 'incident_id': incident_id, 'operation_id': 'attention',
+                'phase': 'availability', 'resource_ref': 'gateway-attention-host', 'severity': 'critical',
+                'problem_code': 'service_unavailable', 'summary': 'automatic attention could not be observed.',
+                'action': 'Inspect the Gateway heartbeat status, then resume it through the supported control.',
+                **changes}
+
+    def deliveries_of(self, incident_id):
+        return self.client.call('GET', f'/v1/incidents/fixture/{incident_id}', 'Incident')['deliveries']
+
+    def test_human_notice_is_plain_localized_and_carries_no_diagnostics(self):
+        value = self.attention_incident('attention-1')
+        for language, needle in (('es', 'No hace falta que hagas nada'), ('es-AR', 'No hace falta que hagas nada'),
+                                 ('en', "You don't need to do anything")):
+            text = load_notices(language).render(value)
+            self.assertIn(needle, text)
+            for diagnostic in (value['producer_id'], value['incident_id'], value['resource_ref'], value['phase'],
+                               value['problem_code'], value['summary'], value['action'], 'Processing', 'heartbeat'):
+                self.assertNotIn(diagnostic, text)
+        self.assertIn('Mi atención automática', load_notices('es').render(dict(value, processing_state='resolved')))
+        human = load_notices('es').render(self.projection)
+        self.assertIn('recargá el crédito', human)
+        self.assertNotIn(self.projection['summary'], human)
+        # Unknown languages fall back to the lexicon default, never to code.
+        self.assertEqual(load_notices('xx').language, 'en')
+        # A language added as data alone is selected and complete.
+        data = json.loads(LEXICON_PATH.read_text(encoding='utf-8'))
+        data['languages']['pt'] = {**data['languages']['es'], 'daimon_next': 'Não precisa fazer nada.'}
+        self.assertIn('Não precisa fazer nada.', Notices(data, 'pt-BR').render(value))
+        broken = json.loads(LEXICON_PATH.read_text(encoding='utf-8'))
+        del broken['languages']['es']['daimon_next']
+        with self.assertRaises(ValueError): Notices(broken, 'es')
+        # The receiver adopts the human request language when no explicit one is configured.
+        self.provider.receiver = {'telegram': {'human_request_language': 'es'}}
+        self.assertEqual(self.make_receiver().notices.language, 'es')
+        self.config['alerts']['language'] = 'en'
+        self.assertEqual(self.make_receiver().notices.language, 'en')
+
+    def test_transient_incident_within_grace_never_reaches_the_human(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-1'))
+        self.receiver.tick()
+        self.assertEqual(self.sender.calls, [])
+        self.assertEqual({d['state'] for d in self.deliveries_of('attention-1')}, {'pending'})
+        self.publish(self.attention_incident('attention-1', revision=2, processing_state='resolved'))
+        self.receiver.tick()
+        self.assertEqual(self.sender.calls, [])
+        deliveries = self.deliveries_of('attention-1')
+        self.assertEqual([d['state'] for d in deliveries], ['failed', 'failed'])
+        self.assertTrue(all('message_ref' not in d['receipt'] for d in deliveries))
+        local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertEqual({local[d['delivery_id']]['outcome'] for d in deliveries}, {'withheld'})
+        self.assertEqual({local[d['delivery_id']]['withheld_reason'] for d in deliveries},
+                         {'open_notice_not_shown', 'resolved_within_grace'})
+        # A restart cannot turn a withheld notice into a late send.
+        self.make_receiver().tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls], [])
+
+    def test_persistent_critical_incident_is_told_once_and_its_resolution_follows(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-2'))
+        self.receiver.tick()
+        self.assertEqual(self.sender.calls, [])
+        self.receiver.grace = 0  # The grace period has elapsed with the incident still open.
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls if p['incident_id'] == 'attention-2'],
+                         ['attention-2'])
+        self.publish(self.attention_incident('attention-2', revision=2, processing_state='resolved'))
+        self.receiver.tick()
+        sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-2']
+        self.assertEqual(sent, ['open', 'resolved'])
+
+    def test_daimon_handled_incident_goes_to_the_daimon_report_not_the_human(self):
+        self.publish(self.attention_incident('attention-3', severity='warning'))
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
+        [delivery] = self.deliveries_of('attention-3')
+        self.assertEqual(delivery['state'], 'failed')
+        report = json.loads(self.receiver.daimon_report_path.read_text())
+        self.assertEqual(self.receiver.daimon_report_path.stat().st_mode & 0o077, 0)
+        self.assertEqual(report['schema'], 'telecodex.daimon-alert-report/v1')
+        [item] = report['incidents']  # The human-actionable credit incident is not the daimon's.
+        self.assertEqual((item['incident_id'], item['human_notified']), ('attention-3', False))
+        self.assertIn('Gateway heartbeat', item['action'])
+        self.publish(self.attention_incident('attention-3', revision=2, processing_state='resolved'))
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
+        self.assertEqual(json.loads(self.receiver.daimon_report_path.read_text())['incidents'], [])
 
     def test_bot_rotation_denies_cached_browser_view(self):
         bot_token = self.root / 'bot-token'
