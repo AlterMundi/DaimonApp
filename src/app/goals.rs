@@ -180,6 +180,9 @@ pub(super) fn portable_goal_unavailable(
     shared: &AppShared,
     key: SessionKey,
 ) -> Option<&'static str> {
+    if super::general::claude(shared, key).is_some() {
+        return Some(crate::interaction::ForegroundEngine::Claude.name());
+    }
     super::routing::portable_topic(shared, key).map(|(engine, _)| engine.name())
 }
 

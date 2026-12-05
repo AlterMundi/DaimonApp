@@ -6,9 +6,9 @@ history, a Codex profile with MCP servers, goal store and skills, a console
 profile, an account pool) and exercises what can run without a provider:
 console launch (MCP servers, skills, standing identity, strict selection),
 continuity seed bound and placement, goal preservation, account pool
-assignment and attachment references. Gateway duties that a Claude-served
-entry cannot perform yet are reported as gaps with their code paths; they
-are not exercised. No real message, provider call, Telegram or Matrix
+assignment and attachment references. Gateway duties of a Claude-served
+general are listed with their Rust end-to-end fixtures (run with --rust) or
+reported as gaps with their code paths. No real message, provider call, Telegram or Matrix
 traffic, and no file outside the fixture directory is written.
 
 Exit status 0 means every exercised check behaved as recorded below; the
@@ -34,60 +34,81 @@ CHAT, HUMAN, ENTRY_TOPIC, ENTRY_SESSION = 100, 7, 900, 28
 LONG_HISTORY = 6200
 IDENTITY = 'Fixture standing identity of the same being.'
 
-# Gateway duties of the integrating conversation that depend on Codex today.
-# Each names the code path that would have to accept a Claude-served entry.
-GATEWAY_GAPS = {
+# Gateway duties of the integrating conversation on a Claude-served general.
+# "implemented" duties name the Rust end-to-end fixtures (fixture Claude worker,
+# disposable database, no provider) that exercise them; --rust runs them.
+# "gap" duties name the code path that still serves only Codex.
+# See docs/general-conversation-harness.md and docs/general-conversation-cutover.md.
+GATEWAY_DUTIES = {
     'entry_routing': {
-        'gap': 'The entry is always served by Codex: portable_route() resolves only interaction.targets, '
-               'whose validation refuses the entry topic, and portable_topic() adds only created-topic profiles.',
-        'paths': ['src/interaction.rs InteractionConfig::portable_route', 'src/interaction.rs validate (targets)',
-                  'src/app/routing.rs portable_topic', 'src/interaction.rs codex_visible_handoff',
-                  'src/app/conversation_inputs.rs submit (private Claude route: plain text only)']},
-    'mailbox_intake': {
-        'gap': 'Mail is read and admitted model-free, but admission and the offer to the model need the entry '
-               'Codex thread: mailbox_admit matches sessions.codex_thread_id, heartbeat tick needs it and '
-               'delivers through a Codex dynamic-tool output.',
-        'paths': ['src/store/matrix/inbox.rs mailbox_admit', 'src/app/heartbeat.rs tick',
-                  'src/app/workflows.rs deliver', 'src/app/turns.rs with_tool_output']},
-    'mandatory_echo': {
-        'gap': "The echo of the entry's own exchanges and app inputs is scoped by sessions.codex_thread_id and "
-               'registered only by the Codex runner; portable exchange echo skips input.target == entry.',
-        'paths': ['src/store/topic_publications.rs ENTRY_INPUT_SCOPE / accepted_portable_original_on',
-                  'src/app/turns.rs topic_projection_register', 'src/app/topic_publications.rs enabled']},
-    'heartbeat_attention': {
-        'gap': 'tick/recover_unsent need codex_thread_id and bounded_idle_readiness; returns and heartbeat '
-               'delegation are Codex NativeToolOutput with idle-only admission; no Claude delivery exists.',
-        'paths': ['src/app/heartbeat.rs tick / recover_unsent / recover_terminals', 'src/app/workflows.rs deliver',
-                  'src/app/turns.rs heartbeat_delegation']},
-    'controller': {
-        'gap': 'A non-Codex controller is limited to capabilities, topic_workspace, candidates (no refresh), '
-               'target_inputs, inputs, dispatch, conversation, conversation_part and coordination_graph. '
-               'create, questions, pending_routes, goal_*, workflow_*, matrix_*, heartbeat_* are refused; the '
-               "entry's session_request branch (portable_local) is unreachable behind that filter.",
-        'paths': ['src/app/dialogue.rs portable_operation / tool_call', 'src/app/session_requests.rs tool_call']},
+        'status': 'implemented',
+        'detail': 'interaction.general_harness = "claude" routes app and Telegram text originals of the '
+                  'general through its Claude route, with the general topic and workspace.',
+        'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session',
+                  'fresh_claude_general_is_anchored_and_echoes_its_exchanges'],
+        'paths': ['src/interaction.rs InteractionConfig::general_claude', 'src/app/conversation_inputs.rs submit',
+                  'src/app/conversation_inputs.rs submit_general_telegram', 'src/app/foreground.rs run_portable_turn']},
+    'fresh_binding_anchor': {
+        'status': 'implemented',
+        'detail': 'A fresh Claude general without a Codex thread gets one stable binding anchor at startup.',
+        'tests': ['fresh_claude_general_is_anchored_and_echoes_its_exchanges'],
+        'paths': ['src/store/general_deliveries.rs general_binding_anchor', 'src/app.rs bootstrap']},
     'returns_to_general': {
-        'gap': 'Routed and workflow returns reserve against the entry Codex thread and are injected as a Codex '
-               'tool output or steer; there is no portable return turn.',
-        'paths': ['src/app/workflows.rs returned / attention / deliver',
-                  'src/store/workflows/native_returns.rs workflow_native_link_mode']},
+        'status': 'implemented',
+        'detail': 'Every reserved return becomes one attributed next-turn input of the general session, '
+                  'journaled in general_deliveries; uncertain is never replayed.',
+        'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session',
+                  'one_attributed_delivery_per_attempt_reaches_the_general_session_once',
+                  'a_restart_keeps_unsent_deliveries_and_never_replays_a_sent_one'],
+        'paths': ['src/app/workflows.rs deliver', 'src/app/general.rs deliver_claude',
+                  'src/app/foreground/general_delivery.rs run_general_delivery']},
+    'heartbeat_attention': {
+        'status': 'implemented',
+        'detail': 'Readiness and unsent recovery follow the general harness; heartbeat batches use the same '
+                  'delivery sink and wait for an idle general. A heartbeat-specific fixture is still pending.',
+        'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session'],
+        'paths': ['src/app/general.rs idle_readiness', 'src/app/heartbeat.rs tick / recover_unsent']},
+    'mailbox_intake': {
+        'status': 'implemented',
+        'detail': 'Admission is model-free and keyed by the binding identity (the anchor); offers reach the '
+                  'model inside heartbeat batches through the same sink. Mailbox-specific fixture pending.',
+        'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session'],
+        'paths': ['src/store/matrix/inbox.rs mailbox_admit', 'src/app/heartbeat.rs tick']},
+    'mandatory_echo': {
+        'status': 'implemented',
+        'detail': 'Completed Claude exchanges and duty deliveries are echoed once with their attribution.',
+        'tests': ['fresh_claude_general_is_anchored_and_echoes_its_exchanges'],
+        'paths': ['src/store/topic_publications.rs portable_general_exchange_on / PORTABLE_GENERAL_SCOPE']},
+    'controller': {
+        'status': 'implemented',
+        'detail': 'Every integrating controller operation is open to Claude executions (PR #1289).',
+        'tests': ['claude_integrating_execution_reaches_every_controller_operation'],
+        'paths': ['src/app/dialogue.rs portable_operation / entry_bound']},
     'goal_controls': {
-        'gap': 'Telegram /goal in the entry and the integrator goal tools use the Codex goal RPCs and steer '
-               'channel of the entry; Claude has no native goal pause.',
-        'paths': ['src/app/goals.rs command', 'src/app/goal_controls.rs tool', 'src/codex/goals.rs']},
+        'status': 'gap',
+        'detail': 'The controller goal operation sends Claude /goal; Telegram /goal in the Claude general '
+                  'refuses Codex RPC cleanly but does not yet forward to the Claude route.',
+        'tests': [],
+        'paths': ['src/app/goals.rs command / portable_goal_unavailable']},
     'steer_interrupt': {
-        'gap': 'run_portable_turn passes steering: None for the entry, so follow-ups queue instead of steering '
-               'and aggressive steer is inert; interrupt is a hard cancel only.',
+        'status': 'gap',
+        'detail': 'run_portable_turn passes steering: None; follow-ups queue as next turns.',
+        'tests': [],
         'paths': ['src/app/foreground.rs run_portable_turn', 'src/app/conversation_inputs.rs submit (steer)']},
     'voice_and_files': {
-        'gap': 'Voice and attachments to the entry select Codex; the private Claude route accepts plain text '
-               'only. The console itself passes files as path references (no 4 MiB inline images/PDF).',
-        'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit',
-                  'adapters/claude/code-mode-worker.py contextual_packet']},
+        'status': 'gap',
+        'detail': 'Voice and attachments to the general still select Codex; the Claude route takes text.',
+        'tests': [],
+        'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit']},
     'observer_card_for_entry': {
-        'gap': 'Observer cards are produced for interaction targets only, so a long entry history has no card '
-               'and the continuity seed keeps only the newest bounded exchanges.',
-        'paths': ['src/app/observer.rs', 'scripts/topic_harness_migration.py delta / seed_text']},
+        'status': 'not_required',
+        'detail': 'The fresh Integradora boots from declared sources, not from the old history; no seed or '
+                  'Observer card of IntegradoraCodex is carried.',
+        'tests': [],
+        'paths': ['docs/general-conversation-cutover.md']},
 }
+# Compatibility name for earlier readers.
+GATEWAY_GAPS = {name: duty for name, duty in GATEWAY_DUTIES.items() if duty['status'] == 'gap'}
 
 
 def load(name, path):
@@ -215,7 +236,7 @@ def check(results, duty, status, evidence, exercised=True, paths=()):
                     'paths': list(paths)})
 
 
-def qualify(root):
+def qualify(root, rust_results=None):
     console = load('console_worker', ROOT / 'adapters/claude/console-worker.py')
     cmw = console.cmw
     results, failures = [], []
@@ -316,24 +337,55 @@ def qualify(root):
           paths=['adapters/claude/code-mode-worker.py contextual_packet'])
     check(results, 'quiescence_before_move', 'ok' if readiness['checks']['quiescence']['ok'] else 'gap',
           readiness['checks']['quiescence'], paths=['scripts/topic_harness_migration.py entry_readiness'])
-    for duty, gap in GATEWAY_GAPS.items():
-        check(results, duty, 'gap', gap['gap'], exercised=False, paths=gap['paths'])
-    return {'schema': 'telecodex.integrator-claude-qualification/v1', 'fixture': str(root),
+    for duty, entry in GATEWAY_DUTIES.items():
+        passed = rust_results is not None and entry['tests'] and all(rust_results.get(t) for t in entry['tests'])
+        if rust_results is not None and entry['tests'] and not passed:
+            failures.append(duty)
+        status = ('ok' if passed else entry['status']) if entry['status'] == 'implemented' else entry['status']
+        check(results, duty, status, {'detail': entry['detail'], 'tests': entry['tests']},
+              exercised=bool(passed), paths=entry['paths'])
+    return {'schema': 'telecodex.integrator-claude-qualification/v2', 'fixture': str(root),
             'duties': results, 'unexpected': failures,
-            'ready': not failures and all(r['status'] == 'ok' for r in results)}
+            'ready': not failures and all(r['status'] in ('ok', 'not_required') for r in results)}
+
+
+def full_name(name):
+    """Exact libtest path of a fixture."""
+    return ('store::general_deliveries::tests::' if name.startswith(('one_attributed', 'a_restart'))
+            else 'app::tests::') + name
+
+
+def run_rust(names):
+    """Run the named Rust fixtures (exact names) once; map each to pass/fail."""
+    import subprocess
+    run = subprocess.run(['cargo', 'test', '--locked', '--', '--exact',
+                          *[n for n in names]], cwd=ROOT, capture_output=True, text=True)
+    outcome = {}
+    for line in run.stdout.splitlines():
+        if line.startswith('test ') and ' ... ' in line:
+            name, result = line[5:].split(' ... ', 1)
+            outcome[name.rsplit('::', 1)[-1]] = result.strip() == 'ok'
+    return {name: outcome.get(name, False) for name in names}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--keep', help='fixture directory to create and keep (default: temporary)')
+    parser.add_argument('--rust', action='store_true',
+                        help='also run the Rust end-to-end fixtures of every implemented duty (needs cargo)')
     args = parser.parse_args(argv)
+    rust_results = None
+    if args.rust:
+        names = sorted({t for duty in GATEWAY_DUTIES.values() for t in duty['tests']})
+        rust_results = run_rust([full_name(n) for n in names])
+        rust_results = {k.rsplit('::', 1)[-1]: v for k, v in rust_results.items()}
     if args.keep:
         root = Path(args.keep)
         root.mkdir(parents=True, exist_ok=False, mode=0o700)
-        result = qualify(root)
+        result = qualify(root, rust_results)
     else:
         with tempfile.TemporaryDirectory(prefix='integrator-claude-') as temp:
-            result = qualify(Path(temp))
+            result = qualify(Path(temp), rust_results)
     json.dump(result, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write('\n')
     return 1 if result['unexpected'] else 0

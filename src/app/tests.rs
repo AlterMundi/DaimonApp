@@ -4797,3 +4797,177 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     assert_eq!(status["harness"], "claude");
     assert_eq!(status["deliveries"][0]["phase"], "delivered");
 }
+
+/// A fresh Claude-served general (no Codex thread) gets a stable binding
+/// anchor at startup, takes Telegram text through its Claude route once per
+/// update, and echoes its own exchanges and duty deliveries with attribution.
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_claude_general_is_anchored_and_echoes_its_exchanges() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("fresh.sqlite");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, r#"
+import json, sys
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)), flush=True)
+assert json.loads(sys.stdin.readline())["committed"] is True
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native, text="Answer"))), flush=True)
+"#).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.telegram_entry_projection = true;
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    let anchor = app
+        .shared
+        .store
+        .get_session(entry)
+        .unwrap()
+        .unwrap()
+        .codex_thread_id
+        .unwrap();
+    assert!(anchor.starts_with(crate::store::GENERAL_ANCHOR_PREFIX));
+    // A restart keeps the same anchor.
+    assert_eq!(
+        app.shared.store.general_binding_anchor(entry).unwrap(),
+        anchor
+    );
+
+    let first = conversation_inputs::submit_general_telegram(&app, 100, 4242, "Hola general")
+        .await
+        .unwrap();
+    let again = conversation_inputs::submit_general_telegram(&app, 100, 4242, "Hola general")
+        .await
+        .unwrap();
+    assert_eq!(first["new_input"], true);
+    assert_eq!(again["new_input"], false);
+    assert_eq!(first["id"], again["id"]);
+    let id = first["id"].as_str().unwrap().to_owned();
+    for _ in 0..200 {
+        let status = stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap();
+        if status["claude_reply"].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let echo = app
+        .shared
+        .store
+        .topic_publication_claim(entry, 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo.kind, "portable_general_original");
+    assert_eq!(echo.body, "You · app\n\nHola general");
+    app.shared.store.topic_publication_release(echo.id).unwrap();
+
+    // A duty delivery is echoed with its attribution, not as speech.
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dialogue = uuid::Uuid::now_v7().to_string();
+    let generation = uuid::Uuid::now_v7().to_string();
+    let live = |value: serde_json::Value| {
+        app.shared
+            .store
+            .live_context(100, entry, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    live(json!({"action":"open","dialogue":dialogue,"generation":generation,"binding":binding}));
+    live(
+        json!({"action":"append","dialogue":dialogue,"generation":generation,
+        "source":uuid::Uuid::now_v7().to_string(),"role":"assistant","text":"Spoken","interrupted":true}),
+    );
+    live(
+        json!({"action":"checkpoint_needed","dialogue":dialogue,"generation":generation,
+        "reason":"tokens","tokens":105000,"usage_kind":"observed"}),
+    );
+    let selected = app
+        .shared
+        .store
+        .native_foreground_reserve(100, entry, &dialogue)
+        .unwrap()
+        .unwrap();
+    let delivery =
+        crate::store::general_delivery_id(selected.name, &selected.id, selected.attempts);
+    workflows::deliver(&app, selected).await.unwrap();
+    for _ in 0..200 {
+        if app
+            .shared
+            .store
+            .general_delivery(&delivery)
+            .unwrap()
+            .is_some_and(|r| r.phase == "delivered")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let items = app.shared.store.topic_publication_inventory(100).unwrap()["items"].clone();
+    let kinds: Vec<_> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap().to_owned(),
+                item["preview"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|(kind, _)| kind == "portable_general_original")
+            .count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|(kind, _)| kind == "portable_general_exchange")
+            .count(),
+        2,
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|(_, body)| body.starts_with("Gateway · ")),
+        "{kinds:?}"
+    );
+}

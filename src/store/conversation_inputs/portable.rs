@@ -490,6 +490,23 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
+        if phase == "claude_replied" {
+            let author = if current.voice.is_some() {
+                "Your voice transcript"
+            } else {
+                "You · app"
+            };
+            crate::store::topic_publications::portable_general_exchange_on(
+                &tx,
+                current.human,
+                current.entry,
+                current.session,
+                local,
+                &current.id,
+                author,
+                &current.text,
+            )?;
+        }
         if let Some(limit) = limit {
             tx.execute("UPDATE conversation_inputs SET doc=json_set(doc,'$.subscription_limit',json(?2)) WHERE id=?1",
                 params![input.id, serde_json::to_string(&limit)?])?;
