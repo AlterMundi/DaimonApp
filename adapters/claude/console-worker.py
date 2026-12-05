@@ -947,10 +947,14 @@ def hooks_settings(state):
     hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
+    # Claude Code hands its status line command the account windows; keep them for /status.
+    status = [sys.executable, "-B", str(Path(__file__).with_name("console-statusline.py")),
+              str(state / "statusline.json")]
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
     return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
+            "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
 
 

@@ -672,7 +672,44 @@ function poolWindows(windows) {
     const used = window.status === 'rejected' ? 100
       : Number.isFinite(window.utilization) && window.utilization >= 0 ? Math.min(window.utilization * 100, 100)
         : undefined;
-    if (used !== undefined) limits[name] = { usedPercent: Math.round(used * 10) / 10, resetsAt: window.resetsAt };
+    if (used !== undefined) {
+      limits[name] = { usedPercent: Math.round(used * 10) / 10, resetsAt: window.resetsAt,
+        ...(Number.isSafeInteger(window.observedAt) && window.observedAt > 0 ? { observedAt: window.observedAt } : {}) };
+    }
+  }
+  return Object.keys(limits).length ? limits : undefined;
+}
+
+const CONSOLE_STATE = join(homedir(), '.local/state/dm-claude-console');
+
+/** Windows the console's own status line last reported, with the time each was seen. */
+async function consoleWindows(topicId) {
+  let record;
+  try {
+    record = JSON.parse(await privateBytes(join(CONSOLE_STATE, topicId, 'statusline.json'), 16 * 1024));
+  } catch {
+    return {};
+  }
+  const limits = {};
+  for (const name of ['five_hour', 'seven_day']) {
+    const window = record?.limits?.[name];
+    if (Number.isFinite(window?.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100
+        && Number.isSafeInteger(window.resetsAt) && window.resetsAt * 1000 > Date.now()
+        && Number.isSafeInteger(window.observedAt) && window.observedAt > 0) {
+      limits[name] = { usedPercent: window.usedPercent, resetsAt: window.resetsAt, observedAt: window.observedAt };
+    }
+  }
+  return { limits, sessionId: UUID.test(record?.sessionId ?? '') ? record.sessionId : undefined,
+    model: typeof record?.model === 'string' && MODEL_LABEL.test(record.model) ? record.model : undefined };
+}
+
+/** The newer reading of each window. */
+function newest(...sources) {
+  const limits = {};
+  for (const source of sources) {
+    for (const [name, window] of Object.entries(source ?? {})) {
+      if (!limits[name] || (window.observedAt ?? 0) > (limits[name].observedAt ?? 0)) limits[name] = window;
+    }
   }
   return Object.keys(limits).length ? limits : undefined;
 }
@@ -711,6 +748,30 @@ async function observeStatus(path, request) {
     configDirectory = typeof selected.configurationDirectory === 'string' && isAbsolute(selected.configurationDirectory)
       ? selected.configurationDirectory : join(selected.home, '.claude');
     if (typeof selected.workspace === 'string' && isAbsolute(selected.workspace)) workspace = selected.workspace;
+    const reported = await consoleWindows(request.topicId);
+    let pooled;
+    if (typeof selected.accountPoolFile === 'string' && isAbsolute(selected.accountPoolFile) && request.sessionId) {
+      // A pooled console pins each native session to one slot, as the SDK worker does.
+      const pinned = await subscriptionPool({ accountPoolFile: selected.accountPoolFile }, 'session',
+        { native: request.sessionId, email: base.subscriptionEmail }, AbortSignal.timeout(8000)).catch(() => undefined);
+      if (typeof pinned?.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(pinned.slot)) {
+        status.slot = pinned.slot;
+        status.sameAccount = pinned.sameAccount === true;
+        configDirectory = typeof pinned.configurationDirectory === 'string'
+          ? pinned.configurationDirectory : join(selected.home, '.claude');
+        pooled = poolWindows(pinned.windows);
+      }
+    } else if (base.accountPoolFile && typeof selected.configurationDirectory === 'string') {
+      // A console is pinned to one configuration directory, which is one pool slot.
+      const slot = await subscriptionPool(base, 'config', { configurationDirectory: selected.configurationDirectory,
+        email: selected.subscriptionEmail }, AbortSignal.timeout(8000)).catch(() => undefined);
+      if (slot?.sameAccount === true && typeof slot.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(slot.slot)) {
+        status.slot = slot.slot;
+        pooled = poolWindows(slot.windows);
+      }
+    }
+    status.limits = newest(pooled, reported.limits);
+    if (reported.model && reported.sessionId === request.sessionId) status.model = reported.model;
   } else {
     const profile = topicProfile(base, request.topicId);
     status = { mode: 'sdk', model: label(profile.model), effort: effort(profile.effort),

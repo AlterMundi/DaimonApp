@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 // the persistent console and the Code Mode console. No real login, no model work.
 const executable = fileURLToPath(new URL('gateway-worker.mjs', import.meta.url));
 const helper = fileURLToPath(new URL('account-pool.py', import.meta.url));
+const statusline = fileURLToPath(new URL('console-statusline.py', import.meta.url));
 const native = '627b6f7e-50a1-46ad-90d2-684c5faf97c3';
 const slug = path => path.replace(/[^A-Za-z0-9-]/g, '-');
 const body = { beingRef: 'being-test', embodimentId: 'body-test',
@@ -99,10 +100,12 @@ test('SDK topic status names its pool slot, observed windows and context, never 
         { type: 'user', message: { role: 'user', content: 'next' } },
       ]);
       const observed = await status(root, profile, { topicId: '42', sessionId: native, workspace });
+      const seen = observed.limits.five_hour.observedAt;
+      assert.ok(Math.abs(seen - now) <= 5);
       assert.deepEqual(observed, {
         mode: 'sdk', model: 'sonnet', effort: 'medium', cliVersion: '2.1.140', sameAccount: false, slot: 'ai002',
-        limits: { five_hour: { usedPercent: 38, resetsAt: now + 3600 },
-          seven_day: { usedPercent: 81, resetsAt: now + 86400 } },
+        limits: { five_hour: { usedPercent: 38, resetsAt: now + 3600, observedAt: seen },
+          seven_day: { usedPercent: 81, resetsAt: now + 86400, observedAt: seen } },
         context: { tokens: 52_310 },
       });
       assert.doesNotMatch(JSON.stringify(observed), /example\.test/);
@@ -114,30 +117,117 @@ test('SDK topic status names its pool slot, observed windows and context, never 
     }
   });
 
-for (const codeMode of [false, true]) {
-  test(`${codeMode ? 'Code Mode' : 'persistent'} console topic status reports its own selection`,
-    { timeout: 30_000 }, async () => {
-      const { root, cli, profile, base } = await fixture();
-      try {
-        await privateJson(profile, base);
-        const workspace = join(root, 'console-work');
-        const config = join(root, 'console-config');
-        await mkdir(workspace);
-        await privateDirectory(config);
-        const consoleProfile = join(root, 'console.json');
-        await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: 42, model: 'claude-opus-5-5',
-          effort: 'xhigh', subscriptionEmail: 'home@example.test', configurationDirectory: config, body,
-          ...(codeMode ? { codeMode: true } : {}) });
-        await privateDirectory(join(root, '.config', 'dm-claude-console'));
-        await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { 42: consoleProfile });
-        await transcript(config, workspace, [reply({ input_tokens: 4, cache_read_input_tokens: 90_000,
-          cache_creation_input_tokens: 0, output_tokens: 96 })]);
-        assert.deepEqual(await status(root, profile, { topicId: '42', sessionId: native, workspace: root }), {
-          mode: codeMode ? 'code_mode' : 'console', model: 'claude-opus-5-5', effort: 'xhigh',
-          cliVersion: '2.1.142', sameAccount: true, context: { tokens: 90_100 },
-        });
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    });
-}
+test('persistent console topic status reports its own selection before any usage is seen',
+  { timeout: 30_000 }, async () => {
+    const { root, cli, profile, base } = await fixture();
+    try {
+      await privateJson(profile, base);
+      const workspace = join(root, 'console-work');
+      const config = join(root, 'console-config');
+      await mkdir(workspace);
+      await privateDirectory(config);
+      const consoleProfile = join(root, 'console.json');
+      await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: 42, model: 'claude-opus-5-5',
+        effort: 'xhigh', subscriptionEmail: 'home@example.test', configurationDirectory: config, body });
+      await privateDirectory(join(root, '.config', 'dm-claude-console'));
+      await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { 42: consoleProfile });
+      await transcript(config, workspace, [reply({ input_tokens: 4, cache_read_input_tokens: 90_000,
+        cache_creation_input_tokens: 0, output_tokens: 96 })]);
+      assert.deepEqual(await status(root, profile, { topicId: '42', sessionId: native, workspace: root }), {
+        mode: 'console', model: 'claude-opus-5-5', effort: 'xhigh',
+        cliVersion: '2.1.142', sameAccount: true, context: { tokens: 90_100 },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+test('Code Mode console status names its slot and the windows its own status line reported',
+  { timeout: 30_000 }, async () => {
+    const { root, cli, profile, base } = await fixture();
+    try {
+      const workspace = join(root, 'console-work');
+      const config = join(root, 'ai003', 'config');
+      await mkdir(workspace);
+      await privateDirectory(join(root, 'ai003'));
+      await privateDirectory(config);
+      await privateDirectory(join(root, 'state'));
+      await privateJson(join(root, 'pool.json'), { binary: cli, stateDirectory: join(root, 'state'),
+        accounts: [{ slot: 'ai001', email: 'home@example.test', configurationDirectory: null },
+          { slot: 'ai003', email: 'c@example.test', configurationDirectory: config }] });
+      await privateJson(profile, { ...base, accountPoolFile: join(root, 'pool.json') });
+      const consoleProfile = join(root, 'console.json');
+      await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: '42', model: 'opus',
+        effort: 'medium', subscriptionEmail: 'c@example.test', configurationDirectory: config, codeMode: true, body });
+      await privateDirectory(join(root, '.config', 'dm-claude-console'));
+      await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { 42: consoleProfile });
+      // Claude Code feeds the console's status line; the recorder keeps the account windows.
+      const state = join(root, '.local', 'state', 'dm-claude-console', '42');
+      await privateDirectory(state);
+      const now = Math.floor(Date.now() / 1000);
+      await run('/usr/bin/python3', ['-B', statusline, join(state, 'statusline.json')], {
+        session_id: native, model: { id: 'claude-opus-5-5', display_name: 'Opus' },
+        context_window: { used_percentage: 41, context_window_size: 200_000 },
+        rate_limits: { five_hour: { used_percentage: 23, resets_at: now + 7200 },
+          seven_day: { used_percentage: 64, resets_at: now + 3 * 86400 } },
+      }, {});
+      // A later report without windows keeps the earlier windows and their time.
+      await run('/usr/bin/python3', ['-B', statusline, join(state, 'statusline.json')],
+        { session_id: native, model: { id: 'claude-opus-5-5' } }, {});
+      const observed = await status(root, profile, { topicId: '42', sessionId: native, workspace: root });
+      const seen = observed.limits.five_hour.observedAt;
+      assert.ok(Math.abs(seen - now) <= 5);
+      assert.deepEqual(observed, {
+        mode: 'code_mode', model: 'claude-opus-5-5', effort: 'medium', cliVersion: '2.1.142',
+        sameAccount: false, slot: 'ai003',
+        limits: { five_hour: { usedPercent: 23, resetsAt: now + 7200, observedAt: seen },
+          seven_day: { usedPercent: 64, resetsAt: now + 3 * 86400, observedAt: seen } },
+      });
+      assert.doesNotMatch(JSON.stringify(observed), /example\.test/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+test('pooled Code Mode console status names the slot its native session is pinned to',
+  { timeout: 30_000 }, async () => {
+    const { root, cli, profile, base } = await fixture();
+    try {
+      const workspace = join(root, 'console-work');
+      const slot = join(root, 'ai004', 'config');
+      await mkdir(workspace);
+      await privateDirectory(join(root, 'ai004'));
+      await privateDirectory(slot);
+      await privateDirectory(join(root, 'state'));
+      await privateJson(join(root, 'pool.json'), { binary: cli, stateDirectory: join(root, 'state'),
+        accounts: [{ slot: 'ai001', email: 'home@example.test', configurationDirectory: null },
+          { slot: 'ai004', email: 'd@example.test', configurationDirectory: slot }] });
+      await privateJson(profile, base);
+      const consoleProfile = join(root, 'console.json');
+      await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: '42', model: 'opus',
+        effort: 'high', subscriptionEmail: 'home@example.test', accountPoolFile: join(root, 'pool.json'),
+        codeMode: true, body });
+      await privateDirectory(join(root, '.config', 'dm-claude-console'));
+      await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { 42: consoleProfile });
+      await run('/usr/bin/python3', ['-B', '-c', [
+        'import importlib.util, sys',
+        'spec = importlib.util.spec_from_file_location("pool", sys.argv[1])',
+        'pool = importlib.util.module_from_spec(spec); spec.loader.exec_module(pool)',
+        'with pool.Transaction(pool.load_pool(sys.argv[2])) as db:',
+        '    db.execute("INSERT INTO pins VALUES(?,?,?,?)", (sys.argv[3], "d@example.test", sys.argv[4], sys.argv[5]))',
+      ].join('\n'), helper, join(root, 'pool.json'), native, slot, cli], undefined, {});
+      const now = Math.floor(Date.now() / 1000);
+      await run('/usr/bin/python3', ['-B', helper, 'observe', join(root, 'pool.json')], { native, observations: [
+        { window: 'seven_day', status: 'allowed', utilization: 0.5, resetsAt: now + 86400 }] }, {});
+      await transcript(slot, workspace, [reply({ input_tokens: 1, output_tokens: 9 })]);
+      const observed = await status(root, profile, { topicId: '42', sessionId: native, workspace: root });
+      const seen = observed.limits.seven_day.observedAt;
+      assert.deepEqual(observed, {
+        mode: 'code_mode', model: 'opus', effort: 'high', cliVersion: '2.1.142', sameAccount: false,
+        slot: 'ai004', limits: { seven_day: { usedPercent: 50, resetsAt: now + 86400, observedAt: seen } },
+        context: { tokens: 10 },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });

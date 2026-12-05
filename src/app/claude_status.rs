@@ -43,6 +43,8 @@ pub(super) struct StatusLabels {
     pub code_mode: &'static str,
     pub five_hour: &'static str,
     pub weekly: &'static str,
+    /// The age of a last known reading; {age} is replaced.
+    pub seen_ago: &'static str,
 }
 
 pub(super) const STATUS_EN: StatusLabels = StatusLabels {
@@ -70,12 +72,15 @@ pub(super) const STATUS_EN: StatusLabels = StatusLabels {
     code_mode: "Code Mode",
     five_hour: "5h",
     weekly: "7d",
+    seen_ago: "last seen {age} ago",
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct UsageWindow {
     pub used_percent: f64,
     pub resets_at: i64,
+    /// When the provider reported it; None for a reading taken just now.
+    pub observed_at: Option<i64>,
 }
 
 /// What the selected worker observed for this topic, already bounded.
@@ -113,6 +118,9 @@ fn window(value: &Value, now: i64) -> Option<UsageWindow> {
     Some(UsageWindow {
         used_percent: used,
         resets_at,
+        observed_at: value["observedAt"]
+            .as_i64()
+            .filter(|seen| *seen > 0 && *seen <= now + 60),
     })
 }
 
@@ -227,6 +235,18 @@ pub(super) struct ClaudeStatusView<'a> {
     pub next_selected: bool,
     pub five_hour: Option<UsageWindow>,
     pub weekly: Option<UsageWindow>,
+    pub now: i64,
+}
+
+/// A reading older than this shows when it was seen.
+const FRESH_SECONDS: i64 = 300;
+
+fn age(seconds: i64) -> String {
+    match seconds {
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
 }
 
 fn tokens(count: u64) -> String {
@@ -330,7 +350,15 @@ pub(super) fn format_claude_status(view: &ClaudeStatusView<'_>, labels: &StatusL
     .into_iter()
     .filter_map(|(name, window)| {
         let window = window?;
-        crate::limits::format_window_line(name, window.used_percent, Some(window.resets_at))
+        let mut line =
+            crate::limits::format_window_line(name, window.used_percent, Some(window.resets_at))?;
+        if let Some(seen) = window.observed_at
+            && view.now - seen > FRESH_SECONDS
+        {
+            line.push_str(" · ");
+            line.push_str(&labels.seen_ago.replace("{age}", &age(view.now - seen)));
+        }
+        Some(line)
     })
     .collect::<Vec<_>>();
     if !windows.is_empty() {
@@ -357,6 +385,7 @@ pub(super) fn usage_windows(
         Some(UsageWindow {
             used_percent: 100.0 - available,
             resets_at,
+            observed_at: None,
         })
     };
     let fallback = observation.mode.is_none() || observation.same_account;
@@ -411,6 +440,7 @@ impl super::App {
                 next_selected: next.model_selected || next.effort_selected,
                 five_hour,
                 weekly,
+                now,
             },
             &STATUS_EN,
         ))
@@ -434,7 +464,9 @@ mod tests {
             "console" => json!({"mode":"console","model":"claude-opus-5-5","effort":"xhigh",
                 "cliVersion":"2.1.142","sameAccount":true,"context":{"tokens":90_100}}),
             _ => json!({"mode":"code_mode","model":"claude-opus-5-5","effort":"medium",
-                "cliVersion":"2.1.142","sameAccount":true,"context":{"tokens":640}}),
+                "cliVersion":"2.1.142","sameAccount":false,"slot":"ai003","context":{"tokens":640},
+                "limits":{"five_hour":{"usedPercent":23,"resetsAt":NOW + 7200,"observedAt":NOW - 60},
+                          "seven_day":{"usedPercent":64,"resetsAt":NOW + 259_200,"observedAt":NOW - 1500}}}),
         }
     }
 
@@ -454,6 +486,7 @@ mod tests {
                 next_selected: true,
                 five_hour,
                 weekly,
+                now: NOW,
             },
             &STATUS_EN,
         )
@@ -514,9 +547,29 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_status_names_code_mode_and_omits_another_accounts_usage() {
+    fn code_mode_status_shows_its_slot_and_status_line_windows_with_their_age() {
+        let observation = ClaudeObservation::parse(&fixture("code_mode"), NOW).unwrap();
+        let text = render(&observation, &runtime(), None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "- harness: `Claude Code · Code Mode`");
+        assert!(text.contains("- account slot: `ai003`"), "{text}");
+        let five = lines.iter().find(|l| l.starts_with("🕔 5h")).unwrap();
+        let week = lines.iter().find(|l| l.starts_with("📅 7d")).unwrap();
+        // The console's own account windows, not the SDK account's /usage reading.
+        assert!(
+            five.contains(" 77%") && !five.contains("last seen"),
+            "{five}"
+        );
+        assert!(
+            week.contains(" 36%") && week.ends_with(" · last seen 25m ago"),
+            "{week}"
+        );
+    }
+
+    #[test]
+    fn code_mode_status_omits_another_accounts_usage_when_its_own_is_unknown() {
         let mut value = fixture("code_mode");
-        value["sameAccount"] = json!(false);
+        value.as_object_mut().unwrap().remove("limits");
         let observation = ClaudeObservation::parse(&value, NOW).unwrap();
         let text = render(&observation, &runtime(), None);
         assert!(

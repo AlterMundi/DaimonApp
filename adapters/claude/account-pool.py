@@ -533,13 +533,31 @@ def session_status(pool, native, email=None, now=None):
         if pin is None or pin[0] not in accounts:
             return {}
         windows = {}
-        for window, utilization, resets, status in db.execute(
-                "SELECT window,utilization,resets,status FROM usage WHERE email=?", (pin[0],)):
-            if window not in ("five_hour", "seven_day") or resets is None or resets <= now:
-                continue
-            windows[window] = {"utilization": utilization, "resetsAt": resets, "status": status}
+        windows = current_windows(db, pin[0], now)
     return {"slot": accounts[pin[0]]["slot"], "configurationDirectory": pin[1],
             "sameAccount": email == pin[0], "windows": windows}
+
+
+def current_windows(db, email, now):
+    windows = {}
+    for window, utilization, resets, status, observed in db.execute(
+            "SELECT window,utilization,resets,status,observed FROM usage WHERE email=?", (email,)):
+        if window not in ("five_hour", "seven_day") or resets is None or resets <= now:
+            continue
+        windows[window] = {"utilization": utilization, "resetsAt": resets, "status": status,
+                           "observedAt": observed}
+    return windows
+
+
+def config_status(pool, directory, email=None, now=None):
+    """The slot whose credentials live in this configuration directory, read-only."""
+    now = int(time.time()) if now is None else now
+    for account in named(pool)["accounts"]:
+        if account["configurationDirectory"] == directory:
+            with closing(database(pool)) as db:
+                windows = current_windows(db, account["email"], now)
+            return {"slot": account["slot"], "sameAccount": email == account["email"], "windows": windows}
+    return {}
 
 
 def prepare_slot(pool_path, slot, root=None):
@@ -612,6 +630,8 @@ def main(argv):
         record_usage(pool, request["native"], request.get("observations"))
     elif operation == "session":
         print(json.dumps(session_status(pool, request["native"], request.get("email"))))
+    elif operation == "config":
+        print(json.dumps(config_status(pool, request["configurationDirectory"], request.get("email"))))
     else:
         raise ValueError("Unknown Claude pool operation")
 
