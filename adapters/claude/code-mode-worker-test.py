@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import threading
 import unittest
 from unittest.mock import patch
@@ -116,6 +118,84 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_console_config_follows_the_serving_release_through_a_stable_link(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        release = str(CONSOLE.resolve().parent)
+        with TemporaryDirectory(prefix="claude-console-config-") as root:
+            state = Path(root) / "console"
+            state.mkdir()
+            old = Path(root) / "old-release"
+            old.mkdir()
+            # A console launched by an earlier rollout points at that release.
+            os.symlink(old, state / "adapter")
+            profile = {"home": root, "body": {"beingRef": "being"}, "matrixStatusCommand": ["/bin/true"]}
+            module.refresh_console_config(SimpleNamespace(state=state), profile)
+            link = state / "adapter"
+            self.assertEqual(os.readlink(link), release)
+            servers = json.loads((state / "mcp.json").read_text())["mcpServers"]
+            # The controller server is present even though no turn granted it yet.
+            self.assertEqual(servers["gateway"]["args"],
+                             ["-B", str(link / "code-mode-mcp.py"), str(state / "controller.sock")])
+            self.assertEqual(servers["matrix"]["args"][1], str(link / "console-status-mcp.py"))
+            hooks = json.loads((state / "settings.json").read_text())["hooks"]
+            self.assertIn(str(link / "console-hook.py"), hooks["Stop"][0]["hooks"][0]["command"])
+            written = (state / "mcp.json").read_text() + (state / "settings.json").read_text()
+            self.assertNotIn(release, written)
+            self.assertNotIn(str(old), written)
+            self.assertEqual([path.name for path in state.iterdir() if path.name.startswith(".adapter")], [])
+            # Idempotent within a release; launch writes the same stable form.
+            args, _ = module.mcp_config(profile, state)
+            self.assertEqual(args, ["--mcp-config", str(state / "mcp.json")])
+            self.assertEqual(os.readlink(link), release)
+
+    def test_console_controller_reports_no_open_turn_as_not_sent(self):
+        server = Path(__file__).with_name("code-mode-mcp.py")
+        request = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "interaction_controller", "arguments": {"operation": "capabilities"}}},
+        ]
+        payload = "".join(json.dumps(item) + "\n" for item in request).encode()
+        with TemporaryDirectory(prefix="claude-console-controller-") as root:
+            sock = Path(root) / "controller.sock"
+            absent = subprocess.run(["python3", "-B", str(server), str(sock)], input=payload,
+                                    capture_output=True, timeout=10, check=True)
+            result = json.loads(absent.stdout.splitlines()[1])["result"]
+            self.assertTrue(result["isError"])
+            self.assertIn("nothing was sent", result["content"][0]["text"])
+            # A socket left by an ended turn refuses the call: also not sent.
+            stale = socket.socket(socket.AF_UNIX)
+            stale.bind(str(sock))
+            stale.close()
+            refused = subprocess.run(["python3", "-B", str(server), str(sock)], input=payload,
+                                     capture_output=True, timeout=10, check=True)
+            self.assertIn("nothing was sent",
+                          json.loads(refused.stdout.splitlines()[1])["result"]["content"][0]["text"])
+            sock.unlink()
+            # An open turn relays the call and its reply.
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(str(sock))
+            listener.listen(1)
+            seen = []
+
+            def answer():
+                connection, _ = listener.accept()
+                with connection, connection.makefile("rb") as source:
+                    seen.append(json.loads(source.readline()))
+                    connection.sendall(json.dumps({"isError": False, "content": [
+                        {"type": "text", "text": "catalog"}]}).encode() + b"\n")
+            thread = threading.Thread(target=answer)
+            thread.start()
+            served = subprocess.run(["python3", "-B", str(server), str(sock)], input=payload,
+                                    capture_output=True, timeout=10, check=True)
+            thread.join(5)
+            listener.close()
+            self.assertEqual(seen, [{"operation": "capabilities", "arguments": {}}])
+            self.assertEqual(json.loads(served.stdout.splitlines()[1])["result"],
+                             {"isError": False, "content": [{"type": "text", "text": "catalog"}]})
+
     def test_console_counts_the_latest_usage_for_each_native_request(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)
@@ -1502,8 +1582,7 @@ class ConsoleEntryProfile(unittest.TestCase):
                            strictMcpConfig=True, sharedSkillsDirectory=str(skills),
                            matrixStatusCommand=["/usr/bin/true"])
             command = console.launch_command(profile, str(uuid4()), False, state,
-                                             dict(standingIdentity="Fixture identity.", standingIdentityFirst=True),
-                                             True)
+                                             dict(standingIdentity="Fixture identity.", standingIdentityFirst=True))
             self.assertIn("--strict-mcp-config", command)
             self.assertEqual(command[command.index("--system-prompt") + 1], "Fixture identity.")
             self.assertTrue((state / "shared-skills" / "skills" / "daimon-chat").is_dir())
@@ -1512,7 +1591,7 @@ class ConsoleEntryProfile(unittest.TestCase):
             self.assertEqual(servers["tool"], {"type": "stdio", **extra["tool"]})
             self.assertEqual(servers["docs"], extra["docs"])
             del profile["strictMcpConfig"]
-            self.assertNotIn("--strict-mcp-config", console.launch_command(profile, str(uuid4()), False, state, {}, False))
+            self.assertNotIn("--strict-mcp-config", console.launch_command(profile, str(uuid4()), False, state, {}))
 
     def test_profile_refuses_unsafe_extra_servers(self):
         console = load_console()

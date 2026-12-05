@@ -6,6 +6,13 @@ import socket
 import sys
 
 LIMIT = 128 * 1024
+NO_TURN = ("No Gateway turn holds this console's controller right now, so nothing was sent. "
+           "The controller is available while a Gateway turn that grants it is open in this "
+           "console; native work that continues after that turn has none.")
+
+
+class NotSent(Exception):
+    """The controller socket refused the call before any byte left."""
 
 
 def read_message(stream):
@@ -33,7 +40,10 @@ def call(path, params):
         raise ValueError("Controller arguments exceed bound")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(35)
-        connection.connect(str(path))
+        try:
+            connection.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            raise NotSent from error
         connection.sendall(data + b"\n")
         with connection.makefile("rb") as source:
             result = read_message(source)
@@ -44,7 +54,8 @@ def call(path, params):
 
 def serve(path):
     tools = [{"name": "interaction_controller",
-              "description": "Call the current Gateway turn controller. Discover operations with capabilities.",
+              "description": ("Call the current Gateway turn controller. Discover operations with "
+                              "capabilities. Available only while a Gateway turn that grants it is open."),
               "inputSchema": {"type": "object", "required": ["operation"],
                               "properties": {"operation": {"type": "string"},
                                              "arguments": {"type": "object"}}}}]
@@ -67,6 +78,8 @@ def serve(path):
                 reply["result"] = {}
             else:
                 reply["error"] = {"code": -32601, "message": "Method unavailable"}
+        except NotSent:
+            reply["result"] = {"isError": True, "content": [{"type": "text", "text": NO_TURN}]}
         except (OSError, ValueError):
             reply["result"] = {"isError": True, "content": [{"type": "text",
                 "text": "Controller outcome unconfirmed. Inspect the retained effect before retrying."}]}

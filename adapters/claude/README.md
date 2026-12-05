@@ -891,6 +891,22 @@ profile (default off), a console work turn holds an exclusive lease on its
 workspace. While another topic's console works in the same checkout, a human
 original is committed and waits for the workspace instead of being refused.
 
+### Console hooks, MCP servers and Gateway rollouts
+
+A resident console outlives Gateway rollouts, and Claude reads its settings and
+`mcp.json` only when the console starts. Both therefore name the console's
+stable link `<state>/adapter`, never a release directory. Every turn repoints
+that link at the release serving the turn and rewrites both files, so hooks
+follow the serving release at once and MCP servers do when Claude next starts
+them. Old release directories are then free to remove.
+
+The `gateway` MCP server is always configured. Its `controller.sock` exists
+only while a Gateway turn that grants the controller is open in the console.
+Native work that continues after the turn settles (background agents, task
+notifications, goal check-ins) has no controller; a call then answers that no
+turn holds the controller and that nothing was sent, rather than an
+unconfirmed outcome.
+
 ### Handoff acknowledgement
 
 Selected topics use the ordinary worker protocol for the acknowledgement and
