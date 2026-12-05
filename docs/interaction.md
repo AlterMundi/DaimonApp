@@ -2419,7 +2419,7 @@ file = "/absolute/owner-controlled/identity/checkout/standing-identity.md"
 claude_topics = [123] # Gateway session record IDs
 claude_all_topics = false # true opts in all owned Claude topics, including future ones
 claude_identity_first_topics = [123] # legacy subset, custom system prompt
-identity_first = false # true: identity first for every selected Claude/Codex topic
+identity_first = true # default; false rolls back to the append placement
 identity_first_disabled_topics = [] # per-topic rollback while identity_first = true
 codex_topics = [] # native Codex topics carrying the same file
 codex_all_topics = false
@@ -2453,7 +2453,7 @@ its developer instructions. Antigravity exposes only an append slot. Muse
 exposes `run.system_prompt`, but it stays at `run.system_prompt_append` until
 replacement and readback are verified on a real provider.
 
-`identity_first = true` selects identity first for every selected topic;
+Identity first is the default for every selected topic;
 `identity_first_disabled_topics` and `identity_first = false` roll it back for
 a topic or the whole being. The legacy `claude_identity_first_topics` subset
 still selects Claude topics. For Claude, the identity-first prompt is followed

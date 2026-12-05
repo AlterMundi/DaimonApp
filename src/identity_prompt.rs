@@ -70,10 +70,9 @@ pub(crate) enum IdentityHarness {
     Codex,
 }
 
-/// Off until the paired human confirms the reviewed appendix texts; the
-/// follow-up switch makes identity first the default.
+/// Identity first is the default; `identity_first = false` rolls it back.
 fn default_identity_first() -> bool {
-    false
+    true
 }
 
 /// Reviewed Codex operational appendices: the installed base instructions
@@ -455,10 +454,7 @@ mod tests {
                 .unwrap()
                 .identity_first
         };
-        let default = load("");
-        assert!(!first(&default, IdentityHarness::Claude, Some(5)));
-        assert!(!default.for_codex(5).unwrap().unwrap().identity_first);
-        let on = load("identity_first = true\n");
+        let on = load("");
         assert!(first(&on, IdentityHarness::Claude, Some(5)));
         assert!(!first(&on, IdentityHarness::Muse, Some(5)));
         assert!(!first(&on, IdentityHarness::Antigravity, Some(5)));
