@@ -466,6 +466,17 @@ input runs. A pending workspace relocation disables failover for that turn.
 See [the credential pool runbook](../../docs/claude-credential-pool.md) for
 the inventory, the per-slot report and how a human adds a plan.
 
+The resident console selects from the same pool file through `account-pool.py`
+when its owner profile names `accountPoolFile`. It pins each native session to
+its verified slot and records structured quota refusals there.
+
+Log in to each isolated account as the worker user:
+
+```sh
+CLAUDE_CONFIG_DIR="$private_account_directory" claude auth login --claudeai --email "$email"
+CLAUDE_CONFIG_DIR="$private_account_directory" claude auth status
+```
+
 Leave `maxBudgetUsd` unset for ordinary use. Gateway then passes neither an
 SDK dollar estimate ceiling nor a maximum number of SDK turns. The provider's
 quota and the existing Gateway worker deadline still apply. An operator may

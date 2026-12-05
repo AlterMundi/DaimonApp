@@ -110,3 +110,16 @@ work and ambiguous ACK. Check that completed helper answers remain readable
 while the caller cannot run. Then observe the first real provider-bound
 continuation on the selected paired Claude receiver with its existing model
 and account. Source or fixture evidence alone is not operational adoption.
+
+A released console can also report `console_native_goal_unverified` after a
+local goal command timed out at an idle prompt. The local owner can run
+`input reconcile-claude-console-goal INSTRUCTION_UUID` to verify the exact
+retired attempt and release the resume fence for future inputs. The original
+goal's result remains uncertain. The command neither repeats it nor changes
+the native goal.
+
+For a resident turn that has stalled, the owner socket accepts
+`topics interrupt-turn THREAD_ID LOCAL_TURN_ID`. It targets the exact
+running collector and reports whether it requested interruption. Check
+the native terminal receipt separately. It does not alter native goals
+or withdraw work on other topics.

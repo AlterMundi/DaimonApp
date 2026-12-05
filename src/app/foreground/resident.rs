@@ -19,50 +19,92 @@ pub(super) fn verify_console_receipt_boundary(
     input_id: &str,
     native: &str,
 ) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags, params};
+    use rusqlite::{Connection, OpenFlags};
     let path = config
         .state_root
         .join(attempt.simple().to_string())
         .join("journal.sqlite");
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let frame = |table: &str, seq| -> Result<Value> {
-        let bytes: Vec<u8> = db.query_row(
-            &format!("SELECT CAST(frame AS BLOB) FROM {table} WHERE seq=?1"),
-            params![seq],
-            |row| row.get(0),
-        )?;
-        Ok(serde_json::from_slice(&bytes)?)
+    // A controller reply is part of collecting the original, not a new
+    // native submission. Retain its exact call/reply pair in the proof.
+    let read_frames = |sql: &str| -> Result<Vec<Value>> {
+        let mut query = db.prepare(sql)?;
+        let rows = query.query_map([BROKER_FRAME_BYTES], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(serde_json::from_slice(&row?)?)).collect()
     };
-    let start = frame("input", 1)?;
-    let decision = frame("input", 2)?;
-    let prepared = frame("output", 1)?;
-    let attempt = attempt.to_string();
-    for evidence in [&start, &decision, &prepared] {
-        ensure!(
-            evidence["schema"] == "daimon-gateway.claude-turn/v2"
-                && evidence["inputId"] == input_id
-                && evidence["sessionId"] == attempt,
-            "Terminal recovery has a different resident attempt"
-        );
-    }
+    let input = read_frames(
+        "SELECT CAST(frame AS BLOB) FROM input
+        WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 33",
+    )?;
+    let output = read_frames(
+        "SELECT CAST(frame AS BLOB) FROM output
+        WHERE length(frame)<=?1 ORDER BY seq LIMIT 33",
+    )?;
     let closed: bool = db.query_row(
-        "SELECT (SELECT count(*) FROM input)=2
-             AND (SELECT count(*) FROM input WHERE status='written')=2
-             AND (SELECT count(*) FROM output)=1
+        "SELECT (SELECT count(*) FROM input)=?1
+             AND (SELECT count(*) FROM output)=?2
+             AND (SELECT count(*) FROM terminal)=1
              AND (SELECT count(*) FROM terminal WHERE status='exited')=1",
-        [],
+        (input.len(), output.len()),
         |row| row.get(0),
     )?;
     ensure!(
-        closed
-            && start["type"] == "start"
-            && decision["type"] == "submission_decision"
-            && decision["committed"] == true
-            && prepared["type"] == "prepare_submission"
-            && prepared["nativeSessionId"] == native,
+        closed && console_terminal_frames(&input, &output, input_id, &attempt.to_string(), native),
         "Terminal recovery requires one committed original and a retired collector"
     );
     Ok(())
+}
+
+fn console_terminal_frames(
+    input: &[Value],
+    output: &[Value],
+    original: &str,
+    attempt: &str,
+    native: &str,
+) -> bool {
+    let ([start, decision, replies @ ..], [prepared, events @ ..]) = (input, output) else {
+        return false;
+    };
+    if input.len() > 32
+        || output.len() > 32
+        || input.iter().chain(output).any(|frame| {
+            frame["schema"] != "daimon-gateway.claude-turn/v2"
+                || frame["inputId"] != original
+                || frame["sessionId"] != attempt
+        })
+        || start["type"] != "start"
+        || decision["type"] != "submission_decision"
+        || decision["committed"] != true
+        || prepared["type"] != "prepare_submission"
+        || prepared["nativeSessionId"] != native
+    {
+        return false;
+    }
+    let mut calls = Vec::new();
+    let mut ready = false;
+    let mut accepted = false;
+    for frame in events {
+        match frame["type"].as_str() {
+            Some("steer_ready") if !ready => ready = true,
+            Some("input_accepted") if !accepted && frame["nativeSessionId"] == native => {
+                accepted = true;
+            }
+            Some("controller_call") if frame["nativeSessionId"] == native => {
+                let Some(id) = frame["callId"].as_u64().filter(|id| *id > 0) else {
+                    return false;
+                };
+                if calls.last().is_some_and(|previous| *previous >= id) {
+                    return false;
+                }
+                calls.push(id);
+            }
+            _ => return false,
+        }
+    }
+    replies.len() == calls.len()
+        && replies.iter().zip(calls).all(|(reply, call)| {
+            reply["type"] == "controller_reply" && reply["callId"].as_u64() == Some(call)
+        })
 }
 
 /// Recover a single correction absorbed by a console command after its collector closed.
@@ -285,7 +327,7 @@ fn retired_console_frames(
     ensure!(
         written.len() < 129
             && observed.len() < 129
-            && written.len() >= 3
+            && written.len() >= 2
             && !observed.is_empty()
             && written
                 .iter()
@@ -444,6 +486,71 @@ pub(super) fn verify_retired_claude_sdk(
 
 /// A terminal quota result retires the SDK writer even when work and steers
 /// ran before the limit. This verifies a boundary, never the earlier effects.
+/// Confirm a retired local goal command without inferring whether Claude
+/// installed the goal. This only permits a later, distinct input to resume.
+pub(super) fn verify_unconfirmed_claude_goal(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let (input, output) = retired_console_frames(config, attempt, root)?;
+    unconfirmed_claude_goal(&input, &output, native, scope)
+}
+
+fn unconfirmed_claude_goal(
+    input: &[Value],
+    output: &[Value],
+    native: &str,
+    scope: &str,
+) -> Result<()> {
+    let [start, decision] = input else {
+        anyhow::bail!("A goal receipt cannot retire pending steers");
+    };
+    let [prepared, ready, terminal] = output else {
+        anyhow::bail!("Expected a retired, unconfirmed native goal command");
+    };
+    ensure!(
+        start["type"] == "start"
+            && start["nativeGoalCommand"] == true
+            && start["resume"] == json!({"sessionId":native,"scope":scope})
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && prepared["sessionScope"] == scope
+            && ready["type"] == "steer_ready"
+            && terminal["type"] == "outcome"
+            && terminal["outcome"]["phase"] == "uncertain"
+            && terminal["outcome"]["sessionId"] == native
+            && terminal["outcome"]["reason"] == "console_native_goal_unverified"
+            && terminal["outcome"]["steerSubmitted"] == json!([]),
+        "No released idle console goal boundary for this native scope"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unconfirmed_goal_retires_only_a_released_local_command_without_steers() -> Result<()> {
+    let input = vec![
+        json!({"type":"start","nativeGoalCommand":true,"resume":{"sessionId":"native","scope":"scope"}}),
+        json!({"type":"submission_decision","committed":true}),
+    ];
+    let mut output = vec![
+        json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope"}),
+        json!({"type":"steer_ready"}),
+        json!({"type":"outcome","outcome":{"phase":"uncertain","sessionId":"native",
+               "reason":"console_native_goal_unverified","steerSubmitted":[]}}),
+    ];
+    unconfirmed_claude_goal(&input, &output, "native", "scope")?;
+    assert!(unconfirmed_claude_goal(&input, &output, "native", "different").is_err());
+    output[2]["outcome"]["steerSubmitted"] = json!(["steer"]);
+    assert!(unconfirmed_claude_goal(&input, &output, "native", "scope").is_err());
+    Ok(())
+}
+
 pub(super) fn verify_claude_sdk_quota_terminal(
     config: &ResidentWorkerConfig,
     attempt: uuid::Uuid,
@@ -495,9 +602,16 @@ fn sdk_quota_terminal(input: &[Value], output: &[Value], native: &str, scope: &s
         .into_iter()
         .flatten()
         .collect();
+    // A broker write is not native acceptance. The reaped terminal is a
+    // writer boundary even when queued steers never reached the SDK. Preserve
+    // those inputs' existing dispositions; this proof grants only a resume.
+    let reported = terminal["outcome"]["steerSubmitted"]
+        .as_array()
+        .context("SDK quota outcome omitted its native steer ledger")?;
+    let mut written = submitted.iter();
     ensure!(
-        accepted == submitted
-            && terminal["outcome"]["steerSubmitted"] == json!(submitted)
+        accepted.iter().copied().eq(reported.iter())
+            && reported.iter().all(|id| written.any(|wire| *wire == id))
             && submitted.iter().all(|id| id.as_str().is_some_and(
                 |id| uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
             ))
@@ -506,7 +620,7 @@ fn sdk_quota_terminal(input: &[Value], output: &[Value], native: &str, scope: &s
                 .collect::<std::collections::HashSet<_>>()
                 .len()
                 == submitted.len(),
-        "SDK quota journal has an unresolved steer"
+        "SDK quota journal has an unresolved native steer",
     );
     Ok(())
 }
@@ -520,6 +634,7 @@ fn sdk_quota_boundary_requires_the_exact_terminal_and_all_steers() -> Result<()>
         json!({"type":"submission_decision","committed":true}),
         json!({"type":"controller_reply"}),
         json!({"type":"steer","id":steer}),
+        json!({"type":"steer","id":"3a29903d-f42c-4ac3-8be8-88f2c56caffa"}),
     ];
     let prepared =
         json!({"type":"prepare_submission","nativeSessionId":native,"sessionScope":"exact"});
@@ -1082,6 +1197,58 @@ fn collect(
 #[cfg(test)]
 mod unreleased_console_tests {
     use super::*;
+
+    #[test]
+    fn console_terminal_recovery_keeps_matched_controller_receipts() {
+        let frame = |kind: &str, extra: Value| {
+            let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+                "type":kind,"inputId":"original","sessionId":"attempt"});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            frame
+        };
+        let mut input = vec![
+            frame("start", json!({})),
+            frame("submission_decision", json!({"committed":true})),
+            frame("controller_reply", json!({"callId":1})),
+        ];
+        let output = vec![
+            frame("prepare_submission", json!({"nativeSessionId":"native"})),
+            frame("steer_ready", json!({})),
+            frame("input_accepted", json!({"nativeSessionId":"native"})),
+            frame(
+                "controller_call",
+                json!({"nativeSessionId":"native","callId":1}),
+            ),
+        ];
+        assert!(console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+        assert!(console_terminal_frames(
+            &input[..2],
+            &output[..1],
+            "original",
+            "attempt",
+            "native"
+        ));
+        assert!(!console_terminal_frames(
+            &input[..2],
+            &output,
+            "original",
+            "attempt",
+            "native"
+        ));
+        input[2]["callId"] = json!(2);
+        assert!(!console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+        input[2] = frame("steer", json!({"callId":1}));
+        assert!(!console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+    }
 
     #[test]
     fn sdk_abort_proof_rejects_an_existing_outcome_or_a_different_scope() -> Result<()> {

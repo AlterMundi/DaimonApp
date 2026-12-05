@@ -195,9 +195,16 @@ fn destination_on(
     let profile = super::creation::empty_topic_profile_on(conn, target, human)?;
     let (revision, native) = if let Some(profile) = profile {
         let generation = super::presentation::entry_binding(conn, human, target, id)?;
+        let (domain, native) = if profile.harness.is_portable() {
+            ("portable-session-destination/v1", None)
+        } else {
+            // The initial selected destination remains valid as its first native
+            // thread binds. Reset or replacement changes the generation.
+            ("profiled-codex-session-destination/v1", native)
+        };
         (
             digest(json!([
-                "portable-session-destination/v1",
+                domain,
                 human,
                 entry_binding,
                 id,
@@ -206,7 +213,7 @@ fn destination_on(
                 profile,
                 epoch
             ])),
-            None,
+            native,
         )
     } else if let Some(native) = native {
         (
@@ -839,6 +846,8 @@ impl Store {
                 .as_ref()
                 .is_some_and(|focus| focus.native.is_none())
             && route.is_none()
+            && !super::creation::empty_topic_profile_on(&tx, target, human)?
+                .is_some_and(|selected| selected.harness == crate::execution::Harness::Codex)
         {
             bail!("Selected portable route is no longer available");
         }

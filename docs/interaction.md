@@ -40,9 +40,12 @@ Use the same creation reference when inspecting an attempt.
 
 ### Create an empty topic with a selected worker
 
-When `create.empty_profile` advertises `owner-selected-worker/v3`, submit
+When `create.empty_profile` advertises `owner-selected-worker/v4`, submit
 the exact human original, title and reason, an empty `context_selectors`
 list, and an `empty_profile` selecting an installed direct worker.
+For Codex, Gateway allocates a permanent topic workspace. Omit both model
+fields for the receiving defaults, or supply an exact model and effort from
+the signed-in Codex catalog. The older v3 capability lacks Codex selection.
 For Antigravity, include the exact configured `model` and `effort`. For
 Claude, Qwen and MiniMax, specify only `harness`. Their owner-installed
 profiles select the account and model. Claude requires a direct worker with
@@ -64,8 +67,11 @@ the command requires an exact Telegram original delivered through an accepted
 first-hop handoff to the current integrating conversation. To select a directly
 incorporated Telegram original from an owned topic in the same forum, also
 supply its numeric `origin_topic`. Gateway verifies the original's native
-receipt, current binding and holds. A failed answer can still have a
-verified input receipt. The current integrating entry stays the
+receipt, current binding and holds. A routed Claude root can prove
+acceptance from its exact retained instruction and native turn. This path
+requires an authenticated direct Telegram original and rejects forwards,
+session-authored handoffs, withdrawn originals and superseded topic bindings.
+A failed answer can still have a verified input receipt. The current integrating entry stays the
 owner of the new topic. Both paths use the same creation journal and reserve
 one creation per original. Neither can import observer context or send the
 original to the new topic. Use `--control CONFIG creation status-original UPDATE`
@@ -1123,6 +1129,22 @@ at submission. Inputs with native acceptance or uncertain exposure cannot be
 recovered this way. Check native acceptance before selecting the next original.
 Queue admission and Telegram delivery have separate receipts.
 
+The persistent Claude console uses the socket owned by its systemd unit for
+both liveness checks and input. It confirms a newly visible terminal draft
+before pressing Enter and requires native acceptance evidence. An idle console
+that cannot confirm the draft or acceptance returns an uncertain outcome so the
+owning turn can release its worker. Keep the original and inspect its native
+receipt before attempting recovery. The same rules apply in Code Mode and the
+ordinary console. The SDK validates an older restricted turn against its exact
+account, body, workspace and instructions even when the topic and worker
+directories are already the same.
+
+If a resident collector exits after a human original and without a result,
+Gateway checks once for an exact finished native answer before releasing the
+topic. A matching terminal chain can recover the reply in place, including when
+the broker recorded complete controller call/reply pairs. A second native input
+or incomplete evidence leaves the outcome unresolved.
+
 A legacy Code Mode attempt can retain an uncertain reply after the console
 has confirmed a targeted interruption. The local owner can run
 `--control CONFIG input reconcile-claude-console-interrupt INSTRUCTION` for the
@@ -1142,8 +1164,8 @@ message may use the pinned session after reconciliation.
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
 Gateway checks the released resident journal for the exact committed native
-session and scope, a terminal quota result, and acceptance of every written
-steer. This makes the session eligible to continue from a different original.
+session and scope, a terminal quota result, and acceptance of every steer the SDK reports it
+submitted. Broker writes outside that ledger retain their prior dispositions. This makes the session eligible to continue from a different original.
 The earlier work and reply remain uncertain. The command performs no native
 submission.
 

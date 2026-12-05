@@ -115,6 +115,51 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_console_counts_the_latest_usage_for_each_native_request(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native, first, final = (str(uuid4()) for _ in range(3))
+        rows = [
+            dict(type="assistant", sessionId=native, requestId="one", uuid=first,
+                 message={"usage": {"input_tokens": 2, "output_tokens": 1}}),
+            dict(type="assistant", sessionId=native, requestId="one", uuid=final,
+                 message={"usage": {"input_tokens": 2, "output_tokens": 5,
+                                    "cache_read_input_tokens": 7}}),
+        ]
+        self.assertEqual(module.turn_usage(rows, native),
+                         {"resultId": final, "inputTokens": 2, "outputTokens": 5,
+                          "cacheReadInputTokens": 7, "cacheCreationInputTokens": 0})
+
+    def test_console_submits_a_new_visible_draft_once(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        console = module.Console.__new__(module.Console)
+        packet = "[Gateway original fixture]\nWork."
+        old_draft = "❯ [Pasted text #1 +2 lines]"
+        new_draft = "❯ [Pasted text #2 +2 lines]"
+        with TemporaryDirectory() as directory:
+            console.state = Path(directory)
+            with (
+                patch.object(console, "screen", side_effect=[old_draft, old_draft, new_draft, new_draft]),
+                patch.object(console, "tmux"),
+                patch.object(console, "key") as key,
+                patch.object(module.time, "sleep"),
+                patch.object(module.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2]),
+            ):
+                self.assertTrue(console.paste(packet))
+                key.assert_called_once_with("Enter")
+            with (
+                patch.object(console, "screen", return_value=old_draft),
+                patch.object(console, "tmux"),
+                patch.object(console, "key") as key,
+                patch.object(module.time, "sleep"),
+                patch.object(module.time, "monotonic", side_effect=[0, 0, 6]),
+            ):
+                self.assertFalse(console.paste(packet))
+                key.assert_not_called()
+
     def test_console_confirms_code_mode_only_when_selected(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)
@@ -200,9 +245,9 @@ def paste(packet):
     ]
     transcript.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
 
-console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+console = SimpleNamespace(state=state, owned_server=lambda: True,
                           running_session=lambda: native, screen=lambda: "", paste=paste,
-                          server_alive=lambda: True)
+                          server_alive=lambda: True, working=lambda: False)
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
@@ -227,7 +272,7 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                     self.assertEqual(read(child)["type"], "input_accepted")
                     result = read(child)["outcome"]
                     self.assertEqual(result, dict(phase="completed", sessionId=native,
-                                                  text="Native answer"))
+                                                  text="Native answer", steerSubmitted=[]))
                     self.assertEqual(child.wait(timeout=4), 0)
                 finally:
                     if child.poll() is None:
@@ -306,7 +351,7 @@ def paste(packet):
     (state / (name + ".tmp")).write_text(packet)
     (state / (name + ".tmp")).rename(state / name)
 
-console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+console = SimpleNamespace(state=state, owned_server=lambda: True,
                           running_session=lambda: native, screen=lambda: "", paste=paste,
                           server_alive=lambda: True, native_pid=lambda: fake.pid,
                           key=lambda name: (state / "escape").write_text(name), working=lambda: False)
@@ -373,7 +418,7 @@ row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "to
 # The queued correction joins the same native turn at this tool boundary.
 steer = wait_for("steer")
 row(type="attachment", attachment={"type": "queued_command", "prompt": steer})
-answer = row(type="assistant", message={"content": "tool exit %d after %.1fs; correction applied" % (code, elapsed),
+answer = row(type="assistant", requestId="req_fixture_final_answer", message={"content": "tool exit %d after %.1fs; correction applied" % (code, elapsed),
                                         "stop_reason": "end_turn"})
 summary = row(type="system", subtype="stop_hook_summary", preventedContinuation=False)
 row(type="system", subtype="turn_duration")
@@ -999,7 +1044,7 @@ def stop():
 def start(command, workspace, env):
     events.append(["start", workspace, worker.cmw.workspace_transcript(config, str(old), native).exists()])
     running["alive"] = True
-console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+console = SimpleNamespace(state=state, owned_server=lambda: True,
                           running_session=lambda: native, screen=lambda: "", paste=paste,
                           server_alive=lambda: running["alive"], working=lambda: False, stop=stop,
                           start=start, ready=lambda **_: True,
@@ -1038,7 +1083,7 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
                     self.assertEqual(prepared["workspace"], str(new))
                     send(child, dict(**coords, type="submission_decision", committed=True))
                     self.assertEqual(read(child)["outcome"],
-                                     dict(phase="completed", sessionId=native, text="Native answer"))
+                                     dict(phase="completed", sessionId=native, text="Native answer", steerSubmitted=[]))
                     self.assertEqual(child.wait(timeout=4), 0)
                 finally:
                     if child.poll() is None:
