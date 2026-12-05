@@ -4459,3 +4459,167 @@ async fn topic_continuity_seed_is_an_owner_local_operation() {
     );
     assert!(creation::continuity_owner_command(&app, 100, "stage 13").is_err());
 }
+
+/// Every integrating controller operation is reachable from a Claude
+/// execution of the entry: the gate admits it and the owner checks bind it to
+/// the entry's identity, as for Codex. Domain checks still apply per call.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_integrating_execution_reaches_every_controller_operation() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("controller.sqlite");
+    let log = root.path().join("replies.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, r#"
+import json, sys
+log = sys.argv[1]
+calls = json.loads(sys.argv[2])
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+native = first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)), flush=True)
+assert json.loads(sys.stdin.readline()) == dict(ids, type="submission_decision", committed=True)
+for number, (operation, arguments) in enumerate(calls, start=1):
+    if arguments.get("input_ref") == "$self":
+        arguments["input_ref"] = first["inputId"]
+    print(json.dumps(dict(ids, type="controller_call", nativeSessionId=native, callId=number,
+                          operation=operation, arguments=arguments)), flush=True)
+    reply = json.loads(sys.stdin.readline())
+    with open(log, "a") as f:
+        f.write(json.dumps(dict(operation=operation, success=reply["success"], text=reply["text"])) + "\n")
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native, text="Done"))), flush=True)
+"#).unwrap();
+    let calls = json!([
+        ["capabilities", {}],
+        ["pending_routes", {}],
+        ["creation_status", {"input_ref": "$self"}],
+        ["questions", {"input_ref": "$self"}],
+        ["goal_inspect", {"selector": "t5"}],
+        ["goal_status", {"id": uuid::Uuid::now_v7().to_string()}],
+        ["heartbeat_control", {"action": "status"}],
+        ["workflow_status", {"workflow": uuid::Uuid::now_v7().to_string()}],
+        ["matrix_status", {"request_id": uuid::Uuid::now_v7().to_string()}],
+        ["candidates", {"mode": "refresh", "selectors": ["t5"]}],
+        ["resolve_route", {"pending_input": uuid::Uuid::now_v7().to_string(), "input_ref": "$self", "selector": "t5"}],
+        ["create", {}],
+        ["goal", {"action": "status", "parent_instruction": uuid::Uuid::now_v7().to_string(), "request_id": "goal-1", "selector": "t5"}],
+    ]);
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.targets = serde_json::from_value(json!([{"name":"work","topic_id":5}])).unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,calls.to_string()],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "entry-native")
+        .unwrap();
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = uuid::Uuid::now_v7().to_string();
+    stopping::command(
+        &app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":binding,"id":id,"text":"Coordinate the work","target":"claude"})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    for _ in 0..400 {
+        let status = stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap();
+        if status["claude_reply"].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let replies: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        replies.len(),
+        calls.as_array().unwrap().len(),
+        "{replies:#?}"
+    );
+    for reply in &replies {
+        let text = reply["text"].as_str().unwrap();
+        assert!(
+            !text.contains("unavailable for this execution")
+                && !text.contains("Controller execution is unavailable")
+                && !text.contains("outside the integrating conversation")
+                && !text.contains("native binding changed")
+                && !text.contains("No current integrating controller execution")
+                && !text.contains("Unsupported local session tool")
+                && !text.contains("Operation is unavailable for this work session"),
+            "{}: {text}",
+            reply["operation"]
+        );
+    }
+    let by = |name: &str| {
+        replies
+            .iter()
+            .find(|r| r["operation"] == name)
+            .unwrap()
+            .clone()
+    };
+    let capabilities: serde_json::Value =
+        serde_json::from_str(by("capabilities")["text"].as_str().unwrap()).unwrap();
+    for operation in [
+        "create",
+        "pending_routes",
+        "questions",
+        "goal_prepare",
+        "heartbeat_control",
+        "workflow_status",
+    ] {
+        assert!(
+            capabilities["operations"].get(operation).is_some() || operation == "workflow_status",
+            "{operation}"
+        );
+    }
+    for operation in ["pending_routes", "creation_status", "heartbeat_control"] {
+        assert_eq!(
+            by(operation)["success"],
+            true,
+            "{operation}: {}",
+            by(operation)["text"]
+        );
+    }
+}
