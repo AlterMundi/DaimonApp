@@ -6856,7 +6856,7 @@ model = "ignored-tui-field"
         session.session_prompt = Some("Topic instructions.".into());
 
         let mut first = session.clone();
-        let base = runner("identity_first = true\n")
+        let base = runner("")
             .place_standing_identity(&mut first)
             .unwrap()
             .unwrap();
@@ -6867,7 +6867,6 @@ model = "ignored-tui-field"
         assert_eq!(params["developerInstructions"], "Topic instructions.");
 
         for rollback in [
-            "",
             "identity_first = false\n",
             "identity_first = true\nidentity_first_disabled_topics = [5]\n",
         ] {
@@ -6887,7 +6886,7 @@ model = "ignored-tui-field"
         let mut unreviewed = session.clone();
         unreviewed.model = Some("unreviewed-model".into());
         assert!(
-            runner("identity_first = true\n")
+            runner("")
                 .place_standing_identity(&mut unreviewed)
                 .unwrap()
                 .is_none()
@@ -6902,7 +6901,7 @@ model = "ignored-tui-field"
         let mut unselected = session.clone();
         unselected.id = 6;
         assert!(
-            runner("identity_first = true\n")
+            runner("")
                 .place_standing_identity(&mut unselected)
                 .unwrap()
                 .is_none()
