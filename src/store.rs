@@ -45,6 +45,8 @@ pub use heartbeat::{
     HeartbeatPurpose, HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
 };
 mod execution;
+mod general_deliveries;
+pub(crate) use general_deliveries::general_delivery_id;
 
 tokio::task_local! {
     /// The local turn of a portable (Claude) integrating execution while it
@@ -414,6 +416,7 @@ impl Store {
         store.init_merging()?;
         store.init_stopping()?;
         store.init_conversation_inputs()?;
+        store.init_general_deliveries()?;
         store.init_conversation_entry()?;
         store.init_live_context()?;
         store.init_native_foreground_returns()?;

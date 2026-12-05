@@ -195,12 +195,21 @@ pub(super) fn controller_execution_on(
             "Controller execution or native binding changed"
         );
     } else {
-        binding.harness = super::conversation_inputs::portable_controller_input_on(
+        // A delivery turn of a Claude-served general holds the same controller
+        // as its human originals, bound to that exact delivery being sent.
+        binding.harness = match super::general_deliveries::general_delivery_controller_on(
             conn, local, key, human, instance,
-        )?
-        .portable
-        .context("Portable selection unavailable")?
-        .harness;
+        )? {
+            Some(harness) => harness,
+            None => {
+                super::conversation_inputs::portable_controller_input_on(
+                    conn, local, key, human, instance,
+                )?
+                .portable
+                .context("Portable selection unavailable")?
+                .harness
+            }
+        };
         anyhow::ensure!(
             binding.harness.name() == harness,
             "Controller harness changed"

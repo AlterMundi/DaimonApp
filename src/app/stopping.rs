@@ -275,6 +275,9 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("workflow ") {
         return workflows::owner_command(app, human, selected).await;
     }
+    if args == "general deliveries" {
+        return general::owner_status(app, human);
+    }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("owner-action ") {
         return private_projection::owner(app, human, selected).await;
