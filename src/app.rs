@@ -442,6 +442,12 @@ impl App {
             } else {
                 store.ensure_session(profile.entry(), profile.human_id, &session_defaults)?;
             }
+            // A fresh Claude-served general has no Codex thread; it receives a
+            // stable binding anchor once, so its duties and controller have an
+            // identity. A retained Codex thread stays the anchor unchanged.
+            if profile.general_claude(profile.entry()).is_some() {
+                store.general_binding_anchor(profile.entry())?;
+            }
         }
         store.save_bot_state(
             "goal_recovery_backend",
@@ -980,6 +986,24 @@ impl App {
                 profile,
             )
             .await;
+        }
+        // A Claude-served general takes Telegram text through its Claude route;
+        // commands and attachments keep their existing handlers.
+        if direct_human_text
+            && !forwarded
+            && !message.has_own_attachment()
+            && !text.trim_start().starts_with('/')
+            && general::claude(&self.shared, topic_key).is_some()
+            && self
+                .shared
+                .config
+                .interaction
+                .as_ref()
+                .is_some_and(|cfg| cfg.human_id == from.id)
+        {
+            conversation_inputs::submit_general_telegram(self, from.id, update.update_id, text)
+                .await?;
+            return Ok(());
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {
             return Ok(());

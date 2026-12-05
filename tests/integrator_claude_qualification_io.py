@@ -26,9 +26,15 @@ class Qualification(unittest.TestCase):
             seed = next(d for d in result['duties'] if d['duty'] == 'continuity_seed_long_history')['evidence']
             self.assertLessEqual(seed['seed_bytes'], seed['bound'])
             self.assertTrue(seed['ok_with_observer_card'] and seed['placed_before_original'])
-            for duty in ('entry_routing', 'mailbox_intake', 'mandatory_echo', 'heartbeat_attention', 'controller',
-                         'returns_to_general', 'goal_controls', 'steer_interrupt', 'voice_and_files'):
+            for duty in ('entry_routing', 'fresh_binding_anchor', 'mailbox_intake', 'mandatory_echo',
+                         'heartbeat_attention', 'controller', 'returns_to_general'):
+                self.assertEqual(status[duty], ('implemented', False), duty)
+            for duty in ('goal_controls', 'steer_interrupt', 'voice_and_files'):
                 self.assertEqual(status[duty], ('gap', False), duty)
+            self.assertEqual(status['observer_card_for_entry'], ('not_required', False))
+            tests = {d['duty']: d['evidence']['tests'] for d in result['duties'] if d['duty'] in status
+                     and isinstance(d['evidence'], dict) and 'tests' in d['evidence']}
+            self.assertTrue(all(tests[d] for d in ('entry_routing', 'returns_to_general', 'mandatory_echo')))
             self.assertFalse(result['ready'])
             # Everything it wrote stays in the fixture.
             self.assertTrue((fixture / 'long-history' / 'console-state' / 'mcp.json').is_file())

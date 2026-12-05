@@ -62,15 +62,28 @@ Human originals to a Claude-served general take the existing Claude route
 (`capture_portable_turn` → `run_portable_turn`) without an explicit target,
 and name the general's topic and workspace as above.
 
-## Staging
+## Fresh general and echo
 
-This layer lands in stages; until every stage passes
-`scripts/integrator_claude_qualification.py`, keep `general_harness` unset.
+- A Claude-served general without a Codex thread gets one stable binding anchor
+  (`claude-general:<uuid>`) at startup. Duties, mailbox admission and the
+  controller use it as the entry's binding identity; it is never resumed as a
+  Codex thread.
+- Telegram text originals (not commands or attachments) of a Claude-served
+  general take the same Claude route. Their id derives from the update, so a
+  repeated update is the same original.
+- The mandatory echo of a completed Claude exchange is one pair: the
+  attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
+  then the reply. It is published once per source when the turn settles.
+- Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
+  the controller's `goal` operation.
 
-1. Selection, the delivery sink, the delivery journal, readiness, human
-   originals (this stage).
-2. A fresh Claude general without a Codex thread (native anchor), the echo of
-   Claude exchanges, controller operations for the Claude general, the
-   rebind of the general to a new topic.
-3. Steer of a running Claude turn, goals, voice and files, Observer card.
-4. Qualification of every duty and the cut-over plan.
+Role contract: [integrator-role-contract.md](integrator-role-contract.md). Boot:
+[daimon-boot-checklist.md](daimon-boot-checklist.md). Cut-over and rollback:
+[general-conversation-cutover.md](general-conversation-cutover.md).
+
+## Remaining gaps
+
+Steer of a running Claude turn, voice and files to the general, Telegram `/goal`
+forwarding, and heartbeat- and mailbox-specific fixtures.
+`scripts/integrator_claude_qualification.py` lists every duty with its fixtures
+(`--rust` runs them).

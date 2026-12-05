@@ -1139,6 +1139,43 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
 
 /// Owner-local authenticated Tribu admission shares the existing original,
 /// controller, native writer and return surface. It is not a browser endpoint.
+/// A Telegram text original in a Claude-served general takes the same Claude
+/// route as an app original. Its identity derives from the retained update,
+/// so a repeated update is the same original and never a second turn.
+pub(super) async fn submit_general_telegram(
+    app: &App,
+    human: i64,
+    update: i64,
+    text: &str,
+) -> Result<Value> {
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(
+        cfg.human_id == human && cfg.general_claude(cfg.entry()).is_some(),
+        "The general conversation is not served by Claude"
+    );
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(human, cfg.entry(), 0, 0)?["binding"]
+        .as_str()
+        .context("General conversation binding unavailable")?
+        .to_owned();
+    let id = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("telegram:{}:{update}", app.shared.bot_id).as_bytes(),
+    )
+    .to_string();
+    command(
+        app,
+        human,
+        &format!(
+            "submit-human {}",
+            json!({"binding": binding, "id": id, "text": text})
+        ),
+    )
+    .await
+}
+
 pub(super) async fn admit_tribu(app: &App, record: Value) -> Result<Value> {
     let p = app.shared.config.tribu.as_ref().context("Tribu disabled")?;
     let _ingress = app.shared.conversation_ingress.lock().await;
