@@ -1282,6 +1282,58 @@ mod tests {
     }
 
     #[test]
+    fn one_human_original_is_admitted_before_three_queued_attributed_requests() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let target = target(&store, 7);
+        // Three session-authored requests are queued first; the paired human's
+        // direct Telegram text arrives last.
+        let attributed: Vec<_> = (21..=23)
+            .map(|event| admit(&store, &target, event, R::New))
+            .collect();
+        let human = admit(&store, &target, 24, R::New);
+        let conn = store.conn.lock().unwrap();
+        for (n, request) in attributed.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO interaction_session_authors(input_id,doc) VALUES(?1,?2)",
+                params![
+                    request.input_id,
+                    serde_json::json!({"kind":"session_request","request":n}).to_string()
+                ],
+            )?;
+        }
+        conn.execute(
+            "UPDATE interaction_sources SET channel='telegram:9' WHERE id=?1",
+            [&human.input_id],
+        )?;
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(24,?1,'handled',?2,?3)",
+            params![
+                serde_json::json!({"message":{"from":{"id":100}},"direct_human_text":true})
+                    .to_string(),
+                store.instance_id,
+                now_string()
+            ],
+        )?;
+        drop(conn);
+        let queued: Vec<String> = attributed
+            .iter()
+            .chain([&human])
+            .map(|i| i.id.clone())
+            .collect();
+        let mut expected = vec![human.id.clone()];
+        expected.extend(attributed.iter().map(|i| i.id.clone()));
+        assert_eq!(store.interaction_priority_order(&queued, 100)?, expected);
+        assert!(store.interaction_paired_original(&human.id, 100)?);
+        for request in &attributed {
+            assert!(!store.interaction_paired_original(&request.id, 100)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_routed_original_keeps_its_admitted_target_execution() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();

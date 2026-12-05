@@ -383,6 +383,13 @@ impl Store {
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Every transaction on this writer takes the write lock when it begins.
+        // A deferred transaction that reads and then writes cannot wait for
+        // another connection's commit: SQLite fails its upgrade at once with
+        // "database is locked" (a stale WAL snapshot ignores busy_timeout), so
+        // a queued or steered input could stay retained without dispatch
+        // (#1281). This store's writes are already serialized by its mutex.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         let presentation_reader =
             Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .context("Could not open the canonical presentation reader")?;
@@ -3167,6 +3174,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(turn, 42);
+    }
+
+    #[test]
+    fn writer_transactions_hold_the_write_lock_from_their_first_read() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let other = rusqlite::Connection::open(tmp.path()).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let write = "INSERT OR REPLACE INTO bot_state(key,value) VALUES('external-writer','1')";
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let _: i64 = tx
+                .query_row("SELECT count(*) FROM bot_state", [], |row| row.get(0))
+                .unwrap();
+            // Another process cannot commit between this transaction's read
+            // and its write, so the write cannot fail on a stale snapshot.
+            let refused = other.execute(write, []).unwrap_err();
+            assert_eq!(
+                refused.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            tx.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('store-writer','1')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        other.execute(write, []).unwrap();
     }
 
     pub(super) fn defaults() -> SessionDefaults {
