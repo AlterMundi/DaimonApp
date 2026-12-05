@@ -281,6 +281,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     context.window.WebRtcNativeAudio={watchElement(element,hooks){activity.element=element;activity.hooks=hooks;
       return {clear(){activity.clears++;hooks.onActivity(0);}};}};
   }
+  vm.runInContext(fs.readFileSync("dashboard/web/reply-listen.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/conversation.js", "utf8"), context);
   if(options.autoText)context.window.IntersectionObserver=class{
     constructor(callback){intersection=callback;}observe(){}unobserve(){}disconnect(){}
@@ -2566,4 +2567,50 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.equal(f.originals.size,0,"Command discovery must not submit a native input");
   f.ui.stop();
   console.log("Topic commands: selected Claude catalogue, availability and read-only behavior passed.");
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
+(async()=>{
+  // Topic-history replies use the same explicit Listen path and player as
+  // timeline cards: no audio before the press, every canonical part in order,
+  // and pause/resume/cancel through the existing controls.
+  const until=async predicate=>{for(let n=0;n<200&&!predicate();n++)await new Promise(setImmediate);assert(predicate());};
+  const syncs=[];
+  const workspace={active:true,canSend:()=>true,capture:()=>undefined,pinState:()=>({available:false}),syncAudio(){},refresh(){},reset(){},
+    syncListen(){syncs.push(true);},audioScope(){return this.row;}};
+  const f=boot(false,true,{clock:true,workspace});f.audio(true);
+  await f.ui.refresh();
+  workspace.row={audio_key:'100:7'};workspace.hooks.onTarget();
+  const source={id:`session-message:${'1'.repeat(24)}:42:${'a'.repeat(32)}`,revision:'f'.repeat(64),kind:'session_message',label:'Wiggle Stash'};
+  const whole='Earlier Telegram request answered in full. '.repeat(60);
+  f.replyTexts.set(source.id,whole);
+  assert.equal(f.audioCalls.length,0,'Showing topic history requests no audio');
+  assert.equal(workspace.hooks.listen.allowed(),true);
+  assert.equal(workspace.hooks.listen.state(source),'listen');
+  const player=f.nodes.get('#conversation-audio');
+  await workspace.hooks.listen.start(source);
+  await until(()=>f.audioCalls.length===1&&!player.paused);
+  assert.deepEqual([f.audioCalls[0].source,f.audioCalls[0].revision,f.audioCalls[0].offset],[source.id,source.revision,0]);
+  assert.equal(f.nodes.get('#conversation-playing').textContent,'Wiggle Stash');
+  assert.equal(workspace.hooks.listen.state(source),'skip','The playing topic reply offers Skip');
+  assert(syncs.length>0,'Player state changes relabel topic-history controls');
+  f.ui.pause();
+  assert.equal(player.paused,true);
+  assert.equal(workspace.hooks.listen.state(source),'resume','Pause keeps a resumable boundary');
+  await workspace.hooks.listen.start(source);
+  await until(()=>!player.paused);
+  assert.equal(f.audioCalls.length,1,'Resume reuses the same audio without new synthesis');
+  player.ended=true;const handoff=player.handlers.ended();
+  await new Promise(setImmediate);f.clock.fire(180);await handoff;
+  await until(()=>f.audioCalls.length===2&&!player.paused);
+  assert.equal(f.audioCalls[1].offset,1600,'The rest of a long reply is requested from the canonical text');
+  assert(f.partReads.some(read=>read.source===source.id&&read.offset===1600));
+  f.ui.stop();
+  assert.equal(player.paused,true,'Stop cancels topic-history playback');
+  const calls=f.audioCalls.length;f.clock.fire(1000);await new Promise(setImmediate);
+  assert.equal(f.audioCalls.length,calls,'Cancel does not continue or repeat synthesis');
+  workspace.row={audio_key:'100:8'};workspace.hooks.onTarget();
+  await workspace.hooks.listen.start({...source,id:source.id.replace(':42:',':43:')});
+  assert.equal(f.audioCalls.length,calls+1,'Each topic view hears its own selected reply');
+  f.ui.stop();
+  console.log('Topic history Listen: explicit press, full canonical parts, pause/resume/cancel and shared labels passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

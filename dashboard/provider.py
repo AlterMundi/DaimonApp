@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import stat
 import struct
 import threading
@@ -559,6 +560,41 @@ class Provider:
             raise ProviderUnavailable('Selected native history binding changed')
         return {**value,'session':ident,'title':current.get('session_title') or 'Untitled session'}
 
+    def session_message_part(self, source, revision, offset):
+        """One retained assistant reply from an explicitly selected owned topic.
+
+        The text is the selected history's exact event, read again on every
+        call; the revision and event id fence a replaced or edited history. The
+        caller (HTTP) separately requires the session-workspace grant.
+        """
+        _, ident, position, item = source.split(':')
+        position = int(position)
+        if position > 2**63-1:
+            raise ValueError('Invalid session reply selection')
+        try:
+            view = self.session_view(ident, revision=revision, event=position, text_offset=offset)
+            row = next((r for r in self.bindings() if self.identity(r) == ident), None)
+        except (KeyError, sqlite3.Error):
+            raise ProviderUnavailable('Selected session reply is unavailable') from None
+        items = view.get('items')
+        if row is None or view.get('revision') != revision or not isinstance(items, list) or len(items) != 1:
+            raise ProviderUnavailable('Selected session reply is unavailable')
+        value = items[0]
+        characters = value.get('characters')
+        if (value.get('id') != item or value.get('position') != position or value.get('kind') != 'message'
+                or value.get('role') != 'assistant' or value.get('pending') or value.get('offset') != offset
+                or type(characters) is not int or not 0 <= offset < characters or not isinstance(value.get('text'), str)):
+            raise ProviderUnavailable('Selected session reply changed')
+        text = value['text'][:1600]
+        end = offset + len(text)
+        if not text or end > characters:
+            raise ProviderUnavailable('Selected session reply changed')
+        return {'schema':'telecodex.presentation-part/v1', 'id':source, 'revision':revision,
+            'kind':'session_message', 'label':str(view.get('title') or 'Session')[:200],
+            'entry_binding':[self.human, {'chat_id':row['chat_id'], 'thread_id':row['thread_id']}, row['id'], revision],
+            'text':text, 'offset':offset, 'next_offset':end if end < characters else None,
+            'current':True, 'playback':'not_observed'}
+
     def sonic_activity(self):
         """Finite read of the existing database-bound observer, never native work.
 
@@ -612,12 +648,14 @@ class Provider:
 
     def presentation_part(self, source, revision, offset):
         import re
-        if (not isinstance(source, str) or not re.fullmatch(r'(?:(?:delivery|input|matrix|matrix-inbox|matrix-response|matrix-publication):[a-f0-9-]{36}|native:[1-9][0-9]{0,18}|request:[a-f0-9]{32}|live:[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,128}:[0-9]{1,5}:[0-9]{1,5}:[a-f0-9]{64})', source)
+        if (not isinstance(source, str) or not re.fullmatch(r'(?:(?:delivery|input|matrix|matrix-inbox|matrix-response|matrix-publication):[a-f0-9-]{36}|native:[1-9][0-9]{0,18}|request:[a-f0-9]{32}|session-message:[a-f0-9]{24}:[0-9]{1,19}:[a-f0-9]{32}|live:[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,128}:[0-9]{1,5}:[0-9]{1,5}:[a-f0-9]{64})', source)
                 or not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision)
                 or type(offset) is not int or not 0 <= offset <= 10**9):
             raise ValueError('Invalid presentation selection')
         if source.startswith('live:'):
             return self.presentation(f'presentation speech {source} {revision} {offset}')
+        if source.startswith('session-message:'):
+            return self.session_message_part(source, revision, offset)
         if source.startswith('input:'):
             value = self.presentation(f'input status {self.input_id(source[6:])}')
             view = self.clarification_source(value)

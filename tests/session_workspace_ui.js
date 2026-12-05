@@ -13,7 +13,7 @@ class Element{
   focus(){this.focused=true;}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen}={}){
   const document={createElement:tag=>new Element(tag)},window={localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
@@ -39,8 +39,9 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     if(failHistory)throw Object.assign(Error('Synthetic history connection lost'),{status:typeof failHistory==='number'?failHistory:undefined});
     return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,handoff_acknowledgements:acknowledgementItems,links_input_ids:true};
   }
+  vm.runInNewContext(fs.readFileSync('dashboard/web/reply-listen.js','utf8'),{window,document,Object});
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
+  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
     onAudio:(action,row)=>{audioCalls.push([action,row?.id]);if(action==='mute'){if(mutes.has(row.id))mutes.delete(row.id);else mutes.add(row.id);}if(action==='solo'){if(solos.has(row.id))solos.delete(row.id);else solos.add(row.id);}if(action==='reset'){mutes.clear();solos.clear();}control.syncAudio();}});
   const all=()=>{const result=[];const visit=n=>{result.push(n);n.children.forEach(visit);};visit(root);return result;};
@@ -374,5 +375,43 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   titles.setTruncated(false);titles.getSessions()[0].destination=null;await titles.control.refresh('binding');
   assert.equal(titles.control.pinState(worker).available,false,'Missing native-issued destination remains unavailable');
   titles.deny();await titles.control.refresh('binding');assert.equal(titles.control.pinSource(worker),false,'Grant loss prevents title pinning');
+
+  // Topic-history Listen: daimon replies only, the exact retained event (never
+  // the visible preview), existing permission, and no request before a press.
+  const heard=[],listenStates=new Map();let mayListen=true;
+  const topicView=boot({listen:{allowed:()=>mayListen,state:source=>listenStates.get(source.id)||'listen',start:source=>heard.push(source)}});
+  const longId='c'.repeat(32),telegramId='d'.repeat(32);
+  topicView.completed([
+    {kind:'message',role:'user',id:'e'.repeat(32),text:'Asked from Telegram',position:10,next_position:20,timestamp:'2026-11-05T00:00:00Z'},
+    {kind:'message',role:'assistant',id:telegramId,text:'Reply to the Telegram request',position:20,next_position:30,timestamp:'2026-11-05T00:01:00Z',next:29,characters:29,more:false},
+    {kind:'message',role:'assistant',id:longId,text:'Long part. '.repeat(1454)+'Lo',position:30,next_position:40,timestamp:'2026-11-05T00:02:00Z',next:16000,characters:40000,more:true}]);
+  topicView.pending([{kind:'message',role:'user',id:'pending-input',text:'Still sending',pending:true}]);
+  topicView.acknowledgements([{id:'handoff-ack:1:2',kind:'message',role:'assistant',text:'On it.',timestamp:'2026-11-05T00:00:30Z',handoff_acknowledgement:true}]);
+  await topicView.control.refresh('binding');
+  topicView.byText('Busy work').click();await tick();
+  const listens=()=>topicView.all().filter(node=>node.className==='session-message-listen');
+  assert.equal(listens().length,2,'Only retained daimon replies offer Listen');
+  const boxOf=id=>topicView.all().find(node=>node.dataset.event===id);
+  const controlOf=id=>boxOf(id).children.flatMap(child=>child.children).find(node=>node.className==='session-message-listen');
+  assert(controlOf(telegramId)&&controlOf(longId));
+  assert.equal(controlOf(longId).textContent,'Listen');assert.equal(controlOf(longId).attrs['aria-label'],'Listen Busy work');
+  assert(boxOf(longId).children.some(child=>child.textContent==='Continue reading'),'A long reply stays paginated for reading');
+  assert.equal(heard.length,0,'Rendering history requests no audio');
+  controlOf(longId).click();
+  assert.deepEqual(JSON.parse(JSON.stringify(heard[0])),{id:'session-message:b:30:'+longId,revision:'f'.repeat(64),kind:'session_message',label:'Busy work'},
+    'Listen names the whole retained event, not the visible part');
+  controlOf(telegramId).click();assert.equal(heard[1].id,'session-message:b:20:'+telegramId,'A reply to a Telegram request is heard the same way');
+  listenStates.set(heard[0].id,'skip');topicView.control.syncListen();
+  assert.equal(controlOf(longId).textContent,'Skip');assert.equal(controlOf(longId).attrs['aria-label'],'Skip Busy work');
+  listenStates.set(heard[0].id,'resume');topicView.control.syncListen();assert.equal(controlOf(longId).textContent,'Resume audio');
+  mayListen=false;topicView.control.syncListen();
+  assert.equal(controlOf(longId).hidden,true,'Listen follows the existing permission');
+  controlOf(longId).click();assert.equal(heard.length,2,'A hidden control cannot start audio');
+  mayListen=true;topicView.control.syncListen();
+  const stale=controlOf(longId);
+  topicView.byLabel('Back to the conversation').click();
+  stale.click();assert.equal(heard.length,2,'Leaving the topic retires its controls');
+  const noPlayer=boot();await noPlayer.control.refresh('binding');noPlayer.byText('Busy work').click();await tick();
+  assert.equal(noPlayer.all().filter(node=>node.className==='session-message-listen').every(node=>node.hidden),true,'Without the Listen permission no control is shown');
   console.log('Session workspace: exact reply, pin/expand/Back, stale generation, late history, technical view, audio and grant loss passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
