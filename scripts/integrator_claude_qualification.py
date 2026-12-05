@@ -238,7 +238,7 @@ def qualify(root):
     native = str(uuid.uuid4())
     start = {'standingIdentity': IDENTITY, 'standingIdentityFirst': True,
              'sessionInstructions': 'Fixture startup context.'}
-    command = console.launch_command(loaded, native, False, state, start, True)
+    command = console.launch_command(loaded, native, False, state, start)
     servers = json.loads((state / 'mcp.json').read_text())['mcpServers']
     launched = {'hmk', 'matrix_foundation', 'matrix_chat', 'matrix', 'gateway', 'fixtureDocs', 'fixtureTool'}
     expect('console_mcp', set(servers) == launched and '--strict-mcp-config' in command)
