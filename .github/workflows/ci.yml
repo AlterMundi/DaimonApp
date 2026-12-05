@@ -176,6 +176,7 @@ jobs:
       - run: python3 -B tests/model_migration_io.py -v
       - run: python3 -B tests/topic_harness_migration_io.py -v
       - run: python3 -B tests/integrator_claude_qualification_io.py -v
+      - run: python3 -B tests/daimon_boot_qualification_io.py -v
   text:
     needs: scope
     if: needs.scope.outputs.text == 'true'
