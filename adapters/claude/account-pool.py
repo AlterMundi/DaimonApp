@@ -560,6 +560,36 @@ def session_status(pool, native, email=None, now=None):
             "sameAccount": email == pin[0], "windows": windows}
 
 
+def capacity_status(pool, *, native, home, workspace, original, now=None, authenticate=verified):
+    """Read-only capacity targets for one native session; commits nothing.
+
+    Returns the slot pinned to the session and, when the owner enabled
+    failover and that slot is limited or expired, the slot a resume would be
+    offered (the same choice `select` offers). A legacy session without a pin
+    is bound to the original profile account, as `select` treats it.
+    """
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    accounts = {a["email"]: a for a in named(pool)["accounts"]}
+    with closing(database(pool)) as db:
+        pin = db.execute("SELECT email,config,binary FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is None:
+            pin = original["email"], original["configurationDirectory"], original["binary"]
+        email, config, binary = pin
+        account = accounts.get(email)
+        result = {"pinned": {"email": email, "configurationDirectory": config, "binary": binary,
+                             "slot": account["slot"] if account else None}}
+        limited = db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
+        expired = account is None or account.get("expiresAt", float("inf")) <= now
+        if pool.get("failover") and (limited or expired):
+            for target in ranked(db, pool, now, exclude={email})[0]:
+                if authenticate(pool["binary"], target, home, workspace):
+                    result["failover"] = account_result(target, pool["binary"])
+                    break
+    return result
+
+
 def current_windows(db, email, now):
     windows = {}
     for window, utilization, resets, status, observed in db.execute(
@@ -880,6 +910,8 @@ def main(argv):
         record_usage(pool, request["native"], request.get("observations"))
     elif operation == "session":
         print(json.dumps(session_status(pool, request["native"], request.get("email"))))
+    elif operation == "capacity":
+        print(json.dumps(capacity_status(pool, **request)))
     elif operation == "config":
         print(json.dumps(config_status(pool, request["configurationDirectory"], request.get("email"))))
     else:

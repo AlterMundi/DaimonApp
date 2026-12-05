@@ -218,7 +218,8 @@ pub(super) async fn owner_arm_claude_quota(
         .context("Interaction disabled")?;
     let cfg = app.shared.store.interaction_profile(base)?;
     anyhow::ensure!(human == cfg.human_id, "Quota owner changed");
-    let (key, topic, window, reset) = app.shared.store.claude_quota_arm_candidate(&cfg, &arm)?;
+    let (key, topic, window, reset, native) =
+        app.shared.store.claude_quota_arm_candidate(&cfg, &arm)?;
     let (_, worker) = cfg
         .portable_route(key)
         .context("Claude worker unavailable")?;
@@ -228,6 +229,7 @@ pub(super) async fn owner_arm_claude_quota(
         super::execution_status::claude_quota_still_limited(
             &worker.worker_command,
             topic,
+            Some(&native),
             &profile,
             &window,
             reset
@@ -275,10 +277,10 @@ pub(super) async fn owner_continue_claude_arm(
             .context("Interaction disabled")?,
     )?;
     anyhow::ensure!(cfg.human_id == human, "Quota owner changed");
-    let (key, window, reset) = app
-        .shared
-        .store
-        .authorized_claude_arm(id, human, authorization)?;
+    let (key, window, reset, native) =
+        app.shared
+            .store
+            .authorized_claude_arm(id, human, authorization)?;
     let (_, worker) = cfg
         .portable_route(key)
         .filter(|(engine, _)| *engine == ForegroundEngine::Claude)
@@ -289,6 +291,7 @@ pub(super) async fn owner_continue_claude_arm(
         super::execution_status::claude_reset_available(
             &worker.worker_command,
             key.thread_id,
+            native.as_deref(),
             &profile,
             &window,
             reset
@@ -347,17 +350,39 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
                     .store
                     .due_claude_quota_original(key, cfg.human_id, profile)?
             {
-                due = Some((profile, candidate));
+                due = Some((profile, candidate, false));
                 break;
             }
         }
-        let Some((profile, (id, window, reset, session))) = due else {
+        // Before the reset, a session whose pinned pool slot is limited can
+        // continue on another slot when the owner enabled failover. The
+        // worker offers and proves that move; this only verifies capacity.
+        if due.is_none() {
+            for profile in &profiles {
+                if let Some(candidate) =
+                    app.shared
+                        .store
+                        .due_claude_quota_failover(key, cfg.human_id, profile)?
+                {
+                    due = Some((profile, candidate, true));
+                    break;
+                }
+            }
+        }
+        let Some((profile, (id, window, reset, session, native), failover)) = due else {
             continue;
         };
+        let command = &worker.worker_command;
         let available = tokio::select! {
             biased;
             _=app.shared.shutdown.cancelled()=>return Ok(()),
-            available=super::execution_status::claude_reset_available(&worker.worker_command,session,profile,&window,reset)=>available,
+            available=async {
+                if failover {
+                    super::execution_status::claude_failover_available(command,session,&native,profile,&window).await
+                } else {
+                    super::execution_status::claude_reset_available(command,session,Some(&native),profile,&window,reset).await
+                }
+            }=>available,
         };
         if available
             && !app
@@ -366,12 +391,19 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
                 .lock()
                 .expect("routing mutex poisoned")
                 .contains_key(&key)
-            && let Some(next) = app
-                .shared
-                .store
-                .claim_claude_quota_original(&cfg, key, &id, profile, reset)?
         {
-            super::routing::dispatch(app, &next.id, cfg.human_id).await?;
+            let next = if failover {
+                app.shared
+                    .store
+                    .claim_claude_quota_failover(&cfg, key, &id, profile, reset)?
+            } else {
+                app.shared
+                    .store
+                    .claim_claude_quota_original(&cfg, key, &id, profile, reset)?
+            };
+            if let Some(next) = next {
+                super::routing::dispatch(app, &next.id, cfg.human_id).await?;
+            }
         }
         // One bounded account observation per existing backend tick.
         break;

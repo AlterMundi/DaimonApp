@@ -659,6 +659,7 @@ impl HoldCapacityCache {
             return Ok(super::execution_status::claude_reset_available(
                 &worker.worker_command,
                 input.target_session,
+                input.native_thread.as_deref(),
                 &quota.profile,
                 &quota.window,
                 quota.reset.timestamp(),

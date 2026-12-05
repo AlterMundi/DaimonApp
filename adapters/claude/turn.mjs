@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, readdirSync, readFileSync } from 'node:fs';
-import { open, writeFile } from 'node:fs/promises';
+import { lstat, open, readdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
@@ -245,6 +245,71 @@ async function connectedCatalog(native, expected, signal) {
  */
 /** The bounded, digest-checked migration continuity block, or false. */
 const CONTINUITY_MARKERS = ['[Gateway original ', '[Gateway continuity block', '[end Gateway continuity block]'];
+const AGENT_FILE = /^agent-([0-9a-z]{6,64})\.jsonl$/;
+const AGENT_ID = /^[0-9a-z]{6,64}$/;
+export const MAX_RESUMED_AGENTS = 8;
+
+/**
+ * Agent IDs of a native session's background agents whose last reply was a
+ * quota refusal, newest first. `sessionDirectory` is the session's own
+ * directory beside its transcript. Read-only; a missing directory is empty.
+ */
+export async function quotaStoppedAgents(sessionDirectory) {
+  const folder = join(sessionDirectory, 'subagents');
+  let names;
+  try {
+    names = await readdir(folder);
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const name of names) {
+    const match = AGENT_FILE.exec(name);
+    if (!match) continue;
+    const info = await lstat(join(folder, name)).catch(() => undefined);
+    if (info?.isFile()) entries.push({ id: match[1], path: join(folder, name), mtime: info.mtimeMs });
+  }
+  entries.sort((a, b) => b.mtime - a.mtime);
+  const stopped = [];
+  for (const entry of entries) {
+    let file;
+    let last;
+    try {
+      file = await open(entry.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const { size } = await file.stat();
+      const length = Math.min(size, 1024 * 1024);
+      const bytes = Buffer.alloc(length);
+      await file.read({ buffer: bytes, offset: 0, length, position: size - length });
+      const text = bytes.toString('utf8');
+      for (const line of text.slice(0, text.lastIndexOf('\n') + 1).split('\n')) {
+        let row;
+        try { row = JSON.parse(line); } catch { continue; }
+        if (row?.type === 'assistant') last = row;
+      }
+    } catch {
+      continue;
+    } finally {
+      await file?.close();
+    }
+    if (last?.error === 'rate_limit') {
+      stopped.push(entry.id);
+      if (stopped.length === MAX_RESUMED_AGENTS) break;
+    }
+  }
+  return stopped;
+}
+
+function quotaResumeText(agents) {
+  const listed = Array.isArray(agents)
+    ? [...new Set(agents.filter(id => typeof id === 'string' && AGENT_ID.test(id)))].slice(0, MAX_RESUMED_AGENTS)
+    : [];
+  return listed.length
+    ? ' Background agents of this session stopped at that boundary: ' + listed.join(', ')
+      + '. Resume the ones whose results are still needed by sending each a short continuation'
+      + ' with SendMessage to its agent ID, instead of starting that work again.'
+    : '';
+}
+
 export function validContinuitySeed(seed) {
   return !!seed && typeof seed === 'object' && !Array.isArray(seed)
     && Object.keys(seed).sort().join() === 'migrationId,sha256,text'
@@ -354,7 +419,8 @@ export async function runClaudeTurn({
   let content = input.attachments?.length
     ? [...(input.text ? [{ type: 'text', text: input.text }] : []), ...await attachmentBlocks(input.attachments)]
     : acknowledgement ? 'Attributed request for acknowledgement:\n' + input.text : input.text;
-  const quotaBoundaryContext = 'Gateway resume context. An earlier input ended at a quota boundary. It remains historical context. Follow the current input and do not repeat prior operations based solely on that earlier input.';
+  const quotaBoundaryContext = 'Gateway resume context. An earlier input ended at a quota boundary. It remains historical context. Follow the current input and do not repeat prior operations based solely on that earlier input.'
+    + (input.quotaBoundary ? quotaResumeText(input.quotaStoppedAgents) : '');
   const quotaInputContext = input.quotaBoundary && !input.nativeGoalCommand;
   const outputContract = !acknowledgement && !input.nativeGoalCommand && profile.outputDirectory
     ? `[Gateway output directory for this turn]\n${profile.outputDirectory}\nSave only final deliverable files here. This replaces any path from earlier turns. Never look for the latest output directory or use a path assigned to another topic.`

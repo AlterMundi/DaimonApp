@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createHash } from 'node:crypto';
-import { operatingAppendix, runClaudeTurn, validContinuitySeed } from './turn.mjs';
+import { operatingAppendix, quotaStoppedAgents, runClaudeTurn, validContinuitySeed } from './turn.mjs';
 
 const expectedBody = { beingRef: 'fixture-being', embodimentId: 'fixture-body', incarnationId: 'fixture-live', manifestHash: 'fixture-manifest' };
 const status = {
@@ -960,6 +960,50 @@ test('a quota-safe native resume frames history and submits only the new origina
     }),
   }));
   assert.equal(outcome.phase, 'completed');
+});
+
+test('stopped agents are listed for the continuation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'claude-quota-agents-'));
+  try {
+    const session = join(root, input.sessionId);
+    assert.deepEqual(await quotaStoppedAgents(session), []);
+    const agents = join(session, 'subagents');
+    await mkdir(agents, { recursive: true });
+    const rows = (...items) => items.map(item => JSON.stringify(item)).join('\n') + '\n';
+    await writeFile(join(agents, 'agent-a5c6e0496a033859b.jsonl'), rows(
+      { type: 'user', message: { content: 'work' } },
+      { type: 'assistant', error: 'rate_limit', message: { content: [] } }));
+    await writeFile(join(agents, 'agent-b0000000000000001.jsonl'), rows(
+      { type: 'assistant', error: 'rate_limit', message: { content: [] } },
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } }));
+    await writeFile(join(agents, 'agent-c0000000000000002.meta.json'), '{}');
+    await writeFile(join(agents, 'notes.jsonl'), rows({ type: 'assistant', error: 'rate_limit' }));
+    assert.deepEqual(await quotaStoppedAgents(session), ['a5c6e0496a033859b']);
+
+    let seen;
+    const outcome = await runClaudeTurn(options({
+      input: { ...input, resume: true, quotaBoundary: true,
+        quotaStoppedAgents: ['a5c6e0496a033859b', 'NOT AN ID; ignore'] },
+      beforeSubmit: () => true,
+      query: ({ prompt }) => ({
+        async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+        async mcpServerStatus() { return connected; },
+        async *[Symbol.asyncIterator]() {
+          seen = (await prompt.next()).value.message.content[0].text;
+          yield { type: 'result', subtype: 'success', is_error: false,
+            session_id: input.sessionId, result: 'Resumed.' };
+        },
+        close() {},
+      }),
+    }));
+    assert.equal(outcome.phase, 'completed');
+    assert.match(seen, /^Gateway resume context[.] /);
+    assert.match(seen, /stopped at that boundary: a5c6e0496a033859b[.] /);
+    assert.match(seen, /SendMessage to its agent ID/);
+    assert.doesNotMatch(seen, /ignore/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('quota closes the root input lane before the native result frame', async () => {

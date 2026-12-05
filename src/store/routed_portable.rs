@@ -109,6 +109,9 @@ pub(crate) fn album_text<'a>(captions: impl IntoIterator<Item = &'a str>) -> Str
         .join("\n\n")
 }
 
+/// Instruction, window, reset, Gateway session and pinned native session of a due quota cut.
+pub(crate) type DueClaudeQuota = (String, String, i64, i64, String);
+
 fn newer_quota_original_on(conn: &Connection, id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM interaction_instructions prior
@@ -280,10 +283,11 @@ fn authorized_claude_arm_on(
     id: &str,
     human: i64,
     authorization: i64,
-) -> Result<(SessionKey, String, i64, String)> {
+) -> Result<(SessionKey, String, i64, String, Option<String>)> {
     conn.query_row(
         "SELECT s.chat_id,s.thread_id,json_extract(i.doc,'$.subscription_limit.window'),
-                json_extract(i.doc,'$.quota_recovery.arm.reset'),json_extract(auth.payload_json,'$.message.text')
+                json_extract(i.doc,'$.quota_recovery.arm.reset'),json_extract(auth.payload_json,'$.message.text'),
+                json_extract(i.doc,'$.quota_recovery.arm.pinned_native_session')
          FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
          JOIN incoming_updates auth ON auth.update_id=?3
          JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
@@ -305,6 +309,7 @@ fn authorized_claude_arm_on(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         },
     )
@@ -318,23 +323,24 @@ impl Store {
         id: &str,
         human: i64,
         authorization: i64,
-    ) -> Result<(SessionKey, String, i64)> {
+    ) -> Result<(SessionKey, String, i64, Option<String>)> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let (key, window, reset, _) = authorized_claude_arm_on(&conn, id, human, authorization)?;
-        Ok((key, window, reset))
+        let (key, window, reset, _, native) =
+            authorized_claude_arm_on(&conn, id, human, authorization)?;
+        Ok((key, window, reset, native))
     }
     pub(crate) fn claude_quota_arm_candidate(
         &self,
         cfg: &crate::interaction::InteractionConfig,
         arm: &ClaudeQuotaArm<'_>,
-    ) -> Result<(SessionKey, i64, String, i64)> {
-        let (key, topic, window, reset, _, _) = quota_arm_candidate_on(
+    ) -> Result<(SessionKey, i64, String, i64, String)> {
+        let (key, topic, window, reset, native, _) = quota_arm_candidate_on(
             &self.conn.lock().expect("store mutex poisoned"),
             cfg,
             arm,
             &self.instance_id,
         )?;
-        Ok((key, topic, window, reset))
+        Ok((key, topic, window, reset, native))
     }
 
     pub(crate) fn claude_quota_arm(
@@ -392,42 +398,74 @@ impl Store {
         key: SessionKey,
         human: i64,
         profile: &str,
-    ) -> Result<Option<(String, String, i64, i64)>> {
+    ) -> Result<Option<DueClaudeQuota>> {
+        self.due_claude_quota(key, human, profile, false)
+    }
+
+    /// A quota cut whose reset is still ahead, for a failover capacity probe.
+    /// Explicit owner arms keep their reset. Bounded by its own probe count.
+    pub(crate) fn due_claude_quota_failover(
+        &self,
+        key: SessionKey,
+        human: i64,
+        profile: &str,
+    ) -> Result<Option<DueClaudeQuota>> {
+        self.due_claude_quota(key, human, profile, true)
+    }
+
+    fn due_claude_quota(
+        &self,
+        key: SessionKey,
+        human: i64,
+        profile: &str,
+        failover: bool,
+    ) -> Result<Option<DueClaudeQuota>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if super::stopping::fenced_on(&tx, key)? || super::maintenance_writer_held_on(&tx, key)? {
             return Ok(None);
         }
-        let candidate: Option<(String,String,i64,i64)>=tx.query_row(
-            "SELECT i.id,json_extract(i.doc,'$.subscription_limit.window'),
-                    json_extract(i.doc,'$.subscription_limit.resets_at'),s.id
+        let counter = if failover {
+            "failover_probes"
+        } else {
+            "probes"
+        };
+        let candidate: Option<DueClaudeQuota>=tx.query_row(
+            &format!("SELECT i.id,json_extract(i.doc,'$.subscription_limit.window'),
+                    json_extract(i.doc,'$.subscription_limit.resets_at'),s.id,t.native_thread_id
              FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
              JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=s.id
              JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
                AND i.phase IN ('rejected','uncertain') AND t.status='failed'
+               AND t.native_thread_id IS NOT NULL
                AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
                    json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<4
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.{counter}'),0)<4
                AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-300
-               AND json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5-86400 AND ?5
+               AND (CASE WHEN ?6
+                    THEN json_extract(i.doc,'$.quota_recovery.arm') IS NULL
+                         AND json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5+1 AND ?5+8*86400
+                    ELSE json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5-86400 AND ?5 END)
                AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
                    JOIN interaction_sources x ON x.id=newer.input_id
                    WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
                      AND (x.channel='conversation' OR x.channel LIKE 'telegram:%'))
-             ORDER BY i.sequence DESC LIMIT 1",
-            params![key.chat_id,key.thread_id,human,profile,Utc::now().timestamp()],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+             ORDER BY i.sequence DESC LIMIT 1"),
+            params![key.chat_id,key.thread_id,human,profile,Utc::now().timestamp(),failover],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
         ).optional()?;
-        if let Some((id, _, _, _)) = &candidate {
+        if let Some((id, _, _, _, _)) = &candidate {
             if newer_quota_original_on(&tx, id)? {
                 return Ok(None);
             }
             tx.execute(
-                "UPDATE interaction_instructions SET doc=json_set(doc,
-                '$.quota_recovery.probes',coalesce(json_extract(doc,'$.quota_recovery.probes'),0)+1,
-                '$.quota_recovery.last_probe',?2) WHERE id=?1",
+                &format!(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,
+                '$.quota_recovery.{counter}',coalesce(json_extract(doc,'$.quota_recovery.{counter}'),0)+1,
+                '$.quota_recovery.last_probe',?2) WHERE id=?1"
+                ),
                 params![id, Utc::now().timestamp()],
             )?;
         }
@@ -443,7 +481,20 @@ impl Store {
         profile: &str,
         reset: i64,
     ) -> Result<Option<Instruction>> {
-        self.claim_claude_quota_with_authorization(cfg, key, id, profile, reset, None)
+        self.claim_claude_quota(cfg, key, id, profile, reset, None, false)
+    }
+
+    /// Claim the continuation before the reset because the pinned slot's
+    /// failover target verified capacity. The worker moves the session there.
+    pub(crate) fn claim_claude_quota_failover(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        key: SessionKey,
+        id: &str,
+        profile: &str,
+        reset: i64,
+    ) -> Result<Option<Instruction>> {
+        self.claim_claude_quota(cfg, key, id, profile, reset, None, true)
     }
 
     pub(crate) fn claim_claude_quota_with_authorization(
@@ -455,10 +506,28 @@ impl Store {
         reset: i64,
         authorization: Option<i64>,
     ) -> Result<Option<Instruction>> {
+        self.claim_claude_quota(cfg, key, id, profile, reset, authorization, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn claim_claude_quota(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        key: SessionKey,
+        id: &str,
+        profile: &str,
+        reset: i64,
+        authorization: Option<i64>,
+        failover: bool,
+    ) -> Result<Option<Instruction>> {
+        anyhow::ensure!(
+            !(failover && authorization.is_some()),
+            "An explicit arm keeps its verified reset"
+        );
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_direction = if let Some(authorization) = authorization {
-            let (authorized, _, selected_reset, text) =
+            let (authorized, _, selected_reset, text, _) =
                 authorized_claude_arm_on(&tx, id, cfg.human_id, authorization)?;
             anyhow::ensure!(
                 authorized == key && selected_reset == reset,
@@ -507,8 +576,13 @@ impl Store {
                      AND (x.channel='conversation' OR x.channel LIKE 'telegram:%')))",
             params![id,prior.local_turn,native,profile,reset,Utc::now().timestamp(),authorization.is_some()],|r|r.get::<_,bool>(0),
         )?;
-        if !eligible || !(Utc::now().timestamp() - 86400..=Utc::now().timestamp()).contains(&reset)
-        {
+        let now = Utc::now().timestamp();
+        let window = if failover {
+            now + 1..=now + 8 * 86400
+        } else {
+            now - 86400..=now
+        };
+        if !eligible || !window.contains(&reset) {
             return Ok(None);
         }
         let original = super::routing::source_on(&tx, id, cfg.human_id)?;
@@ -521,6 +595,9 @@ impl Store {
         let explicit = explicit
             .map(|value| serde_json::from_str::<Value>(&value))
             .transpose()?;
+        if failover && explicit.is_some() {
+            return Ok(None);
+        }
         let mut text = if let Some(arm) = &explicit {
             let pinned_turn = arm["pinned_turn"]
                 .as_i64()
@@ -540,8 +617,13 @@ impl Store {
                 "Claude capacity was verified after the interruption. Resume the plan already retained in this native session by reading these exact canonical local requests with session_receive: {returns}. Check the retained session_requests inventory for any other receipts you were waiting for. Report which returns you incorporated. Preserve uncertain previous effects and do not repeat the interrupted input or any helper assignments."
             )
         } else {
+            let verified = if failover {
+                "Capacity on another Claude subscription slot has been verified; this session continues there before the original reset."
+            } else {
+                "The Claude subscription reset has been verified."
+            };
             format!(
-                "The Claude subscription reset has been verified. Continue the exact retained task below in this session. The prior turn ended before native work. Original paired human text, retained as history:\n\n{}",
+                "{verified} Continue the exact retained task below in this session. The prior turn ended before native work. Original paired human text, retained as history:\n\n{}",
                 original.text
             )
         };
@@ -595,6 +677,10 @@ impl Store {
         )?;
         tx.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.claim',?2) WHERE id=?1",
             params![id,next.id])?;
+        if failover {
+            tx.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.failover',json('true')) WHERE id=?1",
+                [id])?;
+        }
         tx.commit()?;
         Ok(Some(next))
     }
@@ -4564,15 +4650,20 @@ mod tests {
 
     #[test]
     fn verified_claude_quota_claim_starts_one_attributed_continuation() {
-        check_claude_quota_claim(false);
+        check_claude_quota_claim(false, false);
     }
 
     #[test]
     fn historical_quota_arm_requires_the_exact_interruption_and_canonical_return() {
-        check_claude_quota_claim(true);
+        check_claude_quota_claim(true, false);
     }
 
-    fn check_claude_quota_claim(explicit: bool) {
+    #[test]
+    fn failover_capacity_claims_one_continuation_before_the_reset() {
+        check_claude_quota_claim(false, true);
+    }
+
+    fn check_claude_quota_claim(explicit: bool, failover: bool) {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
@@ -4752,7 +4843,7 @@ mod tests {
             assert!(store.authorized_claude_arm(&input.id, 101, 44).is_err());
             assert_eq!(
                 store.authorized_claude_arm(&input.id, 100, 44).unwrap(),
-                (key, "seven_day".into(), renewal),
+                (key, "seven_day".into(), renewal, None),
             );
             // Revalidation never bypasses the frozen reset or admits a missing return.
             assert!(
@@ -4776,6 +4867,91 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        if failover {
+            // Before the reset, only the failover probe sees the cut, once per
+            // five minutes and at most four times, with the pinned session.
+            assert!(
+                store
+                    .due_claude_quota_failover(key, 100, "another-profile")
+                    .unwrap()
+                    .is_none()
+            );
+            let due = store
+                .due_claude_quota_failover(key, 100, "selected-profile")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (due.0.as_str(), due.2, due.4.as_str()),
+                (input.id.as_str(), observed_reset, native)
+            );
+            assert!(
+                store
+                    .due_claude_quota_failover(key, 100, "selected-profile")
+                    .unwrap()
+                    .is_none()
+            );
+            // The ordinary reset claim still refuses a future reset.
+            assert!(
+                store
+                    .claim_claude_quota_original(
+                        &cfg,
+                        key,
+                        &input.id,
+                        "selected-profile",
+                        observed_reset
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            let next = store
+                .claim_claude_quota_failover(
+                    &cfg,
+                    key,
+                    &input.id,
+                    "selected-profile",
+                    observed_reset,
+                )
+                .unwrap()
+                .unwrap();
+            assert_ne!(next.id, input.id);
+            assert!(
+                next.text
+                    .starts_with("Capacity on another Claude subscription slot")
+            );
+            let author = store.interaction_author(&next.id, 100).unwrap().unwrap();
+            assert_eq!(author["kind"], "quota_recovery");
+            assert_eq!(author["pinned_native_session"], native);
+            assert!(
+                store
+                    .interaction_session_input_allowed(&next.id, 100)
+                    .unwrap()
+            );
+            let recorded: bool = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT json_extract(doc,'$.quota_recovery.failover') FROM interaction_instructions WHERE id=?1",
+                    [&input.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(recorded);
+            // One continuation per quota event, on either path.
+            assert!(
+                store
+                    .claim_claude_quota_failover(
+                        &cfg,
+                        key,
+                        &input.id,
+                        "selected-profile",
+                        observed_reset
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
         let reset = Utc::now().timestamp() - 1;
         store
             .conn

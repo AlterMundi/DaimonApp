@@ -153,6 +153,41 @@ class BrokerTest(unittest.TestCase):
             # Nothing moved: the session is still pinned to the limited slot.
             self.assertEqual(slots.select(native, resumed=True)["handoff"]["from"]["slot"], "ai001")
 
+    def test_capacity_reads_the_pinned_slot_and_offers_failover_without_committing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2, failover=False)
+            native = str(uuid4())
+            # The profile account is slot ai001; this session is pinned to ai002.
+            slots.select(str(uuid4()))
+            self.assertEqual(slots.select(native)["slot"], "ai002")
+
+            def capacity():
+                return pooler.capacity_status(slots.pool, native=native, home=slots.home,
+                                              workspace=slots.workspace, authenticate=slots.authenticate,
+                                              original={"email": "0@example.invalid",
+                                                        "configurationDirectory": None, "binary": "/legacy"})
+            status = capacity()
+            self.assertEqual(status["pinned"]["slot"], "ai002")
+            self.assertEqual(status["pinned"]["email"], "1@example.invalid")
+            self.assertNotIn("failover", status)
+            pooler.record_limit(slots.pool, native, int(time.time()) + 600)
+            self.assertNotIn("failover", capacity(), "failover stays off unless enabled")
+            slots.pool["failover"] = True
+            offered = capacity()
+            self.assertEqual(offered["pinned"]["slot"], "ai002")
+            self.assertEqual(offered["failover"]["slot"], "ai001")
+            # Nothing moved: the session is still pinned to the limited slot.
+            self.assertEqual(slots.select(native, resumed=True)["handoff"]["from"]["slot"], "ai002")
+            slots.logged_out.add("0@example.invalid")
+            self.assertNotIn("failover", capacity(), "an unauthenticated target is never offered")
+            slots.logged_out.clear()
+            # A legacy session without a pin reads the original profile account.
+            legacy = pooler.capacity_status(slots.pool, native=str(uuid4()), home=slots.home,
+                                            workspace=slots.workspace, authenticate=slots.authenticate,
+                                            original={"email": "0@example.invalid",
+                                                      "configurationDirectory": None, "binary": "/legacy"})
+            self.assertEqual(legacy["pinned"]["slot"], "ai001")
+
     def test_handoff_exports_the_native_history_and_moves_the_pin_once(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=2)
