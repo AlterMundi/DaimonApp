@@ -33,7 +33,7 @@ jobs:
               files = ['Cargo.toml']
           else:
               files = subprocess.check_output(['git','diff','--name-only',base,os.environ['HEAD_SHA']], text=True).splitlines()
-          model_migration = {'scripts/model_migration.py', 'tests/model_migration_io.py', 'scripts/topic_harness_migration.py', 'tests/topic_harness_migration_io.py'}
+          model_migration = {'scripts/model_migration.py', 'tests/model_migration_io.py', 'scripts/topic_harness_migration.py', 'tests/topic_harness_migration_io.py', 'scripts/integrator_claude_qualification.py', 'tests/integrator_claude_qualification_io.py'}
           native_handoff = {'scripts/native_package_handoff.py', 'tests/native_package_handoff.py', 'tests/native_package_handoff_unit.py'}
           # Existing inert-model fixtures belong to the always-run dashboard validator/store gate.
           avatar_model_tests = {'tests/avatar_layer_model.mjs', 'tests/avatar_layer_model_browser.cjs'}
@@ -175,6 +175,7 @@ jobs:
       - run: python3 -B tests/activity_io.py
       - run: python3 -B tests/model_migration_io.py -v
       - run: python3 -B tests/topic_harness_migration_io.py -v
+      - run: python3 -B tests/integrator_claude_qualification_io.py -v
   text:
     needs: scope
     if: needs.scope.outputs.text == 'true'

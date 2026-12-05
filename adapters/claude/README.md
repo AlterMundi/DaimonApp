@@ -868,6 +868,19 @@ and standing identity are unchanged. Acknowledgements, native goal commands
 and console slash commands never carry it. See
 [Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md).
 
+### Console MCP servers and identity rank
+
+A console profile can add `"mcpServers"`: up to sixteen extra servers, by name,
+in Claude's MCP form (stdio with an absolute `command`, `args` and `env`, or
+`{"type": "http", "url": "https://…"}`). Names the console derives from its
+own fields (`hmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
+are refused. `"strictMcpConfig": true` launches with `--strict-mcp-config`,
+so only the selected servers load, whichever pool slot serves the turn.
+A topic in `claude_identity_first_topics` receives the standing identity as
+the console's system prompt, with the session instructions appended, as the
+SDK and Code Mode workers do. See
+[Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md#the-integrating-conversation).
+
 ### Console selection and shared workspaces
 
 `~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the

@@ -71,9 +71,13 @@ def load_profile(path):
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
-                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease"}
+                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
+    if "strictMcpConfig" in profile and not isinstance(profile["strictMcpConfig"], bool):
+        raise ValueError("Console strict MCP selection must be true or false")
+    if "mcpServers" in profile:
+        validate_extra_servers(profile["mcpServers"])
     profile["topicId"] = cmw.topic_key(profile["topicId"])
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
@@ -83,6 +87,39 @@ def load_profile(path):
     if "workspaceLease" in profile and not isinstance(profile["workspaceLease"], bool):
         raise ValueError("Console workspace lease must be true or false")
     return profile, hashlib.sha256(b"claude-console/v1\n" + raw).hexdigest()
+
+
+# Names the console derives from dedicated profile fields; extra servers cannot
+# shadow them.
+RESERVED_SERVERS = frozenset({"hmk", "matrix_foundation", "matrix_chat", "matrix", "gateway"})
+SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def validate_extra_servers(servers):
+    """Owner-selected additional MCP servers, e.g. those of the Codex profile
+    this console replaces. Stdio commands are absolute; remote ones https."""
+    if not isinstance(servers, dict) or len(servers) > 16:
+        raise ValueError("Invalid console MCP servers")
+    for name, server in servers.items():
+        if not isinstance(name, str) or not SERVER_NAME.fullmatch(name) or name in RESERVED_SERVERS:
+            raise ValueError("Invalid console MCP server name")
+        if not isinstance(server, dict):
+            raise ValueError("Invalid console MCP server")
+        kind = server.get("type", "stdio")
+        if kind == "stdio":
+            args, env = server.get("args", []), server.get("env", {})
+            if (not server.keys() <= {"type", "command", "args", "env"}
+                    or not isinstance(server.get("command"), str) or not os.path.isabs(server["command"])
+                    or not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+                    or not isinstance(env, dict)
+                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+                raise ValueError("Invalid console stdio MCP server")
+        elif kind in ("http", "sse"):
+            if (not server.keys() <= {"type", "url"} or not isinstance(server.get("url"), str)
+                    or not server["url"].startswith("https://")):
+                raise ValueError("Invalid console remote MCP server")
+        else:
+            raise ValueError("Invalid console MCP server type")
 
 
 class Bridge:
@@ -922,9 +959,7 @@ def launch_command(profile, native, resume, state, start, controller):
     settings = state / "settings.json"
     settings.write_text(json.dumps(hooks_settings(state)))
     settings.chmod(0o600)
-    prompt_parts = [part for part in (start.get("standingIdentity"), start.get("sessionInstructions"))
-                    if isinstance(part, str) and part.strip()]
-    options = ["--append-system-prompt", "\n\n".join(prompt_parts)] if prompt_parts else []
+    options = system_prompt_options(start)
     skills = profile.get("sharedSkillsDirectory")
     if skills:
         plugin = state / "shared-skills"
@@ -935,6 +970,10 @@ def launch_command(profile, native, resume, state, start, controller):
             link.symlink_to(skills)
         options.extend(("--plugin-dir", str(plugin)))
     mcp_args, _ = mcp_config(profile, state, controller)
+    if profile.get("strictMcpConfig") is True:
+        # Only the servers selected here; a pool slot's own configuration
+        # directory cannot add or replace one.
+        mcp_args = [*mcp_args, "--strict-mcp-config"]
     command = [profile["binary"], "--resume" if resume else "--session-id", native,
                "--model", profile["model"], "--settings", str(settings),
                "--permission-mode", "bypassPermissions", *mcp_args, *options]
@@ -944,8 +983,24 @@ def launch_command(profile, native, resume, state, start, controller):
 
 
 
+def system_prompt_options(start):
+    """The standing identity at the rank Gateway selected. Identity-first
+    topics get it as the system prompt itself, as the SDK and Code Mode
+    workers do; otherwise it leads the appended instructions."""
+    identity = start.get("standingIdentity")
+    identity = identity if isinstance(identity, str) and identity.strip() else None
+    instructions = start.get("sessionInstructions")
+    instructions = instructions if isinstance(instructions, str) and instructions.strip() else None
+    if identity and start.get("standingIdentityFirst") is True:
+        return ["--system-prompt", identity, *(["--append-system-prompt", instructions] if instructions else [])]
+    parts = [part for part in (identity, instructions) if part]
+    return ["--append-system-prompt", "\n\n".join(parts)] if parts else []
+
+
 def mcp_config(profile, state, controller):
     servers = {}
+    for name, server in (profile.get("mcpServers") or {}).items():
+        servers[name] = {"type": "stdio", **server} if server.get("type", "stdio") == "stdio" else dict(server)
     binding = profile.get("sharedDmk")
     if binding:
         data = cmw.private_bytes(binding["bindingFile"])
