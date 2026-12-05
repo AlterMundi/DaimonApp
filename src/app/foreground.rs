@@ -2361,6 +2361,22 @@ pub(super) async fn recover_claude_console(
         .resident_worker
         .as_ref()
         .context("Resident console is unavailable")?;
+    if receipt_flag == "--aborted-collector-boundary" {
+        let scope = store.claude_sdk_abort_scope(&input, local, native)?;
+        resident::verify_aborted_claude_collector(resident, attempt, id, native, &scope)?;
+        store.reconcile_retired_claude(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            "native_claude_collector_abort_boundary",
+        )?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
     if receipt_flag == "--console-goal-boundary" {
         let scope = store.claude_sdk_abort_scope(&input, local, native)?;
         let require_later_status =
@@ -2459,7 +2475,18 @@ pub(super) async fn recover_claude_console(
         } else {
             resident::verify_retired_claude_sdk(resident, attempt, id, native, &scope)?;
         }
-        store.reconcile_retired_claude_sdk(&input, local, attempt, native, &scope, sdk_quota)?;
+        store.reconcile_retired_claude(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            if sdk_quota {
+                "native_claude_quota_resume_observed"
+            } else {
+                "native_claude_sdk_abort_observed"
+            },
+        )?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"uncertain",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),

@@ -150,6 +150,13 @@ retired attempt and release the resume fence for future inputs. The original
 goal's result remains uncertain. The command neither repeats it nor changes
 the native goal.
 
+For a collector reaped after an exact targeted abort with only a committed
+preparation and no steer writes, use the owner control
+`input reconcile-claude-aborted-collector INSTRUCTION_UUID`. The original
+remains uncertain. The receipt permits distinct known-unsent inputs to use
+the same native binding. Moving between accounts still requires a verified
+copy of the latest session and a retired or idle native writer.
+
 For a released goal collector that timed out after native acceptance, the
 same command requires a receipt for every submitted steer and a later
 successful native `/goal` status read in the same session, body, scope and

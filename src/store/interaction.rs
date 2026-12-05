@@ -836,6 +836,9 @@ pub(super) fn recover_on(
                                       AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
                                       AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
                                    OR (root.phase='uncertain'
+                                      AND json_extract(root.doc,'$.native_claude_collector_abort_boundary.native')=t.native_thread_id
+                                      AND json_extract(root.doc,'$.native_claude_collector_abort_boundary.turn')=t.id)
+                                   OR (root.phase='uncertain'
                                       AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
                                       AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=t.id))))))
                                 OR (s.busy=1 AND t.status='running' AND t.resident_attempt IS NOT NULL
@@ -862,6 +865,9 @@ pub(super) fn recover_on(
                                       AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
                                       AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
                                     OR (i.phase='uncertain'
+                                      AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.native')=t.native_thread_id
+                                      AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn')=t.id)
+                                   OR (i.phase='uncertain'
                                       AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
                                       AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))",
                                 params![instruction.target_session, human],
