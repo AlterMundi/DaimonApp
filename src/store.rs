@@ -57,6 +57,7 @@ mod interaction;
 mod interactions;
 mod live_context;
 mod live_tasks;
+mod original_delivery;
 pub use goal_controls::{GoalAction, GoalPlan};
 pub use goal_delegations::GoalDelegationUpdate;
 pub(crate) use live_context::{

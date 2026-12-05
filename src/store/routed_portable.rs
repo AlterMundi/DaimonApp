@@ -3611,6 +3611,7 @@ impl Store {
                    AND json_type(i.doc,'$.native_claude_resume_fenced') IS NULL
                    AND json_type(i.doc,'$.native_claude_collector_abort_boundary') IS NULL
                    AND json_type(i.doc,'$.native_claude_goal_boundary') IS NULL
+                   AND json_type(i.doc,'$.native_claude_sdk_abort_observed') IS NULL
                    AND (latest.id=t.id OR (latest.status='completed' AND latest.prompt='/goal'
                        AND json_extract(i.doc,'$.native_input_accepted')=1))
                  ORDER BY t.id DESC LIMIT 1",
