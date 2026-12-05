@@ -2363,8 +2363,16 @@ pub(super) async fn recover_claude_console(
         .context("Resident console is unavailable")?;
     if receipt_flag == "--console-goal-boundary" {
         let scope = store.claude_sdk_abort_scope(&input, local, native)?;
-        resident::verify_unconfirmed_claude_goal(resident, attempt, id, native, &scope)?;
-        store.reconcile_unconfirmed_claude_goal(&input, local, attempt, native, &scope)?;
+        let require_later_status =
+            resident::verify_unconfirmed_claude_goal(resident, attempt, id, native, &scope)?;
+        store.reconcile_unconfirmed_claude_goal(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            require_later_status,
+        )?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"uncertain",
             "native_session":native,"goal":"unconfirmed","resume_fence":"reconciled"}),

@@ -3688,6 +3688,7 @@ impl Store {
         attempt: Uuid,
         native: &str,
         scope: &str,
+        require_later_status: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3705,6 +3706,21 @@ impl Store {
              WHERE id=?1 AND phase='uncertain' AND session_id=?2
                AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
                AND json_type(doc,'$.native_claude_goal_boundary') IS NULL
+               AND (NOT ?8 OR (
+                   json_extract(doc,'$.native_input_accepted')=1
+                   AND EXISTS(SELECT 1 FROM turns status JOIN turns prior ON prior.id=?3
+                       JOIN bot_state root ON root.key='execution_root:'||status.id
+                       JOIN interaction_instructions si ON root.value=json_quote(si.id)
+                       WHERE status.session_id=?2 AND status.id>?3
+                         AND status.from_user_id=prior.from_user_id
+                         AND status.native_thread_id=?4 AND status.execution_native_scope=?7
+                         AND status.execution_generation=prior.execution_generation
+                         AND status.execution_body=prior.execution_body
+                         AND status.execution_harness='claude' AND status.status='completed'
+                         AND status.prompt='/goal' AND length(trim(status.assistant_text))>0
+                         AND status.resident_attempt IS NOT NULL
+                         AND si.session_id=?2 AND si.phase='accepted'
+                         AND json_extract(si.doc,'$.local_turn')=status.id)))
                AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
                AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
                AND EXISTS(SELECT 1 FROM turns t
@@ -3717,7 +3733,7 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
                    AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL
                      AND (t.native_thread_id<>?4 OR t.execution_native_scope IS NOT ?7))))",
-            params![input.id,input.target_session,local,native,attempt.to_string(),self.instance_id,scope],
+            params![input.id,input.target_session,local,native,attempt.to_string(),self.instance_id,scope,require_later_status],
         )?;
         anyhow::ensure!(
             changed == 1,

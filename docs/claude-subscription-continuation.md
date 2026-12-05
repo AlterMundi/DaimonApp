@@ -150,6 +150,13 @@ retired attempt and release the resume fence for future inputs. The original
 goal's result remains uncertain. The command neither repeats it nor changes
 the native goal.
 
+For a released goal collector that timed out after native acceptance, the
+same command requires a receipt for every submitted steer and a later
+successful native `/goal` status read in the same session, body, scope and
+topic generation. This permits later originals without settling the old
+result or replaying the goal or steers. Recover separately verified unsent
+Telegram originals in capture order using the existing owner recovery.
+
 For a resident turn that has stalled, the owner socket accepts
 `topics interrupt-turn THREAD_ID LOCAL_TURN_ID`. It targets the exact
 running collector and reports whether it requested interruption. Check
