@@ -584,7 +584,13 @@ fn trace_original_on(
 }
 
 pub(super) fn eligible_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
-    if input.private_matrix.is_some() || input.portable.is_some() {
+    let own_portable = input.private_matrix.is_none()
+        && input.portable.is_some()
+        && input.local_turn.is_some()
+        && crate::store::PORTABLE_ORIGINAL_TURN
+            .try_with(|turn| *turn == input.local_turn)
+            .unwrap_or(false);
+    if (input.private_matrix.is_some() || input.portable.is_some()) && !own_portable {
         bail!("Original belongs to its selected harness delivery path");
     }
     if input.foreground_dialogue.is_some() && input.foreground_delegation.is_none() {
