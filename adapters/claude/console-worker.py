@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 def _load_sibling(name, filename=None):
@@ -121,6 +122,8 @@ class Console:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(topic)):
             raise ValueError("Invalid console topic")
         self.name = f"dm-claude-console-{topic}"
+        # tmux -L <name> resolves to this socket; the start wait observes the same path.
+        self.socket = Path(f"/tmp/tmux-{os.getuid()}") / self.name
         self.state = STATE_ROOT / str(topic)
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -169,8 +172,7 @@ class Console:
                         "-p", "KillMode=control-group", "/usr/bin/tmux", "-D", "-L", self.name],
                        env=systemd_env(), check=True, capture_output=True, timeout=20)
         deadline = time.monotonic() + 10
-        while self.tmux("ls", check=False, capture=True).returncode not in (0, 1) or not Path(
-                f"/tmp/tmux-{os.getuid()}/{self.name}").exists():
+        while self.tmux("ls", check=False, capture=True).returncode not in (0, 1) or not self.socket.exists():
             if time.monotonic() > deadline:
                 raise ValueError("Console server did not start")
             time.sleep(.2)
@@ -1035,6 +1037,20 @@ def main(path):
         run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, lease.fileno())
 
 
+def record_startup_failure(console, error):
+    """Keep the startup fault class and line for the operator, privately and per topic."""
+    try:
+        frame = traceback.extract_tb(error.__traceback__)[-1] if error.__traceback__ else None
+        detail = {"at": int(time.time()), "error": type(error).__name__,
+                  "where": f"{Path(frame.filename).name}:{frame.lineno}" if frame else None}
+        path = console.state / "startup-failure.json"
+        fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as out:
+            out.write(json.dumps(detail) + "\n")
+    except Exception:  # noqa: BLE001 - diagnostics never change the outcome
+        pass
+
+
 def console_workspace(console):
     """The workspace the resident console was started in, when recorded."""
     try:
@@ -1108,32 +1124,44 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
     resumed = start.get("resume") if isinstance(start.get("resume"), dict) else {}
     quota_resume = resumed.get("quotaBoundary") is True and resumed.get("sessionId") == native and not command_turn
 
-    unit_active = console.unit_status().stdout.strip() == "active"
-    recorded = console_workspace(console)
-    if restart or console.running_session() != native or not unit_active or recorded not in (None, workspace):
-        trust_workspace(config, workspace)
-        command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
-        console.start(command, workspace, env)
-        console.session_file().write_text(native)
-        (console.state / "workspace").write_text(workspace)
-        try:
-            console.ready(code_mode=profile.get("codeMode") is True)
-        except ValueError as error:
-            console.stop()
-            outcome({"phase": "not_submitted", "reason": "console_" + re.sub(r"\W+", "_", str(error).lower())})
-            return
+    try:
+        unit_active = console.unit_status().stdout.strip() == "active"
+        recorded = console_workspace(console)
+        if restart or console.running_session() != native or not unit_active or recorded not in (None, workspace):
+            trust_workspace(config, workspace)
+            command = launch_command(profile, native, transcript.exists(), console.state, start, controller)
+            console.start(command, workspace, env)
+            console.session_file().write_text(native)
+            (console.state / "workspace").write_text(workspace)
+            try:
+                console.ready(code_mode=profile.get("codeMode") is True)
+            except ValueError as error:
+                console.stop()
+                outcome({"phase": "not_submitted", "reason": "console_" + re.sub(r"\W+", "_", str(error).lower())})
+                return
 
-    ensure_forwarder(console, profile)
-    if quota_resume:
-        # A living console continues natively at the reset; its forwarder
-        # already delivers that reply. Never submit the same work twice.
-        if native_continued_after_quota(transcript, native):
-            outcome({"phase": "not_submitted", "reason": "console_native_continued_after_quota"})
-            return
-        if console.working():
-            outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
-            return
-        packet = quota_continuation_packet(packet, transcript)
+        ensure_forwarder(console, profile)
+        if quota_resume:
+            # A living console continues natively at the reset; its forwarder
+            # already delivers that reply. Never submit the same work twice.
+            if native_continued_after_quota(transcript, native):
+                outcome({"phase": "not_submitted", "reason": "console_native_continued_after_quota"})
+                return
+            if console.working():
+                outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
+                return
+            packet = quota_continuation_packet(packet, transcript)
+    except Exception as error:  # noqa: BLE001 - nothing reached the native console yet
+        # Any adapter fault before prepare_submission is provably not submitted.
+        # Settle only this topic exactly, keep a private reason, and never let an
+        # unexplained exit turn the original into an uncertain one.
+        record_startup_failure(console, error)
+        try:
+            console.stop()
+        except Exception:  # noqa: BLE001 - the not-submitted outcome is still exact
+            pass
+        outcome({"phase": "not_submitted", "reason": "console_start_failed"})
+        return
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.
     full_access = start.get("humanOriginal") is True or start.get("routedHostAccess") is True
