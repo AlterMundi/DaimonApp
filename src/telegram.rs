@@ -1429,7 +1429,7 @@ pub fn outbound_interval_for_chat(chat_id: i64) -> Duration {
     }
 }
 
-fn telegram_retry_after(error: &anyhow::Error) -> Option<u64> {
+pub(crate) fn telegram_retry_after(error: &anyhow::Error) -> Option<u64> {
     error
         .downcast_ref::<TelegramError>()
         .and_then(|telegram| telegram.retry_after)

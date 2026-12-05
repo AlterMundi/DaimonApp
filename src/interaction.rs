@@ -10,6 +10,39 @@ pub(crate) mod session_hold;
 /// Keep one entry plus local destinations within the existing 128-session reader.
 pub const MAX_LOCAL_TARGETS: usize = 127;
 
+/// A paired human original is the signal: Gateway retains it, restores its
+/// receiver and delivers it without the human resending anything. See
+/// docs/human-original-delivery.md.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalDeliveryConfig {
+    #[serde(default = "original_delivery_enabled")]
+    pub enabled: bool,
+    #[serde(default = "original_delivery_interval")]
+    pub interval_seconds: u64,
+    /// RFC 3339 instant. Known-unsent originals captured since then are
+    /// included; without it only those captured after first activation are.
+    pub backfill_since: Option<String>,
+}
+
+fn original_delivery_enabled() -> bool {
+    true
+}
+
+fn original_delivery_interval() -> u64 {
+    15
+}
+
+impl Default for OriginalDeliveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: original_delivery_enabled(),
+            interval_seconds: original_delivery_interval(),
+            backfill_since: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InteractionConfig {
@@ -57,6 +90,9 @@ pub struct InteractionConfig {
     /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
     #[serde(default)]
     pub claude_quota_resume_topics: Vec<i64>,
+    /// Gateway's own delivery of retained paired human originals.
+    #[serde(default)]
+    pub original_delivery: OriginalDeliveryConfig,
     /// Owned topics that require a read-only acknowledgement before handoff work.
     #[serde(default)]
     pub handoff_acknowledgement_topics: Vec<i64>,
@@ -1580,6 +1616,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
+            original_delivery: Default::default(),
             handoff_acknowledgement_topics: vec![],
             goose_foreground: None,
             muse_foreground: None,

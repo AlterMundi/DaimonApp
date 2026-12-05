@@ -1,6 +1,11 @@
 # Integrating conversation controller
 
 Product direction: [full roadmap and current continuous-voice plan](interaction-roadmap.md).
+
+**Fundamental invariant:** a paired human original is the signal. Gateway retains
+it, restores the receiver, verifies incorporation and projects the reply without
+the human resending, asking or restarting anything. See
+[Human original delivery](human-original-delivery.md).
 Current execution: [DaimonApp issues](https://github.com/AlterMundi/DaimonApp/issues) and the [DaimonGateway milestone](https://github.com/AlterMundi/daimon-matrix/milestone/8).
 
 ### Discover commands in Conversation
@@ -1129,6 +1134,9 @@ receipt. It uses the existing steer path if available and otherwise waits for a
 turn boundary. Both paths require the pinned native session at submission.
 Inputs with native acceptance or uncertain exposure cannot be
 recovered this way. Check native acceptance before selecting the next original.
+Gateway now runs this recovery itself for every known-unsent paired original
+(see [Human original delivery](human-original-delivery.md)); the command
+remains for explicit operator use.
 Queue admission and Telegram delivery have separate receipts.
 
 The persistent Claude console uses the socket owned by its systemd unit for

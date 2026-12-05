@@ -715,8 +715,27 @@ pub(super) fn notice_native_session_unavailable(
     local_turn: i64,
     reason: &str,
 ) {
+    let gateway_delivers = shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| cfg.original_delivery.enabled);
+    // Gateway's own retries reuse this path; the human hears about the
+    // retained original once, not on every attempt.
+    if gateway_delivers
+        && shared
+            .store
+            .bot_state_value(&format!("original_delivery:{}", input.id))
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return;
+    }
     let message = if reason == "claude_resume_session_missing" {
         "Tu mensaje quedó guardado. La sesión anterior no está disponible. Si querés seguir en una sesión nueva, usá /new en este topic y contale qué querés retomar. El mensaje guardado no se enviará solo a la sesión nueva."
+    } else if gateway_delivers {
+        "Tu mensaje quedó guardado. La sesión no pudo recibirlo todavía; Gateway la está restableciendo y te lo va a entregar apenas pueda. No hace falta que lo reenvíes."
     } else {
         "Tu mensaje quedó guardado y todavía no llegó a la sesión. Gateway no pudo confirmar que puede retomar la conversación anterior. Hace falta recuperar esa sesión antes de entregar el mensaje."
     };
@@ -2994,8 +3013,16 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                 if error.is::<crate::tele_daimon::projection::JsonNotSubmitted>() {
                     return true;
                 }
+                // Telegram answered 429 with retry_after: the part was
+                // definitely not sent. The reserved reply is sent again by
+                // the delivery recovery after the advertised wait.
                 error.is::<crate::telegram::PublicationRetired>()
+                    || crate::telegram::telegram_retry_after(error).is_some()
             });
+            let retry_after = sent
+                .as_ref()
+                .err()
+                .and_then(crate::telegram::telegram_retry_after);
             match sent {
                 Err(_)
                     if index == 0
@@ -3005,6 +3032,18 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                             .interaction_first_part_not_submitted(&d.id, human)
                             .unwrap_or(false) =>
                 {
+                    if let Some(wait) = retry_after {
+                        // Project the same reserved reply again after the
+                        // advertised wait; the delivery claim keeps it single.
+                        let shared = shared.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(
+                                wait.saturating_add(1).min(3600),
+                            ))
+                            .await;
+                            let _ = recover_telegram_deliveries(shared);
+                        });
+                    }
                     return;
                 }
                 Ok(Some((message, correction)))

@@ -4,14 +4,14 @@ use crate::interaction::{Delivery, Instruction, ReturnRoute, worker_result};
 use std::collections::HashSet;
 
 /// Joins for a paired original's source, Telegram update and Conversation input.
-const PAIRED_ORIGINAL_SOURCES: &str =
+pub(super) const PAIRED_ORIGINAL_SOURCES: &str =
     "JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
     LEFT JOIN interaction_session_authors a ON a.input_id=s.id
     LEFT JOIN incoming_updates tg ON tg.update_id=s.update_id AND s.channel LIKE 'telegram:%'
     LEFT JOIN conversation_inputs web ON web.id=s.event_id AND s.channel='conversation'
        AND web.human_id=s.human_id AND web.session_id=i.session_id AND web.retired=0";
 /// A direct paired-human original: no attributed author, no Tribu source.
-const PAIRED_ORIGINAL: &str =
+pub(super) const PAIRED_ORIGINAL: &str =
     "a.input_id IS NULL AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
     AND ((json_extract(web.doc,'$.paired_actor')=1)
          OR (json_extract(tg.payload_json,'$.message.from.id')=s.human_id

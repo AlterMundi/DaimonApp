@@ -31,6 +31,8 @@ pub(super) async fn telegram_command(
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
         || args.starts_with("input reconcile-claude-aborted-collector ")
+        || args.starts_with("input reconcile-claude-terminated-writer ")
+        || args.starts_with("input delivery ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
         || args.starts_with("input reconcile-claude-sdk-quota ")
         || args.starts_with("input reconcile-claude-console-goal ")
@@ -447,6 +449,23 @@ pub(super) async fn command(
             "--aborted-collector-boundary",
         )
         .await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-terminated-writer ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--terminated-writer-boundary",
+        )
+        .await;
+    }
+    if let Some(selected) = args.strip_prefix("input delivery ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return app.shared.store.original_delivery_status(&id, human);
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-goal ") {

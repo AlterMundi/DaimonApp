@@ -52,6 +52,7 @@ mod native_account;
 mod native_recovery;
 mod nexus;
 mod observer;
+mod original_delivery;
 mod presentation;
 #[cfg(target_os = "linux")]
 mod private_projection;
@@ -643,6 +644,10 @@ impl App {
         let recovery_app = self.clone();
         tokio::spawn(async move {
             goal_recovery::run(recovery_app).await;
+        });
+        let delivery_app = self.clone();
+        tokio::spawn(async move {
+            original_delivery::run(delivery_app).await;
         });
         let restart_app = self.clone();
         tokio::spawn(async move {

@@ -5,6 +5,7 @@
 | Operate Conversation, enroll a topic, or select a harness | [Interaction operator guide](interaction.md) |
 | Understand which service owns inputs and delivery | [Routing ownership](interaction-routing-ownership.md), [Telegram convergence](telegram-convergence.md) |
 | Install or restore a paired deployment | [Deployment and continuity](tribal-deployment.md), [native delivery recovery](native-delivery-recovery.md) |
+| Understand how every human original is delivered | [Human original delivery](human-original-delivery.md) (fundamental invariant) |
 | Find implemented and candidate harness capabilities | [ACP adapter notes](../adapters/acp/README.md), [native settings](native-settings.md) |
 | Follow Telegram activity or control a session | [Activity indicator](activity-indicator.md), [session stop](session-stop.md), [native goals](native-goals.md) |
 | Bind a workspace and recover project context | [Topic workspaces](interaction-session-workspace.md), [project checkpoints](project-checkpoint-shadow.md) |

@@ -498,6 +498,102 @@ pub(super) fn verify_aborted_claude_collector(
     Ok(())
 }
 
+/// A writer whose broker recorded its terminal state can no longer write to
+/// the native session once its service unit is gone as well (the unit uses
+/// `KillMode=control-group`). Every frame must belong to this original and
+/// its pinned native session. The original's own effect stays uncertain: this
+/// proof only lets a later, distinct, known-unsent original resume the session.
+pub(super) fn verify_terminated_claude_writer(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+    scope: &str,
+    accepted: bool,
+) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    const FRAMES: usize = 1025;
+    let db = Connection::open_with_flags(
+        config
+            .state_root
+            .join(attempt.simple().to_string())
+            .join("journal.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let terminal: i64 = db.query_row("SELECT count(*) FROM terminal", [], |r| r.get(0))?;
+    ensure!(terminal == 1, "The Claude writer has no terminal receipt");
+    let read = |sql: &str| -> Result<Vec<Value>> {
+        let mut stmt = db.prepare(sql)?;
+        let rows = stmt.query_map([BROKER_FRAME_BYTES], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(serde_json::from_slice(&row?)?)).collect()
+    };
+    let input = read(&format!(
+        "SELECT CAST(frame AS BLOB) FROM input WHERE length(frame)<=?1 ORDER BY seq LIMIT {FRAMES}"
+    ))?;
+    let output = read(&format!(
+        "SELECT CAST(frame AS BLOB) FROM output WHERE length(frame)<=?1 ORDER BY seq LIMIT {FRAMES}"
+    ))?;
+    let complete: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM input)=?1 AND (SELECT count(*) FROM output)=?2",
+        [input.len() as i64, output.len() as i64],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        complete && input.len() < FRAMES && output.len() < FRAMES,
+        "The Claude writer journal is incomplete or oversized"
+    );
+    let attempt = attempt.to_string();
+    ensure!(
+        input.iter().chain(&output).all(|frame| {
+            frame["schema"] == "daimon-gateway.claude-turn/v2"
+                && frame["inputId"] == root
+                && frame["sessionId"] == attempt
+                && frame
+                    .get("nativeSessionId")
+                    .is_none_or(|session| session == native)
+        }),
+        "The Claude writer journal belongs to another original or session"
+    );
+    let Some(start) = input.first() else {
+        anyhow::bail!("The Claude writer never started");
+    };
+    ensure!(
+        start["type"] == "start" && start["resume"] == json!({"sessionId": native, "scope": scope}),
+        "The Claude writer did not resume the pinned native session"
+    );
+    let observed = output
+        .iter()
+        .any(|frame| frame["type"] == "input_accepted" && frame["nativeSessionId"] == native);
+    ensure!(
+        observed == accepted,
+        "Native acceptance differs from the retained original"
+    );
+    Ok(())
+}
+
+/// True only when systemd reports that the attempt's unit is not running.
+/// Any error leaves the proof incomplete.
+pub(super) async fn writer_unit_gone(config: &ResidentWorkerConfig, attempt: uuid::Uuid) -> bool {
+    let systemctl = config.systemd_run.with_file_name("systemctl");
+    if !systemctl.is_absolute() {
+        return false;
+    }
+    let unit = format!("daimon-worker-{}.service", attempt.simple());
+    let status = tokio::process::Command::new(systemctl)
+        .args(["--user", "show", "--property=ActiveState", "--value", &unit])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(5), status).await {
+        Ok(Ok(output)) if output.status.success() => matches!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "inactive" | "failed"
+        ),
+        _ => false,
+    }
+}
+
 /// An SDK worker was killed and reaped after the original reached Claude,
 /// with no other writes. Its reply remains uncertain; its writer is retired.
 pub(super) fn verify_retired_claude_sdk(
@@ -1466,6 +1562,77 @@ mod unreleased_console_tests {
             [frame(json!({"type":"outcome"}))],
         )?;
         assert!(verify_retired_claude_sdk(&config, attempt, "root", "native", "scope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn terminated_writer_proof_requires_its_own_frames_and_acceptance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = uuid::Uuid::new_v4();
+        let directory = root.path().join(attempt.simple().to_string());
+        std::fs::create_dir(&directory)?;
+        let db = rusqlite::Connection::open(directory.join("journal.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE input(seq INTEGER,frame BLOB,status TEXT);
+             CREATE TABLE output(seq INTEGER,frame BLOB);
+             CREATE TABLE terminal(status TEXT,code INTEGER);",
+        )?;
+        let frame = |event: Value| {
+            let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+                "inputId":"root","sessionId":attempt});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(event.as_object().unwrap().clone());
+            frame.to_string()
+        };
+        db.execute(
+            "INSERT INTO input VALUES(1,?1,'written'),(2,?2,'written'),(3,?3,'written')",
+            [
+                frame(json!({"type":"start","resume":{"sessionId":"native","scope":"scope"}})),
+                frame(json!({"type":"submission_decision","committed":true})),
+                frame(json!({"type":"steer","id":"correction"})),
+            ],
+        )?;
+        db.execute("INSERT INTO output VALUES(1,?1),(2,?2)", [
+            frame(json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"scope"})),
+            frame(json!({"type":"input_accepted","nativeSessionId":"native"})),
+        ])?;
+        let config = ResidentWorkerConfig {
+            state_root: root.path().into(),
+            broker_command: vec![],
+            systemd_run: PathBuf::new(),
+        };
+        // A live writer has no terminal receipt yet.
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
+                .is_err()
+        );
+        db.execute("INSERT INTO terminal VALUES('exited',1)", [])?;
+        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)?;
+        // Gateway's receipt must agree with the journal about acceptance.
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", false)
+                .is_err()
+        );
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "other", true)
+                .is_err()
+        );
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "other", "native", "scope", true)
+                .is_err()
+        );
+        db.execute(
+            "INSERT INTO output VALUES(3,?1)",
+            [frame(
+                json!({"type":"input_accepted","nativeSessionId":"elsewhere"}),
+            )],
+        )?;
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
+                .is_err()
+        );
         Ok(())
     }
 
