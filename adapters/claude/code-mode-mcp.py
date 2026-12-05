@@ -27,9 +27,39 @@ def read_message(stream):
     return message
 
 
+GOAL_ACTIONS = ("set", "status", "pause", "resume", "complete", "clear")
+GOAL_TOOL = {
+    "name": "session_goal",
+    "description": ("Manage your own goal without the human typing /goal: set or update it (with a "
+                    "condition), pause, resume, mark it complete, clear it or read its status. Defaults "
+                    "to this topic; selector names another owned topic of this being (or general). Gateway "
+                    "types the native /goal into this console at its next turn boundary, announces it in "
+                    "the topic as set by you and shows it in /status. The human's /goal always overrides it."),
+    "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
+                    "properties": {"action": {"type": "string", "enum": list(GOAL_ACTIONS)},
+                                   "condition": {"type": "string", "minLength": 1, "maxLength": 4000},
+                                   "selector": {"type": "string", "minLength": 1, "maxLength": 128}}},
+}
+
+
+def goal_arguments(arguments):
+    """The session_goal controller arguments, or ValueError for an invalid call."""
+    if not isinstance(arguments, dict) or not set(arguments) <= {"action", "condition", "selector"}:
+        raise ValueError("Expected action, optional condition and selector")
+    if arguments.get("action") not in GOAL_ACTIONS:
+        raise ValueError("Unknown goal action")
+    for field, limit in (("condition", 4000), ("selector", 128)):
+        value = arguments.get(field)
+        if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > limit):
+            raise ValueError("Invalid goal " + field)
+    return arguments
+
+
 def call(path, params):
     arguments = params.get("arguments", {})
-    if params.get("name") != "interaction_controller" or not isinstance(arguments, dict):
+    if params.get("name") == GOAL_TOOL["name"]:
+        arguments = {"operation": "session_goal", "arguments": goal_arguments(arguments)}
+    elif params.get("name") != "interaction_controller" or not isinstance(arguments, dict):
         raise ValueError("Unknown controller tool")
     operation = arguments.get("operation")
     payload = arguments.get("arguments", {})
@@ -58,7 +88,8 @@ def serve(path):
                               "capabilities. Available only while a Gateway turn that grants it is open."),
               "inputSchema": {"type": "object", "required": ["operation"],
                               "properties": {"operation": {"type": "string"},
-                                             "arguments": {"type": "object"}}}}]
+                                             "arguments": {"type": "object"}}}},
+             GOAL_TOOL]
     while (request := read_message(sys.stdin.buffer)) is not None:
         if "id" not in request:
             continue

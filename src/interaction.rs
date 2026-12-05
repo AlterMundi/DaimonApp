@@ -122,6 +122,11 @@ pub struct InteractionConfig {
     /// retained Codex thread stays the entry's binding anchor and rollback.
     #[serde(default)]
     pub(crate) general_harness: Option<crate::execution::Harness>,
+    /// The being's owner-selected display name, used when Gateway attributes
+    /// a session's own changes (such as a goal it set) in a topic. Omitted
+    /// shows "Daimon", the dashboard's default.
+    #[serde(default)]
+    pub daimon_name: Option<String>,
 }
 
 /// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
@@ -795,6 +800,13 @@ impl InteractionConfig {
         }
         if self.matrix_mailbox_observation == Some(true) && self.matrix_inbox_channel.is_none() {
             bail!("Continuous mailbox observation requires an owner-selected inbox");
+        }
+        if self.daimon_name.as_deref().is_some_and(|name| {
+            name.trim().is_empty()
+                || name.chars().count() > 80
+                || name.chars().any(char::is_control)
+        }) {
+            bail!("daimon_name must be a display name of 1 to 80 characters");
         }
         for target in &self.targets {
             if target
@@ -1606,6 +1618,7 @@ mod tests {
             max_active_workers: 2,
             arbiter_topics: vec![],
             general_harness: None,
+            daimon_name: None,
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,

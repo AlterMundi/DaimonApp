@@ -232,6 +232,7 @@ fn portable_operation(operation: &str) -> bool {
             | "question_context"
             | "answer_question"
             | "goal"
+            | "session_goal"
             | "goal_inspect"
             | "goal_prepare"
             | "goal_decide"
@@ -404,7 +405,8 @@ pub(super) fn tool_call(
                     | "session_request_cancel"
                     | "session_receive"
                     | "topic_workspace"
-            ) || (args.operation == "goal" && request.harness.is_portable()))
+            ) || (args.operation == "goal" && request.harness.is_portable())
+                || args.operation == super::session_goal::OPERATION)
                 && app
                     .shared
                     .config
@@ -504,6 +506,7 @@ pub(super) fn tool_call(
                     capabilities["operations"].as_object_mut().expect("built controller operations")
                         .retain(|name,_| portable_operation(name));
                 }
+                capabilities["operations"][super::session_goal::OPERATION]=super::session_goal::capability();
                 capabilities["operations"]["coordination_inputs"]=json!({"arguments":{},"description":"Accepted direct originals and eligible attributed handoffs available to this execution. Use inputs for the original references accepted by dispatch."});
                 capabilities["operations"]["session_request"]=json!({"arguments":{"parent_instruction":"eligible instruction from coordination_inputs","request_id":"stable caller-chosen identifier","selector":"exact enrolled topic label or stable tID","text":"bounded coordination request with session authorship","report_to_topic":"omit for the default (visible in both topics when the paired human owns both and the destination supports it, otherwise private); false keeps it private"},"description":"Coordinate within the current original human instruction's shared budget. An attributed handoff permits bounded onward consultation."});
                 capabilities["operations"]["session_requests"]=json!({"arguments":{"request_id":"one exact request","list":"true for recent requests"},"description":"Read local coordination receipts, including actual transport and turn status."});

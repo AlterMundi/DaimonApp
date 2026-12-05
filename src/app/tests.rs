@@ -5024,3 +5024,235 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
         "{kinds:?}"
     );
 }
+
+/// A session manages its own goal through session_goal, without a human
+/// typing /goal: a Claude topic receives its native /goal (one admission per
+/// call and turn), a Muse topic runs the Gateway goal loop and a Codex topic
+/// keeps its native goal. Changes are attributed to the being for /status,
+/// and a human /goal is recorded as the override.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_goal_plans_each_harness_and_attributes_the_change() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let foreground: crate::interaction::ForegroundConfig = serde_json::from_value(json!({
+        "transport":{"command":["/bin/false"],
+            "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+        "worker_command":["/bin/false"],
+        "interaction_direct": true
+    }))
+    .unwrap();
+    let mut config =
+        cold_interaction_config(root.path().join("goals.sqlite"), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.targets = serde_json::from_value(json!([
+        {"name":"release","topic_id":5,"harness":"claude"},
+        {"name":"codexwork","topic_id":6},
+        {"name":"summary","topic_id":7,"harness":"muse"}
+    ]))
+    .unwrap();
+    interaction.daimon_name = Some("TestDaimon".into());
+    interaction.claude_foreground = Some(foreground.clone());
+    interaction.muse_foreground = Some(foreground);
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    let cfg = routing::profile(&app.shared).unwrap();
+    let (claude, codex, muse) = (
+        SessionKey::new(100, Some(5)),
+        SessionKey::new(100, Some(6)),
+        SessionKey::new(100, Some(7)),
+    );
+    for key in [claude, codex, muse] {
+        app.ensure_session(key, 100).unwrap();
+    }
+    let plan = |key, turn: &'static str, parent: Option<&str>, args: serde_json::Value| {
+        let (app, cfg) = (app.clone(), cfg.clone());
+        let parent = parent.map(str::to_owned);
+        async move {
+            session_goal::plan(&app, &cfg, key, 100, turn, parent, args)
+                .await
+                .unwrap()
+        }
+    };
+    let claude_goal = |planned| match planned {
+        session_goal::Plan::Claude(goal, _) => goal,
+        session_goal::Plan::Done(value) => panic!("expected a Claude goal: {value}"),
+    };
+    let done = |planned| match planned {
+        session_goal::Plan::Done(value) => value,
+        session_goal::Plan::Claude(goal, _) => panic!("expected an answer: {goal}"),
+    };
+
+    // A Claude topic's own goal becomes its native /goal command.
+    let set = json!({"action":"set","condition":"Ship the release notes"});
+    let own = claude_goal(plan(claude, "turn-1", Some("parent-1"), set.clone()).await);
+    assert_eq!(own["action"], "set");
+    assert_eq!(own["selector"], "t5");
+    assert_eq!(own["parent_instruction"], "parent-1");
+    assert_eq!(own["condition"], "Ship the release notes");
+    let request = own["request_id"].as_str().unwrap();
+    assert!(request.starts_with("goal-"), "{request}");
+    // The same call in the same turn names the same request; a later turn does not.
+    let again = claude_goal(plan(claude, "turn-1", Some("parent-1"), set.clone()).await);
+    assert_eq!(again["request_id"], own["request_id"]);
+    let later = claude_goal(plan(claude, "turn-2", Some("parent-2"), set.clone()).await);
+    assert_ne!(later["request_id"], own["request_id"]);
+    // Claude has no native completion: a met goal is cleared.
+    let complete = claude_goal(
+        plan(
+            claude,
+            "turn-1",
+            Some("parent-1"),
+            json!({"action":"complete"}),
+        )
+        .await,
+    );
+    assert_eq!(complete["action"], "clear");
+    assert!(complete.get("condition").is_none());
+    // Without a current instruction nothing is admitted.
+    assert_eq!(
+        done(plan(claude, "turn-1", None, set.clone()).await)["kind"],
+        "goal_rejected"
+    );
+
+    // A forwarded Claude goal is attributed once, when newly admitted.
+    let (_, note) = match plan(
+        muse,
+        "turn-3",
+        Some("parent-3"),
+        json!({"action":"set","condition":"Keep tests green","selector":"t5"}),
+    )
+    .await
+    {
+        session_goal::Plan::Claude(goal, note) => (goal, note),
+        session_goal::Plan::Done(value) => panic!("{value}"),
+    };
+    assert!(
+        session_goal::settle(
+            &app,
+            note,
+            &json!({"kind":"local_session_request","new_admission":false})
+        )
+        .await
+        .is_none()
+    );
+    assert!(session_goal::status_line(&app.shared, claude).is_none());
+    let (_, note) = match plan(
+        muse,
+        "turn-3",
+        Some("parent-3"),
+        json!({"action":"set","condition":"Keep tests green","selector":"t5"}),
+    )
+    .await
+    {
+        session_goal::Plan::Claude(goal, note) => (goal, note),
+        session_goal::Plan::Done(value) => panic!("{value}"),
+    };
+    let attribution = session_goal::settle(
+        &app,
+        note,
+        &json!({"kind":"local_session_request","new_admission":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attribution["actor"], "TestDaimon");
+    assert_eq!(attribution["harness"], "claude");
+    let status = session_goal::status_line(&app.shared, claude).unwrap();
+    assert!(
+        status.starts_with("Goal last set by TestDaimon from summary"),
+        "{status}"
+    );
+    assert!(status.ends_with(": Keep tests green"), "{status}");
+
+    // A Muse topic runs the Gateway goal loop; each change is attributed.
+    let set = done(
+        plan(
+            muse,
+            "turn-4",
+            Some("parent-4"),
+            json!({"action":"set","condition":"Draft the summary"}),
+        )
+        .await,
+    );
+    assert_eq!(set["harness"], "gateway", "{set}");
+    assert_eq!(set["goal"]["status"], "active", "{set}");
+    assert_eq!(set["attribution"]["action"], "set", "{set}");
+    let paused = done(plan(muse, "turn-4", Some("parent-4"), json!({"action":"pause"})).await);
+    assert_eq!(paused["goal"]["status"], "paused", "{paused}");
+    let resumed = done(plan(muse, "turn-4", Some("parent-4"), json!({"action":"resume"})).await);
+    assert_eq!(resumed["goal"]["status"], "active", "{resumed}");
+    let completed = done(
+        plan(
+            muse,
+            "turn-4",
+            Some("parent-4"),
+            json!({"action":"complete"}),
+        )
+        .await,
+    );
+    assert_eq!(completed["goal"]["status"], "complete", "{completed}");
+    assert_eq!(
+        app.shared.store.gateway_goal(muse, 100).unwrap().unwrap()["status"],
+        "complete"
+    );
+    let status = session_goal::status_line(&app.shared, muse).unwrap();
+    assert!(
+        status.starts_with("Goal last marked complete by TestDaimon"),
+        "{status}"
+    );
+    let cleared = done(plan(muse, "turn-4", Some("parent-4"), json!({"action":"clear"})).await);
+    assert!(cleared["goal"].is_null(), "{cleared}");
+
+    // A Codex topic keeps its native goal; reading it records nothing.
+    let read = done(
+        plan(
+            codex,
+            "turn-5",
+            Some("parent-5"),
+            json!({"action":"status"}),
+        )
+        .await,
+    );
+    assert_eq!(read["harness"], "codex", "{read}");
+    assert!(
+        read["goal"].is_null() && read.get("attribution").is_none(),
+        "{read}"
+    );
+    assert!(session_goal::status_line(&app.shared, codex).is_none());
+
+    // Invalid calls are refused before any effect.
+    for args in [
+        json!({"action":"set"}),
+        json!({"action":"pause","condition":"x"}),
+        json!({"action":"stop"}),
+        json!({"action":"set","condition":"x".repeat(4001)}),
+        json!({"action":"status","unknown":true}),
+    ] {
+        assert_eq!(
+            done(plan(muse, "turn-6", Some("parent-6"), args.clone()).await)["kind"],
+            "goal_rejected",
+            "{args}"
+        );
+    }
+    assert_eq!(
+        done(
+            plan(
+                muse,
+                "turn-6",
+                Some("parent-6"),
+                json!({"action":"status","selector":"Nowhere"})
+            )
+            .await
+        )["kind"],
+        "clarification_required"
+    );
+
+    // The human's /goal overrides: the record names the human again.
+    session_goal::record_human(&app.shared, claude, session_goal::human_action("pause"));
+    assert!(
+        session_goal::status_line(&app.shared, claude)
+            .unwrap()
+            .starts_with("Goal last paused by you")
+    );
+}

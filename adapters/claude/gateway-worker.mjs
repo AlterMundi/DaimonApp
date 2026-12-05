@@ -15,6 +15,7 @@ import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
 import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { quotaStoppedAgents, runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
+import { SESSION_GOAL } from '../session-goal.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 
 const VERSION = 'daimon-gateway.claude-turn/v2';
@@ -1419,26 +1420,31 @@ async function main() {
     let controller;
     if (controllerSelected && !handoffAcknowledgement) {
       const { z } = createRequire(profile.sdk)('zod');
+      async function callController(operation, args) {
+        const unavailable = stop.signal.aborted ? 'This turn’s Gateway connection closed.'
+          : !committed ? 'This turn does not have a current Gateway submission binding.'
+          : Buffer.byteLength(JSON.stringify(args)) > 15600 ? 'The controller arguments exceed 15,600 bytes.'
+          : undefined;
+        if (unavailable) return { isError: true, content: [{ type: 'text', text: unavailable }] };
+        const callId = ++nextCall;
+        const response = new Promise(resolve => { pending.set(callId, resolve); });
+        try {
+          await writeFrame(process.stdout, { ...correlation, type: 'controller_call', nativeSessionId,
+            callId, operation, arguments: args }, stop.signal);
+        } catch {
+          process.stdin.destroy();
+        }
+        return response;
+      }
       const controllerTool = tool('interaction_controller',
         'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
         { operation: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()) },
-        async ({ operation, arguments: args }) => {
-          const unavailable = stop.signal.aborted ? 'This turn’s Gateway connection closed.'
-            : !committed ? 'This turn does not have a current Gateway submission binding.'
-            : Buffer.byteLength(JSON.stringify(args)) > 15600 ? 'The controller arguments exceed 15,600 bytes.'
-            : undefined;
-          if (unavailable) return { isError: true, content: [{ type: 'text', text: unavailable }] };
-          const callId = ++nextCall;
-          const response = new Promise(resolve => { pending.set(callId, resolve); });
-          try {
-            await writeFrame(process.stdout, { ...correlation, type: 'controller_call', nativeSessionId,
-              callId, operation, arguments: args }, stop.signal);
-          } catch {
-            process.stdin.destroy();
-          }
-          return response;
-        }, { alwaysLoad: true });
-      controller = createSdkMcpServer({ name: 'gateway', tools: [controllerTool] });
+        ({ operation, arguments: args }) => callController(operation, args), { alwaysLoad: true });
+      const goalTool = tool(SESSION_GOAL.name, SESSION_GOAL.description,
+        { action: z.enum(SESSION_GOAL.actions), condition: z.string().min(1).max(4000).optional(),
+          selector: z.string().min(1).max(128).optional() },
+        args => callController('session_goal', args), { alwaysLoad: true });
+      controller = createSdkMcpServer({ name: 'gateway', tools: [controllerTool, goalTool] });
     }
     // Resume the exact session. A question about a named reference can need
     // that exact context again after the SDK compacts the resumed session.

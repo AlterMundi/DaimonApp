@@ -7,6 +7,7 @@ import { lstat, open, readdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
+import { SESSION_GOAL } from '../session-goal.mjs';
 
 const SERVER = 'matrix';
 const DMK_TOOLS = ['dmk_recall', 'hmk_recall'];
@@ -552,7 +553,7 @@ export async function runClaudeTurn({
       mcpServers.matrix_chat = profile.matrixMessaging.server;
     }
     if (profile.controller) {
-      expected.push({ name: 'gateway', source: 'sdk', tools: ['interaction_controller'] });
+      expected.push({ name: 'gateway', source: 'sdk', tools: ['interaction_controller', SESSION_GOAL.name] });
       mcpServers.gateway = profile.controller;
     }
     const sharedSkills = profile.sharedSkills;

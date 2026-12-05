@@ -465,6 +465,17 @@ pub(super) async fn handle_portable_topic(
         notice(app.shared.clone(), origin, commands.into());
         return Ok(());
     }
+    if native_goal
+        && !forwarded
+        && let Some(argument) = text.trim_end().strip_prefix("/goal ")
+    {
+        // The human's own /goal overrides any goal a session set.
+        super::session_goal::record_human(
+            &app.shared,
+            key,
+            super::session_goal::human_action(argument),
+        );
+    }
     let update = HUMAN_UPDATE_ID
         .try_with(|id| *id)
         .context("Topic message lacks its retained Telegram update")?;

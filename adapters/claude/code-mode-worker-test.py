@@ -152,6 +152,49 @@ class Worker(unittest.TestCase):
             self.assertEqual(args, ["--mcp-config", str(state / "mcp.json")])
             self.assertEqual(os.readlink(link), release)
 
+    def test_console_session_goal_reaches_the_turn_controller(self):
+        """session_goal in Code Mode and the console forwards one bounded goal call."""
+        server = Path(__file__).with_name("code-mode-mcp.py")
+        request = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "session_goal",
+                        "arguments": {"action": "set", "condition": "Keep the fixture green"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "session_goal", "arguments": {"action": "stop"}}},
+        ]
+        payload = "".join(json.dumps(item) + "\n" for item in request).encode()
+        with TemporaryDirectory(prefix="claude-console-goal-") as root:
+            sock = Path(root) / "controller.sock"
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(str(sock))
+            listener.listen(1)
+            received = []
+
+            def answer():
+                connection, _ = listener.accept()
+                with connection, connection.makefile("rb") as source:
+                    received.append(json.loads(source.readline()))
+                    connection.sendall(json.dumps({"isError": False, "content": [
+                        {"type": "text", "text": '{"kind":"local_session_request"}'}]}).encode() + b"\n")
+
+            thread = threading.Thread(target=answer)
+            thread.start()
+            try:
+                done = subprocess.run(["python3", "-B", str(server), str(sock)], input=payload,
+                                      capture_output=True, timeout=10, check=True)
+            finally:
+                thread.join(5)
+                listener.close()
+            init, listing, goal, invalid = map(json.loads, done.stdout.splitlines())
+            names = [tool["name"] for tool in listing["result"]["tools"]]
+            self.assertEqual(names, ["interaction_controller", "session_goal"])
+            self.assertEqual(received, [{"operation": "session_goal",
+                                         "arguments": {"action": "set", "condition": "Keep the fixture green"}}])
+            self.assertFalse(goal["result"]["isError"])
+            self.assertTrue(invalid["result"]["isError"])
+
     def test_console_controller_reports_no_open_turn_as_not_sent(self):
         server = Path(__file__).with_name("code-mode-mcp.py")
         request = [
