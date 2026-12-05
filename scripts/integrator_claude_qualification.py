@@ -248,7 +248,7 @@ def qualify(root):
            'skills': tools['skills'], 'parity': tools['parity']},
           paths=['adapters/claude/console-worker.py mcp_config / launch_command',
                  'scripts/topic_harness_migration.py parity / carry_servers'])
-    identity_ok = expect('identity_first', command[command.index('--system-prompt') + 1] == IDENTITY
+    identity_ok = expect('identity_first', command[command.index('--system-prompt') + 1].startswith(IDENTITY.rstrip() + '\n\n')
                          and command[command.index('--append-system-prompt') + 1] == 'Fixture startup context.')
     readiness = migration.entry_readiness(
         migration.Gateway(fx['config'], fx['codex'], fx['root'] / 'topics.json'), loaded,

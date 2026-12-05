@@ -59,7 +59,7 @@ async fn main() -> Result<()> {
     if gateway && first == Some("--identity-prompt") {
         anyhow::ensure!(
             args.len() == 4 || args.len() == 5,
-            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix [claude|antigravity|muse]"
+            "Usage: daimon-gateway --identity-prompt CONFIG TOPIC_ID|matrix [claude|antigravity|muse|codex]"
         );
         let harness = match args.get(4) {
             Some(name) => identity_prompt::IdentityHarness::parse(name)

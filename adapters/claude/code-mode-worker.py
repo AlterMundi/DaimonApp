@@ -305,14 +305,52 @@ def account_verified(profile, env):
             and auth.get("email") == profile["subscriptionEmail"])
 
 
-def system_options(start):
+APPENDIX_DIRECTORY = Path(__file__).with_name("identity-first")
+APPENDIX_NAME = re.compile(r"claude-code-(\d+)\.(\d+)\.(\d+)\.md")
+_installed_versions = {}
+
+
+def installed_version(binary):
+    """The installed Claude Code version as a tuple, or None when unreadable."""
+    if binary not in _installed_versions:
+        try:
+            out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10).stdout
+            match = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", out)
+            _installed_versions[binary] = tuple(map(int, match.groups())) if match else None
+        except (OSError, subprocess.SubprocessError):
+            _installed_versions[binary] = None
+    return _installed_versions[binary]
+
+
+def operating_appendix(binary, directory=APPENDIX_DIRECTORY):
+    """The reviewed operational appendix for the installed Claude Code: the
+    exact version's file, else the newest older one, else the newest. Each is
+    the CLI's default system prompt minus its role framing, checked against the
+    installed CLI by scripts/harness_identity_appendix.py."""
+    found = sorted((tuple(map(int, m.groups())), path) for path in directory.iterdir()
+                   if (m := APPENDIX_NAME.fullmatch(path.name)))
+    if not found:
+        raise ValueError("Claude identity-first appendix unavailable")
+    version = installed_version(binary)
+    older = [entry for entry in found if version is not None and entry[0] <= version]
+    return (older or found)[-1][1].read_text(encoding="utf-8")
+
+
+def identity_first_prompt(identity, binary):
+    """Identity first: the standing identity replaces Claude Code's default
+    system prompt and is followed by the reviewed operational appendix."""
+    return identity.rstrip() + "\n\n" + operating_appendix(binary).rstrip()
+
+
+def system_options(start, binary):
     identity = start.get("standingIdentity")
     if identity is None:
         return []
     if not isinstance(identity, str) or not identity.strip() or len(identity.encode()) > 16 * 1024:
         raise ValueError("Invalid standing identity")
-    option = "--system-prompt" if start.get("standingIdentityFirst") is True else "--append-system-prompt"
-    return [option, identity]
+    if start.get("standingIdentityFirst") is True:
+        return ["--system-prompt", identity_first_prompt(identity, binary)]
+    return ["--append-system-prompt", identity]
 
 
 def contextual_packet(start, text):
@@ -491,7 +529,7 @@ def run_acknowledgement(profile, env, native, resume, packet, options, *, writer
 
 def acknowledge(profile, env, native, prior, scope, start, coordinates, packet, *, writer_fd=None):
     """Release the already-selected native transcript only on an exact permit."""
-    options = system_options(start)
+    options = system_options(start, profile["binary"])
     if profile.get("effort"):
         options.extend(("--effort", profile["effort"]))
     send(coordinates, "prepare_submission", nativeSessionId=native, sessionScope=scope,
@@ -611,7 +649,7 @@ def main(path, check_only=False):
                 listener.listen(1)
             bridge = Controller(listener if controller else None, coordinates, native)
             mcp_args, mcp_tools = mcp_options(profile, directory, controller)
-            options = [*system_options(start), *mcp_args]
+            options = [*system_options(start, profile["binary"]), *mcp_args]
             if effort:
                 options.extend(("--effort", effort))
             outcome = launcher.run_gateway_terminal(
