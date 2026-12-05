@@ -348,7 +348,7 @@ jobs:
       # A correction answered during a running Claude goal reaches its topic
       # while the turn is still running, not at the end of the turn.
       - name: Qualify a live Claude goal correction reply
-        run: python3 -B tests/foreground_signed_io.py claude target/release/telecodex /bin/false
+        run: python3 -B tests/foreground_signed_io.py claude "$PWD/target/release/telecodex" /bin/false
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
           FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION: '1'
