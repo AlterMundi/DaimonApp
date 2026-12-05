@@ -1049,6 +1049,93 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
             self.assertEqual((state / "workspace").read_text(), str(new))
             self.assertFalse((project / (native + ".jsonl")).exists())
 
+    def test_console_start_fault_settles_only_this_topic_as_not_submitted(self):
+        # 2026-12-05: an adapter fault while (re)starting a console made every
+        # Claude topic that needed a console exit without an outcome.
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, config, workspace = map(Path, sys.argv[2:5])
+worker.cmw.account_verified = lambda *_: True
+worker.trust_workspace = lambda *_: None
+worker.launch_command = lambda *_: ["claude"]
+events = []
+def start(command, workspace, env):
+    events.append("start")
+    raise AttributeError("'Console' object has no attribute 'socket'")
+console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="inactive"),
+                          running_session=lambda: None, start=start,
+                          stop=lambda: events.append("stop"), server_alive=lambda: False,
+                          session_file=lambda: state / "native-session")
+start_frame = worker.cmw.frame(3)
+coordinates = {key: start_frame[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(workspace)}, "fixture-scope", str(config), {}, start_frame,
+                coordinates, outcome, console, False, None)
+(state / "events.json").write_text(json.dumps(events))
+"""
+        with TemporaryDirectory(prefix="claude-console-start-fault-") as root:
+            base = Path(root)
+            state, config, workspace = base / "state", base / "config", base / "workspace"
+            for path in (state, config, workspace):
+                path.mkdir()
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            child = subprocess.Popen(
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(workspace)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()),
+                                     text="Fixture original", humanOriginal=True, workspace=str(workspace)))
+                    settled = read(child)
+                    # No prepare_submission: the original provably never reached Claude.
+                    self.assertEqual(settled["type"], "outcome")
+                    self.assertEqual(settled["outcome"], dict(phase="not_submitted", reason="console_start_failed"))
+                    self.assertEqual(child.wait(timeout=4), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertEqual(json.loads((state / "events.json").read_text()), ["start", "stop"])
+            failure = json.loads((state / "startup-failure.json").read_text())
+            self.assertEqual(failure["error"], "AttributeError")
+            self.assertEqual(os.stat(state / "startup-failure.json").st_mode & 0o777, 0o600)
+
+    def test_console_start_uses_one_initialized_socket(self):
+        # The start wait and every tmux client call must name the same socket.
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        with TemporaryDirectory(prefix="claude-console-socket-") as root:
+            worker.STATE_ROOT = Path(root)
+            console = worker.Console("socket-fixture")
+            calls = []
+
+            def run(argv, **_):
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            clock = iter([0.0, 0.0, 99.0, 99.0])
+            with patch.object(worker.subprocess, "run", run), \
+                    patch.object(worker.time, "monotonic", lambda: next(clock)), \
+                    patch.object(worker.time, "sleep", lambda _: None):
+                with self.assertRaisesRegex(ValueError, "did not start"):
+                    console.start(["claude"], root, {})
+            server = next(call for call in calls if call[0] == "systemd-run")
+            client = next(call for call in calls if call[0] == "/usr/bin/tmux")
+
+            def socket_of(argv):
+                index = argv.index("/usr/bin/tmux")
+                flag, value = argv[index + 1:index + 3] if argv[index + 1] != "-D" else argv[index + 2:index + 4]
+                return Path(value) if flag == "-S" else Path(f"/tmp/tmux-{os.getuid()}") / value
+            self.assertEqual(socket_of(server), console.socket)
+            self.assertEqual(socket_of(client), console.socket)
+
     def _modules(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         console = importlib.util.module_from_spec(spec)

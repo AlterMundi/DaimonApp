@@ -207,6 +207,50 @@ class JournalRetention(unittest.TestCase):
             self.assertEqual(set(root.iterdir()), {recent, unresolved, active})
 
 
+    def test_worker_exit_without_outcome_keeps_a_private_bounded_reason(self):
+        # 2026-12-05: Claude workers exited 1 before any native outcome while
+        # their stderr was discarded, leaving the outage unexplained.
+        fault = ("import json, sys\n"
+                 "json.loads(sys.stdin.readline())\n"
+                 "sys.stderr.write('x' * 70000)\n"
+                 "sys.stderr.write(\"AttributeError: 'Console' object has no attribute 'socket'\\n\")\n"
+                 "raise SystemExit(1)\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / uuid4().hex
+            broker = subprocess.Popen([sys.executable, "-B", str(BROKER), "--state", str(state), "--",
+                                       sys.executable, "-B", "-c", fault])
+            try:
+                wait_for((state / "worker.sock").exists)
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.settimeout(10)
+                    connection.connect(str(state / "worker.sock"))
+                    wire = connection.makefile("rwb")
+                    self.assertEqual(json.loads(wire.readline()), {"attached": True})
+
+                    def request(command):
+                        wire.write(json.dumps(command).encode() + b"\n")
+                        wire.flush()
+                        return json.loads(wire.readline())
+                    self.assertEqual(request({"operation": "input", "seq": 1,
+                                              "frame": {**BINDING, "type": "start"}}), {"status": "written"})
+
+                    def terminal():
+                        result = request({"operation": "output", "after": 0})
+                        return result if "terminal" in result else False
+                    self.assertEqual(wait_for(terminal), {"terminal": {"status": "exited", "code": 1}})
+                    tail_path = state / "stderr.tail"
+                    wait_for(tail_path.exists)
+                    tail = tail_path.read_bytes()
+                    self.assertLessEqual(len(tail), 64 * 1024)
+                    self.assertTrue(tail.endswith(b"no attribute 'socket'\n"))
+                    self.assertEqual(os.stat(tail_path).st_mode & 0o777, 0o600)
+                    self.assertEqual(request({"operation": "release", "after": 0}), {"released": True})
+                self.assertEqual(broker.wait(timeout=10), 0)
+            finally:
+                if broker.poll() is None:
+                    broker.kill()
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["collector"]:
         collector(Path(sys.argv[2]), Path(sys.argv[3]))

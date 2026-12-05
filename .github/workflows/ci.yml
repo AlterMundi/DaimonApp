@@ -208,6 +208,7 @@ jobs:
           python3 -B adapters/claude/code-mode-worker-test.py
           python3 -B adapters/claude/account-pool-test.py
           python3 -B adapters/claude/steer_intent_test.py
+          python3 -B tests/resident_worker_io.py
       - run: cargo test --locked --no-default-features
       - run: cargo build --locked --release --no-default-features
       - name: Qualify served standing identity parity with main

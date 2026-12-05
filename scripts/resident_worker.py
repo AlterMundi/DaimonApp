@@ -18,6 +18,10 @@ from uuid import UUID
 FRAME_BYTES = 528_384
 PROTOCOL = "daimon.resident-worker/v1"
 SETTLED_JOURNAL_RETENTION = 7 * 24 * 60 * 60
+# The worker's own diagnostics: the last bytes it wrote to stderr, kept private
+# beside the journal so an exit without an outcome is never unexplained.
+STDERR_TAIL_BYTES = 64 * 1024
+STDERR_TAIL = "stderr.tail"
 
 
 
@@ -35,8 +39,9 @@ def prune_settled_journals(root, now):
             if (not stat.S_ISREG(retained.st_mode) or retained.st_uid != os.getuid()
                     or now - retained.st_mtime < SETTLED_JOURNAL_RETENTION):
                 continue
-            if {entry.name for entry in state.iterdir()} - {"journal.sqlite", "released"}:
+            if {entry.name for entry in state.iterdir()} - {"journal.sqlite", "released", STDERR_TAIL}:
                 continue
+            (state / STDERR_TAIL).unlink(missing_ok=True)
             (state / "journal.sqlite").unlink(missing_ok=True)
             marker.unlink(missing_ok=True)
             state.rmdir()
@@ -60,6 +65,7 @@ class ResidentWorker:
         self.finished = asyncio.Event()
         self.drained = asyncio.Event()
         self.failure = None
+        self.stderr_tail = bytearray()
         # A retained attempt can be inspected but can never start another child.
         fd = os.open(state / "journal.sqlite", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
@@ -74,9 +80,30 @@ class ResidentWorker:
     async def start(self):
         self.child = await asyncio.create_subprocess_exec(
             *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env={}, start_new_session=True,
+            stderr=asyncio.subprocess.PIPE, env={}, start_new_session=True,
             limit=FRAME_BYTES + 1,
         )
+
+    async def collect_stderr(self):
+        """Keep a bounded tail; stderr never blocks or alters the native exchange."""
+        try:
+            while chunk := await self.child.stderr.read(8192):
+                self.stderr_tail += chunk
+                del self.stderr_tail[:-STDERR_TAIL_BYTES]
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.write_stderr_tail()
+
+    def write_stderr_tail(self):
+        if not self.stderr_tail:
+            return
+        try:
+            fd = os.open(self.state / STDERR_TAIL, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(bytes(self.stderr_tail))
+        except OSError:
+            pass
 
     def reserve_space(self, frame):
         if self.size + len(frame) > self.journal_bytes:
@@ -265,12 +292,21 @@ async def run(state, command, journal_bytes):
     server = await asyncio.start_unix_server(worker.serve, path=worker_socket, limit=FRAME_BYTES + 1024)
     worker_socket.chmod(0o600)
     task = asyncio.create_task(worker.collect_output())
+    diagnostics = asyncio.create_task(worker.collect_stderr())
     try:
         async with server:
             await worker.drained.wait()
     finally:
         worker.terminate()
         await task
+        # A descendant may still hold stderr open; never let diagnostics delay exit.
+        done, _ = await asyncio.wait({diagnostics}, timeout=2)
+        if not done:
+            diagnostics.cancel()
+            try:
+                await diagnostics
+            except asyncio.CancelledError:
+                pass
         worker_socket.unlink(missing_ok=True)
         worker.db.close()
 
