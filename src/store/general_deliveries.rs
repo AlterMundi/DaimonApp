@@ -203,7 +203,32 @@ pub(in crate::store) fn newer_delivery_turn_on(
     )?)
 }
 
+/// Prefix of the binding anchor given to a fresh Claude-served general.
+pub(crate) const GENERAL_ANCHOR_PREFIX: &str = "claude-general:";
+
 impl Store {
+    /// Give the entry session a stable binding identity if it has none. Never
+    /// replaces an existing (Codex) thread; returns the identity in force.
+    pub(crate) fn general_binding_anchor(&self, entry: SessionKey) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET codex_thread_id=?3,force_fresh_thread=0,updated_at=?4
+             WHERE chat_id=?1 AND thread_id=?2 AND codex_thread_id IS NULL",
+            params![
+                entry.chat_id,
+                entry.thread_id,
+                format!("{GENERAL_ANCHOR_PREFIX}{}", Uuid::new_v4()),
+                now_string()
+            ],
+        )?;
+        conn.query_row(
+            "SELECT codex_thread_id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            params![entry.chat_id, entry.thread_id],
+            |r| r.get(0),
+        )
+        .context("General conversation session missing")
+    }
+
     pub(super) fn init_general_deliveries(&self) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(
@@ -448,6 +473,24 @@ impl Store {
             params![id, phase, now_string()],
         )?;
         tx.execute("UPDATE sessions SET busy=0 WHERE id=?1", [record.session])?;
+        if phase == "delivered" {
+            let (chat, thread): (i64, i64) = tx.query_row(
+                "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
+                [record.session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            // The echo names the duty, never presents its packet as speech.
+            super::topic_publications::portable_general_exchange_on(
+                &tx,
+                record.human,
+                SessionKey::new(chat, Some(thread)),
+                record.session,
+                local,
+                &record.id,
+                &format!("Gateway · {}", record.kind),
+                &format!("Return {} (attempt {})", record.source, record.attempt),
+            )?;
+        }
         tx.commit()?;
         Ok(phase.into())
     }

@@ -2221,6 +2221,7 @@ pub(super) async fn run_portable_turn(
     let outcome = outcome.unwrap_or(Value::Null);
     log_topic_continuation_failure(local, engine, &outcome);
     let deliveries = store.finish_portable_turn(input, local, &outcome)?;
+    super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
 }

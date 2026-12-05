@@ -46,7 +46,7 @@ pub use heartbeat::{
 };
 mod execution;
 mod general_deliveries;
-pub(crate) use general_deliveries::general_delivery_id;
+pub(crate) use general_deliveries::{GENERAL_ANCHOR_PREFIX, general_delivery_id};
 mod interaction;
 mod interactions;
 mod live_context;

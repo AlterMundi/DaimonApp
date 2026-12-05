@@ -47,6 +47,11 @@ pub(super) fn owner_status(app: &App, human: i64) -> Result<serde_json::Value> {
         "schema": "telecodex.general-deliveries/v1",
         "harness": cfg.general_harness().name(),
         "served_by_claude": claude(&app.shared, cfg.entry()).is_some(),
+        "binding": match app.shared.store.get_session(cfg.entry())?.and_then(|s| s.codex_thread_id) {
+            Some(native) if native.starts_with(crate::store::GENERAL_ANCHOR_PREFIX) => "fresh_anchor",
+            Some(_) => "retained_codex_thread",
+            None => "none",
+        },
         "deliveries": app.shared.store.general_deliveries(human, cfg.entry(), 64)?,
     }))
 }
