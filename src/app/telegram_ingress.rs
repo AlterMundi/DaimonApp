@@ -568,7 +568,7 @@ pub(super) async fn sessions_telegram(
             );
             (
                 JsonMethod::SendMessage,
-                json!({"chat_id":human,"text":text}),
+                alert_document(shared.config.interaction.as_ref(), human, &text),
                 credential_fingerprint,
             )
         }
@@ -610,16 +610,41 @@ pub(super) async fn sessions_telegram(
     if matches!(method, JsonMethod::SendMessage) {
         shared.telegram.wait_projection(human).await?;
     }
-    let result = projection::json(
+    let topical = document.get("message_thread_id").is_some();
+    let mut result = projection::json(
         socket,
         shared.bot_id,
         method,
-        Some(document),
-        Some(fingerprint),
+        Some(document.clone()),
+        Some(fingerprint.clone()),
         None,
         authorize,
     )
     .await;
+    // A deleted or unavailable general-conversation topic must not lose the
+    // alert: Telegram rejected it before delivery, so one untargeted send is safe.
+    if topical
+        && result
+            .as_ref()
+            .err()
+            .is_some_and(super::support::is_message_thread_not_found)
+    {
+        let mut untargeted = document;
+        untargeted
+            .as_object_mut()
+            .context("Invalid Sessions alert document")?
+            .remove("message_thread_id");
+        result = projection::json(
+            socket,
+            shared.bot_id,
+            method,
+            Some(untargeted),
+            Some(fingerprint),
+            None,
+            authorize,
+        )
+        .await;
+    }
     match result {
         Ok(result) => Ok(json!({"ok":true,"result":result})),
         Err(error) => {
@@ -631,5 +656,55 @@ pub(super) async fn sessions_telegram(
             }
             bail!("Sessions Telegram operation unconfirmed")
         }
+    }
+}
+
+/// Alerts belong in the paired human's general conversation. Without a topic,
+/// a private chat with topics shows them only in "All Messages", and Telegram
+/// clients then reopen the chat there instead of the general conversation.
+#[cfg(unix)]
+fn alert_document(
+    interaction: Option<&crate::interaction::InteractionConfig>,
+    human: i64,
+    text: &str,
+) -> serde_json::Value {
+    let mut document = serde_json::json!({"chat_id":human,"text":text});
+    if let Some(profile) =
+        interaction.filter(|profile| profile.chat_id == human && profile.topic_id > 0)
+    {
+        document["message_thread_id"] = serde_json::json!(profile.topic_id);
+    }
+    document
+}
+
+#[cfg(all(test, unix))]
+mod alert_topic_tests {
+    use super::alert_document;
+    use serde_json::json;
+
+    fn profile(chat: i64, topic: i64) -> crate::interaction::InteractionConfig {
+        serde_json::from_value(json!({"human_id":chat,"chat_id":chat,"topic_id":topic})).unwrap()
+    }
+
+    #[test]
+    fn alerts_land_in_the_general_conversation_topic() {
+        let general = profile(100, 77);
+        assert_eq!(
+            alert_document(Some(&general), 100, "Alert"),
+            json!({"chat_id":100,"text":"Alert","message_thread_id":77})
+        );
+    }
+
+    #[test]
+    fn alerts_without_a_matching_general_conversation_stay_untargeted() {
+        assert_eq!(
+            alert_document(None, 100, "Alert"),
+            json!({"chat_id":100,"text":"Alert"})
+        );
+        let other = profile(200, 77);
+        assert_eq!(
+            alert_document(Some(&other), 100, "Alert"),
+            json!({"chat_id":100,"text":"Alert"})
+        );
     }
 }
