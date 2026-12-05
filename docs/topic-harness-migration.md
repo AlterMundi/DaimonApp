@@ -123,13 +123,22 @@ selection that never applied.
 
 ## Shared workspaces
 
-Several topics may select consoles in the same checkout. A console work turn
+Several topics may select consoles in the same checkout. A console profile can
+opt in with `"workspaceLease": true` (default off). An opted-in work turn then
 takes an exclusive lease on the workspace (by real path) for the life of the
-worker, and refuses with `console_workspace_busy` while another console turn
-holds it or another topic's resident console in that workspace is still
-working. It is a `not_submitted` outcome before preparation, handled by
-Gateway like `console_writer_busy`. A read-only handoff acknowledgement takes
-no lease. Topics that need concurrent work should use separate checkouts.
+worker. While another console turn holds it, or another topic's resident console
+in that workspace is still working, the turn waits instead of being refused:
+
+- A paired human original, or routed work with host access, is prepared and
+  committed. It waits for the workspace before anything reaches the console,
+  so a human message is never rejected because of a shared workspace.
+- Other routed work waits up to 100 seconds before preparation, within
+  Gateway's preparation deadline, and then returns `console_workspace_busy`
+  (`not_submitted`).
+
+Without the opt-in, consoles in the same checkout work concurrently, as before.
+A read-only handoff acknowledgement takes no lease. Topics that need concurrent
+work should use separate checkouts.
 
 ## Not covered yet
 

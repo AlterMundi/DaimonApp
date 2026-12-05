@@ -873,9 +873,10 @@ and console slash commands never carry it. See
 `~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the
 `topicId` Gateway sends with `--topic-models-v1`) to a console profile whose
 `topicId` is the same ID; a Telegram topic ID never matches. A mismatched
-profile refuses with `console_topic_mismatch`. A console work turn holds an
-exclusive lease on its workspace and refuses with `console_workspace_busy`
-while another topic's console works in the same checkout.
+profile refuses with `console_topic_mismatch`. With `"workspaceLease": true` in its
+profile (default off), a console work turn holds an exclusive lease on its
+workspace. While another topic's console works in the same checkout, a human
+original is committed and waits for the workspace instead of being refused.
 
 ### Handoff acknowledgement
 

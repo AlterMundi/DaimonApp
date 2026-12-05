@@ -71,7 +71,7 @@ def load_profile(path):
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
-                "aggressiveSteer", "aggressiveSteerVoice"}
+                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
     profile["topicId"] = cmw.topic_key(profile["topicId"])
@@ -80,6 +80,8 @@ def load_profile(path):
             raise ValueError("Console profile paths must be absolute")
     if "accountPoolFile" in profile and not os.path.isabs(profile["accountPoolFile"]):
         raise ValueError("Console subscription pool must be absolute")
+    if "workspaceLease" in profile and not isinstance(profile["workspaceLease"], bool):
+        raise ValueError("Console workspace lease must be true or false")
     return profile, hashlib.sha256(b"claude-console/v1\n" + raw).hexdigest()
 
 
@@ -1063,6 +1065,34 @@ def sibling_working(console, workspace):
     return None
 
 
+# Set by main() when an opted-in workspace lease must be awaited after the
+# Gateway committed this turn: (console, workspace).
+PENDING_WORKSPACE_LEASE = None
+LEASE_POLL_SECONDS = 1.0
+# A turn without the long-turn allowance must prepare within Gateway's
+# 130-second deadline; it waits for a shared workspace for at most this long.
+LEASE_PRECOMMIT_SECONDS = 100
+
+
+def workspace_available(console, workspace):
+    """Take the shared-workspace lease when no sibling console is working there."""
+    if sibling_working(console, workspace):
+        return None
+    return workspace_lease(workspace)
+
+
+def await_workspace(console, workspace, limit=None):
+    """Queue behind another topic's console in the same workspace; never refuse a human."""
+    started = time.monotonic()
+    while True:
+        held = workspace_available(console, workspace)
+        if held is not None:
+            return held
+        if limit is not None and time.monotonic() - started >= limit:
+            return None
+        time.sleep(LEASE_POLL_SECONDS)
+
+
 def idle_now(console):
     return not console.working()
 
@@ -1458,11 +1488,18 @@ def main(path):
         # The owner's tools are available as in an interactive login.
         env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
-        # A read-only acknowledgement needs no workspace lease.
-        if not acknowledgement and (workspace_lease(profile["workspace"]) is None
-                                    or sibling_working(console, profile["workspace"])):
-            outcome({"phase": "not_submitted", "reason": "console_workspace_busy"})
-            return
+        # The shared-workspace lease is an owner opt-in per console profile
+        # (default off). When on, a busy workspace queues the turn: a human or
+        # host-access original commits and waits before reaching the console;
+        # other routed work waits within the preparation deadline.
+        global PENDING_WORKSPACE_LEASE
+        if profile.get("workspaceLease") is True and not acknowledgement:
+            if workspace_available(console, profile["workspace"]) is None:
+                if start.get("humanOriginal") is True or start.get("routedHostAccess") is True:
+                    PENDING_WORKSPACE_LEASE = (console, profile["workspace"])
+                elif await_workspace(console, profile["workspace"], LEASE_PRECOMMIT_SECONDS) is None:
+                    outcome({"phase": "not_submitted", "reason": "console_workspace_busy"})
+                    return
 
         def pooled_outcome(value):
             if pool is not None and value.get("phase") == "subscription_limited":
@@ -1662,6 +1699,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):
         outcome({"phase": "not_submitted", "reason": "gateway_submission_not_recorded"})
         return
+    if PENDING_WORKSPACE_LEASE is not None:
+        # Committed but not yet written to the console: wait for the shared
+        # workspace instead of refusing the original.
+        await_workspace(*PENDING_WORKSPACE_LEASE)
     steering = steering_offered and decision.get("steering") is True
     live_replies = bool(goal_condition and steering and decision.get("liveCorrectionReplies") is True)
     live_goal_clear = bool(goal_condition and steering and decision.get("liveGoalClear") is True)

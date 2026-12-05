@@ -10,6 +10,7 @@ import re
 import select
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 import time
@@ -1260,7 +1261,10 @@ spec = importlib.util.spec_from_file_location("console", sys.argv[1])
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 worker.STATE_ROOT = Path(sys.argv[2])
-worker.run_turn = lambda *args: args[6]({"phase": "not_submitted", "reason": "fixture_reached_turn"})
+worker.LEASE_PRECOMMIT_SECONDS = 0.3
+worker.LEASE_POLL_SECONDS = 0.05
+worker.run_turn = lambda *args: args[6]({"phase": "not_submitted", "reason": "fixture_reached_turn"
+                                         + ("_after_workspace" if worker.PENDING_WORKSPACE_LEASE else "")})
 worker.main(sys.argv[3])
 """
         console = self._modules()
@@ -1272,17 +1276,17 @@ worker.main(sys.argv[3])
             body = {"beingRef": "fixture"}
             profile = base / "profile.json"
 
-            def invoke(topic, start_topic, **extra):
+            def invoke(topic, start_topic, lease=None, human=True, **extra):
                 profile.write_text(json.dumps({"binary": "/bin/true", "home": root, "workspace": str(workspace),
                     "topicId": topic, "model": "fixture", "subscriptionEmail": "fixture@example.invalid",
-                    "body": body}))
+                    "body": body, **({} if lease is None else {"workspaceLease": lease})}))
                 profile.chmod(0o600)
                 with subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state),
                                        str(profile)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       bufsize=0) as child:
                     coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
                     send(child, dict(**coordinates, type="start", freshNativeSessionId=str(uuid4()),
-                                     text="Fixture original", humanOriginal=True, body=body,
+                                     text="Fixture original", humanOriginal=human, body=body,
                                      topicId=start_topic, **extra))
                     result = read(child)["outcome"]
                     self.assertEqual(child.wait(timeout=4), 0)
@@ -1298,10 +1302,48 @@ worker.main(sys.argv[3])
             console.STATE_ROOT = state
             held = console.workspace_lease(str(workspace))
             try:
-                self.assertEqual(invoke(79, "79"), "console_workspace_busy")
+                # The lease is an owner opt-in: by default a busy workspace never refuses.
+                self.assertEqual(invoke(79, "79"), "fixture_reached_turn")
+                self.assertEqual(invoke(79, "79", lease=False), "fixture_reached_turn")
+                # Opted in, a human original is committed and waits for the workspace.
+                self.assertEqual(invoke(79, "79", lease=True), "fixture_reached_turn_after_workspace")
+                # Other routed work waits only within the preparation deadline.
+                self.assertEqual(invoke(79, "79", lease=True, human=False), "console_workspace_busy")
             finally:
                 os.close(held)
-            self.assertEqual(invoke(79, "79"), "fixture_reached_turn")
+            self.assertEqual(invoke(79, "79", lease=True), "fixture_reached_turn")
+            self.assertEqual(invoke(79, "79", lease=True, human=False), "fixture_reached_turn")
+
+    def test_opted_in_workspace_lease_queues_until_the_holder_releases(self):
+        console = self._modules()
+        with TemporaryDirectory(prefix="claude-console-queue-") as root:
+            console.STATE_ROOT = Path(root)
+            console.LEASE_POLL_SECONDS = 0.05
+            workspace = Path(root) / "shared"
+            workspace.mkdir()
+            mine = console.Console("79")
+            held = console.workspace_lease(str(workspace))
+            threading.Timer(0.4, os.close, args=(held,)).start()
+            started = time.monotonic()
+            acquired = console.await_workspace(mine, str(workspace))
+            try:
+                self.assertIsNotNone(acquired)
+                self.assertGreaterEqual(time.monotonic() - started, 0.3)
+            finally:
+                os.close(acquired)
+            # A bounded wait gives up without taking the lease.
+            held = console.workspace_lease(str(workspace))
+            try:
+                self.assertIsNone(console.await_workspace(mine, str(workspace), limit=0.2))
+            finally:
+                os.close(held)
+            with self.assertRaises(ValueError):
+                profile = Path(root) / "bad.json"
+                profile.write_text(json.dumps({"binary": "/bin/true", "home": root, "workspace": str(workspace),
+                    "topicId": "79", "model": "fixture", "subscriptionEmail": "fixture@example.invalid",
+                    "body": {}, "workspaceLease": "yes"}))
+                profile.chmod(0o600)
+                console.load_profile(str(profile))
 
     def test_console_carries_the_continuity_block_and_defers_it_past_commands(self):
         harness = r"""import importlib.util, json, sys

@@ -1871,7 +1871,14 @@ mod tests {
         worker.interaction_direct = true;
         cfg.claude_foreground = Some(worker);
         let merged = store.interaction_profile(&cfg).unwrap();
-        let harness = |topic| merged.targets.iter().find(|t| t.topic_id == topic).unwrap().harness;
+        let harness = |topic| {
+            merged
+                .targets
+                .iter()
+                .find(|t| t.topic_id == topic)
+                .unwrap()
+                .harness
+        };
         assert_eq!(harness(2), Some(crate::execution::Harness::Claude));
         assert_eq!(harness(3), Some(crate::execution::Harness::Codex));
     }
