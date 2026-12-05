@@ -772,7 +772,8 @@ async function observeStatus(path, request) {
       throw new Error('Selected console does not match this topic');
     }
     status = {
-      mode: selected.codeMode === true ? 'code_mode' : 'console',
+      // Code Mode is the console default; a profile opts out with false.
+      mode: selected.codeMode !== false ? 'code_mode' : 'console',
       model: label(selected.model), effort: effort(selected.effort),
       cliVersion: await binaryVersion(selected.binary, selected.home),
       sameAccount: typeof base.subscriptionEmail === 'string'

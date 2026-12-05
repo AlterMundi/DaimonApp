@@ -128,7 +128,7 @@ test('persistent console topic status reports its own selection before any usage
       await privateDirectory(config);
       const consoleProfile = join(root, 'console.json');
       await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: 42, model: 'claude-opus-5-5',
-        effort: 'xhigh', subscriptionEmail: 'home@example.test', configurationDirectory: config, body });
+        effort: 'xhigh', subscriptionEmail: 'home@example.test', configurationDirectory: config, codeMode: false, body });
       await privateDirectory(join(root, '.config', 'dm-claude-console'));
       await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { 42: consoleProfile });
       await transcript(config, workspace, [reply({ input_tokens: 4, cache_read_input_tokens: 90_000,
