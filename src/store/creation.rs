@@ -156,7 +156,9 @@ impl Store {
                 .iter_mut()
                 .find(|t| t.topic_id == target.topic_id)
             {
-                if target.harness.is_some() {
+                // The worker chosen at creation is a default. A harness the owner
+                // later selected explicitly in the profile is the current choice.
+                if current.harness.is_none() {
                     current.harness = target.harness;
                 }
             } else {
@@ -1789,6 +1791,89 @@ mod tests {
             assert_eq!(op["phase"], "uncertain");
             assert!(op["receipt_evidence"].is_null());
         }
+    }
+
+    #[test]
+    fn explicit_owner_harness_supersedes_the_worker_chosen_at_creation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        for topic in [1, 2, 3] {
+            store
+                .ensure_session(SessionKey::new(100, Some(topic)), 100, &defaults)
+                .unwrap();
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            for (update, topic) in [(1, 2), (2, 3)] {
+                let id = format!("creation-{topic}");
+                conn.execute(
+                    "INSERT INTO interaction_creations(id,human_id,entry_chat,entry_topic,input_update,phase,doc,topic,instance_id)
+                     VALUES(?1,100,100,1,?2,'committed',?3,?4,'test')",
+                    params![id, update, json!({"context":{"empty_profile":{"harness":"codex"}}}).to_string(), topic],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO interaction_enrollments(human_id,entry_chat,entry_topic,target_topic,session_id,name,creation_id)
+                     VALUES(100,100,1,?1,(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=?1),?2,?3)",
+                    params![topic, format!("t{topic}"), id],
+                )
+                .unwrap();
+            }
+        }
+        let mut cfg = InteractionConfig {
+            human_id: 100,
+            chat_id: 100,
+            topic_id: 1,
+            telegram_ingress: false,
+            telegram_projection: false,
+            telegram_entry_projection: false,
+            native_workflow_returns: false,
+            native_routed_returns: false,
+            artifact_store: None,
+            private_projection: None,
+            alerts_repair: None,
+            max_active_workers: 2,
+            arbiter_topics: vec![],
+            discover_owned_sessions: false,
+            observer_model: None,
+            independent_topic_workspace: None,
+            topic_workspace_root: None,
+            expression_pack: None,
+            observer_reasoning_effort: None,
+            matrix_targets: vec![],
+            matrix_transport: None,
+            claude_foreground: None,
+            claude_quota_resume_topics: vec![],
+            handoff_acknowledgement_topics: vec![],
+            goose_foreground: None,
+            muse_foreground: None,
+            qwen_foreground: None,
+            minimax_foreground: None,
+            antigravity_foreground: None,
+            antigravity_matrix_foreground: None,
+            matrix_inbox_channel: None,
+            matrix_mailbox_observation: None,
+            matrix_publication: None,
+            targets: vec![Target {
+                name: "Selected".into(),
+                topic_id: 2,
+                harness: Some(crate::execution::Harness::Claude),
+            }],
+        };
+        let mut worker: crate::interaction::ForegroundConfig = serde_json::from_value(json!({
+            "transport":{"command":["/bin/true"],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/bin/true"]
+        }))
+        .unwrap();
+        worker.interaction_direct = true;
+        cfg.claude_foreground = Some(worker);
+        let merged = store.interaction_profile(&cfg).unwrap();
+        let harness = |topic| merged.targets.iter().find(|t| t.topic_id == topic).unwrap().harness;
+        assert_eq!(harness(2), Some(crate::execution::Harness::Claude));
+        assert_eq!(harness(3), Some(crate::execution::Harness::Codex));
     }
 
     #[test]
