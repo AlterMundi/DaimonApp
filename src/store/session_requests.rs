@@ -4756,6 +4756,119 @@ mod tests {
     }
 
     #[test]
+    fn routed_claude_work_carries_the_continuity_seed_until_a_carrying_turn_completes() -> Result<()>
+    {
+        use sha2::Digest as _;
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let target = setup(&store, 10);
+        let admission = |name, text| -> Result<(Instruction, TurnRequest)> {
+            let (_, input, _) = store.interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                name,
+                target.key,
+                text,
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(false),
+                None,
+                false,
+            )?;
+            let request = TurnRequest {
+                session_key: target.key,
+                from_user_id: 100,
+                prompt: input.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            Ok((input, request))
+        };
+        let text = "Observer summary of the Codex history.";
+        let sha = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
+        let id = "018f0c7e-0000-7000-8000-00000000c0e1";
+        store.stage_continuity_seed(target.key, 100, target.id, id, &sha, text)?;
+        let seed = store
+            .pending_continuity_seed(target.key, target.id)?
+            .unwrap();
+        let prepared = |native: &str| json!({"native_session_id":native,"native_session_scope":"a".repeat(64)});
+
+        let (first, request) = admission("first-claude-work", "Continue the project.")?;
+        let (local, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        let native = Uuid::new_v4().to_string();
+        assert!(store.expose_routed_portable(
+            &first,
+            local,
+            &json!({}),
+            &prepared(&native),
+            true,
+            crate::store::RoutedStartupEvidence {
+                continuity: Some(&seed),
+                ..Default::default()
+            }
+        )?);
+        let read = store
+            .continuity_seed_status(target.key, 100, target.id, id)?
+            .unwrap();
+        assert_eq!(read["state"], "pending");
+        assert_eq!(read["deliveries"][0]["local_turn"], local);
+        assert_eq!(read["deliveries"][0]["input_id"], first.id);
+        assert!(
+            store
+                .withdraw_continuity_seed(target.key, 100, target.id, id)
+                .is_err()
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE turns SET status='completed' WHERE id=?1", [local])?;
+        assert!(
+            store
+                .pending_continuity_seed(target.key, target.id)?
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .continuity_seed_status(target.key, 100, target.id, id)?
+                .unwrap()["consumed_turn"],
+            local
+        );
+
+        // A turn that selected the seed before it was consumed is not exposed.
+        let (later, request) = admission("later-claude-work", "Next step.")?;
+        let (local, _) = store.begin_routed_portable(&later, &request)?.unwrap();
+        assert!(!store.expose_routed_portable(
+            &later,
+            local,
+            &json!({}),
+            &prepared(&native),
+            true,
+            crate::store::RoutedStartupEvidence {
+                continuity: Some(&seed),
+                ..Default::default()
+            }
+        )?);
+        assert!(store.expose_routed_portable(
+            &later,
+            local,
+            &json!({}),
+            &prepared(&native),
+            true,
+            Default::default()
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn handoff_acknowledgement_keeps_the_original_unsent_and_fences_work() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let defaults = super::super::tests::defaults();

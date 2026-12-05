@@ -48,7 +48,10 @@ pub(super) async fn telegram_command(
     if args.starts_with("creation empty ") {
         bail!("Empty topic controls require the local owner socket");
     }
-    if args.starts_with("topics workspace ") || args.starts_with("topics renew-claude ") {
+    if args.starts_with("topics workspace ")
+        || args.starts_with("topics renew-claude ")
+        || args.starts_with("topics continuity ")
+    {
         bail!("Topic workspace controls require the local owner socket");
     }
     if let Some(selected) = args.strip_prefix("matrix ")
@@ -125,6 +128,9 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
+    }
+    if let Some(selected) = args.strip_prefix("topics continuity ") {
+        return creation::continuity_owner_command(app, human, selected);
     }
     if let Some(raw) = args.strip_prefix("topics renew-claude ") {
         #[derive(serde::Deserialize)]

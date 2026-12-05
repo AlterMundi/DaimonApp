@@ -944,6 +944,44 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
     }
 }
 
+/// Owner operations on the continuity seed of a topic moved to Claude.
+pub(super) fn continuity_owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
+    use base64::Engine as _;
+    const USAGE: &str = "Expected topics continuity stage TOPIC SESSION_ID MIGRATION_ID SHA256 BASE64_SEED, status TOPIC SESSION_ID MIGRATION_ID or withdraw TOPIC SESSION_ID MIGRATION_ID";
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(cfg.human_id == human, "Topic continuity owner mismatch");
+    let parts: Vec<_> = args.split(' ').collect();
+    let [verb, topic, session, id, rest @ ..] = parts.as_slice() else {
+        bail!(USAGE);
+    };
+    let topic = topic.parse::<i64>()?;
+    anyhow::ensure!(topic > 0, "A specific topic is required");
+    let session = session.parse::<i64>()?;
+    let key = SessionKey::new(cfg.chat_id, Some(topic));
+    let store = &app.shared.store;
+    match (*verb, rest) {
+        ("stage", [sha256, encoded]) => {
+            let text = String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .context("Continuity seed must be base64")?,
+            )
+            .context("Continuity seed must be UTF-8")?;
+            store.stage_continuity_seed(key, human, session, id, sha256, &text)
+        }
+        ("status", []) => store
+            .continuity_seed_status(key, human, session, id)?
+            .context("Unknown continuity seed"),
+        ("withdraw", []) => store.withdraw_continuity_seed(key, human, session, id),
+        _ => bail!(USAGE),
+    }
+}
+
 pub(super) fn workspace_migration_plan(
     app: &App,
     key: SessionKey,

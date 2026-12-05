@@ -2024,6 +2024,8 @@ pub(crate) struct RoutedStartupEvidence<'a> {
     pub interruption: Option<&'a Value>,
     pub output_anchor: Option<&'a RoutedOutputAnchor>,
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
+    /// The pending migration continuity seed this Claude turn carries.
+    pub continuity: Option<&'a super::ContinuitySeed>,
 }
 
 impl Store {
@@ -2922,6 +2924,13 @@ impl Store {
             }) {
                 return Ok(false);
             }
+        }
+        if let Some(seed) = evidence.continuity
+            && (harness != Harness::Claude
+                || !paired_host_access
+                || !super::continuity_seed::record_delivery_on(&tx, seed, local, &input.id)?)
+        {
+            return Ok(false);
         }
         super::interaction::transport_on(
             &tx,

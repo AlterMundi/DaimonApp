@@ -468,7 +468,9 @@ privileges from an earlier session.
 
 The common handoff is a target contract. Today the portable startup path
 explicitly attaches a history seed and project context to qualifying Claude
-turns. Observer's semantic refresh still reads the Codex native thread.
+turns. A topic moved from Codex to Claude with the migration tool also carries
+its owner-staged continuity seed until one Claude turn that carried it
+completes (see [topic-harness-migration.md](topic-harness-migration.md)). Observer's semantic refresh still reads the Codex native thread.
 To serve this contract, let Observer reconcile canonical topic history and
 native evidence across harnesses while retaining the source harness and
 cursor for each entry. A retained Observer card alone does not establish that

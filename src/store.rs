@@ -222,12 +222,14 @@ pub use conversation_inputs::{
     ConversationInput, ConversationInputEvent, ConversationPlayback, ConversationVoice,
 };
 pub use stopping::{StopOperation, StopTarget};
+mod continuity_seed;
 mod native_recovery;
 mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
 mod workspace_migration;
+pub(crate) use continuity_seed::ContinuitySeed;
 pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
 pub(crate) use workspace_migration::{WorkspaceMigration, WorkspaceRelocation};
 mod observer_freshness;
@@ -417,6 +419,7 @@ impl Store {
         store.init_observer_cards()?;
         store.init_project_checkpoints()?;
         store.init_workspace_migrations()?;
+        store.init_continuity_seeds()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
         // A restarted process cannot continue a previous command's activity lease.

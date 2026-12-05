@@ -4391,3 +4391,67 @@ async fn cold_interaction_entry_never_adopts_another_owners_session() {
         Some("other-owners-history")
     );
 }
+
+#[tokio::test]
+async fn topic_continuity_seed_is_an_owner_local_operation() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let (mut app, _db) = sample_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12
+        }))
+        .unwrap(),
+    );
+    let key = SessionKey::new(100, Some(13));
+    let stored = app.ensure_session(key, 100).unwrap();
+    let text = "Gateway-authored continuity block.\nObserver summary.\n";
+    let sha = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    let id = "018f0c7e-0000-7000-8000-0000000000c5";
+    let stage = format!("stage 13 {} {id} {sha} {encoded}", stored.id);
+
+    // Paired Telegram text never reaches the owner operation.
+    assert!(
+        stopping::telegram_command(&app, 100, &format!("topics continuity {stage}"), None)
+            .await
+            .is_err()
+    );
+    assert!(creation::continuity_owner_command(&app, 101, &stage).is_err());
+    let staged = creation::continuity_owner_command(&app, 100, &stage).unwrap();
+    assert_eq!(staged["state"], "pending");
+    assert_eq!(staged["session_id"], stored.id);
+    assert_eq!(staged["topic"], 13);
+    let retried = stopping::command(&app, 100, &format!("topics continuity {stage}"), None)
+        .await
+        .unwrap();
+    assert_eq!(retried, staged);
+    let seed = app
+        .shared
+        .store
+        .pending_continuity_seed(key, stored.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(seed.text, text);
+    // The topic and its session must agree.
+    let other = format!("stage 14 {} {id} {sha} {encoded}", stored.id);
+    assert!(creation::continuity_owner_command(&app, 100, &other).is_err());
+    let status = format!("status 13 {} {id}", stored.id);
+    assert_eq!(
+        creation::continuity_owner_command(&app, 100, &status).unwrap(),
+        staged
+    );
+    let withdraw = format!("withdraw 13 {} {id}", stored.id);
+    assert_eq!(
+        creation::continuity_owner_command(&app, 100, &withdraw).unwrap()["state"],
+        "withdrawn"
+    );
+    assert!(
+        app.shared
+            .store
+            .pending_continuity_seed(key, stored.id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(creation::continuity_owner_command(&app, 100, "stage 13").is_err());
+}
