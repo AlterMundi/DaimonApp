@@ -56,6 +56,7 @@ def load_profile(path):
                 "aggressiveSteer", "aggressiveSteerVoice"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
+    profile["topicId"] = cmw.topic_key(profile["topicId"])
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
             raise ValueError("Console profile paths must be absolute")
@@ -926,6 +927,47 @@ def ensure_forwarder(console, profile):
                      forward["gateway"], forward["config"]]))
 
 
+def workspace_lease(workspace):
+    """Exclusive lease on a workspace for one console turn, or None when another holds it.
+
+    Several topics may select consoles in the same checkout. Their Git and file
+    effects would interleave, so only one console turn works in a workspace at a
+    time. The lease ends with the worker process.
+    """
+    real = os.path.realpath(workspace)
+    locks = STATE_ROOT / "workspaces"
+    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = locks / (hashlib.sha256(real.encode()).hexdigest()[:32] + ".lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def sibling_working(console, workspace):
+    """Another topic's resident console in this workspace that is still working."""
+    real = os.path.realpath(workspace)
+    for state in sorted(STATE_ROOT.iterdir()):
+        if state == console.state or state.name == "workspaces" or not state.is_dir():
+            continue
+        try:
+            recorded = (state / "workspace").read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if os.path.realpath(recorded) != real:
+            continue
+        try:
+            other = Console(state.name)
+        except ValueError:
+            continue
+        if other.server_alive() and other.working():
+            return state.name
+    return None
+
+
 def idle_now(console):
     return not console.working()
 
@@ -957,6 +999,16 @@ def main(path):
         outcome({"phase": "not_submitted", "reason": "console_acknowledgement_input_not_supported"})
         return
 
+    try:
+        cmw.continuity_seed(start)
+    except ValueError:
+        outcome({"phase": "not_submitted", "reason": "console_continuity_seed_invalid"})
+        return
+    if start.get("topicId") != profile["topicId"]:
+        # Gateway selects and names a console by its session ID.
+        outcome({"phase": "not_submitted", "reason": "console_topic_mismatch"})
+        return
+
     text = start.get("text")
     selection = start.get("selection") if isinstance(start.get("selection"), dict) else {}
     profile["model"] = selection.get("model", profile["model"])
@@ -974,6 +1026,11 @@ def main(path):
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
+            return
+        # A read-only acknowledgement needs no workspace lease.
+        if not acknowledgement and (workspace_lease(profile["workspace"]) is None
+                                    or sibling_working(console, profile["workspace"])):
+            outcome({"phase": "not_submitted", "reason": "console_workspace_busy"})
             return
         run_turn(profile, scope, config, env, start, coordinates, outcome, console, acknowledgement, lease.fileno())
 
@@ -1041,6 +1098,10 @@ def run_turn(profile, scope, config, env, start, coordinates, outcome, console, 
         return
     controller = start.get("controller") is True
     command_turn = text.lstrip().startswith("/") and "\n" not in text.strip()
+    if command_turn and "continuitySeed" in start:
+        # A slash command cannot carry the block; it waits for a work turn.
+        outcome({"phase": "not_submitted", "reason": "console_continuity_seed_command_turn"})
+        return
     packet = text.strip() if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 

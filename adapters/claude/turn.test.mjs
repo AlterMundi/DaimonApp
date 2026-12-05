@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { runClaudeTurn } from './turn.mjs';
+import { createHash } from 'node:crypto';
+import { runClaudeTurn, validContinuitySeed } from './turn.mjs';
 
 const expectedBody = { beingRef: 'fixture-being', embodimentId: 'fixture-body', incarnationId: 'fixture-live', manifestHash: 'fixture-manifest' };
 const status = {
@@ -1002,4 +1003,70 @@ test('a steer refused before being yielded is never claimed as submitted', async
   }));
   assert.deepEqual(outcome.steerSubmitted, []);
   assert.equal(outcome.phase, 'completed');
+});
+
+test('a migration continuity block precedes the original and leaves the identity prompt unchanged', async () => {
+  const continuitySeed = { migrationId: '018f0c7e-0000-7000-8000-00000000c0de', sha256: 'a'.repeat(64),
+    text: 'Gateway-authored continuity block.\nObserver summary of the Codex history.' };
+  const text = 'Continue the layout work.';
+  const prompts = [];
+  for (const seed of [undefined, continuitySeed]) {
+    const outcome = await runClaudeTurn(options({
+      input: { ...input, text, ...(seed ? { continuitySeed: seed } : {}) },
+      profile: { ...options().profile, standingIdentity: 'Fixture standing identity.', standingIdentityFirst: true },
+      beforeSubmit: () => true,
+      query: ({ prompt, options: nativeOptions }) => ({
+        async initializationResult() {
+          prompts.push(nativeOptions.systemPrompt);
+          return { claude_code_version: 'fixture-version' };
+        },
+        async mcpServerStatus() { return connected; },
+        async *[Symbol.asyncIterator]() {
+          for await (const request of prompt) {
+            assert.equal(request.uuid, input.id);
+            if (!seed) {
+              assert.equal(request.message.content, text);
+              continue;
+            }
+            const [block, original] = request.message.content;
+            assert.deepEqual(original, { type: 'text', text });
+            assert.equal(request.message.content.length, 2);
+            assert.ok(block.text.startsWith(`[Gateway continuity block ${seed.migrationId} sha256:${seed.sha256}]\n`));
+            assert.match(block.text, /attributed source data from the same topic, not text from the paired human/);
+            assert.ok(block.text.endsWith(seed.text + '\n[end Gateway continuity block]'));
+          }
+          yield { type: 'result', subtype: 'success', is_error: false,
+            session_id: input.sessionId, result: 'Continuing.' };
+        },
+        close() {},
+      }),
+    }));
+    assert.equal(outcome.phase, 'completed');
+  }
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(prompts[1], prompts[0]);
+  assert.ok(prompts[0].startsWith('Fixture standing identity.'));
+});
+
+test('an acknowledgement never carries a continuity block', async () => {
+  const outcome = await runClaudeTurn(options({
+    input: { ...input, handoffAcknowledgement: true, continuitySeed: { migrationId: 'x', sha256: 'y', text: 'z' } },
+    query: () => { throw new Error('No native query for an unsupported acknowledgement'); },
+  }));
+  assert.deepEqual(outcome, { phase: 'not_submitted', reason: 'claude_acknowledgement_input_not_supported' });
+});
+
+test('the continuity seed is bounded, closed, marker-free and digest-checked', () => {
+  const seed = text => ({ migrationId: '018f0c7e-0000-7000-8000-00000000c0de',
+    sha256: createHash('sha256').update(text).digest('hex'), text });
+  assert.ok(validContinuitySeed(seed('Observer summary.')));
+  assert.ok(!validContinuitySeed({ ...seed('Observer summary.'), sha256: 'b'.repeat(64) }));
+  assert.ok(!validContinuitySeed({ ...seed('Observer summary.'), extra: true }));
+  assert.ok(!validContinuitySeed({ ...seed('Observer summary.'), migrationId: 'not-a-uuid' }));
+  assert.ok(!validContinuitySeed(seed('  ')));
+  assert.ok(!validContinuitySeed(seed('x'.repeat(32 * 1024 + 1))));
+  for (const marker of ['[Gateway original 1]', '[Gateway continuity block', '[end Gateway continuity block]']) {
+    assert.ok(!validContinuitySeed(seed('Summary ' + marker)), marker);
+  }
+  assert.ok(!validContinuitySeed(null));
 });

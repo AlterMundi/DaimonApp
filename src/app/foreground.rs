@@ -39,6 +39,8 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub selected_profile: Option<&'a crate::interaction::EmptyTopicProfile>,
     pub output_directory: Option<&'a std::path::Path>,
     pub history_seed: Option<&'a Value>,
+    /// A pending migration continuity block, attached before the original.
+    pub continuity_seed: Option<&'a Value>,
     pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
@@ -611,6 +613,7 @@ pub(in crate::app) async fn execute_worker(
         selected_profile,
         output_directory,
         history_seed,
+        continuity_seed,
         interruption,
         project_checkpoint,
         project_checkpoint_required,
@@ -740,6 +743,13 @@ pub(in crate::app) async fn execute_worker(
             }
             if let Some(history) = history_seed {
                 start["historySeed"] = history.clone();
+            }
+            if let Some(seed) = continuity_seed {
+                anyhow::ensure!(
+                    (human_original || routed_host_access) && !native_goal_command,
+                    "A continuity seed requires a full-access work turn"
+                );
+                start["continuitySeed"] = seed.clone();
             }
             start["freshNativeSessionId"] = json!(fresh_native);
             start["resume"] = json!(resume.first());
@@ -2146,6 +2156,7 @@ pub(super) async fn run_portable_turn(
                 selected_profile: None,
                 output_directory: None,
                 history_seed: None,
+                continuity_seed: None,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -3438,6 +3449,20 @@ pub(super) async fn run_routed_portable(
                 None
             };
             let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
+            // A topic moved to Claude carries its prepared continuity block on
+            // each work turn until one turn that carried it completes.
+            let continuity = if engine == ForegroundEngine::Claude
+                && routed_host_access
+                && paired_work
+                && !handoff_acknowledgement
+                && !native_goal_command
+                && !input.text.trim_start().starts_with('/')
+            {
+                store.pending_continuity_seed(input.target, session.id)?
+            } else {
+                None
+            };
+            let continuity_start = continuity.as_ref().map(crate::store::ContinuitySeed::start_value);
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
             let packet = hold_prompt.as_deref().unwrap_or(&request.prompt);
@@ -3477,6 +3502,7 @@ pub(super) async fn run_routed_portable(
                     output_directory: output_workspace.as_ref().map(|w| w.out_dir.as_path()),
                     selected_profile: selected_profile.as_ref(),
                     history_seed: history_seed.as_ref(),
+                    continuity_seed: continuity_start.as_ref(),
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
@@ -3549,6 +3575,7 @@ pub(super) async fn run_routed_portable(
                         model_activation,
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
+                        continuity: continuity.as_ref(),
                     };
                     exposed = match store.expose_routed_portable(input, local, &body, &prepared, routed_host_access, evidence) {
                         Ok(exposed) => exposed,
@@ -3823,6 +3850,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 selected_profile: None,
                 output_directory: None,
                 history_seed: None,
+                continuity_seed: None,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -3848,6 +3876,101 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
         assert_eq!(outcome.unwrap()["phase"], "not_submitted");
         let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
         assert_eq!(start.get("selection"), selection.as_ref());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn claude_start_carries_the_continuity_seed_beside_the_unchanged_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = root.path().join("worker.py");
+    let captured = root.path().join("start.json");
+    std::fs::write(
+        &worker,
+        r#"
+import json, sys
+first = json.loads(sys.stdin.readline())
+open(sys.argv[1], "w").write(json.dumps(first))
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", reason="fixture"))), flush=True)
+"#,
+    )
+    .unwrap();
+    let command = vec![
+        "/usr/bin/python3".to_owned(),
+        worker.display().to_string(),
+        captured.display().to_string(),
+    ];
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    let identity = crate::identity_prompt::StandingIdentity {
+        text: "fixture standing identity".to_owned(),
+        identity_first: true,
+    };
+    let seed = json!({"migrationId":"018f0c7e-0000-7000-8000-00000000c0de",
+        "sha256":"0".repeat(64),"text":"Observer summary."});
+    for (seed, goal) in [(None, false), (Some(&seed), false), (Some(&seed), true)] {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _ = std::fs::remove_file(&captured);
+        let outcome = execute_worker(
+            &command,
+            ForegroundEngine::Claude,
+            WorkerTurn {
+                id: &id,
+                session: &session,
+                resume: &[],
+                acp_topic: None,
+                bounded_acp_resume: None,
+                human_original: true,
+                native_goal_command: goal,
+                routed_human: false,
+                routed_host_access: false,
+                session_instructions: None,
+                standing_identity: Some(&identity),
+                workspace: None,
+                topic_id: Some(79),
+                selection: None,
+                selected_profile: None,
+                output_directory: None,
+                history_seed: None,
+                continuity_seed: seed,
+                interruption: None,
+                project_checkpoint: None,
+                project_checkpoint_required: false,
+                relocation: None,
+                text: if goal {
+                    "/goal finish"
+                } else {
+                    "Ordinary input"
+                },
+                attachments: &[],
+                body: json!({}),
+                cancel: &cancel,
+                shutdown: &shutdown,
+                controller: None,
+                steering: None,
+                acceptance: None,
+                progress: None,
+                resident: None,
+            },
+            |_| Ok(true),
+        )
+        .await;
+        if goal {
+            // A native goal command never carries the block.
+            assert!(outcome.is_err());
+            assert!(!captured.exists());
+            continue;
+        }
+        assert_eq!(outcome.unwrap()["phase"], "not_submitted");
+        let start: Value = serde_json::from_slice(&std::fs::read(&captured).unwrap()).unwrap();
+        assert_eq!(start.get("continuitySeed"), seed);
+        // The block never replaces the original or the standing identity.
+        assert_eq!(start["text"], "Ordinary input");
+        assert_eq!(start["standingIdentity"], "fixture standing identity");
+        assert_eq!(start["standingIdentityFirst"], true);
+        assert_eq!(start["topicId"], "79");
     }
 }
 
@@ -3911,6 +4034,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 selected_profile: None,
                 output_directory: None,
                 history_seed: None,
+                continuity_seed: None,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,

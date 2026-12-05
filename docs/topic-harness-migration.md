@@ -39,6 +39,10 @@ last activity, open turns and uncertain inputs.
    inputs, has an active goal (pause it first through the normal goal control),
    or whose retained history after the latest Observer card exceeds the seed
    bound (`observer_refresh_required`: refresh the card first).
+   It also refuses when the rendered seed would exceed Gateway's 32 KiB bound
+   (`seed_exceeds_bound_refresh_observer`) and when the Claude worker command
+   lacks `--topic-models-v1` (`claude_worker_lacks_topic_id`): without that
+   flag Gateway does not name the topic, so no console selection can apply.
 2. `apply --plan P --execute` rechecks the frozen state, then:
    - `archived`: copies the Codex rollout file(s) into the archive as read-only
      files and records their digests. The originals and the Codex goal are left
@@ -46,24 +50,89 @@ last activity, open turns and uncertain inputs.
    - `seeded`: writes the continuity seed: the latest committed Observer card
      plus the bounded retained exchanges after it, the goal status with the
      instruction that a paused or blocked goal stays so, all marked as attributed
-     data. A retry keeps the first seed.
+     data. Quoted text that contains a worker marker (`[Gateway original `,
+     `[Gateway continuity block`, `[end Gateway continuity block]`) is
+     rewritten as `[quoted …`. A retry keeps the first seed.
    - `staged`: writes the Code Mode console profile (same workspace, `codeMode`
      true, selected pool slot) and the `interaction.targets` entry to adopt.
-3. `activate --execute` installs the staged profile and its `topics.json`
-   selection, keyed by the Gateway session ID. The target entry is adopted
-   through receiving maintenance, since the Gateway reads it at startup.
+3. `activate --execute --gateway-bin BIN` first stages the seed in Gateway
+   through the owner control operation (`seed_staged`), then installs the
+   staged profile and its `topics.json` selection, keyed by the Gateway
+   session ID. The target entry is adopted through receiving maintenance, since
+   the Gateway reads it at startup.
 4. `verify` records `verified` once a Claude turn in that session completed
-   after activation and the Codex goal still has its recorded status.
-5. `revert --execute` withdraws the console selection before verification.
-   After a Claude turn was admitted, recover forward.
+   after activation, Gateway reports the seed `consumed`, and the Codex goal
+   still has its recorded status.
+5. `revert --execute --gateway-bin BIN` withdraws the pending seed and the
+   console selection before verification. Once a turn consumed the seed,
+   recover forward.
+
+## Continuity seed in Gateway
+
+The owner stages the seed through the local control socket only:
+
+```sh
+daimon-gateway --control "$gateway_toml" topics continuity stage TOPIC SESSION_ID MIGRATION_ID SHA256 BASE64_SEED
+daimon-gateway --control "$gateway_toml" topics continuity status TOPIC SESSION_ID MIGRATION_ID
+daimon-gateway --control "$gateway_toml" topics continuity withdraw TOPIC SESSION_ID MIGRATION_ID
+```
+
+Gateway checks the owner, that the topic's current session is `SESSION_ID`,
+the digest, a 32 KiB bound, the absence of worker markers, and one pending seed
+per topic. A retry with the same ID and digest reads the record back; a
+different seed under the same ID is refused. Readbacks carry the digest, size,
+deliveries and state, never the text. Paired Telegram text cannot reach these
+controls.
+
+Every routed Claude work turn of that session (a paired original or an
+attributed handoff, not a slash command, native goal command or handoff
+acknowledgement) carries the pending seed as `continuitySeed` in its start
+frame. Gateway records the delivery in the same transaction that exposes the
+original to the worker, and marks the seed `consumed` only when a turn that
+carried it completes. A failed, interrupted or uncertain attempt leaves it
+pending, so the retry carries the same block again; an attempt that selected
+the seed after it was consumed or withdrawn is not exposed. `withdraw` is
+refused while a carrying turn runs and after consumption.
+
+The SDK worker, the console and the Code Mode worker verify the digest and
+bounds and place one block before the exact original:
+
+```text
+[Gateway continuity block MIGRATION_ID sha256:SHA256]
+Gateway-authored context … not text from the paired human …
+SEED
+[end Gateway continuity block]
+```
+
+In the SDK it is the first content block of the user message; in the console
+and Code Mode it follows the `[Gateway original ID]` marker and precedes the
+attributed original. The system prompt and the standing identity, including
+identity-first order, are unchanged. A console command turn with a pending seed
+is refused (`console_continuity_seed_command_turn`) rather than dropping it.
+
+## Console selection key
+
+Gateway names a Claude turn by its local session ID (`sessions.id`) as a
+decimal string, and only when the Claude worker command declares
+`--topic-models-v1`. `topics.json` keys and the console profile's `topicId`
+must be that session ID, not the Telegram topic ID. The console and Code Mode
+workers accept an integer `topicId` as the same key and refuse a mismatch with
+`console_topic_mismatch` (`code_mode_topic_mismatch`). `inventory` reports
+a `topics.json` key that matches a Telegram topic but no session as a
+selection that never applied.
+
+## Shared workspaces
+
+Several topics may select consoles in the same checkout. A console work turn
+takes an exclusive lease on the workspace (by real path) for the life of the
+worker, and refuses with `console_workspace_busy` while another console turn
+holds it or another topic's resident console in that workspace is still
+working. It is a `not_submitted` outcome before preparation, handled by
+Gateway like `console_writer_busy`. A read-only handoff acknowledgement takes
+no lease. Topics that need concurrent work should use separate checkouts.
 
 ## Not covered yet
 
-- Delivery of the staged seed as the Gateway-authored continuity block of the
-  first Claude turn (see "Continuity when the selected harness changes" in
-  [interaction.md](interaction.md)). The console profile has a closed schema,
-  so the seed cannot ride in it. Until Gateway consumes it, the seed is staged
-  only, and activation should wait.
 - Claude has no native goal pause. A paused or blocked Codex goal stays on the
   archived thread with its accounting; a later Claude `/goal` starts separate
   accounting.
@@ -72,9 +141,11 @@ last activity, open turns and uncertain inputs.
 
 ## Rollout
 
-Qualify on a disposable topic first, including the seed delivery and the Code
-Mode console, then follow the existing order: CompAII topics before other
-beings. Within CompAII, idle topics without goals and with short histories go
-first, then topics with completed goals, then blocked or paused goals, then the
-topics that need an Observer refresh and carry infrastructure work. Topics
-classified `unclear` wait for an explicit human decision.
+Qualify on a disposable topic first, including the seed delivery through the
+real SDK and Code Mode console. Fixtures cover the start frame, journal,
+workers and tool; no live topic or real inference was exercised. Then follow
+the existing order: CompAII topics before other beings. Within CompAII, idle
+topics without goals and with short histories go first, then topics with
+completed goals, then blocked or paused goals, then the topics that need an
+Observer refresh and carry infrastructure work. Topics classified `unclear`
+wait for an explicit human decision.

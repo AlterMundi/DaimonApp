@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Correlate an isolated PTY fixture with the Gateway worker wire protocol."""
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -1047,6 +1048,197 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
             self.assertEqual(events, [["stop", str(old)], ["launch", native, True], ["start", str(new), False]])
             self.assertEqual((state / "workspace").read_text(), str(new))
             self.assertFalse((project / (native + ".jsonl")).exists())
+
+    def _modules(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        return console
+
+    def test_continuity_block_precedes_the_exact_original_once(self):
+        cmw = self._modules().cmw
+        text = "Gateway-authored continuity block.\nObserver summary."
+        seed = dict(migrationId=str(uuid4()), sha256=hashlib.sha256(text.encode()).hexdigest(), text=text)
+        start = dict(inputId=str(uuid4()), humanOriginal=True, continuitySeed=seed)
+        packet = cmw.contextual_packet(start, "Continue the work.")
+        prefix = f"[Gateway original {start['inputId']}]\n"
+        block = cmw.continuity_text(seed)
+        self.assertTrue(packet.startswith(prefix + block + "\n[paired-human text]\nContinue the work.\n"))
+        self.assertEqual(packet.count("[Gateway continuity block"), 1)
+        self.assertIn("not text from the paired human", block)
+        self.assertTrue(block.endswith(text + "\n[end Gateway continuity block]"))
+        # Without a seed the ordinary packet is unchanged.
+        plain = dict(start)
+        del plain["continuitySeed"]
+        self.assertEqual(cmw.contextual_packet(plain, "Continue the work."), prefix + "Continue the work.")
+        for bad in (dict(seed, sha256="0" * 64), dict(seed, extra=1), dict(seed, migrationId="x"),
+                    dict(seed, text="[Gateway original 1]", sha256=hashlib.sha256(b"[Gateway original 1]").hexdigest())):
+            with self.assertRaises(ValueError):
+                cmw.continuity_seed(dict(start, continuitySeed=bad))
+        for flag in ("nativeGoalCommand", "handoffAcknowledgement"):
+            with self.assertRaises(ValueError):
+                cmw.continuity_seed(dict(start, **{flag: True}))
+
+    def test_console_topic_key_is_the_gateway_session_id(self):
+        cmw = self._modules().cmw
+        self.assertEqual(cmw.topic_key(76), "76")
+        self.assertEqual(cmw.topic_key("79"), "79")
+        for bad in ("0", "-1", "t79", True, None, 0):
+            with self.assertRaises(ValueError):
+                cmw.topic_key(bad)
+
+    def test_workspace_lease_and_sibling_console_guard(self):
+        console = self._modules()
+        with TemporaryDirectory(prefix="claude-console-lease-") as root:
+            console.STATE_ROOT = Path(root) / "state"
+            workspace = Path(root) / "shared checkout"
+            workspace.mkdir()
+            first = console.workspace_lease(str(workspace))
+            self.assertIsNotNone(first)
+            self.assertIsNone(console.workspace_lease(str(workspace)))
+            other = Path(root) / "other"
+            other.mkdir()
+            second = console.workspace_lease(str(other))
+            self.assertIsNotNone(second)
+            os.close(second)
+            os.close(first)
+            again = console.workspace_lease(str(workspace))
+            self.assertIsNotNone(again)
+            os.close(again)
+
+            mine = console.Console("79")
+            sibling = console.Console("63")
+            (sibling.state / "workspace").write_text(str(workspace))
+            unrelated = console.Console("70")
+            (unrelated.state / "workspace").write_text(str(other))
+            with (patch.object(console.Console, "server_alive", return_value=True),
+                  patch.object(console.Console, "working", return_value=True)):
+                self.assertEqual(console.sibling_working(mine, str(workspace)), "63")
+                self.assertEqual(console.sibling_working(sibling, str(workspace)), None)
+            with (patch.object(console.Console, "server_alive", return_value=True),
+                  patch.object(console.Console, "working", return_value=False)):
+                self.assertIsNone(console.sibling_working(mine, str(workspace)))
+
+    def test_console_refuses_a_mismatched_key_and_a_busy_shared_workspace(self):
+        harness = r"""import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+worker.STATE_ROOT = Path(sys.argv[2])
+worker.run_turn = lambda *args: args[6]({"phase": "not_submitted", "reason": "fixture_reached_turn"})
+worker.main(sys.argv[3])
+"""
+        console = self._modules()
+        with TemporaryDirectory(prefix="claude-console-key-") as root:
+            base = Path(root)
+            state = base / "state"
+            workspace = base / "shared"
+            workspace.mkdir()
+            body = {"beingRef": "fixture"}
+            profile = base / "profile.json"
+
+            def invoke(topic, start_topic, **extra):
+                profile.write_text(json.dumps({"binary": "/bin/true", "home": root, "workspace": str(workspace),
+                    "topicId": topic, "model": "fixture", "subscriptionEmail": "fixture@example.invalid",
+                    "body": body}))
+                profile.chmod(0o600)
+                with subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state),
+                                       str(profile)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      bufsize=0) as child:
+                    coordinates = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                    send(child, dict(**coordinates, type="start", freshNativeSessionId=str(uuid4()),
+                                     text="Fixture original", humanOriginal=True, body=body,
+                                     topicId=start_topic, **extra))
+                    result = read(child)["outcome"]
+                    self.assertEqual(child.wait(timeout=4), 0)
+                    return result["reason"]
+
+            # A profile keyed by the Telegram topic never serves the Gateway session.
+            self.assertEqual(invoke("466359", "79"), "console_topic_mismatch")
+            # An integer session ID is the same key.
+            self.assertEqual(invoke(79, "79"), "fixture_reached_turn")
+            self.assertEqual(invoke(79, "79", continuitySeed={"migrationId": "x"}),
+                             "console_continuity_seed_invalid")
+            # Another console turn holds the shared workspace.
+            console.STATE_ROOT = state
+            held = console.workspace_lease(str(workspace))
+            try:
+                self.assertEqual(invoke(79, "79"), "console_workspace_busy")
+            finally:
+                os.close(held)
+            self.assertEqual(invoke(79, "79"), "fixture_reached_turn")
+
+    def test_console_carries_the_continuity_block_and_defers_it_past_commands(self):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state = Path(sys.argv[2])
+native = sys.argv[3]
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+
+def paste(packet):
+    (state / "pasted").write_text(packet)
+    root, answer, summary = [str(uuid4()) for _ in range(3)]
+    rows = [
+        dict(type="user", uuid=root, message={"content": packet}),
+        dict(type="assistant", uuid=answer, parentUuid=root,
+             message={"content": "Native answer", "stop_reason": "end_turn"}),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
+             preventedContinuation=False),
+        dict(type="system", subtype="turn_duration", parentUuid=summary),
+    ]
+    transcript.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+
+console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
+                console, False, None)
+"""
+        text = "Gateway-authored continuity block.\nObserver summary."
+        seed = dict(migrationId=str(uuid4()), sha256=hashlib.sha256(text.encode()).hexdigest(), text=text)
+        for original in ("Continue the work.", "/compact"):
+            with TemporaryDirectory(prefix="claude-console-seed-") as root:
+                native = str(uuid4())
+                coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                child = subprocess.Popen(
+                    ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                )
+                with child:
+                    try:
+                        send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                         text=original, humanOriginal=True, continuitySeed=seed))
+                        first = read(child)
+                        if original.startswith("/"):
+                            self.assertEqual(first["outcome"], dict(phase="not_submitted",
+                                                                    reason="console_continuity_seed_command_turn"))
+                            self.assertFalse((Path(root) / "pasted").exists())
+                        else:
+                            self.assertEqual(first["type"], "prepare_submission")
+                            send(child, dict(**coords, type="submission_decision", committed=True))
+                            self.assertEqual(read(child)["outcome"]["phase"], "completed")
+                            pasted = (Path(root) / "pasted").read_text()
+                            self.assertTrue(pasted.startswith(f"[Gateway original {coords['inputId']}]\n"
+                                                              f"[Gateway continuity block {seed['migrationId']}"))
+                            self.assertIn(text + "\n[end Gateway continuity block]\n[paired-human text]\n"
+                                          "Continue the work.\n", pasted)
+                        self.assertEqual(child.wait(timeout=4), 0)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
 
 
 QUOTA_HARNESS = r"""import importlib.util, json, sys

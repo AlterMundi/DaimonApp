@@ -846,6 +846,26 @@ Both settings are off unless set. See the
 [Gateway interaction contract](../../docs/interaction.md).
 
 
+### Continuity after a change of harness
+
+A topic moved to Claude from another harness carries the owner-staged seed as
+`continuitySeed: {migrationId, sha256, text}` on its routed work turns until
+one that carried it completes. The SDK, console and Code Mode workers check the
+digest, the 32 KiB bound and the absence of worker markers, then place one
+`[Gateway continuity block …]` before the exact original. The system prompt
+and standing identity are unchanged. Acknowledgements, native goal commands
+and console slash commands never carry it. See
+[Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md).
+
+### Console selection and shared workspaces
+
+`~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the
+`topicId` Gateway sends with `--topic-models-v1`) to a console profile whose
+`topicId` is the same ID; a Telegram topic ID never matches. A mismatched
+profile refuses with `console_topic_mismatch`. A console work turn holds an
+exclusive lease on its workspace and refuses with `console_workspace_busy`
+while another topic's console works in the same checkout.
+
 ### Handoff acknowledgement
 
 Selected topics use the ordinary worker protocol for the acknowledgement and

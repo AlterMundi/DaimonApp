@@ -13,7 +13,7 @@ import { promisify } from 'node:util';
 
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
 import { RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
-import { runClaudeTurn, SKILL_NAMESPACE } from './turn.mjs';
+import { runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 
@@ -721,6 +721,7 @@ async function main() {
     const historySeed = first?.historySeed;
     const interruption = first?.interruption;
     const projectCheckpoint = first?.projectCheckpoint;
+    const continuitySeed = first?.continuitySeed;
     const validExchange = exchange => closed(exchange, ['turn', 'human', 'assistant', 'harness', 'nativeThread'])
       && ['codex', 'claude'].includes(exchange.harness)
       && typeof exchange.nativeThread === 'string' && exchange.nativeThread.length <= 128
@@ -777,7 +778,8 @@ async function main() {
       ...(outputDirectory === undefined ? [] : ['outputDirectory']),
       ...(historySeed === undefined ? [] : ['historySeed']),
       ...(interruption === undefined ? [] : ['interruption']),
-      ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint'])])
+      ...(projectCheckpoint === undefined ? [] : ['projectCheckpoint']),
+      ...(continuitySeed === undefined ? [] : ['continuitySeed'])])
       || (handoffAcknowledgement && (!routedHostAccess
         || nativeGoalCommand || progressOffered || attachments !== undefined
         || outputDirectory !== undefined))
@@ -816,6 +818,8 @@ async function main() {
       || (projectCheckpoint !== undefined && (!fullAccess || nativeGoalCommand
         || typeof projectCheckpoint !== 'string' || !projectCheckpoint.trim()
         || projectCheckpoint.includes('\0') || Buffer.byteLength(projectCheckpoint) > 8 * 1024))
+      || (continuitySeed !== undefined && (!fullAccess || nativeGoalCommand || handoffAcknowledgement
+        || !validContinuitySeed(continuitySeed)))
       || (routedHostAccess && !routedHuman)
       || (routedHuman && first.humanOriginal)
       || (controllerSelected && !fullAccess)
@@ -1174,6 +1178,7 @@ async function main() {
       input: { id: first.inputId, sessionId: nativeSessionId, text: first.text, attachments, resume, nativeGoalCommand,
         handoffAcknowledgement,
         historySeed: recoveredHistory,
+        continuitySeed,
         interruption: resume ? undefined : interruption,
         quotaBoundary: previous?.quotaBoundary === true,
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
