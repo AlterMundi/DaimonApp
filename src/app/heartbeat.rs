@@ -383,8 +383,10 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     let current = app.shared.store.get_session(cfg.entry())?;
     let mut continuing_goal = None;
     let allow_attention = if let Some(session) = current.filter(|s| !s.busy) {
-        let readiness = app.shared.codex.bounded_idle_readiness(&session).await;
-        if matches!(readiness, Ok("native_busy")) {
+        let readiness = super::general::idle_readiness(app, &session).await;
+        if matches!(readiness, Ok("native_busy"))
+            && super::general::claude(&app.shared, session.key).is_none()
+        {
             continuing_goal = session.codex_thread_id.clone();
         }
         native_preflight_allows_dispatch(readiness)
@@ -528,7 +530,10 @@ pub(super) async fn recover_terminals(app: &App) -> Result<()> {
                 r["phase"].as_str(),
                 Some("owned" | "stopping" | "transferred")
             ) && r["terminal_status"].is_null()
-                && r["physical"].as_str().is_some()
+                // A Claude delivery settles its own terminal; Codex cannot observe it.
+                && r["physical"]
+                    .as_str()
+                    .is_some_and(|physical| !physical.starts_with("claude-delivery:"))
         })
         .take(1)
     {
@@ -575,7 +580,7 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
     // A local slot can be free while the native goal has a physical writer.
     // Observe that contention before spending a retry or execution envelope;
     // the atomic native admission remains mandatory for races after this read.
-    if !native_preflight_allows_dispatch(app.shared.codex.bounded_idle_readiness(&session).await) {
+    if !native_preflight_allows_dispatch(super::general::idle_readiness(app, &session).await) {
         return Ok(());
     }
     for selected in app

@@ -81,6 +81,11 @@ pub struct InteractionConfig {
     /// Consult-only arbiter topics with Gateway-enforced per-topic limits.
     #[serde(default)]
     pub arbiter_topics: Vec<arbiter::ArbiterTopic>,
+    /// The harness that serves the general conversation (the entry). Omitted
+    /// keeps Codex. `claude` serves it through `claude_foreground`; the
+    /// retained Codex thread stays the entry's binding anchor and rollback.
+    #[serde(default)]
+    pub(crate) general_harness: Option<crate::execution::Harness>,
 }
 
 /// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
@@ -471,6 +476,21 @@ impl InteractionConfig {
         SessionKey::new(self.chat_id, Some(self.topic_id))
     }
 
+    /// The harness selected for the general conversation; Codex when omitted.
+    pub(crate) fn general_harness(&self) -> crate::execution::Harness {
+        self.general_harness
+            .unwrap_or(crate::execution::Harness::Codex)
+    }
+
+    /// The Claude worker that serves the general conversation, if selected.
+    /// See docs/general-conversation-harness.md.
+    pub(crate) fn general_claude(&self, key: SessionKey) -> Option<&ForegroundConfig> {
+        (key == self.entry() && self.general_harness() == crate::execution::Harness::Claude)
+            .then_some(self.claude_foreground.as_ref())
+            .flatten()
+            .filter(|worker| worker.interaction_direct)
+    }
+
     /// The selected integrator reads its mailbox without a model; see
     /// docs/interaction-matrix.md#mailbox-distribution.
     pub fn mailbox_observation(&self) -> bool {
@@ -518,6 +538,17 @@ impl InteractionConfig {
                 "Fixed owner actions require distinct Reports tasks"
             );
         }
+        anyhow::ensure!(
+            match self.general_harness() {
+                crate::execution::Harness::Codex => true,
+                crate::execution::Harness::Claude => self
+                    .claude_foreground
+                    .as_ref()
+                    .is_some_and(|worker| worker.interaction_direct),
+                _ => false,
+            },
+            "The general conversation is served by Codex or by an interaction-direct Claude worker"
+        );
         if self.human_id <= 0
             || self.chat_id == 0
             || self.topic_id <= 0
@@ -1538,6 +1569,7 @@ mod tests {
             alerts_repair: None,
             max_active_workers: 2,
             arbiter_topics: vec![],
+            general_harness: None,
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,

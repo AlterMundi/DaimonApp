@@ -334,6 +334,28 @@ impl Store {
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
                 scope:r.get(3)?,body:r.get(4)?})).optional()?;
         let after = prior.as_ref().map_or(0, |prior| prior.input_row);
+        // A Claude-served general also carries attributed deliveries in the
+        // same native session. Resume the newest of either, never fork it.
+        let prior_turn: Option<i64> = conn.query_row(
+            "SELECT max(t.id) FROM turns t JOIN conversation_inputs p ON p.local_turn=t.id
+                 WHERE t.session_id=?1 AND t.id<?2 AND t.execution_harness=?3",
+            params![input.session, local, target.harness.name()],
+            |r| r.get(0),
+        )?;
+        if crate::store::general_deliveries::newer_delivery_turn_on(
+            &conn,
+            input.session,
+            prior_turn.unwrap_or(0),
+            local,
+        )? {
+            return crate::store::general_deliveries::general_continuation_on(
+                &conn,
+                input.session,
+                local,
+                input.human,
+                body,
+            );
+        }
         if cutoff == 0
             && let Some(signed) = signed_predecessor(&conn, input, target, body, after)?
         {
@@ -509,6 +531,8 @@ impl Store {
                AND t.from_user_id=?3 AND t.execution_harness<>'codex' AND t.status='running'
                AND (EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.local_turn=t.id AND c.session_id=s.id
                          AND c.instance_id=?4 AND json_type(c.doc,'$.portable')='object')
+                 OR EXISTS(SELECT 1 FROM general_deliveries d WHERE d.local_turn=t.id AND d.session_id=s.id
+                         AND d.instance_id=?4)
                  OR EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
                          AND i.instance_id=?4 AND json_extract(i.doc,'$.local_turn')=t.id
                          AND json_extract(i.doc,'$.target_execution.harness')=t.execution_harness)))",
