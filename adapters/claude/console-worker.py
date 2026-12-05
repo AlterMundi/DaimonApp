@@ -1254,6 +1254,10 @@ def subscription_limit(row, native):
     message = row.get("message") or {}
     if message.get("model") != "<synthetic>":
         return {}
+    # Prefer the typed provider limit the console records with its refusal.
+    typed = native_quota_limit(row)
+    if typed and "resets_at" in typed:
+        return typed
     matched = QUOTA_NOTICE.fullmatch(text_of(row).strip())
     if matched is None:
         return {}
@@ -1829,7 +1833,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     body = text_of(row).strip()
                     if row.get("sessionId") == native and not row.get("error"):
                         throttled = None
-                        work_observed |= bool(row.get("requestId"))
+                        work_observed |= bool(row.get("requestId") or (row.get("message") or {}).get("content"))
                     if body:
                         if live_replies and body.startswith("[Gateway reply "):
                             body = next((reply for sid in accepted_steers
@@ -1916,7 +1920,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     return outcome({"phase": "subscription_limited", "sessionId": native,
                                     "limit": limit, "workObserved": work_observed,
                                     "terminalObserved": True,
-                                    "quotaResumeBound": transcript.is_file(),
+                                    # Only a refusal before any native work can resume the same input.
+                                    "quotaResumeBound": (transcript.is_file() and not work_observed
+                                                         and not submitted_steers),
                                     "steerSubmitted": submitted_steers})
             if submitted_control is not None and now >= submitted_control[1]:
                 cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],

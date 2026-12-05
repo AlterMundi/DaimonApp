@@ -1243,6 +1243,7 @@ def paste(packet):
     transcript.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
 
 console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          owned_server=lambda: True, working=lambda: False,
                           running_session=lambda: native, screen=lambda: "", paste=paste,
                           server_alive=lambda: True)
 start = worker.cmw.frame(3)
@@ -1324,6 +1325,7 @@ def paste(packet):
         out.write("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
 
 console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
+                          owned_server=lambda: True,
                           running_session=lambda: native, screen=lambda: "", paste=paste,
                           server_alive=lambda: True, working=lambda: False)
 start = worker.cmw.frame(3)
