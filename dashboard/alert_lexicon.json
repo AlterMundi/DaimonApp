@@ -1,5 +1,5 @@
 {
-  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report.",
+  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report. card_title, card_pointer and card_pointer_other word the Questbook card a human-actionable incident opens for its responsible human, and the short Telegram pointer to it.",
   "default_language": "en",
   "policy": {
     "human_action_codes": [
@@ -65,7 +65,10 @@
       },
       "daimon_next": "You don't need to do anything; I am taking care of it.",
       "work_preserved": "Nothing in progress was lost.",
-      "work_unconfirmed": "I can't confirm yet that the work in progress is safe."
+      "work_unconfirmed": "I can't confirm yet that the work in progress is safe.",
+      "card_title": "{Subject} needs your help",
+      "card_pointer": "I left a card in your Questbook with what is needed.",
+      "card_pointer_other": "I left a card in the Questbook of the person responsible for it; you don't need to do anything."
     },
     "es": {
       "subjects": {
@@ -97,7 +100,10 @@
       },
       "daimon_next": "No hace falta que hagas nada; me estoy ocupando.",
       "work_preserved": "No se perdió nada de lo que estaba en curso.",
-      "work_unconfirmed": "Todavía no puedo confirmar que lo que estaba en curso esté a salvo."
+      "work_unconfirmed": "Todavía no puedo confirmar que lo que estaba en curso esté a salvo.",
+      "card_title": "{Subject} necesita tu ayuda",
+      "card_pointer": "Te dejé una tarjeta en tu Questbook con lo que hace falta.",
+      "card_pointer_other": "Le dejé una tarjeta en su Questbook a la persona responsable; no hace falta que hagas nada."
     }
   }
 }

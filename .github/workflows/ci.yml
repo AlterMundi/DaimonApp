@@ -457,6 +457,9 @@ jobs:
       - run: python -B tests/dashboard_alerts_io.py
         env:
           ALERTS_CORE_SOURCE: .alerts-core
+      - run: python -B tests/dashboard_alert_cards_io.py
+        env:
+          ALERTS_CORE_SOURCE: .alerts-core
       - run: python -B tests/dashboard_menu_io.py
       - run: python -B tests/bot_traffic_io.py
       - run: python -B tests/dashboard_traffic_io.py

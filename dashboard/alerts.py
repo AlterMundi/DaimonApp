@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .alert_cards import Cards, CardsUnavailable, load_responsibility
 from .alert_notice import load as load_notices
 from .alerts_contract import validate
 from .private_state import private_directory, write_json
@@ -210,12 +211,12 @@ class Sender:
                 raise AlertsUnavailable('receiving_bot_unconfirmed')
             self.verified = True
 
-    def send(self, projection):
+    def send(self, projection, card=None):
         # Same private-chat cadence as the existing activity companion.
         time.sleep(max(0, self.next_send - time.monotonic()))
         self.next_send = time.monotonic() + 1
         # Plain notice in the human's language; producer text, IDs and codes stay diagnostic.
-        text = self.notices.render(projection)
+        text = self.notices.render(projection, card=card)
         response = self.call('sendMessage', {'chat_id': self.provider.human, 'text': text})
         if isinstance(response, dict):
             result = response.get('result', {})
@@ -289,6 +290,13 @@ class Receiver:
                 raise ValueError('Alerts receiving binding changed; preserve journal and requalify')
             db.execute('INSERT OR IGNORE INTO binding VALUES(?)', (self.binding,))
         self.db_path.chmod(0o600)
+        questbook = settings.get('questbook')
+        if questbook is not None and (not isinstance(questbook, dict) or set(questbook) != {'responsibility_file'}):
+            raise ValueError('Invalid alert Questbook settings')
+        # Human-actionable incidents become one card in the responsible human's Questbook.
+        self.cards = (Cards(self.database, load_responsibility(questbook['responsibility_file']),
+                            self.scope, self.grace, self.notices)
+                      if questbook is not None else None)
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.tick_lock = threading.Lock()
@@ -333,6 +341,8 @@ class Receiver:
                     'outcome': 'withheld' if row['reason'] else
                         json.loads(row['receipt'])['outcome'] if row['receipt'] else None,
                     **({'withheld_reason': row['reason']} if row['reason'] else {})})
+        if self.cards is not None:
+            result['local_cards'] = self.cards.snapshot()
         return result
 
     def start(self):
@@ -396,6 +406,16 @@ class Receiver:
                 # The daimon report is a side projection; it never blocks human delivery.
                 with self.lock:
                     self.view['daimon_report_state'] = 'unavailable'
+            if self.cards is not None:
+                try:
+                    # Before any notice, so an open notice can point to its confirmed card.
+                    self.cards.reconcile(incidents, self.current_incident,
+                                         lambda p: self.notices.owner(p) == 'human')
+                    state = 'available'
+                except (CardsUnavailable, AlertsUnavailable, OSError, ValueError, KeyError, TypeError):
+                    state = 'unavailable'
+                with self.lock:
+                    self.view['cards_state'] = state
             if self.deliver:
                 self.reconcile()
                 if not self.dispatch_ready():
@@ -455,6 +475,14 @@ class Receiver:
                 or current['projection']['incident_id'] != value['incident_id']):
             raise AlertsUnavailable('incident_binding_mismatch')
         return current
+
+    def current_incident(self, producer, incident):
+        try:
+            return self.incident_of({'producer_id': producer, 'incident_id': incident})
+        except AlertsUnavailable as error:
+            if str(error) == 'not_found':
+                return None
+            raise
 
     def triage(self, delivery, now, open_keys):
         """send, wait, or a withholding reason; the human only hears what concerns them."""
@@ -539,8 +567,10 @@ class Receiver:
             return
         # A withheld notice is never sent: v1 records it as a final non-delivery
         # (failed, no message reference); the journal keeps the actual reason.
+        card = self.cards.pointer(value) if self.cards is not None and not withhold else None
         result = {'request_id': request_id,
-                  **({'outcome': 'failed'} if withhold else self.sender.send(value))}
+                  **({'outcome': 'failed'} if withhold
+                     else self.sender.send(value, card=card) if card else self.sender.send(value))}
         validate(result, 'ReceiptInput')
         with self.database() as db:
             db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
