@@ -168,11 +168,20 @@ profile = "pinned"
         profile = json.loads((self.dirs['staging'] / p['migration_id'] / 'console-profile.json').read_text())
         self.assertEqual((profile['workspace'], profile['topicId'], profile['codeMode']), ('/work/project', '1', True))
         self.assertNotIn(ACCOUNT, json.dumps(receipt))
+        self.assertNotIn('forward', profile)
         self.assertEqual(self.run_apply(p)['phase'], 'staged')
         again = json.loads((self.dirs['receipts'] / (p['migration_id'] + '.json')).read_text())
         self.assertEqual(len(again['phases']), 5)
         after = (sha(self.db), sha(self.codex / 'goals_1.sqlite'), sha(self.rollout), sha(self.console / 'topics.json'))
         self.assertEqual(before, after)
+
+    def test_staged_console_forwards_to_the_migrated_topic(self):
+        self.template['forward'] = {'chat': '7', 'thread': '409000', 'gateway': '/bin/gateway-control', 'config': '-'}
+        p = self.plan()
+        self.run_apply(p)
+        profile = json.loads((self.dirs['staging'] / p['migration_id'] / 'console-profile.json').read_text())
+        self.assertEqual(profile['forward'], {'chat': '7', 'thread': '3', 'gateway': '/bin/gateway-control', 'config': '-'})
+        self.assertEqual(self.template['forward']['thread'], '409000')
 
     def test_changed_topic_or_plan_refuses(self):
         p = self.plan()
