@@ -289,6 +289,7 @@ async fn prepare(
         if message.chat.kind != "private" && !message.chat.is_forum.unwrap_or(false) {
             bail!("merge --new requires Telegram topics");
         }
+        app.managed_topic_workspace_root(caller.key.chat_id, human)?;
         // Refuse changed sources before a mutating topic RPC.
         for s in [caller, source] {
             let current = app

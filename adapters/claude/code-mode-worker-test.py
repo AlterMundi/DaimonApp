@@ -1416,6 +1416,8 @@ worker.main(sys.argv[3])
             self.assertEqual(invoke("466359", "79"), "console_topic_mismatch")
             # An integer session ID is the same key.
             self.assertEqual(invoke(79, "79"), "fixture_reached_turn")
+            self.assertEqual(invoke(79, "79", workspace=str(base)), "console_workspace_mismatch")
+            self.assertEqual(invoke(79, "79", workspace=str(workspace)), "fixture_reached_turn")
             self.assertEqual(invoke(79, "79", continuitySeed={"migrationId": "x"}),
                              "console_continuity_seed_invalid")
             # Another console turn holds the shared workspace.

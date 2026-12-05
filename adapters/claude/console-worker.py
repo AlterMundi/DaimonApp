@@ -1612,6 +1612,10 @@ def main(path):
         outcome({"phase": "not_submitted", "reason": "console_topic_mismatch"})
         return
 
+    if "workspace" in start and start["workspace"] != profile["workspace"]:
+        outcome({"phase": "not_submitted", "reason": "console_workspace_mismatch"})
+        return
+
     text = start.get("text")
     selection = start.get("selection") if isinstance(start.get("selection"), dict) else {}
     profile["model"] = selection.get("model", profile["model"])
