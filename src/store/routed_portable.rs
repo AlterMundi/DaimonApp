@@ -317,6 +317,9 @@ fn authorized_claude_arm_on(
     .context("No unclaimed armed Claude resume with fresh paired authorization")
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type ClaudeResumeBoundary = (String, Uuid, String, String, bool);
+
 impl Store {
     pub(crate) fn authorized_claude_arm(
         &self,
@@ -3578,12 +3581,14 @@ impl Store {
         )
     }
 
+    /// Root instruction, resident attempt, native session, scope and whether
+    /// the root's native acceptance was observed.
     #[cfg(target_os = "linux")]
     pub(crate) fn pending_claude_resume_boundary(
         &self,
         session: i64,
         human: i64,
-    ) -> Result<Option<(String, Uuid, String, String, bool)>> {
+    ) -> Result<Option<ClaudeResumeBoundary>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let candidate: Option<(String, String, String, String, bool)> = conn
             .query_row(
