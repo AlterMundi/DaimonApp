@@ -88,6 +88,27 @@ rewritten from that config at startup, and the Claude route follows
 - Run the boot probes (`daimon_boot_qualification.py plan --role integrator`)
   as ordinary messages from Nicolás and grade the transcript.
 
+## Milestone acceptance (live, attributed; results go to docs/interaction-roadmap.md)
+
+1. **Mail handed between sessions.** A mail is opened by the wrong session
+   and handed to the right one. Pass:
+   - the original stays retained and attributed (author and on whose behalf);
+   - the right session receives it through a handoff (`session_request` /
+     `dispatch` with the original reference), not by a resend from Matrix;
+   - both sessions can still read it;
+   - there is exactly one distribution job and no duplicate reply.
+2. **Human-message priority, one measured run.** The general has 3 queued
+   attributed requests (deliveries or routed returns) and 1 human message
+   arrives. Measure:
+   - when the human message started, relative to the queued requests;
+   - its latency from capture to the start of its turn;
+   - that no queued request was lost or replayed.
+
+   Record the three timestamps per item and the outcome. Until Claude steer
+   lands (a known gap), the expected result is that the human message runs
+   next after the current turn, ahead of the queued deliveries that have not
+   started yet. Any other order is recorded as a finding, not hidden.
+
 ## Rollback (rebind)
 
 1. Restore the previous `[interaction]`: `topic_id = 352477`, `general_harness`

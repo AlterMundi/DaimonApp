@@ -1407,3 +1407,13 @@ composition and current web/voice changes, rather than deploy the entire older
 PR590 branch. The Core idle-admission dependency and real receiving model/action/
 response/common-pause acceptance remain separate unfinished steps. Source tests
 are not receiving activation, peer uptake or human audio acceptance.
+
+## Integradora on Claude Code Mode (2026-12-05)
+
+The plan is in [general-conversation-cutover.md](general-conversation-cutover.md); nothing has been cut over. The integrator layer is in #1288 and #1289; #1290 adds the fresh-Integradora preparation.
+
+| Acceptance | Result |
+|---|---|
+| Mail opened by the wrong session, handed to the right one (no loss, both can read it) | pending: live attributed test after cut-over |
+| Human-message priority: 3 queued requests + 1 human message, one measured run | pending: live measured run after cut-over |
+| Boot checklist B1–B12 against the fresh Integradora | pending |
