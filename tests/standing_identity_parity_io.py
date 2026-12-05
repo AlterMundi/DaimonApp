@@ -55,11 +55,10 @@ def verify(binary):
             return parity.check(str(gateway), str(config), "7", parity.HARNESSES,
                                 str(repo), "main", "identity/standing-identity.md")
 
-        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]",
-               "identity_first=true")
+        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]")
         report = run()
         assert report["equal"], report
-        # Identity first applies wherever the harness can replace its base prompt.
+        # Identity first is the default wherever the harness can replace its base prompt.
         assert {name: row["position"] for name, row in report["served"].items()} == {
             "claude": "claude_code.system_prompt.custom.first",
             "antigravity": "antigravity.acp._meta.system_prompt.append",
@@ -74,8 +73,8 @@ def verify(binary):
                              capture_output=True, text=True)
         assert cli.returncode == 0 and json.loads(cli.stdout)["equal"], cli.stdout + cli.stderr
 
-        # Off by default, then the rollback switches: the whole being and one topic.
-        for rollback in ((), ("identity_first=false",), ("identity_first=true", "identity_first_disabled_topics=[7]")):
+        # Rollback switches: the whole being, then one topic.
+        for rollback in (("identity_first=false",), ("identity_first_disabled_topics=[7]",)):
             select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]", *rollback)
             report = run()
             assert report["equal"] and {name: row["position"] for name, row in report["served"].items()} == {
