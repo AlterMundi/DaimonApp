@@ -86,7 +86,25 @@ def load_profile(path):
         raise ValueError("Console subscription pool must be absolute")
     if "workspaceLease" in profile and not isinstance(profile["workspaceLease"], bool):
         raise ValueError("Console workspace lease must be true or false")
+    if "codeMode" in profile and not isinstance(profile["codeMode"], bool):
+        raise ValueError("Console Code Mode must be true or false")
     return profile, hashlib.sha256(b"claude-console/v1\n" + raw).hexdigest()
+
+
+def code_mode_requested(profile):
+    """Code Mode is the console default; a profile opts out with "codeMode": false.
+
+    Claude fixes a session's tool mode when the session starts: a session
+    started with ordinary tools keeps them when resumed with Code Mode on."""
+    return profile.get("codeMode", True) is True
+
+
+def workspace_lease_requested(profile):
+    """The shared-workspace lease is the default; "workspaceLease": false opts out.
+
+    A topic alone in its checkout never waits, so the default only queues
+    consoles that share one working tree."""
+    return profile.get("workspaceLease", True) is True
 
 
 # Names the console derives from dedicated profile fields; extra servers cannot
@@ -1168,7 +1186,7 @@ def sibling_working(console, workspace):
     return None
 
 
-# Set by main() when an opted-in workspace lease must be awaited after the
+# Set by main() when a workspace lease must be awaited after the
 # Gateway committed this turn: (console, workspace).
 PENDING_WORKSPACE_LEASE = None
 LEASE_POLL_SECONDS = 1.0
@@ -1586,17 +1604,17 @@ def main(path):
                 scope = hashlib.sha256(json.dumps(account_scope).encode()).hexdigest()
             start = dict(start, resumeAlternates=[], ownerAccountContinuation=member.get("previousScope") is not None)
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
-        env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
+        env = dict(cmw.launcher.environment(code_mode_requested(profile),
                                             profile.get("configurationDirectory")), HOME=profile["home"])
         # The owner's tools are available as in an interactive login.
         env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
-        # The shared-workspace lease is an owner opt-in per console profile
-        # (default off). When on, a busy workspace queues the turn: a human or
-        # host-access original commits and waits before reaching the console;
-        # other routed work waits within the preparation deadline.
+        # The shared-workspace lease is on unless the profile opts out. A busy
+        # workspace queues the turn: a human or host-access original commits
+        # and waits before reaching the console; other routed work waits within
+        # the preparation deadline.
         global PENDING_WORKSPACE_LEASE
-        if profile.get("workspaceLease") is True and not acknowledgement:
+        if workspace_lease_requested(profile) and not acknowledgement:
             if workspace_available(console, profile["workspace"]) is None:
                 if start.get("humanOriginal") is True or start.get("routedHostAccess") is True:
                     PENDING_WORKSPACE_LEASE = (console, profile["workspace"])
@@ -1742,13 +1760,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             launch = launch_command(profile, native, transcript.exists(), console.state, start)
             console.start(launch, workspace, env)
             try:
-                console.ready(code_mode=profile.get("codeMode") is True)
+                console.ready(code_mode=code_mode_requested(profile))
             except ValueError:
                 console.stop()
                 raise
             console.session_file().write_text(native)
             (console.state / "workspace").write_text(workspace)
-            if profile.get("codeMode") is True and native_code_mode(transcript, native) == "ordinary":
+            if code_mode_requested(profile) and native_code_mode(transcript, native) == "ordinary":
                 print("Claude confirms ordinary tools in this existing native session.", file=sys.stderr, flush=True)
         else:
             refresh_console_config(console, profile)
@@ -2196,7 +2214,7 @@ if __name__ == "__main__":
             owned = console.owned_server() and console.running_session() == native
             print(json.dumps({"sessionId": native, "resident": owned,
                               "codeMode": native_code_mode(path, native),
-                              "codeModeRequested": profile.get("codeMode") is True}))
+                              "codeModeRequested": code_mode_requested(profile)}))
         elif sys.argv[1] == "--check-profile":
             profile, _ = load_profile(sys.argv[2])
             cfg = profile.get("configurationDirectory")

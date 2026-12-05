@@ -889,10 +889,48 @@ SDK and Code Mode workers do. See
 `~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the
 `topicId` Gateway sends with `--topic-models-v1`) to a console profile whose
 `topicId` is the same ID; a Telegram topic ID never matches. A mismatched
-profile refuses with `console_topic_mismatch`. With `"workspaceLease": true` in its
-profile (default off), a console work turn holds an exclusive lease on its
-workspace. While another topic's console works in the same checkout, a human
-original is committed and waits for the workspace instead of being refused.
+profile refuses with `console_topic_mismatch`. A value of `false` keeps that
+topic on the SDK worker.
+
+A console runs in Code Mode unless its profile says `"codeMode": false`.
+Claude fixes a session's tool mode when the session starts: a session that
+began with ordinary tools (every SDK session, and consoles started without
+Code Mode) keeps them when a Code Mode console resumes it, and Claude records
+"Code Mode is on, but this session isn't using it". Only a new native session
+starts in Code Mode.
+
+A console work turn holds an exclusive lease on its workspace unless its
+profile says `"workspaceLease": false`. While another topic's console works in
+the same checkout, a human original is committed and waits for the workspace
+instead of being refused; other routed work waits up to 100 seconds and then
+returns `console_workspace_busy` (`not_submitted`). A topic alone in its
+checkout never waits.
+
+### Default console for new Claude topics
+
+When the owner profile names a console template,
+
+```json
+"consoleDefault": { "template": "/home/owner/.config/dm-claude-console/default-template.json" }
+```
+
+a Claude topic that has no native session yet and no `topics.json` entry
+starts on the persistent console in Code Mode, whichever way it reached Claude
+(a creation with `empty_profile` `claude`, an `interaction.targets` harness,
+or a migration whose console profile was not staged). On that first turn the
+worker writes `default-<session ID>.json` beside `topics.json` (private, from
+the template, with the turn's workspace and session ID, `codeMode` and
+`workspaceLease` true unless the template sets them) and adds its key, so every
+later turn resumes the same native session in the same console. The template
+has every console profile field except `topicId` and usually `workspace`.
+Its `forward` entry, if any, gets the topic's chat and thread from the Gateway
+topic folder name (`<title>--<chat>-<thread>`); a workspace outside a topic
+folder has no forwarder until the owner adds one.
+
+A per-topic opt-out is an edit of that topic's profile (`"codeMode": false`)
+or a `topics.json` value of `false` before the first turn (SDK worker). A
+topic that already has a native session never changes worker by default;
+moving it is an owner selection, and the session keeps its tool mode.
 
 ### Console hooks, MCP servers and Gateway rollouts
 
