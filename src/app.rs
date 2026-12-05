@@ -24,6 +24,7 @@ mod artifact_outputs;
 mod attention;
 mod auth;
 mod backend;
+mod claude_status;
 pub(crate) mod controller;
 mod conversation_inputs;
 mod conversation_requests;
@@ -1698,6 +1699,21 @@ impl App {
                                 crate::interaction::ForegroundEngine::Qwen => "Qwen Code",
                                 crate::interaction::ForegroundEngine::MiniMax => "MiniMax Code",
                             };
+                            if engine == crate::interaction::ForegroundEngine::Claude {
+                                let text = self
+                                    .claude_topic_status(
+                                        profile,
+                                        session_key,
+                                        &session,
+                                        &message.chat,
+                                        started.as_deref(),
+                                        queued,
+                                    )
+                                    .await?;
+                                self.send_status(message.chat.id, message.message_thread_id, &text)
+                                    .await?;
+                                return Ok(());
+                            }
                             let activity = if started.is_some() {
                                 "working on a message"
                             } else {

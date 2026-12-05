@@ -540,6 +540,48 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
     return result
 
 
+def session_status(pool, native, email=None, now=None):
+    """Slot and provider-observed windows for one pinned native session.
+
+    Read-only. Names the slot, never the account: the caller learns only
+    whether the pinned account is the one its own profile selects.
+    """
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    accounts = {a["email"]: a for a in named(pool)["accounts"]}
+    with closing(database(pool)) as db:
+        pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is None or pin[0] not in accounts:
+            return {}
+        windows = {}
+        windows = current_windows(db, pin[0], now)
+    return {"slot": accounts[pin[0]]["slot"], "configurationDirectory": pin[1],
+            "sameAccount": email == pin[0], "windows": windows}
+
+
+def current_windows(db, email, now):
+    windows = {}
+    for window, utilization, resets, status, observed in db.execute(
+            "SELECT window,utilization,resets,status,observed FROM usage WHERE email=?", (email,)):
+        if window not in ("five_hour", "seven_day") or resets is None or resets <= now:
+            continue
+        windows[window] = {"utilization": utilization, "resetsAt": resets, "status": status,
+                           "observedAt": observed}
+    return windows
+
+
+def config_status(pool, directory, email=None, now=None):
+    """The slot whose credentials live in this configuration directory, read-only."""
+    now = int(time.time()) if now is None else now
+    for account in named(pool)["accounts"]:
+        if account["configurationDirectory"] == directory:
+            with closing(database(pool)) as db:
+                windows = current_windows(db, account["email"], now)
+            return {"slot": account["slot"], "sameAccount": email == account["email"], "windows": windows}
+    return {}
+
+
 def prepare_slot(pool_path, slot, root=None):
     """Create a private empty slot directory for a one-time interactive login."""
     if not SLOT.fullmatch(slot):
@@ -836,6 +878,10 @@ def main(argv):
         record_limit(pool, request["native"], request["resetsAt"])
     elif operation == "observe":
         record_usage(pool, request["native"], request.get("observations"))
+    elif operation == "session":
+        print(json.dumps(session_status(pool, request["native"], request.get("email"))))
+    elif operation == "config":
+        print(json.dumps(config_status(pool, request["configurationDirectory"], request.get("email"))))
     else:
         raise ValueError("Unknown Claude pool operation")
 

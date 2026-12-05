@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
-import { RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
+import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
@@ -617,6 +617,182 @@ async function observeModels(path) {
   }
 }
 
+const VERSION_LABEL = /^\d{1,4}\.\d{1,4}\.\d{1,6}(?:[-+][0-9A-Za-z.-]{1,32})?$/;
+
+/** The selected Claude Code CLI version, as the native binary reports it. */
+async function binaryVersion(binary, home) {
+  try {
+    const { stdout } = await exec(binary, ['--version'], {
+      env: { PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+      timeout: 4000, maxBuffer: 1024,
+    });
+    const version = stdout.trim().split(/\s/)[0];
+    return VERSION_LABEL.test(version) ? version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Context occupied by the latest main-chain reply in the native transcript. */
+async function transcriptContext(configDirectory, workspace, sessionId) {
+  const path = join(configDirectory, 'projects', projectSlug(workspace), sessionId + '.jsonl');
+  const LIMIT = 512 * 1024;
+  let file;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const { size } = await file.stat();
+    const length = Math.min(size, LIMIT);
+    const bytes = Buffer.alloc(length);
+    await file.read({ buffer: bytes, offset: 0, length, position: size - length });
+    const lines = bytes.toString('utf8').split('\n');
+    for (let index = lines.length - 1; index >= (size > LIMIT ? 1 : 0); index--) {
+      let record;
+      try { record = JSON.parse(lines[index]); } catch { continue; }
+      const usage = record?.message?.usage;
+      if (record?.type !== 'assistant' || record.isSidechain === true || record.message.model === '<synthetic>'
+          || !usage || typeof usage !== 'object') continue;
+      const counts = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens']
+        .map(key => usage[key] ?? 0);
+      if (!counts.every(count => Number.isSafeInteger(count) && count >= 0)) return undefined;
+      return { tokens: counts.reduce((sum, count) => sum + count, 0) };
+    }
+  } catch {
+    // A missing or unreadable transcript only omits context usage.
+  } finally {
+    await file?.close();
+  }
+  return undefined;
+}
+
+function poolWindows(windows) {
+  const limits = {};
+  for (const name of ['five_hour', 'seven_day']) {
+    const window = windows?.[name];
+    if (!window || !Number.isSafeInteger(window.resetsAt) || window.resetsAt * 1000 <= Date.now()) continue;
+    const used = window.status === 'rejected' ? 100
+      : Number.isFinite(window.utilization) && window.utilization >= 0 ? Math.min(window.utilization * 100, 100)
+        : undefined;
+    if (used !== undefined) {
+      limits[name] = { usedPercent: Math.round(used * 10) / 10, resetsAt: window.resetsAt,
+        ...(Number.isSafeInteger(window.observedAt) && window.observedAt > 0 ? { observedAt: window.observedAt } : {}) };
+    }
+  }
+  return Object.keys(limits).length ? limits : undefined;
+}
+
+const CONSOLE_STATE = join(homedir(), '.local/state/dm-claude-console');
+
+/** Windows the console's own status line last reported, with the time each was seen. */
+async function consoleWindows(topicId) {
+  let record;
+  try {
+    record = JSON.parse(await privateBytes(join(CONSOLE_STATE, topicId, 'statusline.json'), 16 * 1024));
+  } catch {
+    return {};
+  }
+  const limits = {};
+  for (const name of ['five_hour', 'seven_day']) {
+    const window = record?.limits?.[name];
+    if (Number.isFinite(window?.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100
+        && Number.isSafeInteger(window.resetsAt) && window.resetsAt * 1000 > Date.now()
+        && Number.isSafeInteger(window.observedAt) && window.observedAt > 0) {
+      limits[name] = { usedPercent: window.usedPercent, resetsAt: window.resetsAt, observedAt: window.observedAt };
+    }
+  }
+  return { limits, sessionId: UUID.test(record?.sessionId ?? '') ? record.sessionId : undefined,
+    model: typeof record?.model === 'string' && MODEL_LABEL.test(record.model) ? record.model : undefined };
+}
+
+/** The newer reading of each window. */
+function newest(...sources) {
+  const limits = {};
+  for (const source of sources) {
+    for (const [name, window] of Object.entries(source ?? {})) {
+      if (!limits[name] || (window.observedAt ?? 0) > (limits[name].observedAt ?? 0)) limits[name] = window;
+    }
+  }
+  return Object.keys(limits).length ? limits : undefined;
+}
+
+/**
+ * Read-only status of one topic's selected Claude execution. It starts no
+ * Claude session and submits nothing. It names a pool slot, never an account.
+ */
+async function observeStatus(path, request) {
+  if (!closed(request, ['topicId', 'sessionId', 'workspace']) || typeof request.topicId !== 'string'
+      || !/^[1-9][0-9]{0,18}$/.test(request.topicId)
+      || (request.sessionId !== null && !UUID.test(request.sessionId ?? ''))
+      || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)) {
+    throw new Error('Invalid status request');
+  }
+  const base = await ownerProfile(path);
+  const label = value => typeof value === 'string' && MODEL_LABEL.test(value) ? value : undefined;
+  const effort = value => EFFORTS.includes(value) ? value : undefined;
+  const consolePath = await consoleSelection(request.topicId);
+  let status;
+  let configDirectory;
+  let workspace = request.workspace;
+  if (consolePath) {
+    const selected = JSON.parse(await privateBytes(consolePath, 16 * 1024));
+    if (String(selected?.topicId) !== request.topicId || typeof selected.binary !== 'string'
+        || !isAbsolute(selected.binary) || typeof selected.home !== 'string' || !isAbsolute(selected.home)) {
+      throw new Error('Selected console does not match this topic');
+    }
+    status = {
+      mode: selected.codeMode === true ? 'code_mode' : 'console',
+      model: label(selected.model), effort: effort(selected.effort),
+      cliVersion: await binaryVersion(selected.binary, selected.home),
+      sameAccount: typeof base.subscriptionEmail === 'string'
+        && selected.subscriptionEmail === base.subscriptionEmail,
+    };
+    configDirectory = typeof selected.configurationDirectory === 'string' && isAbsolute(selected.configurationDirectory)
+      ? selected.configurationDirectory : join(selected.home, '.claude');
+    if (typeof selected.workspace === 'string' && isAbsolute(selected.workspace)) workspace = selected.workspace;
+    const reported = await consoleWindows(request.topicId);
+    let pooled;
+    if (typeof selected.accountPoolFile === 'string' && isAbsolute(selected.accountPoolFile) && request.sessionId) {
+      // A pooled console pins each native session to one slot, as the SDK worker does.
+      const pinned = await subscriptionPool({ accountPoolFile: selected.accountPoolFile }, 'session',
+        { native: request.sessionId, email: base.subscriptionEmail }, AbortSignal.timeout(8000)).catch(() => undefined);
+      if (typeof pinned?.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(pinned.slot)) {
+        status.slot = pinned.slot;
+        status.sameAccount = pinned.sameAccount === true;
+        configDirectory = typeof pinned.configurationDirectory === 'string'
+          ? pinned.configurationDirectory : join(selected.home, '.claude');
+        pooled = poolWindows(pinned.windows);
+      }
+    } else if (base.accountPoolFile && typeof selected.configurationDirectory === 'string') {
+      // A console is pinned to one configuration directory, which is one pool slot.
+      const slot = await subscriptionPool(base, 'config', { configurationDirectory: selected.configurationDirectory,
+        email: selected.subscriptionEmail }, AbortSignal.timeout(8000)).catch(() => undefined);
+      if (slot?.sameAccount === true && typeof slot.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(slot.slot)) {
+        status.slot = slot.slot;
+        pooled = poolWindows(slot.windows);
+      }
+    }
+    status.limits = newest(pooled, reported.limits);
+    if (reported.model && reported.sessionId === request.sessionId) status.model = reported.model;
+  } else {
+    const profile = topicProfile(base, request.topicId);
+    status = { mode: 'sdk', model: label(profile.model), effort: effort(profile.effort),
+      cliVersion: VERSION_LABEL.test(profile.cliVersion ?? '') ? profile.cliVersion : undefined, sameAccount: true };
+    configDirectory = profile.configurationDirectory ?? join(profile.home, '.claude');
+    if (profile.accountPoolFile && request.sessionId) {
+      const pinned = await subscriptionPool(profile, 'session',
+        { native: request.sessionId, email: profile.subscriptionEmail }, AbortSignal.timeout(8000));
+      if (typeof pinned?.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(pinned.slot)) {
+        status.slot = pinned.slot;
+        status.sameAccount = pinned.sameAccount === true;
+        configDirectory = typeof pinned.configurationDirectory === 'string'
+          ? pinned.configurationDirectory : join(profile.home, '.claude');
+        status.limits = poolWindows(pinned.windows);
+      }
+    }
+  }
+  if (request.sessionId) status.context = await transcriptContext(configDirectory, workspace, request.sessionId);
+  return Object.fromEntries(Object.entries(status).filter(([, value]) => value !== undefined));
+}
+
 function modelCatalog(models) {
   const rows = [];
   for (const model of Array.isArray(models) ? models : []) {
@@ -691,6 +867,11 @@ async function main() {
   }
   if (flag === '--observe-models' && extra.length === 0) {
     process.stdout.write(JSON.stringify(await observeModels(path)) + '\n');
+    return;
+  }
+  if (flag === '--observe-status' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    process.stdout.write(JSON.stringify(await observeStatus(path, request)) + '\n');
     return;
   }
   if (flag === '--observe-runtime' && extra.length <= 1) {

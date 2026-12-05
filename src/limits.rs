@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{Local, TimeZone};
+use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone};
 use serde::Deserialize;
 
 const PROGRESS_BAR_WIDTH: usize = 8;
@@ -77,17 +77,54 @@ pub fn find_latest_limits_snapshot(codex_home: &Path) -> Result<Option<LimitsSna
     Ok(select_authoritative_snapshot(snapshots))
 }
 
+/// Words of the limit lines. Add another language as one more table.
+pub struct LimitLabels {
+    pub left: &'static str,
+    pub resets: &'static str,
+    /// Time until the reset; {duration} is replaced.
+    pub within: &'static str,
+    /// The host timezone, shown once under the lines; {zone} is replaced.
+    pub times_in: &'static str,
+    pub unknown: &'static str,
+    pub weekdays: [&'static str; 7],
+}
+
+pub const LIMIT_LABELS_EN: LimitLabels = LimitLabels {
+    left: "left",
+    resets: "resets",
+    within: "in {duration}",
+    times_in: "Times in {zone}",
+    unknown: "reset time unknown",
+    weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+};
+
+/// The host's current time, in its own timezone.
+pub fn host_now() -> DateTime<FixedOffset> {
+    Local::now().fixed_offset()
+}
+
 pub fn format_limits_summary(snapshot: &LimitsSnapshot) -> String {
+    format_limits_summary_at(snapshot, host_now(), &LIMIT_LABELS_EN)
+}
+
+pub fn format_limits_summary_at(
+    snapshot: &LimitsSnapshot,
+    now: DateTime<FixedOffset>,
+    labels: &LimitLabels,
+) -> String {
     let mut parts = Vec::new();
     if let Some(primary) = &snapshot.primary {
-        if let Some(summary) = format_window_inline("5h", primary) {
+        if let Some(summary) = format_window_at("5h", primary, now, labels) {
             parts.push(summary);
         }
     }
     if let Some(secondary) = &snapshot.secondary {
-        if let Some(summary) = format_window_inline("7d", secondary) {
+        if let Some(summary) = format_window_at("7d", secondary, now, labels) {
             parts.push(summary);
         }
+    }
+    if !parts.is_empty() {
+        parts.push(timezone_note(now, labels));
     }
     if parts.is_empty() {
         let plan = snapshot.plan_type.as_deref().unwrap_or("unknown");
@@ -107,11 +144,44 @@ pub fn format_limits_summary(snapshot: &LimitsSnapshot) -> String {
     }
 }
 
+/// One window in the same line layout as the Codex limits summary.
+pub fn format_window_line(
+    label: &str,
+    used_percent: f64,
+    resets_at: Option<i64>,
+    now: DateTime<FixedOffset>,
+    labels: &LimitLabels,
+) -> Option<String> {
+    format_window_at(
+        label,
+        &RateLimitWindow {
+            used_percent: Some(used_percent),
+            window_minutes: None,
+            resets_at,
+        },
+        now,
+        labels,
+    )
+}
+
+/// The line that names the timezone of the reset times, once per block.
+pub fn timezone_note(now: DateTime<FixedOffset>, labels: &LimitLabels) -> String {
+    let offset = now.offset().local_minus_utc();
+    let zone = if offset == 0 {
+        "UTC".to_string()
+    } else {
+        format!("UTC{}", now.format("%:z"))
+    };
+    labels.times_in.replace("{zone}", &zone)
+}
+
 pub fn format_limits_inline(snapshot: &LimitsSnapshot) -> Option<String> {
+    let now = host_now();
     snapshot
         .secondary
         .as_ref()
-        .and_then(|window| format_window_inline("7d", window))
+        .and_then(|window| format_window_at("7d", window, now, &LIMIT_LABELS_EN))
+        .map(|line| format!("{line} ({})", timezone_note(now, &LIMIT_LABELS_EN)))
 }
 
 fn collect_jsonl_files(root: &Path, files: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
@@ -134,31 +204,59 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<(PathBuf, SystemTime)>) -> R
     Ok(())
 }
 
-fn format_window_inline(label: &str, window: &RateLimitWindow) -> Option<String> {
+fn format_window_at(
+    label: &str,
+    window: &RateLimitWindow,
+    now: DateTime<FixedOffset>,
+    labels: &LimitLabels,
+) -> Option<String> {
     let used = window.used_percent?;
     let remaining = remaining_percent(used);
     let bar = format_progress_bar(remaining);
-    let reset = format_reset(window.resets_at);
+    let reset = format_reset(window.resets_at, now, labels);
     let icon = match label {
         "5h" => "🕔",
         "7d" => "📅",
         _ => "•",
     };
     Some(format!(
-        "{icon} {label:<2} {bar} {:>3.0}% · {reset}",
-        remaining
+        "{icon} {label:<2} {bar} {:>3.0}% {} · {reset}",
+        remaining, labels.left
     ))
 }
 
-fn format_reset(timestamp: Option<i64>) -> String {
-    let Some(timestamp) = timestamp else {
-        return "unknown".to_string();
+/// "resets 07:10 (in 1h 4m)" today, "resets Mon 08.12 05:10 (in 2d 23h)" later.
+fn format_reset(
+    timestamp: Option<i64>,
+    now: DateTime<FixedOffset>,
+    labels: &LimitLabels,
+) -> String {
+    let Some(reset) = timestamp.and_then(|t| now.timezone().timestamp_opt(t, 0).single()) else {
+        return labels.unknown.to_string();
     };
-    Local
-        .timestamp_opt(timestamp, 0)
-        .single()
-        .map(|value| value.format("%d.%m %H:%M").to_string())
-        .unwrap_or_else(|| timestamp.to_string())
+    let when = if reset.date_naive() == now.date_naive() {
+        reset.format("%H:%M").to_string()
+    } else {
+        format!(
+            "{} {}",
+            labels.weekdays[reset.weekday().num_days_from_monday() as usize],
+            reset.format("%d.%m %H:%M")
+        )
+    };
+    let left = (reset - now).num_minutes();
+    if left <= 0 {
+        return format!("{} {when}", labels.resets);
+    }
+    let duration = match left {
+        m if m >= 1440 => format!("{}d {}h", m / 1440, m % 1440 / 60),
+        m if m >= 60 => format!("{}h {}m", m / 60, m % 60),
+        m => format!("{m}m"),
+    };
+    format!(
+        "{} {when} ({})",
+        labels.resets,
+        labels.within.replace("{duration}", &duration)
+    )
 }
 
 fn remaining_percent(used_percent: f64) -> f64 {
@@ -299,9 +397,10 @@ mod tests {
 
         let summary = format_limits_summary(&snapshot);
         let lines = summary.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("🕔 5h ███████░  88%"));
-        assert!(lines[1].starts_with("📅 7d ████░░░░  45%"));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("🕔 5h ███████░  88% left · resets "));
+        assert!(lines[1].starts_with("📅 7d ████░░░░  45% left · resets "));
+        assert!(lines[2].starts_with("Times in UTC"));
 
         let mut missing_weekly = snapshot.clone();
         missing_weekly.secondary = None;
@@ -314,6 +413,47 @@ mod tests {
             .unwrap()
             .used_percent = None;
         assert!(format_limits_inline(&missing_weekly_usage).is_none());
+    }
+
+    #[test]
+    fn names_each_reset_time_its_distance_and_the_timezone_once() {
+        let zone = FixedOffset::west_opt(3 * 3600).unwrap();
+        // Saturday 05.12.2026 06:06 at UTC-03:00.
+        let now = zone.with_ymd_and_hms(2026, 12, 5, 6, 6, 0).unwrap();
+        let snapshot = LimitsSnapshot {
+            limit_id: Some("codex".to_string()),
+            limit_name: None,
+            primary: Some(RateLimitWindow {
+                used_percent: Some(23.0),
+                window_minutes: Some(300),
+                resets_at: Some((now + chrono::Duration::minutes(64)).timestamp()),
+            }),
+            secondary: Some(RateLimitWindow {
+                used_percent: Some(64.0),
+                window_minutes: Some(10080),
+                resets_at: Some(
+                    (now + chrono::Duration::days(2) + chrono::Duration::hours(23)).timestamp(),
+                ),
+            }),
+            credits: None,
+            plan_type: None,
+        };
+        let summary = format_limits_summary_at(&snapshot, now, &LIMIT_LABELS_EN);
+        assert_eq!(
+            summary,
+            "🕔 5h ██████░░  77% left · resets 07:10 (in 1h 4m)\n\
+             📅 7d ███░░░░░  36% left · resets Tue 08.12 05:06 (in 2d 23h)\n\
+             Times in UTC-03:00"
+        );
+        assert_eq!(
+            format_window_line("5h", 10.0, None, now, &LIMIT_LABELS_EN).unwrap(),
+            "🕔 5h ███████░  90% left · reset time unknown"
+        );
+        let utc = FixedOffset::east_opt(0).unwrap();
+        assert_eq!(
+            timezone_note(now.with_timezone(&utc), &LIMIT_LABELS_EN),
+            "Times in UTC"
+        );
     }
 
     #[test]

@@ -141,6 +141,8 @@ class Worker(unittest.TestCase):
             self.assertEqual(servers["matrix"]["args"][1], str(link / "console-status-mcp.py"))
             hooks = json.loads((state / "settings.json").read_text())["hooks"]
             self.assertIn(str(link / "console-hook.py"), hooks["Stop"][0]["hooks"][0]["command"])
+            status_line = json.loads((state / "settings.json").read_text())["statusLine"]["command"]
+            self.assertIn(str(link / "console-statusline.py"), status_line)
             written = (state / "mcp.json").read_text() + (state / "settings.json").read_text()
             self.assertNotIn(release, written)
             self.assertNotIn(str(old), written)

@@ -884,6 +884,24 @@ the console's system prompt, with the session instructions appended, as the
 SDK and Code Mode workers do. See
 [Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md#the-integrating-conversation).
 
+### Topic status
+
+`gateway-worker.mjs --observe-status PROFILE` reads one request
+`{topicId, sessionId, workspace}` and reports the topic's selected mode
+(`sdk`, `console` or `code_mode`), model, effort and Claude Code version.
+It also reports the pool slot pinned to the session, the five-hour and weekly
+windows the provider last reported for that slot, and the context used by the
+latest main-chain reply in the native transcript. A console or Code Mode
+console sets `console-statusline.py` as its Claude Code status line. Claude
+Code passes it the account's `rate_limits`, which it keeps with the time seen
+in the console's private `statusline.json`. The console's configuration
+directory names its pool slot. `/status` shows a window seen more than five
+minutes ago with its age, and drops it after its reset. A running console
+records windows after its next launch with these settings. The read starts no Claude
+session and submits nothing. It names a slot, never an account. Gateway renders
+it as `/status` in the Codex layout. The SDK worker's `/usage` reading fills
+the windows only when the topic uses that same account.
+
 ### Console selection and shared workspaces
 
 `~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the

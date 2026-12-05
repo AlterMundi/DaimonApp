@@ -367,6 +367,66 @@ class BrokerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pooler.load_pool(str(path))
 
+    def test_session_status_names_the_pinned_slot_and_its_current_windows_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = {"stateDirectory": directory, "binary": "/claude",
+                    "accounts": [{"slot": "ai001", "email": "a@example.invalid", "configurationDirectory": "/cfg/a"},
+                                 {"slot": "ai002", "email": "b@example.invalid", "configurationDirectory": "/cfg/b"}]}
+            native = str(uuid4())
+            self.assertEqual(pooler.session_status(pool, native, "a@example.invalid"), {})
+            pooler.select_account(pool, home=directory, workspace=directory, native=native, resumed=False,
+                                  original={"email": "a@example.invalid", "configurationDirectory": None,
+                                            "binary": "/claude"}, authenticate=lambda *_: True)
+            now = int(time.time())
+            pooler.record_usage(pool, native, [
+                {"window": "five_hour", "status": "allowed", "utilization": 0.38, "resetsAt": now + 3600},
+                {"window": "seven_day", "status": "allowed_warning", "utilization": 0.81, "resetsAt": now + 86400},
+                {"window": "seven_day_opus", "status": "allowed", "utilization": 0.1, "resetsAt": now + 86400},
+            ])
+            status = pooler.session_status(pool, native, "a@example.invalid")
+            self.assertEqual(status["slot"], "ai001")
+            self.assertTrue(status["sameAccount"])
+            self.assertEqual(set(status["windows"]), {"five_hour", "seven_day"})
+            self.assertEqual(status["windows"]["five_hour"]["utilization"], 0.38)
+            self.assertNotIn("example.invalid", json.dumps(status))
+            self.assertFalse(pooler.session_status(pool, native, "b@example.invalid")["sameAccount"])
+            # A window whose reset has passed is no longer current.
+            later = pooler.session_status(pool, native, now=now + 7200)
+            self.assertEqual(set(later["windows"]), {"seven_day"})
+
+    def test_config_status_names_the_console_slot_by_its_configuration_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = {"stateDirectory": directory, "binary": "/claude",
+                    "accounts": [{"slot": "ai001", "email": "a@example.invalid", "configurationDirectory": "/cfg/a"},
+                                 {"slot": "ai003", "email": "c@example.invalid", "configurationDirectory": "/cfg/c"}]}
+            self.assertEqual(pooler.config_status(pool, "/cfg/other", "c@example.invalid"), {})
+            status = pooler.config_status(pool, "/cfg/c", "c@example.invalid")
+            self.assertEqual(status, {"slot": "ai003", "sameAccount": True, "windows": {}})
+            self.assertFalse(pooler.config_status(pool, "/cfg/c", "a@example.invalid")["sameAccount"])
+
+
+class ConsoleStatusLineTest(unittest.TestCase):
+    def test_keeps_reported_windows_with_their_time_and_never_invents_missing_ones(self):
+        spec = importlib.util.spec_from_file_location(
+            "console_statusline", Path(__file__).with_name("console-statusline.py"))
+        recorder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(recorder)
+        native = str(uuid4())
+        first = recorder.merge({}, {"session_id": native, "model": {"id": "claude-opus-5-5"},
+                                    "rate_limits": {"five_hour": {"used_percentage": 23, "resets_at": 2_000_000_000},
+                                                    "seven_day": {"used_percentage": 140, "resets_at": 2_000_000_000}},
+                                    "context_window": {"used_percentage": 41}}, 100)
+        self.assertEqual(first["limits"], {"five_hour": {"usedPercent": 23.0, "resetsAt": 2_000_000_000,
+                                                         "observedAt": 100}})
+        self.assertEqual(first["context"], {"usedPercent": 41.0, "observedAt": 100})
+        later = recorder.merge(first, {"session_id": native, "rate_limits": {
+            "seven_day": {"used_percentage": 64, "resets_at": 2_000_000_000_000}}}, 200)
+        self.assertEqual(later["limits"]["five_hour"]["observedAt"], 100)
+        self.assertEqual(later["limits"]["seven_day"], {"usedPercent": 64.0, "resetsAt": 2_000_000_000,
+                                                        "observedAt": 200})
+        # Another native session's context is not this one's.
+        self.assertNotIn("context", recorder.merge(later, {"session_id": str(uuid4())}, 300))
+
 
 if __name__ == "__main__":
     unittest.main()
