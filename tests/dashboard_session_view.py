@@ -341,4 +341,53 @@ class PortableHistory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_portable(db,20,10,'claude',after=end,revision=revision)
 
+
+class SessionReplySpeech(unittest.TestCase):
+    """Listen in a topic view reads the exact retained reply in full parts."""
+    def setUp(self):
+        from dashboard.provider import Provider
+        self.temp=tempfile.TemporaryDirectory();self.path=Path(self.temp.name)/'owned.jsonl'
+        self.long='Telegram request answered. ñ🙂 '*1200
+        self.path.write_bytes(encoded({'type':'session_meta','payload':{'id':'owned'}})
+            +encoded(message('Asked from Telegram',role='user'))+encoded(message(self.long)))
+        provider=Provider.__new__(Provider)
+        provider.human=10
+        row={'id':20,'chat_id':100,'thread_id':7,'codex_thread_id':'owned','session_title':'Wiggle Stash'}
+        self.ident='1'*24
+        provider.identity=lambda value:self.ident
+        provider.bindings=lambda:[row]
+        def session_view(ident,**window):
+            self.assertEqual(ident,self.ident)
+            return {**read(self.path,'owned',**window),'session':ident,'title':row['session_title']}
+        provider.session_view=session_view
+        self.provider=provider
+        self.latest=read(self.path,'owned')
+    def tearDown(self):self.temp.cleanup()
+    def source(self,item):return f"session-message:{self.ident}:{item['position']}:{item['id']}"
+    def test_whole_reply_is_spoken_in_canonical_parts(self):
+        reply=self.latest['items'][-1];self.assertTrue(reply['more'])
+        spoken=[];offset=0;revision=self.latest['revision']
+        while offset is not None:
+            part=self.provider.presentation_part(self.source(reply),revision,offset)
+            self.assertEqual((part['kind'],part['id'],part['offset'],part['label']),('session_message',self.source(reply),offset,'Wiggle Stash'))
+            self.assertLessEqual(len(part['text']),1600)
+            self.assertEqual(part['entry_binding'],[10,{'chat_id':100,'thread_id':7},20,revision])
+            spoken.append(part['text']);offset=part['next_offset']
+        self.assertEqual(''.join(spoken),self.long,'Every character after the visible page is read')
+        self.assertGreater(len(self.long),TEXT_PART)
+    def test_only_the_selected_unchanged_assistant_reply(self):
+        from dashboard.provider import ProviderUnavailable
+        question,reply=self.latest['items']
+        revision=self.latest['revision']
+        with self.assertRaises(ProviderUnavailable):
+            self.provider.presentation_part(self.source(question),revision,0)
+        with self.assertRaises(ProviderUnavailable):
+            self.provider.presentation_part(self.source({**reply,'id':'0'*32}),revision,0)
+        with self.assertRaises(ValueError):
+            self.provider.presentation_part(self.source(reply),'0'*64,0)
+        with self.assertRaises(ValueError):
+            self.provider.presentation_part(self.source(reply),revision,len(self.long)+1)
+        with self.assertRaises(ValueError):
+            self.provider.presentation_part('session-message:../x:1:'+'a'*32,revision,0)
+
 if __name__=='__main__':unittest.main()

@@ -107,6 +107,13 @@ topic_id=8
         response=self.client.get(url,headers=self.owner)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['items'][0]['text'],'Retained worker result')
+        heard=response.json()['items'][0]
+        spoken={'source':f"session-message:{worker['id']}:{heard['position']}:{heard['id']}",
+                'revision':response.json()['revision'],'offset':0}
+        part=self.client.get('/api/interaction/part',params=spoken,headers=self.owner)
+        self.assertEqual(part.status_code,200,part.text)
+        self.assertEqual((part.json()['kind'],part.json()['text'],part.json()['next_offset']),
+                         ('session_message','Retained worker result',None))
         api='/api/gateway/v1/topics/'+worker['id']
         self.assertEqual(self.client.get(api+'/history').status_code,401)
         first=self.client.get(api+'/history',headers=self.owner).json()
@@ -137,8 +144,11 @@ topic_id=8
         device=json.loads(output.read_text());headers={'authorization':device['authorization']}
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
         self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,403)
+        self.assertEqual(self.client.get('/api/interaction/part',params=spoken,headers=headers).status_code,403,
+                         'Listening to a topic reply needs the same session-view grant')
         grants.workspace(enrolled['grant_id'],True)
         self.assertEqual(self.client.get(url,headers=headers).status_code,200)
+        self.assertEqual(self.client.get('/api/interaction/part',params=spoken,headers=headers).status_code,200)
         self.assertEqual(self.client.get(api+'/history',headers=headers).status_code,200)
         grants.workspace(enrolled['grant_id'],False)
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)

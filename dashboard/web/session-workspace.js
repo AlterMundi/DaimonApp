@@ -10,7 +10,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{}}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},listen={}}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -145,7 +145,14 @@
       const id=pin?.id||null,view=expanded?.id||null;if(!binding||[id,view].some(v=>v!==null&&!/^[a-f0-9]{24}$/.test(v)))return;
       try{window.localStorage?.setItem(followKey,JSON.stringify({version:1,binding,id,view,all:showAll}));}catch{}
     }
-    const localSubmissions=new Map();
+    const localSubmissions=new Map(),listenButtons=new Map();
+    const canListen=()=>!!(allowed&&listen.allowed?.());
+    function syncListen(){
+      for(const [button,{source}] of listenButtons){
+        button.hidden=!canListen();
+        window.ReplyListen?.apply(button,listen.state?.(source)||'listen',text=>`${text} ${source.label}`);
+      }
+    }
     let activeHistory,retryDirection,historyBusy=false,refreshAfterRead=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
     function selected(){return expanded||pin;}
     const canOpen=row=>!!(row&&(row.is_entry||row.destination||row.view_available===true));
@@ -180,7 +187,7 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;localSubmissions.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
@@ -401,6 +408,23 @@
         reply.dataset.handoffReply="true";box.append(reply);
       }
       if(item.local||delivery)box.append(el('p',delivery||item.status||'Sending…','reply-status'));
+      // Every retained daimon reply in this topic can be heard in full, including
+      // long paginated replies and ones whose request arrived from Telegram. The
+      // exact native event is spoken from the server's canonical text, never the
+      // visible preview. Pending, local and acknowledgement rows have no event.
+      if(ordinary&&item.role==='assistant'&&!item.pending&&!item.local&&!item.handoff_acknowledgement
+          &&Number.isSafeInteger(item.position)&&typeof item.id==='string'&&/^[a-f0-9]{32}$/.test(item.id)
+          &&expanded&&!expanded.is_entry&&activeHistory&&window.ReplyListen){
+        const source={id:`session-message:${expanded.id}:${item.position}:${item.id}`,revision:activeHistory.revision,
+          kind:'session_message',label:expanded.title||label};
+        const owned=historyEpoch;
+        const listenButton=window.ReplyListen.create({className:'session-message-listen',label:text=>`${text} ${source.label}`,
+          onClick:()=>{if(owned!==historyEpoch||!canListen()||!listenButtons.has(listenButton))return;return listen.start?.(source);}});
+        listenButton.hidden=!canListen();
+        window.ReplyListen.apply(listenButton,listen.state?.(source)||'listen',text=>`${text} ${source.label}`);
+        listenButtons.set(listenButton,{source,box});
+        const actions=el('div',undefined,'reply-actions');actions.append(listenButton);box.append(actions);
+      }
       if(item.timestamp){
         const time=el('time');time.dateTime=item.timestamp;
         const stamp=new Date(item.timestamp);
@@ -444,6 +468,7 @@
         if(backward){activeHistory.after=Number(box.dataset.position);activeHistory.moreAfter=true;}
         else {activeHistory.before=Number(box.dataset.end);activeHistory.hasEarlier=true;}
         resultObserver?.unobserve(box);visibleResults.delete(box);
+        for(const [button,owner] of listenButtons)if(owner.box===box)listenButtons.delete(button);
         box.remove();
       }
     }
@@ -527,7 +552,7 @@
       if(row?.destination?.revision===current.destination?.revision &&
           row?.destination?.source===current.destination?.source)return row?.runtime;
     }
-    return {refresh,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
+    return {refresh,syncListen,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
       canSend(){const value=selected();if(!value||value.is_entry)return true;const row=inventory.get(value.id);return !!(allowed&&value.destination&&row?.destination?.source===value.destination.source&&row.destination.revision===value.destination.revision);}};
   }
   window.SessionWorkspace={mount};
