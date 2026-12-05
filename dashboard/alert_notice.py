@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 LEXICON_PATH = Path(__file__).with_name('alert_lexicon.json')
-LANGUAGE_KEYS = {'subjects', 'open', 'resolved', 'consequences', 'human_next',
+LANGUAGE_KEYS = {'subjects', 'open', 'headline', 'resolved', 'consequences', 'human_next',
                  'daimon_next', 'work_preserved', 'work_unconfirmed'}
 
 
@@ -27,7 +27,7 @@ class Notices:
         for name, words in self.languages.items():
             if (set(words) != LANGUAGE_KEYS or set(words['subjects']) != keys
                     or 'default' not in words['consequences'] or 'default' not in words['human_next']
-                    or not all(re.search(r'\{[Ss]ubject\}', words[key]) for key in ('open', 'resolved'))):
+                    or not all(re.search(r'\{[Ss]ubject\}', words[key]) for key in ('open', 'headline', 'resolved'))):
                 raise ValueError(f'Incomplete alert lexicon language: {name}')
         if self.default not in self.languages:
             raise ValueError('Alert lexicon default language missing')
@@ -43,14 +43,14 @@ class Notices:
         return self.default
 
     def owner(self, projection):
-        return 'human' if projection['problem_code'] in self.human_codes else 'daimon'
+        return 'human' if projection.get('problem_code') in self.human_codes else 'daimon'
 
     def notify_human(self, projection):
         """Human-actionable incidents, or daimon-owned ones severe enough to affect the human."""
         return self.owner(projection) == 'human' or projection['severity'] in self.human_severities
 
     def subject(self, projection):
-        text = ' '.join(projection[key] for key in ('producer_id', 'phase', 'resource_ref', 'problem_code'))
+        text = ' '.join(str(projection.get(key, '')) for key in ('producer_id', 'phase', 'resource_ref', 'problem_code'))
         return next((key for pattern, key in self.subjects if pattern.search(text)), 'default')
 
     def render(self, projection):
@@ -65,6 +65,17 @@ class Notices:
         following = (words['human_next'].get(code, words['human_next']['default'])
                      if self.owner(projection) == 'human' else words['daimon_next'])
         return '\n'.join((words['open'].format(**names), f'{consequence} {preserved}', following))
+
+
+    def headline(self, projection):
+        """One line for attention cards: what is affected and whether the human must act."""
+        words = self.languages[self.language]
+        subject = words['subjects'][self.subject(projection)]
+        names = {'subject': subject, 'Subject': subject[:1].upper() + subject[1:]}
+        code = projection.get('problem_code')
+        following = (words['human_next'].get(code, words['human_next']['default'])
+                     if self.owner(projection) == 'human' else words['daimon_next'])
+        return f"{words['headline'].format(**names)} {following}"
 
 
 def load(language=None):

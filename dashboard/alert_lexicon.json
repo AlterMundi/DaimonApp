@@ -1,5 +1,5 @@
 {
-  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report.",
+  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report.",
   "default_language": "en",
   "policy": {
     "human_action_codes": [
@@ -45,6 +45,7 @@
         "default": "one of my services"
       },
       "open": "⚠️ Something is wrong with {subject}.",
+      "headline": "Something is wrong with {subject}.",
       "resolved": "✅ {Subject} is working normally again.",
       "consequences": {
         "default": "I may take longer to answer, or some tasks may be delayed.",
@@ -76,6 +77,7 @@
         "default": "uno de mis servicios"
       },
       "open": "⚠️ Hay un problema con {subject}.",
+      "headline": "Hay un problema con {subject}.",
       "resolved": "✅ {Subject} ya funciona con normalidad.",
       "consequences": {
         "default": "Puede que tarde más en responder o que alguna tarea se demore.",

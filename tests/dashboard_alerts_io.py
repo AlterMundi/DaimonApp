@@ -145,6 +145,11 @@ class Receiving(unittest.TestCase):
         self.assertNotIn('csrf', value)
         self.assertNotIn('set-cookie', response.headers)
         self.assertEqual(set(value['summaries'][0]), {'symbol','summary'})
+        # The launcher card reads the human's plain headline; producer text stays diagnostic.
+        self.assertEqual(value['summaries'][0]['summary'], self.receiver.notices.headline(self.projection))
+        for diagnostic in (self.projection['summary'], self.projection['action'], 'fixture', 'payment_required'):
+            self.assertNotIn(diagnostic, value['summaries'][0]['summary'])
+        self.assertIn('recargá el crédito', load_notices('es').headline(self.projection))
         # Launcher origins are not accepted on the session/control surfaces.
         self.assertEqual(client.post('/api/session', headers=headers, json={'init_data':'100'}).status_code, 403)
         self.provider.allowed = False

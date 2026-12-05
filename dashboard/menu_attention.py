@@ -24,8 +24,15 @@ def attention(view):
     return {0:'clear', 1:'info', 2:'warning'}[rank]
 
 
-def attention_projection(view):
-    """One safe, authenticated attention projection for menu, launcher and Sessions."""
+def attention_projection(view, notices=None):
+    """One safe, authenticated attention projection for menu, launcher and Sessions.
+
+    Summaries are the human's plain lexicon headline; the producer's own summary
+    stays in the diagnostic incident disclosure.
+    """
+    if notices is None:
+        from .alert_notice import load
+        notices = load()
     level = attention(view)
     pending = [r['projection'] for r in view.get('incidents', [])
                if r['projection']['processing_state'] == 'open' and not r.get('acknowledgments')]
@@ -34,7 +41,7 @@ def attention_projection(view):
     return {'schema':'telecodex.alert-attention/v1', 'level':level, 'symbol':SYMBOLS[level],
             'count':len(pending), 'observed_at':view.get('observed_at'),
             'summaries':[{'symbol':SYMBOLS['error' if p['severity'] in ('error','critical') else p['severity']],
-                          'summary':p['summary']} for p in pending[:3]]}
+                          'summary':notices.headline(p)} for p in pending[:3]]}
 
 
 class MenuAttention:
