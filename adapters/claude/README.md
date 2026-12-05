@@ -806,6 +806,10 @@ resume scope and profile defaults remain the same. Originals without a
 Gateway topic ID use the normal profile. Remove an entry to restore its
 default on the next turn. The owner can pass the local topic ID after
 `--observe-runtime PROFILE` to read back the resolved Claude Code model.
+A native session ID after the topic ID reads the account of the pool slot
+pinned to that session. `--observe-failover PROFILE TOPIC SESSION` reads the
+slot a resume would fail over to, or returns `{}` when none would be offered.
+Both name the slot, never the account.
 
 ### Choosing the model and effort from the conversation
 

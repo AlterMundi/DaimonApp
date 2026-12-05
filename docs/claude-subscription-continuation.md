@@ -79,6 +79,38 @@ so the session can resume them with `SendMessage` instead of starting that
 work again. A console restart loses the native timer, but not the Gateway
 continuation.
 
+## SDK topics and background agents
+
+A quota continuation served by the SDK worker resumes background agents the
+same way. When the session runs with the native tool catalog (the only
+catalog that can start background agents; its `claude_code` preset also
+provides `SendMessage`), the worker reads the session's `subagents`
+directory and lists, by agent ID, those whose last reply was a quota refusal.
+The resume context asks the session to continue the ones still needed with
+`SendMessage` instead of starting that work again. A restricted tool set
+lists none.
+
+## Account pool slots
+
+With the account pool, each native session is pinned to one slot, which can
+be a different subscription from the SDK owner profile's account. Capacity
+for a continuation is read for the slot pinned to the quota-cut session,
+never for the profile account. This applies to the reset check, to arming
+a historical cut and to held quota boundaries.
+
+When the owner enabled failover (`"failover": true` in the pool file), the
+driver does not wait for the reset. Before the reset it checks, at most four
+times per cut and five minutes apart, whether the pool would offer the
+session another slot. The pool offers a slot only when the pinned slot is
+limited, the other slot has headroom and its login verifies. The check also
+needs that slot's own reading to show room in the same window. If both
+hold, the driver claims the one continuation early. The worker then makes
+its ordinary failover move. It proves the retained scope under the pinned
+slot, copies the history and resumes the same native session on the new
+slot. The receipt records `quota_recovery.failover`. If the move is refused,
+the input stays not submitted and nothing is replayed. Explicit owner arms
+keep waiting for their verified reset. The probe pins and moves nothing.
+
 ## Owner selection for a historical cut
 
 For an explicitly authorized continuation limited to reading retained helper

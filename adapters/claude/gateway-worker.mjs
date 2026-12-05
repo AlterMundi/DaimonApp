@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 
 import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
 import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
-import { runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
+import { quotaStoppedAgents, runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 
@@ -500,9 +500,39 @@ function selectedProfile(profile, selection) {
   };
 }
 
-async function observeRuntime(path, topicId) {
-  const profile = topicProfile(await ownerProfile(path), topicId);
-  if (!profile.subscriptionEmail) return {};
+/**
+ * The account whose capacity a quota continuation depends on. With the
+ * account pool, that is the slot pinned to the native session, not the
+ * profile account; `failover` selects the slot a resume would be offered
+ * instead (only when the owner enabled failover and the pinned slot is
+ * limited). Read-only: nothing is pinned or moved.
+ */
+async function capacityAccount(profile, native, failover) {
+  if (native === undefined) return failover ? undefined : { profile };
+  if (!UUID.test(native)) throw new Error('Invalid Claude session identity');
+  if (!profile.accountPoolFile) return failover ? undefined : { profile };
+  const status = await subscriptionPool(profile, 'capacity', {
+    native, home: profile.home, workspace: profile.cwd,
+    original: { email: profile.subscriptionEmail, configurationDirectory: profile.configurationDirectory ?? null,
+      binary: profile.binary },
+  }, AbortSignal.timeout(8000));
+  const account = failover ? status?.failover : status?.pinned;
+  if (typeof account?.email !== 'string' || typeof account.binary !== 'string') return undefined;
+  const slot = typeof account.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(account.slot)
+    ? account.slot : undefined;
+  return { profile: withSubscription(profile, account), slot };
+}
+
+async function observeRuntime(path, topicId, native, failover = false) {
+  const owner = topicProfile(await ownerProfile(path), topicId);
+  if (!owner.subscriptionEmail) return {};
+  const target = await capacityAccount(owner, native, failover);
+  if (!target) return {};
+  const usage = await observeUsage(target.profile);
+  return target.slot && Object.keys(usage).length ? { ...usage, slot: target.slot } : usage;
+}
+
+async function observeUsage(profile) {
   const deadline = AbortSignal.timeout(10000);
   const env = await providerEnvironment(profile, deadline);
   // The SDK suppresses account-limit retrieval under this option. The
@@ -874,8 +904,12 @@ async function main() {
     process.stdout.write(JSON.stringify(await observeStatus(path, request)) + '\n');
     return;
   }
-  if (flag === '--observe-runtime' && extra.length <= 1) {
-    process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0])) + '\n');
+  if (flag === '--observe-runtime' && extra.length <= 2) {
+    process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0], extra[1])) + '\n');
+    return;
+  }
+  if (flag === '--observe-failover' && extra.length === 2) {
+    process.stdout.write(JSON.stringify(await observeRuntime(path, extra[0], extra[1], true)) + '\n');
     return;
   }
   if (flag === '--skill-resume-anchor'
@@ -1413,6 +1447,14 @@ async function main() {
         recoveredHistory = historySeed;
       }
     }
+    const nativeCatalog = fullAccess && !!profile.subscriptionEmail && profile.hostTools === undefined;
+    const turnCwd = legacy ? profileCwd : profile.cwd;
+    // Background agents exist only with the native tool catalog, whose
+    // claude_code preset also provides SendMessage to resume them by ID.
+    const stoppedAgents = retained?.quotaBoundary === true && nativeCatalog && resume
+      ? await quotaStoppedAgents(join(profile.configurationDirectory ?? join(profile.home, '.claude'),
+        'projects', projectSlug(turnCwd), nativeSessionId)).catch(() => [])
+      : [];
     const rateLimits = [];
     const outcome = await runClaudeTurn({
       query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions, interruptSignal: targetedInterrupt.signal,
@@ -1433,6 +1475,7 @@ async function main() {
         continuitySeed,
         interruption: resume ? undefined : interruption,
         quotaBoundary: retained?.quotaBoundary === true,
+        ...(stoppedAgents.length ? { quotaStoppedAgents: stoppedAgents } : {}),
         projectCheckpoint: !resume || recoveredHistory ? projectCheckpoint : undefined },
       profile: {
         binary: profile.binary, cwd: legacy ? profileCwd : profile.cwd, cliVersion: profile.cliVersion,
@@ -1444,7 +1487,7 @@ async function main() {
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
         sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
-        nativeCatalog: fullAccess && !!profile.subscriptionEmail && profile.hostTools === undefined,
+        nativeCatalog,
         fullAccess, routedHuman, bodyGuidance: guidance, standingIdentity, standingIdentityFirst, sessionInstructions, outputDirectory,
         persistSession: true,
         ...(profile.maxBudgetUsd === undefined ? {} : {

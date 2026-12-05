@@ -95,7 +95,7 @@ async fn observe_claude(
     {
         return value.clone();
     }
-    let observed = sample_claude_runtime(command, index, key, None).await;
+    let observed = sample_claude_runtime(command, index, key, None, CapacityTarget::Profile).await;
     let ttl = if observed.is_object() { 90 } else { 20 };
     cache.observation = Some((
         key,
@@ -154,16 +154,42 @@ impl MuseCapacityCache {
     }
 }
 
+/// The account a quota continuation depends on: the profile account, the
+/// pool slot pinned to a native session, or that session's failover slot.
+#[derive(Clone, Copy)]
+enum CapacityTarget<'a> {
+    Profile,
+    Pinned(&'a str),
+    Failover(&'a str),
+}
+
 async fn sample_claude_runtime(
     command: &[String],
     index: usize,
     key: [u8; 32],
     topic: Option<i64>,
+    target: CapacityTarget<'_>,
 ) -> Value {
     let mut invocation = command.to_owned();
     invocation.truncate(index + 2);
-    invocation[index] = "--observe-runtime".into();
+    let native = match target {
+        CapacityTarget::Profile => None,
+        CapacityTarget::Pinned(native) | CapacityTarget::Failover(native) => Some(native),
+    };
+    if native.is_some_and(|native| {
+        topic.is_none()
+            || uuid::Uuid::parse_str(native).map_or(true, |uuid| uuid.to_string() != native)
+    }) {
+        return Value::Null;
+    }
+    invocation[index] = if matches!(target, CapacityTarget::Failover(_)) {
+        "--observe-failover"
+    } else {
+        "--observe-runtime"
+    }
+    .into();
     invocation.extend(topic.map(|id| id.to_string()));
+    invocation.extend(native.map(str::to_owned));
     let mut child = tokio::process::Command::new(&invocation[0]);
     child
         .args(&invocation[1..])
@@ -229,9 +255,11 @@ pub(super) fn claude_quota_profile_matches(command: &[String], expected: Option<
     })
 }
 
+/// `native` reads the pool slot pinned to that session instead of the profile account.
 pub(super) async fn claude_quota_still_limited(
     command: &[String],
     topic: i64,
+    native: Option<&str>,
     profile: &str,
     window: &str,
     reset: i64,
@@ -247,15 +275,18 @@ pub(super) async fn claude_quota_still_limited(
         "seven_day" => "weekly",
         _ => return false,
     };
-    let observed = sample_claude_runtime(command, index, key, Some(topic)).await;
+    let target = native.map_or(CapacityTarget::Profile, CapacityTarget::Pinned);
+    let observed = sample_claude_runtime(command, index, key, Some(topic), target).await;
     observed[field]["available"].as_f64() == Some(0.0)
         && observed[field]["resets_at"].as_i64() == Some(reset)
         && reset > Utc::now().timestamp()
 }
 
+/// `native` reads the pool slot pinned to that session instead of the profile account.
 pub(super) async fn claude_reset_available(
     command: &[String],
     topic: i64,
+    native: Option<&str>,
     profile: &str,
     window: &str,
     reset: i64,
@@ -271,13 +302,53 @@ pub(super) async fn claude_reset_available(
         "seven_day" => "weekly",
         _ => return false,
     };
-    let observed = sample_claude_runtime(command, index, key, Some(topic)).await;
+    let target = native.map_or(CapacityTarget::Profile, CapacityTarget::Pinned);
+    let observed = sample_claude_runtime(command, index, key, Some(topic), target).await;
     observed[field]["available"]
         .as_f64()
         .is_some_and(|n| n > 0.0 && n <= 100.0)
         && observed[field]["resets_at"]
             .as_i64()
             .is_some_and(|n| n > reset && n > Utc::now().timestamp())
+}
+
+/// Whether the slot a resume of `native` would be offered (owner-enabled
+/// failover from its limited pinned slot) verifies room in `window` now.
+pub(super) async fn claude_failover_available(
+    command: &[String],
+    topic: i64,
+    native: &str,
+    profile: &str,
+    window: &str,
+) -> bool {
+    let Some((index, key)) = claude_profile(command) else {
+        return false;
+    };
+    if !claude_quota_profile_matches(command, Some(profile)) {
+        return false;
+    }
+    let field = match window {
+        "five_hour" => "session",
+        "seven_day" => "weekly",
+        _ => return false,
+    };
+    let observed = sample_claude_runtime(
+        command,
+        index,
+        key,
+        Some(topic),
+        CapacityTarget::Failover(native),
+    )
+    .await;
+    observed["slot"]
+        .as_str()
+        .is_some_and(|slot| !slot.is_empty())
+        && observed[field]["available"]
+            .as_f64()
+            .is_some_and(|n| n > 0.0 && n <= 100.0)
+        && observed[field]["resets_at"]
+            .as_i64()
+            .is_some_and(|n| n > Utc::now().timestamp())
 }
 
 fn fingerprint(command: &[String], bytes: &[u8]) -> [u8; 32] {
@@ -563,6 +634,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn quota_capacity_reads_the_pinned_slot_and_its_failover_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("profile.json");
+        let fixture = temp.path().join("observer.sh");
+        std::fs::write(&owner, r#"{"subscriptionEmail":"owner@example.invalid"}"#).unwrap();
+        let reset = Utc::now().timestamp() + 3600;
+        let native = "627b6f7e-50a1-46ad-90d2-684c5faf97c3";
+        // The profile account has room; the pinned slot is exhausted; the
+        // failover slot has room. Each reading names only what was asked for.
+        let profile_read = json!({"session":{"available":90,"resets_at":reset}});
+        let pinned_read = json!({"session":{"available":0,"resets_at":reset},"slot":"ai001"});
+        let failover_read = json!({"session":{"available":70,"resets_at":reset},"slot":"ai002"});
+        std::fs::write(
+            &fixture,
+            format!(
+                "test \"$3\" = 17 || exit 2\n\
+                 case \"$1:$4\" in\n\
+                 --observe-runtime:) printf '%s' '{profile_read}' ;;\n\
+                 --observe-runtime:{native}) printf '%s' '{pinned_read}' ;;\n\
+                 --observe-failover:{native}) printf '%s' '{failover_read}' ;;\n\
+                 *) exit 2 ;;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        let args = vec![
+            "/bin/sh".to_owned(),
+            fixture.to_string_lossy().to_string(),
+            "--profile".into(),
+            owner.to_string_lossy().to_string(),
+        ];
+        let profile = claude_quota_profile(&args).unwrap();
+        let limited = reset - 7200;
+        // Without the session, the profile account would wrongly look renewed.
+        assert!(claude_reset_available(&args, 17, None, &profile, "five_hour", limited).await);
+        assert!(
+            !claude_reset_available(&args, 17, Some(native), &profile, "five_hour", limited).await
+        );
+        assert!(
+            claude_quota_still_limited(&args, 17, Some(native), &profile, "five_hour", reset).await
+        );
+        assert!(!claude_quota_still_limited(&args, 17, None, &profile, "five_hour", reset).await);
+        assert!(claude_failover_available(&args, 17, native, &profile, "five_hour").await);
+        assert!(!claude_failover_available(&args, 17, native, &profile, "seven_day").await);
+        assert!(
+            !claude_failover_available(&args, 17, "not-a-session", &profile, "five_hour").await
+        );
+        assert!(!claude_failover_available(&args, 17, native, "other-profile", "five_hour").await);
+    }
+
+    #[tokio::test]
     async fn quota_observer_samples_only_the_selected_topic_and_new_window() {
         let temp = tempfile::tempdir().unwrap();
         let owner = temp.path().join("profile.json");
@@ -586,17 +708,17 @@ mod tests {
             "--topic-models-v1".into(),
         ];
         let profile = claude_quota_profile(&args).unwrap();
-        assert!(claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
-        assert!(!claude_reset_available(&args, 18, &profile, "seven_day", reset).await);
-        assert!(!claude_reset_available(&args, 17, &profile, "five_hour", reset).await);
-        assert!(!claude_reset_available(&args, 17, &profile, "seven_day_opus", reset).await);
-        assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset + 600).await);
+        assert!(claude_reset_available(&args, 17, None, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 18, None, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 17, None, &profile, "five_hour", reset).await);
+        assert!(!claude_reset_available(&args, 17, None, &profile, "seven_day_opus", reset).await);
+        assert!(!claude_reset_available(&args, 17, None, &profile, "seven_day", reset + 600).await);
         std::fs::write(
             &owner,
             r#"{"subscriptionEmail":"different@example.invalid"}"#,
         )
         .unwrap();
-        assert!(!claude_reset_available(&args, 17, &profile, "seven_day", reset).await);
+        assert!(!claude_reset_available(&args, 17, None, &profile, "seven_day", reset).await);
     }
 
     #[test]
