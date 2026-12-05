@@ -3260,6 +3260,59 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
 }
 
 #[test]
+fn workspace_cwd_change_keeps_the_topic_native_codex_thread() {
+    // A committed topic workspace migration changes only the directory. The
+    // next turn must resume the topic's own Codex thread from the new cwd, even
+    // when a later unrelated thread already exists for that directory.
+    let _lock = codex_home_test_lock().lock().unwrap();
+    let codex_home = tempfile::tempdir().unwrap();
+    let previous = codex_home.path().join("shared checkout");
+    let moved = codex_home.path().join("Design--1-2").join("project");
+    std::fs::create_dir_all(codex_home.path().join("sessions")).unwrap();
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::create_dir_all(&moved).unwrap();
+    let rollout = |name: &str, id: &str, at: &str, cwd: &std::path::Path| {
+        std::fs::write(
+            codex_home.path().join("sessions").join(name),
+            serde_json::json!({"timestamp":at,"type":"session_meta","payload":{
+                "id":id,"timestamp":at,"cwd":cwd,"source":"exec"}})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+    };
+    rollout(
+        "rollout-topic.jsonl",
+        "topic-thread",
+        "2026-11-01T09:00:00Z",
+        &previous,
+    );
+    rollout(
+        "rollout-other.jsonl",
+        "unrelated-thread",
+        "2026-11-02T09:00:00Z",
+        &moved,
+    );
+    let _codex_home_guard = CodexHomeGuard::set(codex_home.path());
+
+    let (app, _db) = sample_app();
+    assert!(app.shared.config.codex.auto_attach_latest_history);
+    let key = SessionKey::new(100, Some(13));
+    app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_cwd(key, &previous).unwrap();
+    store.set_session_codex_thread(key, "topic-thread").unwrap();
+    store.set_session_cwd(key, &moved).unwrap();
+
+    let session = store.get_session(key).unwrap().unwrap();
+    let resolved = resolve_session_codex_binding_from_history(&app.shared, session).unwrap();
+    assert_eq!(resolved.codex_thread_id.as_deref(), Some("topic-thread"));
+    assert_eq!(resolved.cwd, moved);
+    let stored = store.get_session(key).unwrap().unwrap();
+    assert_eq!(stored.codex_thread_id.as_deref(), Some("topic-thread"));
+}
+
+#[test]
 fn deliberate_nexus_binding_never_falls_back_to_latest_cwd_history() {
     let _lock = codex_home_test_lock().lock().unwrap();
     let home = tempfile::tempdir().unwrap();

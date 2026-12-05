@@ -345,6 +345,15 @@ jobs:
       - run: python3 -B tests/heartbeat_io.py target/release/telecodex --mailbox
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
+      # A correction answered during a running Claude goal reaches its topic
+      # while the turn is still running, not at the end of the turn.
+      - name: Qualify a live Claude goal correction reply
+        run: python3 -B tests/foreground_signed_io.py claude target/release/telecodex /bin/false
+        env:
+          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
+          FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION: '1'
+          FOREGROUND_TEST_TELEGRAM_TOPIC: '1'
+          CLAUDE_TEST_SDK_PATH: /nonexistent
       - run: python3 -B tests/heartbeat_io.py target/release/telecodex --terminal-recovery
       - run: python3 -B tests/fixture_native_idle_io.py target/release/telecodex
       - run: python3 -B tests/request_turn_lifetime_io.py target/release/telecodex

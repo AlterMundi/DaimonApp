@@ -4731,6 +4731,111 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changed_workspace_cwd_resumes_the_same_native_thread() {
+        // A topic workspace migration commits a new cwd and keeps the thread.
+        // Each later turn resumes that exact thread and runs in the new cwd.
+        let root = tempfile::tempdir().unwrap();
+        let previous = root.path().join("shared checkout");
+        let moved = root.path().join("Design--1-2").join("project");
+        fs::create_dir_all(&previous).unwrap();
+        fs::create_dir_all(&moved).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+        let expected = [sanitize_arg_path(&previous), sanitize_arg_path(&moved)];
+        let server = tokio::spawn(async move {
+            let mut observed = Vec::new();
+            for n in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                    let Some(method) = request["method"].as_str() else {
+                        continue;
+                    };
+                    let result = match method {
+                        "initialized" => continue,
+                        "config/read" => json!({"config":{}}),
+                        "thread/start" => panic!("a cwd change must not start another thread"),
+                        "thread/resume" => {
+                            observed.push((
+                                "thread/resume",
+                                request["params"]["threadId"].clone(),
+                                request["params"]["cwd"].clone(),
+                            ));
+                            json!({"thread":{"id":"topic-thread"},"model":"synthetic-model"})
+                        }
+                        "thread/goal/get" => json!({"goal":null}),
+                        "turn/start" => {
+                            observed.push((
+                                "turn/start",
+                                request["params"]["threadId"].clone(),
+                                request["params"]["cwd"].clone(),
+                            ));
+                            let turn = format!("turn-{n}");
+                            let send = |text: String| WsMessage::Text(text.into());
+                            socket
+                                .send(send(
+                                    json!({"id":request["id"],"result":{"turn":{"id":turn}}})
+                                        .to_string(),
+                                ))
+                                .await
+                                .unwrap();
+                            socket.send(send(json!({"method":"item/completed","params":{"threadId":"topic-thread","turnId":turn,"item":{"type":"agentMessage","id":format!("answer-{n}"),"phase":"final_answer","text":"Done"}}}).to_string())).await.unwrap();
+                            socket.send(send(json!({"method":"turn/completed","params":{"threadId":"topic-thread","turn":{"id":turn,"status":"completed"}}}).to_string())).await.unwrap();
+                            continue;
+                        }
+                        _ => json!({}),
+                    };
+                    socket
+                        .send(WsMessage::Text(
+                            json!({"id":request["id"],"result":result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+            observed
+        });
+        let mut session = session_with_sandbox("read-only");
+        session.codex_thread_id = Some("topic-thread".into());
+        let mut request = review_request();
+        request.review_mode = None;
+        for cwd in [&previous, &moved] {
+            session.cwd = cwd.clone();
+            let runner = CodexRunner::new(binary.clone()).with_shared_app_server(true);
+            let (_, rx) = mpsc::unbounded_channel();
+            let summary = runner
+                .run_turn(
+                    &session,
+                    &request,
+                    CancellationToken::new(),
+                    rx,
+                    |_| async { Ok(CodexEventOutcome::None) },
+                )
+                .await
+                .unwrap();
+            assert_eq!(summary.codex_thread_id.as_deref(), Some("topic-thread"));
+        }
+        let observed = server.await.unwrap();
+        let thread = json!("topic-thread");
+        assert_eq!(
+            observed,
+            vec![
+                ("thread/resume", thread.clone(), json!(expected[0])),
+                ("turn/start", thread.clone(), json!(expected[0])),
+                ("thread/resume", thread.clone(), json!(expected[1])),
+                ("turn/start", thread, json!(expected[1])),
+            ]
+        );
+    }
+
     /// Recorded Code Mode sequence (ids shortened): a nested command finished
     /// 16 s after its turn completed and arrived while the next turn was starting.
     #[cfg(unix)]
