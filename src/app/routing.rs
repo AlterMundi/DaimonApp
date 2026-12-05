@@ -1906,7 +1906,14 @@ pub(super) async fn recover_retained_telegram(
         let recovered = store
             .interaction_instruction(id, human)?
             .context("Selected recovery unavailable")?;
-        let result = if recovered.recovered_claude_session.is_some() {
+        let active = app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .get(&recovered.target)
+            .is_some_and(|run| run.active.is_some());
+        let result = if recovered.recovered_claude_session.is_some() && !active {
             // Wake the existing serialized writer directly. Its ordinary
             // claim guards absorb duplicate mailbox entries without letting
             // a stale routing reservation swallow the wake.

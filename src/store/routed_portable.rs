@@ -3118,6 +3118,10 @@ impl Store {
             && next.target_execution == active.target_execution
             && active.native_thread.is_some()
             && active.native_thread == next.native_thread
+            && next
+                .recovered_claude_session
+                .as_ref()
+                .is_none_or(|pinned| active.native_thread.as_ref() == Some(pinned))
             && (if goal_control {
                 crate::interaction::ClaudeGoalClear::from_command(&next.text).is_some()
                     && live_claude_goal_clear_allowed_on(&conn, &next)?
@@ -5419,6 +5423,26 @@ mod tests {
         assert!(store.interaction_requeue_rejected(&later.id, 100)?);
         store.interaction_unfinished(&later.id, 100)?;
         assert!(!store.interaction_recover_telegram_owner(&later.id, 100)?);
+        let live_recovery = admit(49)?;
+        store.interaction_unfinished(&live_recovery.id, 100)?;
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(doc,'$.native_input_accepted',json('true')) WHERE id=?1",
+            [&first.id],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+            params![format!("execution_root:{local}"), first.id],
+        )?;
+        drop(conn);
+        assert!(store.interaction_recover_telegram_owner(&live_recovery.id, 100)?);
+        let pinned = store
+            .interaction_instruction(&live_recovery.id, 100)?
+            .unwrap();
+        assert_eq!(pinned.recovered_claude_session.as_deref(), Some(native));
+        assert_eq!(pinned.phase, Phase::Queued);
+        assert!(!store.interaction_recover_telegram_owner(&live_recovery.id, 100)?);
         #[cfg(target_os = "linux")]
         {
             store.finish_routed_portable(
