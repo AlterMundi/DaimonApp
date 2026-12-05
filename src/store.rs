@@ -257,6 +257,10 @@ pub struct Store {
     conn: Mutex<Connection>,
     presentation_reader: Mutex<Connection>,
     instance_id: String,
+    /// Test databases live in temporary files that can be removed before
+    /// the store closes; see `remove_orphan_sidecars`.
+    #[cfg(test)]
+    db_path: std::path::PathBuf,
 }
 
 fn maintenance_writer_held_on(conn: &Connection, key: SessionKey) -> Result<bool> {
@@ -382,6 +386,8 @@ impl Store {
             conn: Mutex::new(conn),
             presentation_reader: Mutex::new(presentation_reader),
             instance_id,
+            #[cfg(test)]
+            db_path: db_path.to_path_buf(),
         };
         store.init_schema()?;
         store.init_tribu()?;
@@ -2229,6 +2235,34 @@ impl Drop for Store {
         if let Ok(conn) = self.conn.get_mut() {
             let _ = release_instance_lock_for(conn, &self.instance_id);
         }
+        #[cfg(test)]
+        self.remove_orphan_sidecars();
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// Many test fixtures drop their `NamedTempFile` before the store. SQLite
+    /// then keeps the `-wal`/`-shm` files of a database that no longer
+    /// exists, and they accumulate in TMPDIR (a RAM tmpfs on ITACA). Close
+    /// both connections first, reader before writer; remove the sidecars only when the main file
+    /// is already gone, so a database that still exists is never touched.
+    fn remove_orphan_sidecars(&mut self) {
+        // The read-only reader closes first: only the writer, closing last,
+        // can checkpoint and remove the WAL of a database that still exists.
+        for slot in [&mut self.presentation_reader, &mut self.conn] {
+            if let (Ok(conn), Ok(memory)) = (slot.get_mut(), Connection::open_in_memory()) {
+                drop(std::mem::replace(conn, memory));
+            }
+        }
+        if self.db_path.try_exists().unwrap_or(true) {
+            return;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = self.db_path.clone().into_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(sidecar);
+        }
     }
 }
 
@@ -2356,6 +2390,37 @@ mod tests {
 
     use super::*;
     use crate::models::ReviewRequest;
+
+    #[test]
+    fn test_store_leaves_no_sidecars_after_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecars = |path: &Path| {
+            ["-wal", "-shm"].map(|suffix| {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                std::path::PathBuf::from(sidecar).exists()
+            })
+        };
+        // The fixture file is removed while the store is still open.
+        let file = NamedTempFile::new_in(dir.path()).unwrap();
+        let path = file.path().to_path_buf();
+        let store = Store::open(&path, &[100], &defaults()).unwrap();
+        store
+            .ensure_session(SessionKey::new(100, Some(7)), 100, &defaults())
+            .unwrap();
+        assert_eq!(sidecars(&path), [true, true]);
+        drop(file);
+        drop(store);
+        assert_eq!(sidecars(&path), [false, false]);
+        // A database that still exists keeps its files to SQLite.
+        let kept = dir.path().join("kept.sqlite3");
+        let first = Store::open(&kept, &[100], &defaults()).unwrap();
+        let second = Store::open(&kept, &[100], &defaults());
+        drop(second);
+        drop(first);
+        assert!(kept.exists());
+        assert!(Store::open(&kept, &[100], &defaults()).is_ok());
+    }
 
     #[test]
     fn claude_usage_is_bound_to_the_attempt_and_survives_reopen() {
