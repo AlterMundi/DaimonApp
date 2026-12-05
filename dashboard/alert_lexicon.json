@@ -1,0 +1,101 @@
+{
+  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report.",
+  "default_language": "en",
+  "policy": {
+    "human_action_codes": [
+      "payment_required",
+      "quota_exhausted",
+      "authentication_failed",
+      "access_denied"
+    ],
+    "daimon_owned_human_severities": [
+      "critical"
+    ]
+  },
+  "subjects": [
+    {
+      "match": "attention|heartbeat",
+      "key": "attention"
+    },
+    {
+      "match": "^(hmk|dmk)-|memory",
+      "key": "memory"
+    },
+    {
+      "match": "storage_pressure|storage|disk",
+      "key": "storage"
+    },
+    {
+      "match": "telegram|traffic|notification_unavailable",
+      "key": "telegram"
+    },
+    {
+      "match": "payment_required|quota_exhausted|rate_limited|provider_error|authentication_failed|access_denied",
+      "key": "provider"
+    }
+  ],
+  "languages": {
+    "en": {
+      "subjects": {
+        "attention": "my automatic attention",
+        "memory": "my memory",
+        "storage": "the server's storage",
+        "telegram": "my Telegram connection",
+        "provider": "an outside service I use",
+        "default": "one of my services"
+      },
+      "open": "⚠️ Something is wrong with {subject}.",
+      "resolved": "✅ {Subject} is working normally again.",
+      "consequences": {
+        "default": "I may take longer to answer, or some tasks may be delayed.",
+        "payment_required": "A task is paused because the service ran out of credit.",
+        "quota_exhausted": "A task is paused because the service quota ran out.",
+        "authentication_failed": "I lost access to a service I need, so a task is paused.",
+        "access_denied": "A service refused my access, so a task is paused.",
+        "rate_limited": "A service asked me to slow down, so some answers may take longer.",
+        "storage_pressure": "Free space is running low; if it fills up, some tasks could fail."
+      },
+      "human_next": {
+        "default": "When you can, write to me and I will tell you what I need.",
+        "payment_required": "When you can, please top up the credit; then I will pick the task up where it stopped.",
+        "quota_exhausted": "When you can, please check the service quota or plan; then I will pick the task up where it stopped.",
+        "authentication_failed": "When you can, that access needs renewing; write to me and I will tell you which one.",
+        "access_denied": "When you can, that permission needs checking; write to me and I will tell you which one."
+      },
+      "daimon_next": "You don't need to do anything; I am taking care of it.",
+      "work_preserved": "Nothing in progress was lost.",
+      "work_unconfirmed": "I can't confirm yet that the work in progress is safe."
+    },
+    "es": {
+      "subjects": {
+        "attention": "mi atención automática",
+        "memory": "mi memoria",
+        "storage": "el almacenamiento del servidor",
+        "telegram": "mi conexión con Telegram",
+        "provider": "un servicio externo que uso",
+        "default": "uno de mis servicios"
+      },
+      "open": "⚠️ Hay un problema con {subject}.",
+      "resolved": "✅ {Subject} ya funciona con normalidad.",
+      "consequences": {
+        "default": "Puede que tarde más en responder o que alguna tarea se demore.",
+        "payment_required": "Una tarea quedó en pausa porque se agotó el crédito del servicio.",
+        "quota_exhausted": "Una tarea quedó en pausa porque se agotó la cuota del servicio.",
+        "authentication_failed": "Perdí el acceso a un servicio que necesito, así que una tarea quedó en pausa.",
+        "access_denied": "Un servicio me negó el acceso, así que una tarea quedó en pausa.",
+        "rate_limited": "Un servicio me pidió que vaya más despacio, así que algunas respuestas pueden tardar más.",
+        "storage_pressure": "Queda poco espacio libre; si se llena, algunas tareas podrían fallar."
+      },
+      "human_next": {
+        "default": "Cuando puedas, escribime y te cuento qué necesito.",
+        "payment_required": "Cuando puedas, recargá el crédito; después retomo la tarea donde quedó.",
+        "quota_exhausted": "Cuando puedas, revisá la cuota o el plan del servicio; después retomo la tarea donde quedó.",
+        "authentication_failed": "Cuando puedas, hay que renovar ese acceso; escribime y te digo cuál es.",
+        "access_denied": "Cuando puedas, hay que revisar ese permiso; escribime y te digo cuál es."
+      },
+      "daimon_next": "No hace falta que hagas nada; me estoy ocupando.",
+      "work_preserved": "No se perdió nada de lo que estaba en curso.",
+      "work_unconfirmed": "Todavía no puedo confirmar que lo que estaba en curso esté a salvo."
+    }
+  }
+}

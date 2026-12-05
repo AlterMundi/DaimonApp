@@ -46,6 +46,49 @@ history is queried separately so it cannot hide active work; up to 20 resolved
 items from a bounded scan are shown with explicit history truncation. Delivery
 also checks the exact scope, adapter and captured projection association.
 
+## What the human reads
+
+Telegram notices are for the paired human, not operators. Each one is a short
+plain message in the human's language: what is affected, the consequence for
+them and whether they need to do anything ("No hace falta que hagas nada; me estoy
+ocupando." when the daimon handles it). Producer summaries and actions, incident
+and producer IDs, problem codes and recovery instructions never enter it; they
+stay in the Sessions Operations disclosure (the diagnostic area) and the daimon
+report below. `dashboard/alert_notice.py` is generic over the data lexicon
+`dashboard/alert_lexicon.json`: add a language or subject there without code
+changes. `alerts.language` selects it explicitly; otherwise the receiver's
+`telegram.human_request_language` applies, then the lexicon default.
+
+The lexicon policy also decides who acts. `payment_required`, `quota_exhausted`,
+`authentication_failed` and `access_denied` need the human. Every other code is
+the daimon's: the human hears about it only at `critical` severity, with the
+no-action wording. A daimon-handled lower-severity incident is never sent to
+the human.
+
+Incidents that resolve within `alerts.human_grace_seconds` (default 180, bounded
+0–3600) never reach the human. The current severity decides after the grace, so
+an escalation to critical still notifies; an outage longer than the grace that
+resolved before the receiver saw it is still told, followed by its resolution. A resolution note is sent only when its open notice
+was delivered or is uncertain. A notice not sent for these reasons is *withheld*:
+the receiver records the withholding intent before its claim, as for a send,
+and then a final non-delivery, so it can never
+be sent late or twice. v1 has no withheld outcome, so the service receipt is
+`failed` without a message reference; the local journal keeps the actual reason
+(`resolved_within_grace`, `daimon_handles`, `open_notice_not_shown`), and
+Sessions shows it as `withheld`, not as a failed send.
+
+## Daimon report
+
+Each successful observation also writes the owner-only
+`state_dir/alerts/daimon-report.json` (`telecodex.daimon-alert-report/v1`): the
+open daimon-handled incidents of this scope with their producer summary, action,
+codes and whether the human was told, bounded to 40 with explicit truncation.
+It is a producer projection, not an instruction. Select it as a heartbeat Reports
+source with the pointer `/incidents` (see interaction-heartbeat.md) so changes
+reach the daimon's general conversation through the existing finite producer; no
+new scheduler, wakeup or autonomous reply is introduced here. A report write
+failure is labelled `daimon_report_state = unavailable` and never blocks delivery.
+
 ## Delivery and uncertainty
 
 The owner-only `state_dir/alerts/delivery.sqlite3` journal binds credentials,

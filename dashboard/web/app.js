@@ -462,7 +462,9 @@ function alerts(data) {
     if (!appendDate("Issued", p.source_at)) dates.append(el("span", "Issue date unavailable"));
     if (p.updated_at !== p.source_at) appendDate("Updated", p.updated_at);
     item.append(dates);
-    const deliveries = incident.deliveries.map((d) => d.state).join(", ") || "No receiving route configured";
+    // A withheld notice was deliberately not sent to the human (transient or handled by the daimon).
+    const withheld = new Set((data.local_deliveries || []).filter((d) => d.outcome === "withheld").map((d) => d.delivery_id));
+    const deliveries = incident.deliveries.map((d) => withheld.has(d.delivery_id) ? "withheld" : d.state).join(", ") || "No receiving route configured";
     item.append(el("p", `Observation ${incident.freshness} · Delivery: ${deliveries}`, "note"));
     if (incident.acknowledgments.length) item.append(el("p", "Acknowledged. Producer recovery remains separate.", "note"));
     else if (!conversationMode && data.read_only !== true) {
