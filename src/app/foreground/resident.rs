@@ -19,50 +19,92 @@ pub(super) fn verify_console_receipt_boundary(
     input_id: &str,
     native: &str,
 ) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags, params};
+    use rusqlite::{Connection, OpenFlags};
     let path = config
         .state_root
         .join(attempt.simple().to_string())
         .join("journal.sqlite");
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let frame = |table: &str, seq| -> Result<Value> {
-        let bytes: Vec<u8> = db.query_row(
-            &format!("SELECT CAST(frame AS BLOB) FROM {table} WHERE seq=?1"),
-            params![seq],
-            |row| row.get(0),
-        )?;
-        Ok(serde_json::from_slice(&bytes)?)
+    // A controller reply is part of collecting the original, not a new
+    // native submission. Retain its exact call/reply pair in the proof.
+    let read_frames = |sql: &str| -> Result<Vec<Value>> {
+        let mut query = db.prepare(sql)?;
+        let rows = query.query_map([BROKER_FRAME_BYTES], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(serde_json::from_slice(&row?)?)).collect()
     };
-    let start = frame("input", 1)?;
-    let decision = frame("input", 2)?;
-    let prepared = frame("output", 1)?;
-    let attempt = attempt.to_string();
-    for evidence in [&start, &decision, &prepared] {
-        ensure!(
-            evidence["schema"] == "daimon-gateway.claude-turn/v2"
-                && evidence["inputId"] == input_id
-                && evidence["sessionId"] == attempt,
-            "Terminal recovery has a different resident attempt"
-        );
-    }
+    let input = read_frames(
+        "SELECT CAST(frame AS BLOB) FROM input
+        WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 33",
+    )?;
+    let output = read_frames(
+        "SELECT CAST(frame AS BLOB) FROM output
+        WHERE length(frame)<=?1 ORDER BY seq LIMIT 33",
+    )?;
     let closed: bool = db.query_row(
-        "SELECT (SELECT count(*) FROM input)=2
-             AND (SELECT count(*) FROM input WHERE status='written')=2
-             AND (SELECT count(*) FROM output)=1
+        "SELECT (SELECT count(*) FROM input)=?1
+             AND (SELECT count(*) FROM output)=?2
+             AND (SELECT count(*) FROM terminal)=1
              AND (SELECT count(*) FROM terminal WHERE status='exited')=1",
-        [],
+        (input.len(), output.len()),
         |row| row.get(0),
     )?;
     ensure!(
-        closed
-            && start["type"] == "start"
-            && decision["type"] == "submission_decision"
-            && decision["committed"] == true
-            && prepared["type"] == "prepare_submission"
-            && prepared["nativeSessionId"] == native,
+        closed && console_terminal_frames(&input, &output, input_id, &attempt.to_string(), native),
         "Terminal recovery requires one committed original and a retired collector"
     );
     Ok(())
+}
+
+fn console_terminal_frames(
+    input: &[Value],
+    output: &[Value],
+    original: &str,
+    attempt: &str,
+    native: &str,
+) -> bool {
+    let ([start, decision, replies @ ..], [prepared, events @ ..]) = (input, output) else {
+        return false;
+    };
+    if input.len() > 32
+        || output.len() > 32
+        || input.iter().chain(output).any(|frame| {
+            frame["schema"] != "daimon-gateway.claude-turn/v2"
+                || frame["inputId"] != original
+                || frame["sessionId"] != attempt
+        })
+        || start["type"] != "start"
+        || decision["type"] != "submission_decision"
+        || decision["committed"] != true
+        || prepared["type"] != "prepare_submission"
+        || prepared["nativeSessionId"] != native
+    {
+        return false;
+    }
+    let mut calls = Vec::new();
+    let mut ready = false;
+    let mut accepted = false;
+    for frame in events {
+        match frame["type"].as_str() {
+            Some("steer_ready") if !ready => ready = true,
+            Some("input_accepted") if !accepted && frame["nativeSessionId"] == native => {
+                accepted = true;
+            }
+            Some("controller_call") if frame["nativeSessionId"] == native => {
+                let Some(id) = frame["callId"].as_u64().filter(|id| *id > 0) else {
+                    return false;
+                };
+                if calls.last().is_some_and(|previous| *previous >= id) {
+                    return false;
+                }
+                calls.push(id);
+            }
+            _ => return false,
+        }
+    }
+    replies.len() == calls.len()
+        && replies.iter().zip(calls).all(|(reply, call)| {
+            reply["type"] == "controller_reply" && reply["callId"].as_u64() == Some(call)
+        })
 }
 
 /// Recover a single correction absorbed by a console command after its collector closed.
@@ -1155,6 +1197,58 @@ fn collect(
 #[cfg(test)]
 mod unreleased_console_tests {
     use super::*;
+
+    #[test]
+    fn console_terminal_recovery_keeps_matched_controller_receipts() {
+        let frame = |kind: &str, extra: Value| {
+            let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+                "type":kind,"inputId":"original","sessionId":"attempt"});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            frame
+        };
+        let mut input = vec![
+            frame("start", json!({})),
+            frame("submission_decision", json!({"committed":true})),
+            frame("controller_reply", json!({"callId":1})),
+        ];
+        let output = vec![
+            frame("prepare_submission", json!({"nativeSessionId":"native"})),
+            frame("steer_ready", json!({})),
+            frame("input_accepted", json!({"nativeSessionId":"native"})),
+            frame(
+                "controller_call",
+                json!({"nativeSessionId":"native","callId":1}),
+            ),
+        ];
+        assert!(console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+        assert!(console_terminal_frames(
+            &input[..2],
+            &output[..1],
+            "original",
+            "attempt",
+            "native"
+        ));
+        assert!(!console_terminal_frames(
+            &input[..2],
+            &output,
+            "original",
+            "attempt",
+            "native"
+        ));
+        input[2]["callId"] = json!(2);
+        assert!(!console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+        input[2] = frame("steer", json!({"callId":1}));
+        assert!(!console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+    }
 
     #[test]
     fn sdk_abort_proof_rejects_an_existing_outcome_or_a_different_scope() -> Result<()> {
