@@ -517,6 +517,9 @@ pub(super) async fn foreground(app: &App, human: i64, dialogue: &str) -> Result<
     Ok(())
 }
 pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -> Result<()> {
+    if super::general::claude(&app.shared, selected.entry).is_some() {
+        return super::general::deliver_claude(app, selected).await;
+    }
     let worker = app.worker_for(selected.entry).await?;
     let active = worker.steer.lock().expect("steer mutex poisoned").clone();
     let output = crate::codex::NativeToolOutput {
