@@ -77,6 +77,48 @@ be sent late or twice. v1 has no withheld outcome, so the service receipt is
 (`resolved_within_grace`, `daimon_handles`, `open_notice_not_shown`), and
 Sessions shows it as `withheld`, not as a failed send.
 
+## Questbook cards for the responsible human
+
+With `[alerts.questbook]` selected, every human-actionable incident (a lexicon
+`human_action_codes` code) that is still open after the grace period becomes ONE
+card in the Questbook of the human responsible for it, written through the
+existing Questbook API: the Holodeck own-native world port
+(`operation: questbook`, DaimonCards `create_issue`/`edit_title`/`set_status`).
+The card has a plain title and description from the lexicon (`card_title`, the
+consequence and the concrete next step) in that human's language; producer
+text, identifiers and codes never enter it. Its UUID derives from the receiving
+scope, incident and human, so a lost reply or a restart retries the same
+operation and can never open a second card; the private delivery journal keeps
+that incident-to-card link. When the incident resolves the card is set to done.
+A card the human already completed is left as it is.
+
+Who is responsible is data, not code: `responsibility_file` names an
+owner-local `telecodex.alert-responsibility/v1` map, filled from the owning
+records (pool seat owners, host owners, the being's human pairing):
+
+```json
+{"schema": "telecodex.alert-responsibility/v1",
+ "paired_human": "human:<paired human ref>",
+ "humans": {
+   "human:<paired human ref>": {"questbook": {"socket": "/run/<holodeck world port>", "project": "<paired project UUID>"}},
+   "human:<seat owner ref>": {"language": "es", "questbook": {"socket": "/run/<their world port>", "project": "<their project UUID>"}}},
+ "resources": [
+   {"producer": "^<pool producer>$", "resource": "^<seat>$", "human": "human:<seat owner ref>", "record": "pool seat owner"}]}
+```
+
+The first resource rule whose `producer` and `resource` patterns both match
+names the human; anything unmapped belongs to the paired human. A card for
+another human goes only to that human's own Questbook lane, where the Questbook
+rechecks this being's current access on every operation. A human without a lane,
+or whose Questbook refuses this being (`unrouted` / `refused` in the Sessions
+`local_cards` diagnostics, retried after five minutes), gets no card, and nothing
+is redirected to another Questbook: the audience is never widened.
+
+The Telegram notice is still sent; once the card is confirmed it only says what
+is affected and points to the card ("Te dejé una tarjeta en tu Questbook…", or
+that the responsible person has one) instead of repeating the details. Without a
+confirmed card the complete plain notice is sent as before.
+
 ## Daimon report
 
 Each successful observation also writes the owner-only
