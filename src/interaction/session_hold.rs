@@ -19,10 +19,20 @@ pub(crate) enum HoldStart {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
+/// `Idle` starts only while the target topic has no running turn, so a
+/// low-priority request (for example a nightly learning harvest) never steers
+/// into work.
 pub(crate) enum HoldCondition {
     Time { not_before: DateTime<Utc> },
     Dependency { after_request: AfterRequest },
     Capacity { capacity: HoldCapacity },
+    Idle { idle: HoldIdle },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HoldIdle {
+    Target,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -119,11 +129,18 @@ mod tests {
             "start":{"all":[
                 {"not_before":"2026-11-30T13:00:00Z"},
                 {"after_request":{"request_id":"7b572dc3-2e95-4454-8051-46202542d711","outcome":"any"}},
-                {"capacity":"target"}
+                {"capacity":"target"},
+                {"idle":"target"}
             ]},
             "expires_at":"2026-11-30T14:00:00Z"
         })).unwrap();
-        assert_eq!(hold.conditions().len(), 3);
+        assert_eq!(hold.conditions().len(), 4);
+        assert_eq!(
+            hold.conditions()[3],
+            HoldCondition::Idle {
+                idle: HoldIdle::Target
+            }
+        );
         assert!(
             hold.validate("2026-11-30T12:00:00Z".parse().unwrap())
                 .is_ok()
@@ -132,6 +149,7 @@ mod tests {
             json!({"probe":{"command":"ignored"}}),
             json!({"not_before":"2026-11-30T13:00:00Z","capacity":"target"}),
             json!({"all":[{"capacity":"somewhere_else"}]}),
+            json!({"idle":"caller"}),
         ] {
             assert!(
                 serde_json::from_value::<HoldSpec>(json!({

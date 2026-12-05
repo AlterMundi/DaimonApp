@@ -1970,7 +1970,13 @@ objects, with the time and request ID supplied by the caller:
 {"start":{"not_before":"2026-12-01T13:30:00Z"},"expires_at":"2026-12-01T14:30:00Z"}
 {"start":{"after_request":{"request_id":"7b572dc3-2e95-4454-8051-46202542d711","outcome":"completed"}},"expires_at":"2026-12-01T14:30:00Z"}
 {"start":{"capacity":"target"},"expires_at":"2026-12-01T14:30:00Z"}
+{"start":{"all":[{"idle":"target"},{"capacity":"target"}]},"expires_at":"2026-12-01T14:30:00Z"}
 ```
+
+`idle: target` holds a low-priority request (for example the nightly learning
+harvest) while the target topic is busy or has a running turn, so it starts as
+the next turn and never steers into running work. Gateway re-evaluates it with
+the other hold conditions; it does not wake a model.
 
 Use `{"start":{"all":[...]}, "expires_at":"..."}` to require every condition.
 `after_request` selects a retained request of the same caller. Its default is
