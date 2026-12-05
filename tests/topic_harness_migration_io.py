@@ -300,5 +300,64 @@ profile = "pinned"
         gw = m.Gateway(self.config, self.codex, self.console / 'topics.json')
         self.assertIn('claude_worker_lacks_topic_id', m.plan(gw, 3, pool_slot='slot-1')['refusals'])
 
+    def write_codex_config(self):
+        path = self.codex / 'config.toml'
+        path.write_text('[mcp_servers.hmk]\ncommand = "/usr/bin/python3"\n'
+                        '[mcp_servers.docs]\nurl = "https://docs.example.test/mcp"\n'
+                        '[mcp_servers.tool]\ncommand = "/usr/bin/true"\nargs = ["mcp"]\nenv = { SECRET = "s" }\n'
+                        '[mcp_servers.off]\ncommand = "/usr/bin/true"\nenabled = false\n')
+        return path
+
+    def test_parity_names_missing_servers_and_skills_without_private_values(self):
+        codex = self.write_codex_config()
+        skills = self.root / 'codex-skills'
+        for name in ('daimon-chat', 'session-stop'):
+            (skills / name).mkdir(parents=True)
+            (skills / name / 'SKILL.md').write_text('x')
+        console_skills = self.root / 'console-skills'
+        (console_skills / 'daimon-chat').mkdir(parents=True)
+        (console_skills / 'daimon-chat' / 'SKILL.md').write_text('x')
+        profile = dict(self.template, sharedSkillsDirectory=str(console_skills))
+        report = m.parity(codex, profile, [skills])
+        self.assertFalse(report['parity'])
+        self.assertEqual(report['gaps'], ['mcp:docs', 'mcp:hmk', 'mcp:tool', 'skill:session-stop',
+                                          'strict_mcp_config_off'])
+        self.assertNotIn('SECRET', json.dumps(report))
+        self.assertEqual({r['codex']: r['state'] for r in report['servers']}['off'], 'disabled_in_codex')
+        carried = m.carry_servers(codex)
+        self.assertEqual(carried, {'docs': {'type': 'http', 'url': 'https://docs.example.test/mcp'},
+                                   'tool': {'command': '/usr/bin/true', 'args': ['mcp'], 'env': {'SECRET': 's'}}})
+        (console_skills / 'session-stop').mkdir()
+        (console_skills / 'session-stop' / 'SKILL.md').write_text('x')
+        profile.update(sharedDmk={'bindingFile': '/b'}, mcpServers=carried, strictMcpConfig=True)
+        self.assertTrue(m.parity(codex, profile, [skills])['parity'])
+        out = self.root / 'servers.json'
+        m.main(['carry-servers', '--codex-config', str(codex), '--exclude-server', 'docs', '--output', str(out)])
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        self.assertEqual(set(json.loads(out.read_text())), {'tool'})
+
+    def test_entry_readiness_reports_without_planning_the_integrating_conversation(self):
+        c = self.c
+        c.executemany('INSERT INTO turns(id,session_id,prompt,assistant_text,status,started_at) VALUES(?,8,?,?,"completed",?)',
+                      [(1000 + i, f'q{i} ' + 'x' * 600, f'a{i} ' + 'y' * 600, f'2026-12-0{1 + i % 3}T00:{i % 60:02d}:00Z')
+                       for i in range(400)])
+        c.commit()
+        gw = m.Gateway(self.config, self.codex, self.console / 'topics.json')
+        profile = dict(self.template, topicId='8', workspace='/work/project', codeMode=True,
+                       accountPoolFile='/private/pool.json')
+        report = m.entry_readiness(gw, profile, self.write_codex_config())
+        self.assertEqual((report['topic'], report['session']), (ENTRY, 8))
+        seed = report['checks']['continuity_seed']
+        self.assertEqual(seed['history_turns'], 400)
+        self.assertTrue(seed['within_bound'])
+        self.assertFalse(seed['observer_card'])
+        self.assertEqual(seed['exchanges_omitted'], 400 - seed['exchanges_in_seed'])
+        self.assertTrue(report['checks']['console_profile']['ok'])
+        self.assertIn('continuity_seed', report['gaps'])
+        self.assertIn('tools_parity', report['gaps'])
+        self.assertTrue(report['checks']['claude_worker']['names_topic'])
+        self.assertFalse(report['checks']['standing_identity']['selected'])
+        self.assertIn('not_codex_default:unclear', m.plan(gw, ENTRY, pool_slot='slot-1')['refusals'])
+
 if __name__ == '__main__':
     unittest.main()

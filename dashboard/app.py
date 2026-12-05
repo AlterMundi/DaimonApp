@@ -355,7 +355,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             body = body.replace('    <script src="https://telegram.org/js/telegram-web-app.js" defer></script>\n', '')
         from .client_build import fingerprint, stamp, workshop_assets
         assets = []
-        for name in ('app.js', 'live.js', 'requests.js', 'interface-appearance.js', 'voice-stream.js', 'voice-session.js', 'native-conversation.js', 'codex-conversation.js', 'openai-live.js', 'live-usage.js', 'webrtc-native-audio.js', 'voice-output-pcm.js', 'microphone.js', 'visual.js', 'files.js', 'routing_graph.js', 'companion.js', 'avatar-workshop.js', 'voice-studio.js', 'sonic.js', 'pcm-speech.js', 'speech-stream.js', 'live-speech.js', 'markdown-it.min.js', 'markdown.js', 'conversation.js', 'conversation-surface.js', 'conversation-header.js', 'session-workspace.js', 'heartbeat.js', 'timing.js', 'attention.js', 'voice-mode.js', 'style.css'):
+        for name in ('app.js', 'live.js', 'requests.js', 'interface-appearance.js', 'voice-stream.js', 'voice-session.js', 'native-conversation.js', 'codex-conversation.js', 'openai-live.js', 'live-usage.js', 'webrtc-native-audio.js', 'voice-output-pcm.js', 'microphone.js', 'visual.js', 'files.js', 'routing_graph.js', 'companion.js', 'avatar-workshop.js', 'voice-studio.js', 'sonic.js', 'pcm-speech.js', 'speech-stream.js', 'live-speech.js', 'markdown-it.min.js', 'markdown.js', 'conversation.js', 'conversation-surface.js', 'conversation-header.js', 'reply-listen.js', 'session-workspace.js', 'heartbeat.js', 'timing.js', 'attention.js', 'voice-mode.js', 'style.css'):
             asset = (public / name).read_bytes()
             assets.append((name, asset))
             version = hashlib.sha256(asset).hexdigest()[:16]
@@ -457,7 +457,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             computer_health.assert_binding()
             data, media = computer_health.assets[name]
             return Response(data, media_type=media)
-        if name not in ('health-live.js', 'live.js', 'interaction-192.png', 'interaction-512.png', 'app.js', 'requests.js', 'interface-appearance.js', 'microphone.js', 'voice-stream.js', 'voice-session.js', 'native-conversation.js', 'codex-conversation.js', 'openai-live.js', 'live-usage.js', 'webrtc-native-audio.js', 'voice-output-pcm.js', 'voice-pcm.js', 'visual.js', 'files.js', 'routing_graph.js', 'companion.js', 'avatar-workshop.js', 'voice-studio.js', 'sonic.js', 'pcm-speech.js', 'speech-stream.js', 'live-speech.js', 'markdown-it.min.js', 'markdown.js', 'conversation.js', 'conversation-surface.js', 'conversation-header.js', 'session-workspace.js', 'heartbeat.js', 'timing.js', 'attention.js', 'voice-mode.js', 'style.css', 'markdown-it.LICENSE', 'markdown-it.SOURCE', 'space-grotesk-latin.woff2', 'OFL.txt'):
+        if name not in ('health-live.js', 'live.js', 'interaction-192.png', 'interaction-512.png', 'app.js', 'requests.js', 'interface-appearance.js', 'microphone.js', 'voice-stream.js', 'voice-session.js', 'native-conversation.js', 'codex-conversation.js', 'openai-live.js', 'live-usage.js', 'webrtc-native-audio.js', 'voice-output-pcm.js', 'voice-pcm.js', 'visual.js', 'files.js', 'routing_graph.js', 'companion.js', 'avatar-workshop.js', 'voice-studio.js', 'sonic.js', 'pcm-speech.js', 'speech-stream.js', 'live-speech.js', 'markdown-it.min.js', 'markdown.js', 'conversation.js', 'conversation-surface.js', 'conversation-header.js', 'reply-listen.js', 'session-workspace.js', 'heartbeat.js', 'timing.js', 'attention.js', 'voice-mode.js', 'style.css', 'markdown-it.LICENSE', 'markdown-it.SOURCE', 'space-grotesk-latin.woff2', 'OFL.txt'):
             raise HTTPException(404)
         version = hashlib.sha256((public / name).read_bytes()).hexdigest()[:16]
         immutable = list(request.query_params.multi_items()) == [('v',version)]
@@ -1084,6 +1084,12 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     def workspace_granted(session):
         return dict(session).get('scope') is None or (dict(session).get('scope')=='interaction_only' and dict(session).get('workspace_access') is True)
 
+    def require_session_reply_grant(session,source):
+        # A topic-history reply is readable only by a device that can open that
+        # session view. Listen adds no audience beyond the existing grant.
+        if isinstance(source,str) and source.startswith('session-message:') and not workspace_granted(session):
+            raise HTTPException(403,'This device has no complete session workspace grant')
+
     def require_pin_grant(session,reply):
         if isinstance(reply,dict) and str(reply.get('source','')).startswith('session:') and not workspace_granted(session):
             raise HTTPException(403,'This device has no session destination permission')
@@ -1400,7 +1406,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
 
     @app.get('/api/interaction/part')
     async def interaction_part(request: Request, source: str, revision: str, offset: int = 0):
-        await authorize_async(request)
+        require_session_reply_grant(await authorize_async(request), source)
         try:
             from starlette.concurrency import run_in_threadpool
             result = await run_in_threadpool(provider.presentation_part, source, revision, offset)
@@ -1408,7 +1414,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(503, 'Saved message temporarily unavailable; try reading again') from None
         except (ProviderUnavailable, OSError, ValueError):
             raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
-        await authorize_async(request)
+        require_session_reply_grant(await authorize_async(request), source)
         return result
 
     @app.post('/api/interaction/audio')
@@ -1423,6 +1429,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             if (not isinstance(body, dict) or not {'source','revision','offset'}<=set(body) or set(body)-{'source','revision','offset','stream','speech_provider'}
                     or type(body.get('stream',False)) is not bool):
                 raise ValueError()
+            require_session_reply_grant(session, body['source'])
             profile = body.get('speech_provider',services_default)
             if only_openai and profile != 'openai':
                 raise HTTPException(409, 'This voice is no longer available. Choose OpenAI.')
@@ -1455,7 +1462,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         except (ProviderUnavailable, OSError, ValueError, KeyError, SpeechUnavailable, RenderError):
             raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
         async def authorize_synthesis():
-            await authorize_async(request)
+            require_session_reply_grant(await authorize_async(request), body['source'])
 
         # Stream is a transport preference. A trusted saved Live choice keeps
         # its exact existing buffered voice before any attempt.
@@ -1473,7 +1480,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 try:
                     async with aclosing(engine.stream(selected)) as frames:
                         async for frame in frames:
-                            await authorize_async(request)
+                            require_session_reply_grant(await authorize_async(request), body['source'])
                             latest=await run_in_threadpool(provider.presentation_part,body['source'],body['revision'],body['offset'])
                             if latest!=canonical:
                                 raise SpeechUnavailable('Presentation source changed')
@@ -1500,7 +1507,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(507, str(exc)) from None
         except (SpeechUnavailable, RenderError, ProviderUnavailable, OSError, ValueError, KeyError, TimeoutError):
             raise HTTPException(409, 'Speech outcome retained; refresh before continuing') from None
-        await authorize_async(request)
+        require_session_reply_grant(await authorize_async(request), body['source'])
         return Response(data, media_type='audio/wav', headers={
             'X-Speech-Provider':profile or 'default','X-Presentation-Source':body['source'], 'X-Presentation-Revision':body['revision'],
             'X-Presentation-Offset':str(body['offset']),

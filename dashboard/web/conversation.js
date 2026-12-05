@@ -512,8 +512,11 @@ window.Conversation = (() => {
     const cards = new Map(),progressCards=new Map(),settledProgress=new Map(),replyAnchors=new Map();
     // Device-local audio attention, scoped to this conversation binding. No
     // transcript, labels, native work state or playback backlog is persisted.
-    const mutedSessions=new Set(),soloSessions=new Set();let muteBinding,workspaceAudioScope,canReplyUpdates=false;
+    const mutedSessions=new Set(),soloSessions=new Set();let muteBinding,workspaceAudioScope,canReplyUpdates=false,syncWorkspaceListen=()=>{};
     function sessionKey(source){
+      // An explicitly selected topic-history reply belongs to the session view
+      // that offered it; mute/solo of that session still applies.
+      if(source.kind==="session_message")return source.audio_scope??undefined;
       if(["integrator_answer","integrator_handoff_acknowledgement","integrator_progress","integrator_live"].includes(source.kind) || source.kind==="native_question" && source.audio_track==="conversation")return "conversation";
       const target=source.target;
       if(!["worker_progress","worker_result","native_question"].includes(source.kind) || !target
@@ -1080,8 +1083,13 @@ window.Conversation = (() => {
         else if(key&&action==="mute"){if(mutedSessions.has(key))mutedSessions.delete(key);else if(mutedSessions.size<256)mutedSessions.add(key);}
         else if(key&&action==="solo"){if(soloSessions.has(key))soloSessions.delete(key);else if(soloSessions.size<256)soloSessions.add(key);mutedSessions.clear();}
         audioFilterChanged();
-      },onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();}
+      },onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
+      // Topic-history replies use this conversation's single player, voice and
+      // Listen permission. The press is the only thing that requests audio.
+      listen:{allowed:()=>canListen&&!readOnly,state:source=>listenState(source),
+        start:source=>{syncWorkspaceAudio();return listenSource({...source,audio_scope:workspaceAudioScope??null});}}
     }):undefined;
+    syncWorkspaceListen=()=>workspace?.syncListen?.();
     function inputReference(){
       if(replyFocus)return replyFocus.reference;
       const selection=workspace?.capture();
@@ -1783,20 +1791,18 @@ window.Conversation = (() => {
     // last aligned word or segment boundary, never transcript text or a hearing claim.
     const speechPositions=new Map();let positionBinding;
     const positionKey=()=>"interaction-speech-position:"+binding;
-    function positionLabel(card){
-      const skipping=active && !active.segmentEnded && !voiceSuspended && (active.auto && !audio.paused || requestAbort) && sameMessage(active.source,card.source);
-      const saved=speechPositions.get(card.source.id);
-      card.listen.textContent=skipping?"Skip":saved?.revision===card.source.revision?"Resume audio":"Listen";
-      card.listen.title=skipping?"Skip the rest of this reply and continue the queue":saved?.revision===card.source.revision?"Resume from the saved word or segment boundary; part of a word may repeat":"Listen to this reply";
+    function listenState(source){
+      const skipping=active && !active.segmentEnded && !voiceSuspended && (active.auto && !audio.paused || requestAbort) && sameMessage(active.source,source);
+      return skipping?"skip":speechPositions.get(source.id)?.revision===source.revision?"resume":"listen";
     }
+    function positionLabel(card){window.ReplyListen.apply(card.listen,listenState(card.source));}
     function playbackLabels(){
       for(const card of cards.values())positionLabel(card);
       for(const card of progressCards.values()){
         const original=cards.get(card.source);if(!original || original.source.revision!==card.revision)continue;
-        card.listen.textContent=original.listen.textContent;
-        card.listen.title=original.listen.title;
-        card.listen.setAttribute("aria-label",`${original.listen.textContent} update`);
+        window.ReplyListen.apply(card.listen,listenState(original.source),text=>`${text} update`);
       }
+      syncWorkspaceListen();
     }
     async function skipReply(){
       const selected=active;if(!selected || captureBusy)return;
@@ -1827,7 +1833,7 @@ window.Conversation = (() => {
       }catch{}
     }
     function forgetPosition(source){
-      if(speechPositions.delete(source.id)){if(savePositions())liveSpeech?.canonicalSaved(source);const card=cards.get(source.id);if(card)positionLabel(card);}
+      if(speechPositions.delete(source.id)){if(savePositions())liveSpeech?.canonicalSaved(source);const card=cards.get(source.id);if(card)positionLabel(card);syncWorkspaceListen();}
     }
     function rememberPosition(){
       if(!active || active.verifying || !blobUrl)return;
@@ -1849,7 +1855,7 @@ window.Conversation = (() => {
       speechPositions.delete(source.id);speechPositions.set(source.id,{source:source.id,revision:source.revision,offset});
       while(speechPositions.size>24)speechPositions.delete(speechPositions.keys().next().value);
       if(savePositions())liveSpeech?.canonicalSaved(source);
-      const card=cards.get(source.id);if(card)positionLabel(card);
+      const card=cards.get(source.id);if(card)positionLabel(card);syncWorkspaceListen();
     }
     function rememberLiveCursor(cursor){
       if(!cursor)return;
@@ -2101,13 +2107,19 @@ window.Conversation = (() => {
       return api(`interaction/part?${query}`);
     }
     function listenCard(card) {
-      if(readOnly || captureBusy || card.listen.disabled)return;
-      if(active && !active.segmentEnded && !voiceSuspended && (active.auto && !audio.paused || requestAbort) && sameMessage(active.source,card.source))return skipReply();
-      const saved=speechPositions.get(card.source.id);
-      if(active?.source.id===card.source.id && active.source.revision===card.source.revision && blobUrl && !audio.ended && (!saved || saved.offset>=active.offset)){
+      if(card.listen.disabled)return;
+      return listenSource(card.source);
+    }
+    // One explicit Listen path for timeline cards and topic-history replies:
+    // Skip while it plays, resume a held segment, or start at the saved boundary.
+    function listenSource(source) {
+      if(readOnly || captureBusy)return;
+      if(active && !active.segmentEnded && !voiceSuspended && (active.auto && !audio.paused || requestAbort) && sameMessage(active.source,source))return skipReply();
+      const saved=speechPositions.get(source.id);
+      if(active?.source.id===source.id && active.source.revision===source.revision && blobUrl && !audio.ended && (!saved || saved.offset>=active.offset)){
         continueSpeech();voiceSuspended=false;voiceStatus();return startPlayback();
       }
-      return listenTo(card.source,saved?.revision===card.source.revision?saved.offset:0);
+      return listenTo(source,saved?.revision===source.revision?saved.offset:0);
     }
     const matrixAddress=String.raw`dm:(?:being|identity):v[0-9]+:[A-Za-z0-9_-]+(?:/embodiment:[a-f0-9-]{36})?`;
     const machineRoute=new RegExp(`^${matrixAddress} → ${matrixAddress}(?: · [0-9]+/[0-9]+)?\r?\n(?:\r?\n|↩ )`);
@@ -2309,6 +2321,7 @@ window.Conversation = (() => {
       showResponseDraft(value.response_draft);
       if(active?.auto && !audio.paused && !active.verifying)prefetchNext(active);
       for (const card of cards.values()) card.listen.hidden = !canListen || card.technicalVisibility;
+      syncWorkspaceListen();
       // Recent metadata may jump ahead of a backlog still being read forward.
       if (direction === "after" || (rememberHistory && !initialized)) {
         newest.delivery = Math.max(newest.delivery, value.newest.delivery);

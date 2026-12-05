@@ -71,9 +71,13 @@ def load_profile(path):
     required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
-                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease"}
+                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
+    if "strictMcpConfig" in profile and not isinstance(profile["strictMcpConfig"], bool):
+        raise ValueError("Console strict MCP selection must be true or false")
+    if "mcpServers" in profile:
+        validate_extra_servers(profile["mcpServers"])
     profile["topicId"] = cmw.topic_key(profile["topicId"])
     for key in ("binary", "home", "workspace"):
         if not os.path.isabs(profile[key]):
@@ -83,6 +87,39 @@ def load_profile(path):
     if "workspaceLease" in profile and not isinstance(profile["workspaceLease"], bool):
         raise ValueError("Console workspace lease must be true or false")
     return profile, hashlib.sha256(b"claude-console/v1\n" + raw).hexdigest()
+
+
+# Names the console derives from dedicated profile fields; extra servers cannot
+# shadow them.
+RESERVED_SERVERS = frozenset({"hmk", "matrix_foundation", "matrix_chat", "matrix", "gateway"})
+SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def validate_extra_servers(servers):
+    """Owner-selected additional MCP servers, e.g. those of the Codex profile
+    this console replaces. Stdio commands are absolute; remote ones https."""
+    if not isinstance(servers, dict) or len(servers) > 16:
+        raise ValueError("Invalid console MCP servers")
+    for name, server in servers.items():
+        if not isinstance(name, str) or not SERVER_NAME.fullmatch(name) or name in RESERVED_SERVERS:
+            raise ValueError("Invalid console MCP server name")
+        if not isinstance(server, dict):
+            raise ValueError("Invalid console MCP server")
+        kind = server.get("type", "stdio")
+        if kind == "stdio":
+            args, env = server.get("args", []), server.get("env", {})
+            if (not server.keys() <= {"type", "command", "args", "env"}
+                    or not isinstance(server.get("command"), str) or not os.path.isabs(server["command"])
+                    or not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+                    or not isinstance(env, dict)
+                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+                raise ValueError("Invalid console stdio MCP server")
+        elif kind in ("http", "sse"):
+            if (not server.keys() <= {"type", "url"} or not isinstance(server.get("url"), str)
+                    or not server["url"].startswith("https://")):
+                raise ValueError("Invalid console remote MCP server")
+        else:
+            raise ValueError("Invalid console MCP server type")
 
 
 class Bridge:
@@ -907,7 +944,7 @@ def trust_workspace(config, workspace):
 
 
 def hooks_settings(state):
-    hook = [sys.executable, "-B", str(Path(__file__).with_name("console-hook.py")), str(state / "events.jsonl")]
+    hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
     # Dialog tools wait for an answer at the terminal, which nobody watches;
@@ -918,13 +955,16 @@ def hooks_settings(state):
 
 
 
-def launch_command(profile, native, resume, state, start, controller):
+def write_settings(state):
     settings = state / "settings.json"
     settings.write_text(json.dumps(hooks_settings(state)))
     settings.chmod(0o600)
-    prompt_parts = [part for part in (start.get("standingIdentity"), start.get("sessionInstructions"))
-                    if isinstance(part, str) and part.strip()]
-    options = ["--append-system-prompt", "\n\n".join(prompt_parts)] if prompt_parts else []
+    return settings
+
+
+def launch_command(profile, native, resume, state, start):
+    settings = write_settings(state)
+    options = system_prompt_options(start)
     skills = profile.get("sharedSkillsDirectory")
     if skills:
         plugin = state / "shared-skills"
@@ -934,7 +974,11 @@ def launch_command(profile, native, resume, state, start, controller):
         if not link.is_symlink():
             link.symlink_to(skills)
         options.extend(("--plugin-dir", str(plugin)))
-    mcp_args, _ = mcp_config(profile, state, controller)
+    mcp_args, _ = mcp_config(profile, state)
+    if profile.get("strictMcpConfig") is True:
+        # Only the servers selected here; a pool slot's own configuration
+        # directory cannot add or replace one.
+        mcp_args = [*mcp_args, "--strict-mcp-config"]
     command = [profile["binary"], "--resume" if resume else "--session-id", native,
                "--model", profile["model"], "--settings", str(settings),
                "--permission-mode", "bypassPermissions", *mcp_args, *options]
@@ -944,8 +988,49 @@ def launch_command(profile, native, resume, state, start, controller):
 
 
 
-def mcp_config(profile, state, controller):
+def system_prompt_options(start):
+    """The standing identity at the rank Gateway selected. Identity-first
+    topics get it as the system prompt itself, as the SDK and Code Mode
+    workers do; otherwise it leads the appended instructions."""
+    identity = start.get("standingIdentity")
+    identity = identity if isinstance(identity, str) and identity.strip() else None
+    instructions = start.get("sessionInstructions")
+    instructions = instructions if isinstance(instructions, str) and instructions.strip() else None
+    if identity and start.get("standingIdentityFirst") is True:
+        return ["--system-prompt", identity, *(["--append-system-prompt", instructions] if instructions else [])]
+    parts = [part for part in (identity, instructions) if part]
+    return ["--append-system-prompt", "\n\n".join(parts)] if parts else []
+
+
+def adapter_link(state):
+    """Point the console's stable adapter path at the release serving this turn.
+
+    Claude reads its settings and mcp.json when the console starts, and the
+    console then outlives Gateway rollouts. Naming a release directory there
+    would pin its hooks and MCP servers to that release for its whole life, so
+    both name this link instead and every turn repoints it at the serving
+    release.
+    """
+    link = state / "adapter"
+    target = str(Path(__file__).resolve().parent)
+    try:
+        if os.readlink(link) == target:
+            return link
+    except FileNotFoundError:
+        pass
+    staged = state / f".adapter.{os.getpid()}"
+    staged.unlink(missing_ok=True)
+    os.symlink(target, staged)
+    os.replace(staged, link)
+    return link
+
+
+def mcp_config(profile, state):
+    """Write the console's MCP config; it never names a release directory."""
+    adapter = adapter_link(state)
     servers = {}
+    for name, server in (profile.get("mcpServers") or {}).items():
+        servers[name] = {"type": "stdio", **server} if server.get("type", "stdio") == "stdio" else dict(server)
     binding = profile.get("sharedDmk")
     if binding:
         data = cmw.private_bytes(binding["bindingFile"])
@@ -975,13 +1060,12 @@ def mcp_config(profile, state, controller):
         status_config.write_text(json.dumps({"command": status_command, "body": profile["body"]}))
         status_config.chmod(0o600)
         servers["matrix"] = {"type": "stdio", "command": sys.executable,
-                             "args": ["-B", str(Path(__file__).with_name("console-status-mcp.py")), str(status_config)]}
-    if controller:
-        servers["gateway"] = {"type": "stdio", "command": sys.executable,
-                              "args": ["-B", str(Path(__file__).with_name("code-mode-mcp.py")),
-                                       str(state / "controller.sock")]}
-    if not servers:
-        return [], []
+                             "args": ["-B", str(adapter / "console-status-mcp.py"), str(status_config)]}
+    # Always present: the socket exists only while a Gateway turn grants the
+    # controller, so a console started by a turn without it still has the tool
+    # when a later turn grants it.
+    servers["gateway"] = {"type": "stdio", "command": sys.executable,
+                          "args": ["-B", str(adapter / "code-mode-mcp.py"), str(state / "controller.sock")]}
     config = state / "mcp.json"
     config.write_text(json.dumps({"mcpServers": servers}))
     config.chmod(0o600)
@@ -1003,6 +1087,20 @@ def events_since(state, offset):
         except ValueError:
             pass
     return rows, offset + end
+
+
+def refresh_console_config(console, profile):
+    """Move a living console's hooks and MCP config to the release serving this turn.
+
+    Hooks run through the stable link, so they follow it at once. A running
+    console keeps the MCP servers it started with; the refreshed config takes
+    effect when Claude next starts one. A failure here never refuses the turn.
+    """
+    try:
+        write_settings(console.state)
+        mcp_config(profile, console.state)
+    except (OSError, ValueError) as error:
+        print(f"Console MCP config refresh failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
 
 def ensure_forwarder(console, profile):
@@ -1636,7 +1734,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         if (start.get("ownerAccountContinuation") is True or restart
                 or console_workspace(console) not in (None, workspace) or console.running_session() != native or not console.owned_server()):
             trust_workspace(config, workspace)
-            launch = launch_command(profile, native, transcript.exists(), console.state, start, controller)
+            launch = launch_command(profile, native, transcript.exists(), console.state, start)
             console.start(launch, workspace, env)
             try:
                 console.ready(code_mode=profile.get("codeMode") is True)
@@ -1647,7 +1745,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             (console.state / "workspace").write_text(workspace)
             if profile.get("codeMode") is True and native_code_mode(transcript, native) == "ordinary":
                 print("Claude confirms ordinary tools in this existing native session.", file=sys.stderr, flush=True)
-
+        else:
+            refresh_console_config(console, profile)
         ensure_forwarder(console, profile)
         if quota_resume:
             # A living console continues natively at the reset; its forwarder

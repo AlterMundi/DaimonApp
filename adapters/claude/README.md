@@ -868,6 +868,19 @@ and standing identity are unchanged. Acknowledgements, native goal commands
 and console slash commands never carry it. See
 [Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md).
 
+### Console MCP servers and identity rank
+
+A console profile can add `"mcpServers"`: up to sixteen extra servers, by name,
+in Claude's MCP form (stdio with an absolute `command`, `args` and `env`, or
+`{"type": "http", "url": "https://…"}`). Names the console derives from its
+own fields (`hmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
+are refused. `"strictMcpConfig": true` launches with `--strict-mcp-config`,
+so only the selected servers load, whichever pool slot serves the turn.
+A topic in `claude_identity_first_topics` receives the standing identity as
+the console's system prompt, with the session instructions appended, as the
+SDK and Code Mode workers do. See
+[Moving Codex-by-default topics to Claude](../../docs/topic-harness-migration.md#the-integrating-conversation).
+
 ### Console selection and shared workspaces
 
 `~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the
@@ -877,6 +890,22 @@ profile refuses with `console_topic_mismatch`. With `"workspaceLease": true` in 
 profile (default off), a console work turn holds an exclusive lease on its
 workspace. While another topic's console works in the same checkout, a human
 original is committed and waits for the workspace instead of being refused.
+
+### Console hooks, MCP servers and Gateway rollouts
+
+A resident console outlives Gateway rollouts, and Claude reads its settings and
+`mcp.json` only when the console starts. Both therefore name the console's
+stable link `<state>/adapter`, never a release directory. Every turn repoints
+that link at the release serving the turn and rewrites both files, so hooks
+follow the serving release at once and MCP servers do when Claude next starts
+them. Old release directories are then free to remove.
+
+The `gateway` MCP server is always configured. Its `controller.sock` exists
+only while a Gateway turn that grants the controller is open in the console.
+Native work that continues after the turn settles (background agents, task
+notifications, goal check-ins) has no controller; a call then answers that no
+turn holds the controller and that nothing was sent, rather than an
+unconfirmed outcome.
 
 ### Handoff acknowledgement
 

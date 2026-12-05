@@ -151,6 +151,44 @@ work should use separate checkouts.
 - Observer refresh is a model call made through the owner's existing
   `/interaction observe` route; the tool only detects that it is needed.
 
+## The integrating conversation
+
+The general conversation is never planned by this tool (`unclear` or
+`codex-deliberate`). `entry-readiness` reads what moving it to a Claude
+Code Mode console would keep, without planning, seeding or staging:
+
+```sh
+python3 -B scripts/topic_harness_migration.py entry-readiness --config "$gateway_toml" \
+  --profile "$entry_console_profile" --codex-config ~/.codex/config.toml --skills-root ~/.agents/skills
+```
+
+It reports the Codex goal and Gateway goal loop of the entry (an active goal
+is not ready), the continuity seed for its whole history (turns, bytes, seed
+size against the 32 KiB bound, exchanges omitted, Observer card), standing
+identity selection, the Claude worker flags, uncertain originals, the console
+profile (session key, Code Mode, workspace, account pool or pinned slot) and
+MCP/skills parity.
+
+`parity` compares the Codex profile's MCP servers and skill roots with a
+console profile by name only. `hmk`, `matrix_foundation` and `matrix` map to
+`sharedDmk`, `matrixFoundation` and `matrixMessaging`; every other enabled
+server must be carried in the profile's `mcpServers` or excluded with
+`--exclude-server` as an owner decision. `carry-servers --output FILE` writes
+those entries, with their commands and environment, to a private file only.
+Parity also requires `strictMcpConfig`, so a pool slot's own configuration
+directory cannot change the console's servers.
+
+`scripts/integrator_claude_qualification.py` builds a disposable general
+conversation (6200 synthetic exchanges, Codex MCP servers, paused goal,
+skills, console profile, two-slot account pool) and exercises the console
+launch, seed bound and placement, goal preservation, pool pinning and
+attachment references. It reports the Gateway duties that a Claude-served
+entry cannot perform yet as gaps with their code paths: entry routing,
+mailbox intake, the mandatory echo of the entry's own exchanges, heartbeat
+attention, the full integrator controller, returns to the general
+conversation, goal controls, steer, voice and files, and an Observer card for
+the entry. Keep the general conversation on Codex until those pass.
+
 ## Rollout
 
 Qualify on a disposable topic first, including the seed delivery through the

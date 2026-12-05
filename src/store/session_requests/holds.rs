@@ -394,9 +394,26 @@ fn conditions_ready(
             }
             HoldCondition::Capacity { .. } if !observed_capacity => return Ok(false),
             HoldCondition::Capacity { .. } => {}
+            HoldCondition::Idle { .. } => {
+                let child = instruction_on(conn, &hold.target_instruction, hold.human)?;
+                if target_turn_running_on(conn, child.target)? {
+                    return Ok(false);
+                }
+            }
         }
     }
     Ok(true)
+}
+
+/// A topic is busy while Gateway marks it busy or holds a running turn for it.
+fn target_turn_running_on(conn: &Connection, target: SessionKey) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=?1 AND s.thread_id=?2
+           AND (s.busy!=0 OR EXISTS(SELECT 1 FROM turns t
+                WHERE t.session_id=s.id AND t.status='running')))",
+        params![target.chat_id, target.thread_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// An operator decision is structured Gateway evidence. It does not impersonate
