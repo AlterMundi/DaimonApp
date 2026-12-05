@@ -1137,6 +1137,12 @@ ordinary console. The SDK validates an older restricted turn against its exact
 account, body, workspace and instructions even when the topic and worker
 directories are already the same.
 
+If a resident collector exits after a human original and without a result,
+Gateway checks once for an exact finished native answer before releasing the
+topic. A matching terminal chain can recover the reply in place, including when
+the broker recorded complete controller call/reply pairs. A second native input
+or incomplete evidence leaves the outcome unresolved.
+
 A legacy Code Mode attempt can retain an uncertain reply after the console
 has confirmed a targeted interruption. The local owner can run
 `--control CONFIG input reconcile-claude-console-interrupt INSTRUCTION` for the

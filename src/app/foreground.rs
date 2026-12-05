@@ -3691,6 +3691,30 @@ pub(super) async fn run_routed_portable(
     if let Some(steering) = steering {
         steering.resolve(&outcome)?;
     }
+    #[cfg(target_os = "linux")]
+    if engine == ForegroundEngine::Claude
+        && config.resident_worker.is_some()
+        && human_authored
+        && !forwarded
+        && !super::routing::relayed(input)
+        && !input.text.trim_start().starts_with('/')
+        && outcome.is_null()
+        && deliveries.is_empty()
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+    {
+        // Reconcile an already finished native answer before advancing the
+        // topic. The owner receipt path requires the retired broker's exact
+        // original and the native terminal chain; it never submits input.
+        match recover_claude_console(app, input.human_id, &input.id, "--console-terminal-receipt")
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(local_turn=local, cause=%error, "No exact Claude terminal receipt for automatic recovery")
+            }
+        }
+    }
     notice_routed_outcome(app, input, local, human_authored, direct_original)?;
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
