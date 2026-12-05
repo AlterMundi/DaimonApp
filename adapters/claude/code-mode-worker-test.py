@@ -1593,6 +1593,32 @@ class ConsoleEntryProfile(unittest.TestCase):
             del profile["strictMcpConfig"]
             self.assertNotIn("--strict-mcp-config", console.launch_command(profile, str(uuid4()), False, state, {}))
 
+    def test_a_pooled_console_loads_only_the_canonical_plugins(self):
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-entry-") as root:
+            base = Path(root)
+            state, profile_dir, slot = base / "state", base / "claude-profile", base / "ai002" / "config"
+            for path in (state, profile_dir, slot):
+                path.mkdir(parents=True, mode=0o700)
+            (base / "pool-state").mkdir(mode=0o700)
+            (profile_dir / "settings.json").write_text(json.dumps({"enabledPlugins": {"lsp-a@m": True}}))
+            (slot / "settings.json").write_text(json.dumps({"enabledPlugins": {"lsp-x@m": True}}))
+            pool = base / "pool.json"
+            pool.write_text(json.dumps({"binary": "/usr/bin/claude", "stateDirectory": str(base / "pool-state"),
+                                        "accounts": [{"email": "a@example.invalid",
+                                                      "configurationDirectory": str(slot)}]}))
+            pool.chmod(0o600)
+            profile = dict(binary="/usr/bin/claude", home=root, workspace=root, topicId="28", model="fixture",
+                           subscriptionEmail="a@example.invalid", body={}, matrixStatusCommand=["/usr/bin/true"],
+                           accountPoolFile=str(pool), configurationDirectory=str(slot))
+            command = console.launch_command(profile, str(uuid4()), False, state, {})
+            settings = json.loads(Path(command[command.index("--settings") + 1]).read_text())
+            self.assertEqual(settings["enabledPlugins"], {"lsp-a@m": True, "lsp-x@m": False})
+            self.assertIn("Stop", settings["hooks"])
+            (profile_dir / "settings.json").unlink()
+            command = console.launch_command(profile, str(uuid4()), False, state, {})
+            self.assertNotIn("enabledPlugins", json.loads(Path(command[command.index("--settings") + 1]).read_text()))
+
     def test_profile_refuses_unsafe_extra_servers(self):
         console = load_console()
         with TemporaryDirectory(prefix="claude-console-entry-") as root:

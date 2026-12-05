@@ -274,7 +274,7 @@ class BrokerTest(unittest.TestCase):
             login = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
                      "email": "7@example.invalid", "subscriptionType": "max"}
             done = pooler.enroll(str(path), "ai007", config, authenticate=lambda *_: login)
-            self.assertEqual(done, {"slot": "ai007", "enrolled": True, "plan": "max"})
+            self.assertEqual(done, {"slot": "ai007", "enrolled": True, "plan": "max", "profile": "unconfigured"})
             self.assertNotIn("example.invalid", json.dumps(done))
             pool = pooler.load_pool(str(path))
             self.assertEqual([a["slot"] for a in pool["accounts"]], ["ai001", "ai007"])
@@ -283,6 +283,73 @@ class BrokerTest(unittest.TestCase):
                              "already_enrolled")
             with self.assertRaises(ValueError):
                 pooler.prepare_slot(str(path), "ai007")
+
+    def test_one_canonical_profile_reaches_every_slot_without_touching_logins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            path = Path(directory) / "pool.json"
+            private_write(path, json.dumps(slots.pool).encode())
+            first, second = (Path(a["configurationDirectory"]) for a in slots.pool["accounts"])
+            def install(config, plugins):
+                private_write(config / "settings.json", json.dumps(
+                    {"enabledPlugins": {f"{p}@market": True for p in plugins}}).encode())
+                private_write(config / "plugins" / "installed_plugins.json", json.dumps({"version": 2, "plugins": {
+                    f"{p}@market": [{"installPath": str(config / "plugins" / "cache" / "market" / p / "1.0.0")}]
+                    for p in plugins}}).encode())
+                for p in plugins:
+                    private_write(config / "plugins" / "cache" / "market" / p / "1.0.0" / "plugin.json", p.encode())
+            install(first, ["lsp-a", "lsp-b"])
+            install(second, ["lsp-a", "lsp-c"])
+            for config in (first, second):
+                private_write(config / ".credentials.json", b"login-" + config.parent.name.encode())
+            private_write(second / "skills" / "local-only" / "SKILL.md", b"x")
+            private_write(second / "skills" / "synced" / "org" / "pdf" / "SKILL.md", b"provider")
+            private_write(second / "CLAUDE.md", b"account instructions")
+            pooler.prepare_slot(str(path), "ai009")
+            with self.assertRaises(ValueError):
+                pooler.sync_profile(str(path))
+            self.assertIsNone(pooler.session_plugins(str(path), str(second)))
+
+            result = pooler.sync_profile(str(path), seed=str(first))
+            self.assertEqual([s["slot"] for s in result["slots"]], ["ai001", "ai002", "ai009"])
+            self.assertTrue(all(s["drift"] == [] for s in result["slots"]))
+            self.assertNotIn(directory, json.dumps(result))
+            prepared = Path(directory) / "ai009" / "config"
+            for config in (second, prepared):
+                self.assertEqual(json.loads((config / "settings.json").read_text()),
+                                 json.loads((first / "settings.json").read_text()))
+                installed = json.loads((config / "plugins" / "installed_plugins.json").read_text())["plugins"]
+                self.assertEqual(sorted(installed), ["lsp-a@market", "lsp-b@market"])
+                self.assertTrue(installed["lsp-b@market"][0]["installPath"].startswith(str(config) + "/"))
+                self.assertFalse((config / "plugins" / "cache" / "market" / "lsp-c").exists())
+                self.assertEqual(oct(os.stat(config / "settings.json").st_mode & 0o777), "0o600")
+            self.assertEqual((second / ".credentials.json").read_bytes(), b"login-ai002")
+            self.assertFalse((prepared / ".credentials.json").exists())
+            self.assertFalse((second / "CLAUDE.md").exists())
+            self.assertFalse((second / "skills" / "local-only").exists())
+            self.assertTrue((second / "skills" / "synced" / "org" / "pdf" / "SKILL.md").exists())
+            self.assertEqual(len(list((second / ".profile-quarantine").glob("*/CLAUDE.md"))), 1)
+
+            pool = pooler.load_pool(str(path))
+            profile = pooler.canonical_profile(pool, str(path))
+            self.assertTrue(pooler.report(pool, profile=profile)["profileConsistent"])
+            private_write(second / "plugins" / "cache" / "market" / "lsp-b" / "1.0.0" / "plugin.json", b"changed")
+            private_write(second / "agents" / "extra.md", b"x")
+            drifted = pooler.report(pool, profile=profile)
+            self.assertFalse(drifted["profileConsistent"])
+            self.assertEqual(drifted["slots"][1]["profileDrift"],
+                             ["plugins/cache/market/lsp-b", "extra:agents"])
+            self.assertNotIn(directory, json.dumps(drifted))
+            self.assertEqual(pooler.session_plugins(str(path), str(second)),
+                             {"lsp-a@market": True, "lsp-b@market": True})
+            install(second, ["lsp-c"])
+            self.assertEqual(pooler.session_plugins(str(path), str(second)),
+                             {"lsp-a@market": True, "lsp-b@market": True, "lsp-c@market": False})
+            again = pooler.sync_profile(str(path))
+            self.assertIn("settings.json", again["slots"][1]["changed"])
+            self.assertTrue(pooler.report(pool, profile=profile)["profileConsistent"])
+            self.assertEqual(pooler.prepare_slot(str(path), "ai010")["profile"], "synced")
+            self.assertTrue((Path(directory) / "ai010" / "config" / "settings.json").is_file())
 
     def test_pool_file_accepts_deployed_continuations_and_rejects_bad_slots(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -26,6 +26,15 @@ from uuid import UUID
 WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 SLOT = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ACCOUNT_FIELDS = {"email", "configurationDirectory", "expiresAt", "drainingAt", "slot"}
+# The account-independent profile every slot receives. A slot's login
+# (.credentials.json), its account record (.claude.json), history and the
+# provider-synced organization content are never part of it.
+PROFILE_FILES = ("settings.json", "plugins/installed_plugins.json", "plugins/known_marketplaces.json")
+PROFILE_TREES = ("plugins/cache", "plugins/marketplaces")
+# Account-local sources Claude would add to a session; sync-profile moves them
+# aside so a slot cannot add instructions, agents, commands or skills.
+PROFILE_EXTRAS = ("CLAUDE.md", "agents", "commands", "hooks", "output-styles", ".mcp.json")
+PROVIDER_SKILLS = {"synced", ".trash"}
 # Sessions touched within the short window count as live load on their slot.
 ACTIVE_SECONDS = 5 * 3600
 
@@ -56,8 +65,9 @@ def load_pool(path):
     pool = json.loads(private_file(path))
     required = {"binary", "stateDirectory", "accounts"}
     if (not isinstance(pool, dict) or not required <= pool.keys()
-            or not pool.keys() <= required | {"continuations", "failover"}
+            or not pool.keys() <= required | {"continuations", "failover", "profileDirectory"}
             or not Path(pool["binary"]).is_absolute()
+            or not Path(pool.get("profileDirectory", "/")).is_absolute()
             or not 1 <= len(pool["accounts"]) <= 32
             or pool.get("failover", False) not in (True, False)):
         raise ValueError("Invalid Claude account pool")
@@ -466,8 +476,12 @@ def record_usage(pool, native, observations, now=None):
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
 
 
-def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status):
-    """Per-slot usage and state. Contains slot names only, never accounts."""
+def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status, profile=None):
+    """Per-slot usage and state. Contains slot names only, never accounts.
+
+    With a canonical `profile`, each slot also reports whether what it would
+    add to a session (settings, plugins, local skills, MCP servers) drifted.
+    """
     now = int(time.time()) if now is None else now
     home = home or str(Path.home())
     named(pool)
@@ -503,6 +517,11 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status)
             for field in ("drainingAt", "expiresAt"):
                 if field in account:
                     entry[field] = account[field]
+            if profile is not None and account["configurationDirectory"] is not None:
+                drift = profile_drift(profile, account["configurationDirectory"])
+                entry["profile"] = "drift" if drift else "in_sync"
+                if drift:
+                    entry["profileDrift"] = drift
             if verify:
                 auth = authenticate(pool["binary"], account["configurationDirectory"], home, home)
                 entry["login"] = ("valid" if first_party(auth) and auth.get("email") == email
@@ -514,8 +533,11 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status)
             slots.append(entry)
         transitions = [dict(zip(("origin", "target", "reason", "at"), row)) for row in db.execute(
             "SELECT origin,target,reason,at FROM transitions ORDER BY id DESC LIMIT 20")]
-    return {"observedAt": now, "failover": pool.get("failover", False), "slots": slots,
-            "recentTransitions": transitions}
+    result = {"observedAt": now, "failover": pool.get("failover", False), "slots": slots,
+              "recentTransitions": transitions}
+    if profile is not None:
+        result["profileConsistent"] = all(s.get("profile") != "drift" for s in slots)
+    return result
 
 
 def prepare_slot(pool_path, slot, root=None):
@@ -529,7 +551,11 @@ def prepare_slot(pool_path, slot, root=None):
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     for path in (base.parent, base):
         os.chmod(path, 0o700)
-    return {"slot": slot, "configurationDirectory": str(base)}
+    profile = canonical_profile(pool, pool_path)
+    if profile is not None:
+        copy_profile(profile, base)
+    return {"slot": slot, "configurationDirectory": str(base),
+            "profile": "synced" if profile is not None else "unconfigured"}
 
 
 def enroll(pool_path, slot, directory, *, home=None, expires_at=None, authenticate=auth_status):
@@ -562,14 +588,238 @@ def enroll(pool_path, slot, directory, *, home=None, expires_at=None, authentica
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-    return {"slot": slot, "enrolled": True, "plan": auth.get("subscriptionType")}
+    profile = canonical_profile(pool, pool_path)
+    if profile is not None:
+        copy_profile(profile, directory)
+    return {"slot": slot, "enrolled": True, "plan": auth.get("subscriptionType"),
+            "profile": "synced" if profile is not None else "unconfigured"}
+
+
+def profile_directory(pool, pool_path):
+    """The canonical profile: `profileDirectory` or `claude-profile` beside the pool file."""
+    return Path(pool.get("profileDirectory") or Path(pool_path).parent / "claude-profile")
+
+
+def relocated(value, source, target):
+    """Rewrite absolute paths a plugin index records under one config root to another."""
+    if isinstance(value, dict):
+        return {key: relocated(item, source, target) for key, item in value.items()}
+    if isinstance(value, list):
+        return [relocated(item, source, target) for item in value]
+    if isinstance(value, str) and (value == source or value.startswith(source + "/")):
+        return target + value[len(source):]
+    return value
+
+
+def profile_json(root, name, target):
+    """A profile file as the target would hold it; None when absent."""
+    path = Path(root) / name
+    if not path.is_file():
+        return None
+    value = relocated(json.loads(path.read_text()), str(root), str(target))
+    if name == "plugins/known_marketplaces.json" and isinstance(value, dict):
+        # Refresh times differ per slot without changing what a session loads.
+        value = {key: {k: v for k, v in item.items() if k != "lastUpdated"} if isinstance(item, dict) else item
+                 for key, item in value.items()}
+    return value
+
+
+def profile_units(root):
+    """Installed plugin versions and marketplaces by relative name."""
+    units = {}
+    cache = Path(root) / "plugins" / "cache"
+    for market in sorted(cache.iterdir()) if cache.is_dir() else ():
+        for plugin in sorted(market.iterdir()) if market.is_dir() else ():
+            units[f"plugins/cache/{market.name}/{plugin.name}"] = plugin
+    markets = Path(root) / "plugins" / "marketplaces"
+    for market in sorted(markets.iterdir()) if markets.is_dir() else ():
+        units[f"plugins/marketplaces/{market.name}"] = market
+    return {name: path for name, path in units.items() if not path.name.startswith(".profile-")}
+
+
+def tree_digest(path):
+    hasher = hashlib.sha256()
+    for root, dirs, files in os.walk(path):
+        dirs.sort()
+        for name in sorted(files):
+            item = Path(root) / name
+            hasher.update(str(item.relative_to(path)).encode() + b"\0")
+            hasher.update(os.readlink(item).encode() if item.is_symlink() else item.read_bytes())
+    return hasher.hexdigest()
+
+
+def same_unit(name, source, target):
+    if not target.exists():
+        return False
+    # A marketplace is a catalog clone the provider refreshes; only its presence
+    # reaches a session. Installed plugin versions must match byte for byte.
+    return name.startswith("plugins/marketplaces/") or tree_digest(source) == tree_digest(target)
+
+
+def profile_extras(directory):
+    """Account-local sources that would reach a session; names only."""
+    root = Path(directory)
+    extras = [name for name in PROFILE_EXTRAS if (root / name).exists()]
+    skills = root / "skills"
+    if skills.is_dir():
+        extras += [f"skills/{p.name}" for p in sorted(skills.iterdir()) if p.name not in PROVIDER_SKILLS]
+    try:
+        if json.loads((root / ".claude.json").read_text()).get("mcpServers"):
+            extras.append("mcpServers")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return extras
+
+
+def profile_drift(profile, directory):
+    """Names of profile items where a slot differs from the canonical profile."""
+    profile, target = Path(profile), Path(directory)
+    drift = [name for name in PROFILE_FILES
+             if profile_json(profile, name, target) != profile_json(target, name, target)]
+    expected, present = profile_units(profile), profile_units(target)
+    drift += [name for name, path in expected.items() if not same_unit(name, path, target / name)]
+    drift += [name for name in present if name not in expected]
+    return drift + [f"extra:{name}" for name in profile_extras(target)]
+
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".profile-")
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(value, out, indent=2)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def copy_profile(source, directory):
+    """Make a config directory hold exactly the profile at `source`.
+
+    Writes only profile items; credentials, account state and history are never
+    read or written. A replaced plugin tree is swapped in whole, so a running
+    session sees either the previous or the new version.
+    """
+    source, target = Path(source), Path(directory)
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    changed = []
+    for name in PROFILE_FILES:
+        value = profile_json(source, name, target)
+        if value == profile_json(target, name, target):
+            continue
+        if value is None:
+            (target / name).unlink()
+        else:
+            raw = relocated(json.loads((source / name).read_text()), str(source), str(target))
+            atomic_json(target / name, raw)
+        changed.append(name)
+    expected, present = profile_units(source), profile_units(target)
+    for name, path in expected.items():
+        if same_unit(name, path, target / name):
+            continue
+        place = target / name
+        place.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged = place.with_name(f".profile-{place.name}-{os.getpid()}")
+        shutil.rmtree(staged, ignore_errors=True)
+        shutil.copytree(path, staged, symlinks=True)
+        retired = place.with_name(f".profile-retired-{place.name}-{os.getpid()}")
+        if place.exists():
+            os.replace(place, retired)
+        os.replace(staged, place)
+        shutil.rmtree(retired, ignore_errors=True)
+        changed.append(name)
+    for name in present:
+        if name not in expected:
+            shutil.rmtree(target / name)
+            changed.append(name)
+    extras = [name for name in profile_extras(target) if name != "mcpServers"]
+    if extras:
+        aside = target / ".profile-quarantine" / str(int(time.time()))
+        aside.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in extras:
+            (aside / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.replace(target / name, aside / name)
+        changed += [f"quarantined:{name}" for name in extras]
+    return changed
+
+
+def canonical_profile(pool, pool_path):
+    profile = profile_directory(pool, pool_path)
+    return profile if (profile / "settings.json").is_file() else None
+
+
+def profile_targets(pool, pool_path):
+    """Enrolled slots plus prepared, not yet enrolled slot directories."""
+    targets, seen = [], set()
+    for account in named(pool)["accounts"]:
+        if account["configurationDirectory"] is not None:
+            targets.append((account["slot"], account["configurationDirectory"]))
+    root = Path(pool_path).parent
+    for entry in sorted(root.iterdir()):
+        config = entry / "config"
+        if SLOT.fullmatch(entry.name) and config.is_dir() and not config.is_symlink():
+            targets.append((entry.name, str(config)))
+    result = []
+    for slot, directory in targets:
+        resolved = str(Path(directory).resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            result.append((slot, directory))
+    return result
+
+
+def sync_profile(pool_path, seed=None):
+    """Copy one canonical profile into every slot. Reports slot and item names only."""
+    pool = load_pool(pool_path)
+    profile = profile_directory(pool, pool_path)
+    if seed is not None:
+        profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(profile, 0o700)
+        copy_profile(private_directory(seed), profile)
+    if canonical_profile(pool, pool_path) is None:
+        raise ValueError("No canonical Claude profile; seed one with --seed")
+    slots = []
+    for slot, directory in profile_targets(pool, pool_path):
+        changed = copy_profile(profile, private_directory(directory))
+        slots.append({"slot": slot, "changed": changed, "drift": profile_drift(profile, directory)})
+    return {"slots": slots}
+
+
+def session_plugins(pool_path, directory):
+    """The enabledPlugins a session passes so only the canonical plugins load.
+
+    Any plugin a slot names that the canonical profile does not enable is
+    switched off explicitly. None when no canonical profile exists.
+    """
+    pool = load_pool(pool_path)
+    profile = canonical_profile(pool, pool_path)
+    if profile is None:
+        return None
+    canonical = json.loads((profile / "settings.json").read_text()).get("enabledPlugins") or {}
+    enabled = {name: value is True for name, value in canonical.items()}
+    if directory:
+        for name, key in (("settings.json", "enabledPlugins"), ("plugins/installed_plugins.json", "plugins")):
+            try:
+                names = json.loads((Path(directory) / name).read_text()).get(key) or {}
+            except (OSError, ValueError, AttributeError):
+                continue
+            for plugin in names:
+                enabled.setdefault(plugin, False)
+    return enabled
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll"}:
+    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile"}:
         operation, path = argv[1], argv[2]
         if operation == "report":
-            print(json.dumps(report(load_pool(path), verify="--verify" in argv[3:]), indent=1))
+            pool = load_pool(path)
+            print(json.dumps(report(pool, verify="--verify" in argv[3:],
+                                    profile=canonical_profile(pool, path)), indent=1))
+        elif operation == "sync-profile":
+            seed = argv[argv.index("--seed") + 1] if "--seed" in argv[3:] else None
+            print(json.dumps(sync_profile(path, seed=seed), indent=1))
         elif operation == "prepare-slot":
             print(json.dumps(prepare_slot(path, argv[3])))
         else:

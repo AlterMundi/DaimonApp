@@ -18,7 +18,10 @@ for example `ai003`.
   and `rotation.sqlite3` in its `stateDirectory`. Every Claude worker on the
   host calls it and serializes on one immediate SQLite transaction.
   Operations: `select`, `handoff`, `observe`, `limit`, `report`,
-  `prepare-slot` and `enroll`.
+  `prepare-slot`, `enroll` and `sync-profile`.
+- **One profile for every slot.** Which account serves a session must not
+  change its skills, plugins or MCP servers. See
+  [Canonical slot profile](#canonical-slot-profile).
 - **Assignment.** A native Claude session is pinned to one slot. Topic turns
   of the SDK worker select through the broker. Native subagents run inside
   their parent session's process and use its slot.
@@ -84,6 +87,41 @@ For each slot the report gives `state` (`available`, `limited`,
 lists recent transitions by slot name. With `--verify`, `login` is
 `valid`, `missing` or `other_account`, and `plan` is the subscription
 type. The report contains no account names, paths or credential data.
+
+When a canonical profile exists, each slot also has `profile` (`in_sync` or
+`drift`) and, on drift, `profileDrift`: the item names that differ, such as
+`settings.json`, `plugins/cache/<market>/<plugin>`, or `extra:<name>` for an
+account-local source (`CLAUDE.md`, `agents`, `commands`, `hooks`,
+`output-styles`, `.mcp.json`, a local `skills/<name>`, or `mcpServers` in
+the account record). `profileConsistent` is false when any slot drifted.
+
+## Canonical slot profile
+
+One private directory, `claude-profile` beside the pool file (or the pool's
+optional absolute `profileDirectory`), holds the account-independent profile:
+`settings.json`, `plugins/installed_plugins.json`,
+`plugins/known_marketplaces.json`, the installed plugin versions under
+`plugins/cache` and the marketplaces under `plugins/marketplaces`.
+
+```sh
+python3 -B adapters/claude/account-pool.py sync-profile "$pool_file" --seed "$known_good_slot_config"  # once
+python3 -B adapters/claude/account-pool.py sync-profile "$pool_file"
+```
+
+`sync-profile` copies that profile into every enrolled slot and every
+prepared slot directory beside the pool file, rewriting recorded plugin paths
+to the slot. It never reads or writes `.credentials.json`, the account record
+`.claude.json`, history or the provider-synced organization skills and
+plugins (`skills/synced`, `plugins/synced`), which are the same for every
+seat of one organization. A changed plugin version is swapped in whole.
+Account-local sources listed above are moved to `.profile-quarantine/` in the
+slot, not deleted. It prints slot and item names only. `prepare-slot` and
+`enroll` apply the profile to the new slot themselves.
+
+The resident console also passes the canonical `enabledPlugins` in its own
+`--settings`, with any other plugin a slot enables switched off, so a drifted
+slot cannot add a plugin before the next sync. SDK turns already load no
+account settings (`settingSources: []`).
 
 ## Adding a plan
 

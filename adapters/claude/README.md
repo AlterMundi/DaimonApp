@@ -468,7 +468,10 @@ the inventory, the per-slot report and how a human adds a plan.
 
 The resident console selects from the same pool file through `account-pool.py`
 when its owner profile names `accountPoolFile`. It pins each native session to
-its verified slot and records structured quota refusals there.
+its verified slot and records structured quota refusals there. It passes the
+pool's canonical `enabledPlugins` in its `--settings` and switches off any
+other plugin the slot enables; `account-pool.py sync-profile` keeps every
+slot's settings and plugins identical (see the runbook).
 
 Log in to each isolated account as the worker user:
 
