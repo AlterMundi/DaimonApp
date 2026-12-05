@@ -955,15 +955,20 @@ def hooks_settings(state):
 
 
 
-def write_settings(state):
+def write_settings(state, plugins=None):
     settings = state / "settings.json"
-    settings.write_text(json.dumps(hooks_settings(state)))
+    selected = {"enabledPlugins": plugins} if plugins is not None else {}
+    settings.write_text(json.dumps({**selected, **hooks_settings(state)}))
     settings.chmod(0o600)
     return settings
 
 
 def launch_command(profile, native, resume, state, start):
-    settings = write_settings(state)
+    # A pooled console loads the pool's canonical plugin set; whatever a slot's
+    # own settings enable beyond it is switched off, whichever slot serves.
+    plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
+               if profile.get("accountPoolFile") else None)
+    settings = write_settings(state, plugins)
     options = system_prompt_options(start)
     skills = profile.get("sharedSkillsDirectory")
     if skills:
