@@ -45,6 +45,7 @@ pub(super) struct StatusLabels {
     pub weekly: &'static str,
     /// The age of a last known reading; {age} is replaced.
     pub seen_ago: &'static str,
+    pub limits: &'static crate::limits::LimitLabels,
 }
 
 pub(super) const STATUS_EN: StatusLabels = StatusLabels {
@@ -73,6 +74,7 @@ pub(super) const STATUS_EN: StatusLabels = StatusLabels {
     five_hour: "5h",
     weekly: "7d",
     seen_ago: "last seen {age} ago",
+    limits: &crate::limits::LIMIT_LABELS_EN,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,6 +238,8 @@ pub(super) struct ClaudeStatusView<'a> {
     pub five_hour: Option<UsageWindow>,
     pub weekly: Option<UsageWindow>,
     pub now: i64,
+    /// The host timezone the reset times are shown in.
+    pub timezone: chrono::FixedOffset,
 }
 
 /// A reading older than this shows when it was seen.
@@ -343,6 +347,9 @@ pub(super) fn format_claude_status(view: &ClaudeStatusView<'_>, labels: &StatusL
             labels.tokens
         ));
     }
+    let now = chrono::DateTime::from_timestamp(view.now, 0)
+        .unwrap_or_default()
+        .with_timezone(&view.timezone);
     let windows = [
         (labels.five_hour, view.five_hour),
         (labels.weekly, view.weekly),
@@ -350,8 +357,13 @@ pub(super) fn format_claude_status(view: &ClaudeStatusView<'_>, labels: &StatusL
     .into_iter()
     .filter_map(|(name, window)| {
         let window = window?;
-        let mut line =
-            crate::limits::format_window_line(name, window.used_percent, Some(window.resets_at))?;
+        let mut line = crate::limits::format_window_line(
+            name,
+            window.used_percent,
+            Some(window.resets_at),
+            now,
+            labels.limits,
+        )?;
         if let Some(seen) = window.observed_at
             && view.now - seen > FRESH_SECONDS
         {
@@ -364,6 +376,8 @@ pub(super) fn format_claude_status(view: &ClaudeStatusView<'_>, labels: &StatusL
     if !windows.is_empty() {
         text.push_str("\n\n");
         text.push_str(&windows.join("\n"));
+        text.push('\n');
+        text.push_str(&crate::limits::timezone_note(now, labels.limits));
     }
     text
 }
@@ -441,6 +455,7 @@ impl super::App {
                 five_hour,
                 weekly,
                 now,
+                timezone: *crate::limits::host_now().offset(),
             },
             &STATUS_EN,
         ))
@@ -487,6 +502,7 @@ mod tests {
                 five_hour,
                 weekly,
                 now: NOW,
+                timezone: chrono::FixedOffset::west_opt(3 * 3600).unwrap(),
             },
             &STATUS_EN,
         )
@@ -553,16 +569,17 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[1], "- harness: `Claude Code · Code Mode`");
         assert!(text.contains("- account slot: `ai003`"), "{text}");
-        let five = lines.iter().find(|l| l.starts_with("🕔 5h")).unwrap();
-        let week = lines.iter().find(|l| l.starts_with("📅 7d")).unwrap();
-        // The console's own account windows, not the SDK account's /usage reading.
-        assert!(
-            five.contains(" 77%") && !five.contains("last seen"),
-            "{five}"
-        );
-        assert!(
-            week.contains(" 36%") && week.ends_with(" · last seen 25m ago"),
-            "{week}"
+        // The console's own account windows, not the SDK account's /usage reading,
+        // with explicit reset times in the host timezone, named once.
+        let block = &lines[lines.len() - 3..];
+        assert_eq!(
+            block,
+            [
+                "🕔 5h ██████░░  77% left · resets 07:00 (in 2h 0m)",
+                "📅 7d ███░░░░░  36% left · resets Mon 18.01 05:00 (in 3d 0h) · last seen 25m ago",
+                "Times in UTC-03:00",
+            ],
+            "{text}"
         );
     }
 
