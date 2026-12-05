@@ -107,6 +107,22 @@ pub fn format_limits_summary(snapshot: &LimitsSnapshot) -> String {
     }
 }
 
+/// One window in the same line layout as the Codex limits summary.
+pub fn format_window_line(
+    label: &str,
+    used_percent: f64,
+    resets_at: Option<i64>,
+) -> Option<String> {
+    format_window_inline(
+        label,
+        &RateLimitWindow {
+            used_percent: Some(used_percent),
+            window_minutes: None,
+            resets_at,
+        },
+    )
+}
+
 pub fn format_limits_inline(snapshot: &LimitsSnapshot) -> Option<String> {
     snapshot
         .secondary

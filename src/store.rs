@@ -1589,6 +1589,22 @@ impl Store {
             .optional()?)
     }
 
+    /// The Claude native session this topic's current conversation continues.
+    pub fn latest_claude_native_session(&self, session_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT t.native_thread_id FROM turns t WHERE t.session_id=?1
+                 AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+                 AND (t.execution_generation IS NULL OR t.execution_generation=
+                   (SELECT generation FROM conversation_entry_generations WHERE session_id=t.session_id))
+                 ORDER BY t.id DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn set_session_service_tier(
         &self,
         key: SessionKey,

@@ -300,6 +300,33 @@ class BrokerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pooler.load_pool(str(path))
 
+    def test_session_status_names_the_pinned_slot_and_its_current_windows_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = {"stateDirectory": directory, "binary": "/claude",
+                    "accounts": [{"slot": "ai001", "email": "a@example.invalid", "configurationDirectory": "/cfg/a"},
+                                 {"slot": "ai002", "email": "b@example.invalid", "configurationDirectory": "/cfg/b"}]}
+            native = str(uuid4())
+            self.assertEqual(pooler.session_status(pool, native, "a@example.invalid"), {})
+            pooler.select_account(pool, home=directory, workspace=directory, native=native, resumed=False,
+                                  original={"email": "a@example.invalid", "configurationDirectory": None,
+                                            "binary": "/claude"}, authenticate=lambda *_: True)
+            now = int(time.time())
+            pooler.record_usage(pool, native, [
+                {"window": "five_hour", "status": "allowed", "utilization": 0.38, "resetsAt": now + 3600},
+                {"window": "seven_day", "status": "allowed_warning", "utilization": 0.81, "resetsAt": now + 86400},
+                {"window": "seven_day_opus", "status": "allowed", "utilization": 0.1, "resetsAt": now + 86400},
+            ])
+            status = pooler.session_status(pool, native, "a@example.invalid")
+            self.assertEqual(status["slot"], "ai001")
+            self.assertTrue(status["sameAccount"])
+            self.assertEqual(set(status["windows"]), {"five_hour", "seven_day"})
+            self.assertEqual(status["windows"]["five_hour"]["utilization"], 0.38)
+            self.assertNotIn("example.invalid", json.dumps(status))
+            self.assertFalse(pooler.session_status(pool, native, "b@example.invalid")["sameAccount"])
+            # A window whose reset has passed is no longer current.
+            later = pooler.session_status(pool, native, now=now + 7200)
+            self.assertEqual(set(later["windows"]), {"seven_day"})
+
 
 if __name__ == "__main__":
     unittest.main()

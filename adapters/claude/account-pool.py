@@ -518,6 +518,30 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status)
             "recentTransitions": transitions}
 
 
+def session_status(pool, native, email=None, now=None):
+    """Slot and provider-observed windows for one pinned native session.
+
+    Read-only. Names the slot, never the account: the caller learns only
+    whether the pinned account is the one its own profile selects.
+    """
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    accounts = {a["email"]: a for a in named(pool)["accounts"]}
+    with closing(database(pool)) as db:
+        pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is None or pin[0] not in accounts:
+            return {}
+        windows = {}
+        for window, utilization, resets, status in db.execute(
+                "SELECT window,utilization,resets,status FROM usage WHERE email=?", (pin[0],)):
+            if window not in ("five_hour", "seven_day") or resets is None or resets <= now:
+                continue
+            windows[window] = {"utilization": utilization, "resetsAt": resets, "status": status}
+    return {"slot": accounts[pin[0]]["slot"], "configurationDirectory": pin[1],
+            "sameAccount": email == pin[0], "windows": windows}
+
+
 def prepare_slot(pool_path, slot, root=None):
     """Create a private empty slot directory for a one-time interactive login."""
     if not SLOT.fullmatch(slot):
@@ -586,6 +610,8 @@ def main(argv):
         record_limit(pool, request["native"], request["resetsAt"])
     elif operation == "observe":
         record_usage(pool, request["native"], request.get("observations"))
+    elif operation == "session":
+        print(json.dumps(session_status(pool, request["native"], request.get("email"))))
     else:
         raise ValueError("Unknown Claude pool operation")
 
