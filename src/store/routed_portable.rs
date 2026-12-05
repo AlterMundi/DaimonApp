@@ -2333,6 +2333,13 @@ impl Store {
                    AND json_extract(q.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id
                ) FROM ranked
              WHERE position=1
+               -- A failed boundary (for example a quota cut) is stale once the same
+               -- native session completed a later turn, even under another scope.
+               AND NOT (status='failed' AND EXISTS(
+                   SELECT 1 FROM prior later
+                   WHERE later.status='completed'
+                     AND later.native_thread_id=ranked.native_thread_id
+                     AND later.id>ranked.id))
                AND (?3 OR NOT EXISTS(
                    SELECT 1 FROM prior exposed JOIN interaction_instructions i
                      ON json_extract(i.doc,'$.local_turn')=exposed.id
@@ -2351,25 +2358,15 @@ impl Store {
                                     AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=exposed.native_thread_id
                                     AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=exposed.id
                               )
+                              -- A later turn that completed in the same native session and
+                              -- scope shows that session was resumed and settled after the
+                              -- uncertain input. That input stays retained; it is not replayed.
                               AND NOT EXISTS (
-                                  SELECT 1 FROM prior recovered
-                                  JOIN interaction_instructions accepted
-                                    ON json_extract(accepted.doc,'$.local_turn')=recovered.id
-                                  JOIN interaction_session_authors owner ON owner.input_id=accepted.input_id
-                                  JOIN interaction_instructions arm
-                                    ON arm.id=json_extract(owner.doc,'$.original_instruction')
-                                  WHERE recovered.status='completed'
-                                    AND recovered.native_thread_id=exposed.native_thread_id
-                                    AND recovered.scope=exposed.scope
-                                    AND recovered.id>exposed.id
-                                    AND accepted.phase='accepted'
-                                    AND json_extract(accepted.doc,'$.native_input_accepted')=1
-                                    AND json_extract(owner.doc,'$.kind')='quota_recovery'
-                                    AND json_extract(owner.doc,'$.pinned_native_session')=exposed.native_thread_id
-                                    AND json_extract(owner.doc,'$.pinned_native_scope')=exposed.scope
-                                    AND json_extract(arm.doc,'$.quota_recovery.claim')=accepted.id
-                                    AND json_extract(arm.doc,'$.quota_recovery.arm.pinned_turn')<exposed.id
-                                    AND json_extract(arm.doc,'$.local_turn')>exposed.id
+                                  SELECT 1 FROM prior settled
+                                  WHERE settled.status='completed'
+                                    AND settled.native_thread_id=exposed.native_thread_id
+                                    AND settled.scope=exposed.scope
+                                    AND settled.id>exposed.id
                               )))
                ))
                AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
@@ -6502,5 +6499,95 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn later_completion_supersedes_uncertain_fence_and_stale_quota_boundary() {
+        // #1302: a stale quota-boundary scope must not be offered ahead of the
+        // scope that later completed a turn in the same native session.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let body = serde_json::json!({"beingRef":"same","embodimentId":"same","incarnationId":"same","manifestHash":"selected"});
+        let native = Uuid::new_v4().to_string();
+        let old_scope = "b".repeat(64);
+        let current_scope = "3".repeat(64);
+        let record = |status: &str, scope: &str, native: &str| {
+            store.conn.lock().unwrap().query_row(
+                "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                     execution_harness,execution_generation,execution_native_scope,execution_body)
+                 VALUES (?1,100,'scope test',?2,'2026-12-03',?3,'claude','same',?4,?5) RETURNING id",
+                params![session.id, status, native, scope, body.to_string()], |r| r.get::<_, i64>(0),
+            ).unwrap()
+        };
+        let instruction = |id: &str, turn: i64, phase: &str, doc: Value| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-03')",
+                [id],
+            )
+            .unwrap();
+            let mut doc = doc;
+            doc["local_turn"] = json!(turn);
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                (id,input_id,session_id,sequence,phase,doc,instance_id)
+                VALUES(?1,?1,?2,?3,?4,?5,'test')",
+                params![id, session.id, turn, phase, doc.to_string()],
+            )
+            .unwrap();
+        };
+        record("completed", &old_scope, &native);
+        let cut = record("failed", &old_scope, &native);
+        instruction(
+            "quota",
+            cut,
+            "uncertain",
+            json!({"subscription_limit":{"window":"five_hour"},
+                   "native_claude_quota_resume_observed":{"native":native,"turn":cut}}),
+        );
+        for id in ["u1", "u2", "u3"] {
+            let failed = record("failed", &current_scope, &native);
+            instruction(id, failed, "uncertain", json!({}));
+        }
+        // Before the current scope settles, its uncertain turns still fence it.
+        let probe = record("running", "", &native);
+        let fenced = store
+            .routed_claude_continuations(probe, &body, false)
+            .unwrap();
+        assert!(fenced.iter().all(|c| c.scope != current_scope));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM turns WHERE id=?1", [probe])
+            .unwrap();
+
+        record("completed", &current_scope, &native);
+        let local = record("running", "", &native);
+        let offered = store
+            .routed_claude_continuations(local, &body, false)
+            .unwrap();
+        assert_eq!(offered.len(), 1, "{offered:?}");
+        assert_eq!(offered[0].session_id, native);
+        assert_eq!(offered[0].scope, current_scope);
+        assert!(!offered[0].quota_boundary);
+        assert!(offered.iter().all(|c| c.scope != old_scope));
+        // The retained uncertain inputs stay retained and visible; nothing is replayed.
+        let uncertain: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM interaction_instructions WHERE phase='uncertain'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(uncertain, 4);
     }
 }
