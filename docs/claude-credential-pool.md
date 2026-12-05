@@ -206,6 +206,10 @@ pool.
   continuation) moves the session. A console turn settles a mid-turn
   rejection only once the console is idle. Running background agents can keep
   it busy until they end or the turn is interrupted.
+- At the next turn boundary, an observed window with 25% or less remaining
+  offers a move to a verified slot with at least 20 percentage points more
+  room. The broker rechecks the quota difference when committing the move.
+  Acknowledgement turns keep the existing slot.
 - Gateway's `/status` does not show the per-slot report yet. Use the
   `report` command.
 - Failover copies local history only. Server-side state tied to the old

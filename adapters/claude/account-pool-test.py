@@ -101,6 +101,27 @@ class FakeSlots:
 
 
 class BrokerTest(unittest.TestCase):
+    def test_resumed_session_rebalances_before_quota_if_another_slot_has_room(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = int(time.time())
+            native = str(uuid4())
+            origin = slots.select(native)["email"]
+            _, transcript, _ = slots.transcript(0, native)
+            private_write(transcript, b"fixture native history\n")
+            pooler.record_usage(slots.pool, native, [
+                {"window": "seven_day", "status": "allowed_warning", "utilization": 0.79,
+                 "resetsAt": now + 3600}], now=now)
+            self.assertEqual(slots.select(native, resumed=True, allowHandoff=False)["email"], origin)
+            offer = slots.select(native, resumed=True)["handoff"]
+            self.assertEqual((offer["reason"], offer["to"]["slot"]), ("balance", "ai002"))
+            moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace,
+                                    native=native, origin=origin, target=offer["to"]["email"],
+                                    reason=offer["reason"], authenticate=slots.authenticate)
+            self.assertEqual(moved["slot"], "ai002")
+            self.assertEqual(slots.transcript(1, native)[1].read_bytes(), transcript.read_bytes())
+            self.assertEqual(slots.select(native, resumed=True)["email"], moved["email"])
+
     def test_fresh_sessions_prefer_the_slot_with_most_window_headroom(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)

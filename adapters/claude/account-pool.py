@@ -37,6 +37,8 @@ PROFILE_EXTRAS = ("CLAUDE.md", "agents", "commands", "hooks", "output-styles", "
 PROVIDER_SKILLS = {"synced", ".trash"}
 # Sessions touched within the short window count as live load on their slot.
 ACTIVE_SECONDS = 5 * 3600
+LOW_HEADROOM = 0.25
+MIN_HEADROOM_GAIN = 0.20
 
 
 def private_directory(value):
@@ -362,28 +364,32 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             email, config, binary = pin
             account = accounts.get(email)
             effective = {"email": email, "configurationDirectory": config}
-            if account and account.get("expiresAt", float("inf")) > now and email not in limits \
-                    and authenticate(binary, effective, home, workspace):
-                # Persist legacy identity too. A later profile edit cannot move it.
-                db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
-                touch(db, native, email, now)
-                return {**effective, "binary": binary, "slot": account["slot"]}
+            room = headroom(db, email, now)
+            usable = bool(account and eligible(account, now, fresh=False) and email not in limits
+                          and room > 0 and authenticate(binary, effective, home, workspace))
             result = {"reason": "claude_pinned_subscription_unavailable"}
             if email in limits:
                 result["resetsAt"] = limits[email]
-            if pool.get("failover") and allowHandoff and resumed:
+            if pool.get("failover") and allowHandoff and resumed and (not usable or room <= LOW_HEADROOM):
                 # A legacy binding becomes an explicit pin so its handoff can commit.
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
                 # Offer, without committing, the best other slot. The worker
                 # first proves the retained scope against the pinned identity.
                 for target in ranked(db, pool, now, exclude={email})[0]:
+                    if usable and headroom(db, target["email"], now) < room + MIN_HEADROOM_GAIN:
+                        break
                     if authenticate(pool["binary"], target, home, workspace):
                         result["handoff"] = {
                             "from": {"email": email, "configurationDirectory": config, "binary": binary,
                                      "slot": account["slot"] if account else None},
                             "to": account_result(target, pool["binary"]),
+                            "reason": "balance" if usable else "quota",
                         }
-                        break
+                        return result
+            if usable:
+                db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
+                touch(db, native, email, now)
+                return {**effective, "binary": binary, "slot": account["slot"]}
             return result
 
         candidates, resets = ranked(db, pool, now)
@@ -420,6 +426,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
                 or headroom(db, target, now) <= 0
                 or not authenticate(pool["binary"], account, home, workspace)):
             return {"reason": "claude_pinned_subscription_unavailable"}
+        if reason == "balance":
+            room = headroom(db, origin, now)
+            if room > LOW_HEADROOM or headroom(db, target, now) < room + MIN_HEADROOM_GAIN:
+                return {"reason": "claude_pool_capacity_changed"}
         try:
             source_root = config_root(pin[1], home)
             target_root = config_root(account["configurationDirectory"], home)
@@ -430,7 +440,8 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
                    (target, account["configurationDirectory"], pool["binary"], native))
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
         db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
-                   (native, origin_slot, account["slot"], reason if reason in {"quota", "expired", "auth"} else "quota", now))
+                   (native, origin_slot, account["slot"],
+                    reason if reason in {"quota", "expired", "auth", "balance"} else "quota", now))
         touch(db, native, target, now)
         return account_result(account, pool["binary"], handedOff=True)
 

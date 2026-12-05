@@ -1908,7 +1908,8 @@ class ConsolePoolFailover(unittest.TestCase):
                        "binary": "/fixture/claude", "slot": "ai002"}
         self.native = str(uuid4())
         self.events = []
-        self.console = SimpleNamespace(working=lambda: False, stop=lambda: self.events.append("stop"))
+        self.console = SimpleNamespace(working=lambda: False, server_alive=lambda: False,
+                                       stop=lambda: self.events.append("stop"))
 
     def offer(self, *_, **__):
         return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": 1,
@@ -1955,6 +1956,13 @@ class ConsolePoolFailover(unittest.TestCase):
         self.console.working = lambda: False
         member, scope, moved = self.select(prior, hand_off=lambda pool, **_: {"reason": "claude_continuation_history_unverified"})
         self.assertEqual((member["reason"], moved, scope), ("claude_continuation_history_unverified", False, "base-scope"))
+
+    def test_a_console_that_did_not_stop_keeps_the_old_pin(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        self.console.server_alive = lambda: True
+        member, _, moved = self.select(prior)
+        self.assertEqual((member["reason"], moved), ("console_writer_busy", False))
+        self.assertEqual(self.events, ["stop"])
 
     def test_no_offer_or_acknowledgement_keeps_the_refusal(self):
         prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}

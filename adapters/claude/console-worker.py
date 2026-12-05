@@ -1543,8 +1543,11 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         if console.working():
             return {"reason": "console_writer_busy"}, scope, False
         console.stop()
+        if console.server_alive():
+            return {"reason": "console_writer_busy"}, scope, False
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
-                                      native=native, origin=origin["email"], target=target["email"])
+                                      native=native, origin=origin["email"], target=target["email"],
+                                      reason=member["handoff"].get("reason", "quota"))
         if "reason" in moved:
             return moved, scope, False
         return moved, account_scope(scope, moved), True
