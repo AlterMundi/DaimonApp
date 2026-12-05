@@ -15,7 +15,7 @@ import json
 import subprocess
 import sys
 
-HARNESSES = ("claude", "antigravity", "muse")
+HARNESSES = ("claude", "antigravity", "muse", "codex")
 
 
 def main_text(repo, ref, path):

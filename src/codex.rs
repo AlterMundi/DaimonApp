@@ -87,6 +87,7 @@ pub struct CodexRunner {
     rollout_reads: Arc<tokio::sync::Semaphore>,
     dynamic_tools: Vec<Value>,
     session_profiles: Vec<SessionModelProfile>,
+    standing_identity: Option<Arc<crate::identity_prompt::IdentityPromptConfig>>,
 }
 
 /// Only model routing is taken from the existing native profile. Bridge-owned
@@ -1110,12 +1111,47 @@ impl CodexRunner {
             rollout_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             dynamic_tools: vec![],
             session_profiles: vec![],
+            standing_identity: None,
         }
     }
     pub fn with_shared_app_server(mut self, shared: bool) -> Self {
         self.shared_app_server = shared;
         self
     }
+    /// Owner-selected standing identity for native Codex topics.
+    pub(crate) fn with_standing_identity(
+        mut self,
+        identity: Option<crate::identity_prompt::IdentityPromptConfig>,
+    ) -> Self {
+        self.standing_identity = identity.map(Arc::new);
+        self
+    }
+
+    /// Place the selected standing identity for this session. Identity first
+    /// returns base instructions (identity, then the reviewed Codex appendix
+    /// for the model) that replace Codex's own. Otherwise, or when no
+    /// appendix matches the model, the identity opens the developer
+    /// instructions.
+    fn place_standing_identity(&self, session: &mut SessionRecord) -> Result<Option<String>> {
+        let Some(config) = &self.standing_identity else {
+            return Ok(None);
+        };
+        let Some(identity) = config.for_codex(session.id)? else {
+            return Ok(None);
+        };
+        if identity.identity_first
+            && let Some(base) = crate::identity_prompt::codex_base_instructions(
+                &identity.text,
+                session.model.as_deref(),
+            )
+        {
+            return Ok(Some(base));
+        }
+        session.session_prompt =
+            merge_instruction_sections(Some(&identity.text), session.session_prompt.as_deref());
+        Ok(None)
+    }
+
     pub fn with_session_profiles(mut self, profiles: Vec<SessionModelProfile>) -> Self {
         self.session_profiles = profiles;
         self
@@ -1219,10 +1255,17 @@ impl CodexRunner {
         let mut selected_session = session.clone();
         selected_session.model = Some(profile.model.clone());
         selected_session.reasoning_effort = profile.effort.clone();
+        let base = self.place_standing_identity(&mut selected_session)?;
         let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
         process.initialize().await?;
         let result = process
-            .start_or_resume_thread(&selected_session, false, &[], Some(&profile))
+            .start_or_resume_thread(
+                &selected_session,
+                false,
+                &[],
+                Some(&profile),
+                base.as_deref(),
+            )
             .await;
         process.shutdown().await?;
         let (native, _) = result?;
@@ -1256,13 +1299,20 @@ impl CodexRunner {
             selected.model = Some(p.model.clone());
             selected.reasoning_effort = p.effort.clone();
         }
+        let base = self.place_standing_identity(&mut selected)?;
         let mut process = AppServerProcess::spawn(&self.binary, true).await?;
         let outcome = async {
             process.initialize().await?;
             claim()?;
             let (native, _) = tokio::time::timeout(
                 Duration::from_secs(15),
-                process.start_or_resume_thread(&selected, false, dynamic_tools, profile.as_ref()),
+                process.start_or_resume_thread(
+                    &selected,
+                    false,
+                    dynamic_tools,
+                    profile.as_ref(),
+                    base.as_deref(),
+                ),
             )
             .await
             .context("Native voice initialization response is unconfirmed")??;
@@ -1724,6 +1774,9 @@ impl CodexRunner {
                 .context(NativeInputNotSubmitted));
             }
         }
+        let base_instructions = self
+            .place_standing_identity(&mut selected_session)
+            .map_err(|e| e.context(NativeInputNotSubmitted))?;
         let session = &selected_session;
         if let Some(spec) = self.build_review_command(session, request) {
             if self.bounded_turn.is_some() {
@@ -1743,6 +1796,7 @@ impl CodexRunner {
             self.single_native_turn,
             &self.dynamic_tools,
             profile.as_ref(),
+            base_instructions.as_deref(),
             session,
             request,
             cancel,
@@ -1855,6 +1909,7 @@ async fn run_app_server_turn<F, Fut>(
     single_native_turn: bool,
     dynamic_tools: &[Value],
     profile: Option<&NativeModelProfile>,
+    base_instructions: Option<&str>,
     session: &SessionRecord,
     request: &TurnRequest,
     cancel: CancellationToken,
@@ -1921,7 +1976,13 @@ where
         "native turn preparation"
     );
     let initial = process
-        .start_or_resume_thread(session, bounded.is_some(), dynamic_tools, profile)
+        .start_or_resume_thread(
+            session,
+            bounded.is_some(),
+            dynamic_tools,
+            profile,
+            base_instructions,
+        )
         .await;
     let (thread_id, native_model, cold_project) = match initial {
         Ok((thread, model)) => (thread, model, false),
@@ -1940,7 +2001,7 @@ where
             let mut fresh = session.clone();
             fresh.codex_thread_id = None;
             let (thread, model) = tokio::time::timeout(
-                Duration::from_secs(15), process.start_or_resume_thread(&fresh, false, dynamic_tools, profile),
+                Duration::from_secs(15), process.start_or_resume_thread(&fresh, false, dynamic_tools, profile, base_instructions),
             ).await.context("Codex successor creation acknowledgment is unconfirmed")??;
             anyhow::ensure!(matches!(on_event(CodexEvent::ProjectSuccessor {
                 previous, candidate: Some(thread.clone()),
@@ -4065,10 +4126,16 @@ impl AppServerProcess {
         bounded: bool,
         dynamic_tools: &[Value],
         profile: Option<&NativeModelProfile>,
+        base_instructions: Option<&str>,
     ) -> Result<(String, Option<String>)> {
         let (method, mut params) = build_thread_request(session);
         if let Some(profile) = profile {
             profile.apply(&mut params);
+        }
+        // Identity first: the standing identity and the reviewed operational
+        // appendix replace Codex's base instructions on start and resume.
+        if let Some(base) = base_instructions {
+            params["baseInstructions"] = json!(base);
         }
         // Tools are declared only for a new thread. Native rollout metadata
         // restores them on resume; existing bindings are never replaced here.
@@ -6386,6 +6453,7 @@ model = "ignored-tui-field"
             false,
             &[],
             Some(&profile),
+            None,
             &session,
             &request,
             CancellationToken::new(),
@@ -6396,6 +6464,79 @@ model = "ignored-tui-field"
         assert!(result.err().unwrap().is::<NativeInputNotSubmitted>());
         let methods = server.await.unwrap();
         assert!(methods.iter().any(|m| m == "thread/resume"));
+    }
+
+    #[test]
+    fn standing_identity_replaces_codex_base_instructions_when_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("standing.md");
+        std::fs::write(&file, "Standing identity.\n").unwrap();
+        let runner = |extra: &str| {
+            let config: crate::identity_prompt::IdentityPromptConfig = toml::from_str(&format!(
+                "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\ncodex_topics = [5]\n{extra}",
+                file
+            ))
+            .unwrap();
+            CodexRunner::new(PathBuf::from("unused")).with_standing_identity(Some(config))
+        };
+        let mut session = session_with_sandbox("read-only");
+        session.id = 5;
+        session.model = None;
+        session.session_prompt = Some("Topic instructions.".into());
+
+        let mut first = session.clone();
+        let base = runner("identity_first = true\n")
+            .place_standing_identity(&mut first)
+            .unwrap()
+            .unwrap();
+        assert!(base.starts_with("Standing identity.\n\n"));
+        assert_eq!(first.session_prompt, session.session_prompt);
+        let (_, mut params) = build_thread_request(&first);
+        params["baseInstructions"] = json!(base);
+        assert_eq!(params["developerInstructions"], "Topic instructions.");
+
+        for rollback in [
+            "",
+            "identity_first = false\n",
+            "identity_first = true\nidentity_first_disabled_topics = [5]\n",
+        ] {
+            let mut appended = session.clone();
+            assert!(
+                runner(rollback)
+                    .place_standing_identity(&mut appended)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                appended.session_prompt.as_deref(),
+                Some("Standing identity.\n\nTopic instructions.")
+            );
+        }
+
+        let mut unreviewed = session.clone();
+        unreviewed.model = Some("unreviewed-model".into());
+        assert!(
+            runner("identity_first = true\n")
+                .place_standing_identity(&mut unreviewed)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            unreviewed
+                .session_prompt
+                .unwrap()
+                .starts_with("Standing identity.")
+        );
+
+        let mut unselected = session.clone();
+        unselected.id = 6;
+        assert!(
+            runner("identity_first = true\n")
+                .place_standing_identity(&mut unselected)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unselected.session_prompt, session.session_prompt);
     }
 
     fn review_request() -> TurnRequest {

@@ -55,13 +55,16 @@ def verify(binary):
             return parity.check(str(gateway), str(config), "7", parity.HARNESSES,
                                 str(repo), "main", "identity/standing-identity.md")
 
-        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true")
+        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]",
+               "identity_first=true")
         report = run()
         assert report["equal"], report
+        # Identity first applies wherever the harness can replace its base prompt.
         assert {name: row["position"] for name, row in report["served"].items()} == {
-            "claude": "claude_code.system_prompt.append.first",
+            "claude": "claude_code.system_prompt.custom.first",
             "antigravity": "antigravity.acp._meta.system_prompt.append",
             "muse": "muse.run.system_prompt_append",
+            "codex": "codex.base_instructions.first",
         }, report
         assert TEXT not in json.dumps(report) and str(served) not in json.dumps(report)
 
@@ -71,11 +74,22 @@ def verify(binary):
                              capture_output=True, text=True)
         assert cli.returncode == 0 and json.loads(cli.stdout)["equal"], cli.stdout + cli.stderr
 
-        select("claude_topics=[7]", "muse_all_topics=true")
+        # Off by default, then the rollback switches: the whole being and one topic.
+        for rollback in ((), ("identity_first=false",), ("identity_first=true", "identity_first_disabled_topics=[7]")):
+            select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]", *rollback)
+            report = run()
+            assert report["equal"] and {name: row["position"] for name, row in report["served"].items()} == {
+                "claude": "claude_code.system_prompt.append.first",
+                "antigravity": "antigravity.acp._meta.system_prompt.append",
+                "muse": "muse.run.system_prompt_append",
+                "codex": "codex.developer_instructions.first",
+            }, report
+
+        select("claude_topics=[7]", "muse_all_topics=true", "codex_topics=[7]")
         report = run()
         assert not report["equal"] and report["served"]["antigravity"] == {"selected": False}, report
 
-        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true")
+        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]")
         served.write_text(TEXT + "Drift.\n", encoding="utf-8")
         report = run()
         assert not report["equal"] and not any(row["equal"] for row in report["served"].values()), report

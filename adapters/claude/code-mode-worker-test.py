@@ -1561,13 +1561,36 @@ class ConsoleEntryProfile(unittest.TestCase):
     def test_identity_first_becomes_the_system_prompt(self):
         console = load_console()
         start = dict(standingIdentity="Fixture identity.", sessionInstructions="Fixture startup.")
-        self.assertEqual(console.system_prompt_options(start),
+        binary = "/nonexistent/claude"
+        appendix = console.cmw.operating_appendix(binary).rstrip()
+        self.assertEqual(console.system_prompt_options(start, binary),
                          ["--append-system-prompt", "Fixture identity.\n\nFixture startup."])
-        self.assertEqual(console.system_prompt_options(dict(start, standingIdentityFirst=True)),
-                         ["--system-prompt", "Fixture identity.", "--append-system-prompt", "Fixture startup."])
-        self.assertEqual(console.system_prompt_options(dict(standingIdentity="Only.", standingIdentityFirst=True)),
-                         ["--system-prompt", "Only."])
-        self.assertEqual(console.system_prompt_options(dict(standingIdentityFirst=True)), [])
+        self.assertEqual(console.system_prompt_options(dict(start, standingIdentityFirst=True), binary),
+                         ["--system-prompt", "Fixture identity.\n\n" + appendix,
+                          "--append-system-prompt", "Fixture startup."])
+        self.assertEqual(console.system_prompt_options(dict(standingIdentity="Only.", standingIdentityFirst=True), binary),
+                         ["--system-prompt", "Only.\n\n" + appendix])
+        self.assertEqual(console.system_prompt_options(dict(standingIdentityFirst=True), binary), [])
+        self.assertEqual(console.cmw.system_options(dict(standingIdentity="Only.", standingIdentityFirst=True), binary),
+                         ["--system-prompt", "Only.\n\n" + appendix])
+        self.assertEqual(console.cmw.system_options(dict(standingIdentity="Only."), binary),
+                         ["--append-system-prompt", "Only."])
+
+    def test_identity_first_appendix_follows_the_installed_version(self):
+        cmw = load_console().cmw
+        with TemporaryDirectory(prefix="claude-appendix-") as root:
+            directory = Path(root)
+            for version in ("2.1.9", "2.1.300", "2.2.0"):
+                (directory / f"claude-code-{version}.md").write_text(version)
+            (directory / "claude-code-2.1.300.source.json").write_text("{}")
+            for installed, expected in [((2, 1, 300), "2.1.300"), ((2, 1, 331), "2.1.300"),
+                                        ((2, 1, 10), "2.1.9"), ((1, 0, 0), "2.2.0"), (None, "2.2.0")]:
+                cmw._installed_versions["fixture-binary"] = installed
+                self.assertEqual(cmw.operating_appendix("fixture-binary", directory), expected)
+        # Every shipped appendix is non-empty and has its captured source.
+        for path in cmw.APPENDIX_DIRECTORY.glob("claude-code-*.md"):
+            self.assertTrue(path.read_text().strip())
+            self.assertTrue(path.with_name(path.name[:-3] + ".source.json").is_file())
 
     def test_extra_servers_and_strict_selection_reach_the_console(self):
         console = load_console()
@@ -1584,7 +1607,7 @@ class ConsoleEntryProfile(unittest.TestCase):
             command = console.launch_command(profile, str(uuid4()), False, state,
                                              dict(standingIdentity="Fixture identity.", standingIdentityFirst=True))
             self.assertIn("--strict-mcp-config", command)
-            self.assertEqual(command[command.index("--system-prompt") + 1], "Fixture identity.")
+            self.assertTrue(command[command.index("--system-prompt") + 1].startswith("Fixture identity.\n\n"))
             self.assertTrue((state / "shared-skills" / "skills" / "daimon-chat").is_dir())
             servers = json.loads((state / "mcp.json").read_text())["mcpServers"]
             self.assertEqual(set(servers), {"docs", "tool", "matrix", "gateway"})
