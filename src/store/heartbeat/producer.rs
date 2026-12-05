@@ -320,6 +320,32 @@ pub(in crate::store) fn current(
     r: &WorkflowReturn,
     admission: bool,
 ) -> Result<bool> {
+    if !admission_current(conn, p, r, admission)? {
+        return Ok(false);
+    }
+    // Accepted execution narration remains owned by this entry even when its
+    // actions consume or change the offered sources. This grants no new work.
+    if !admission {
+        return Ok(true);
+    }
+    offers_current(conn, p, r)
+}
+/// The return's own admission (binding, lane, purpose, expiry) still holds,
+/// but at least one offered source moved to a newer revision. Nothing was
+/// submitted for it; the next check offers the newer revision instead.
+pub(in crate::store) fn superseded(
+    conn: &Connection,
+    p: &Parent,
+    r: &WorkflowReturn,
+) -> Result<bool> {
+    Ok(admission_current(conn, p, r, true)? && !offers_current(conn, p, r)?)
+}
+fn admission_current(
+    conn: &Connection,
+    p: &Parent,
+    r: &WorkflowReturn,
+    admission: bool,
+) -> Result<bool> {
     if !bound(conn, p)?
         || admission
             && ((!super::resources::continuous_on(conn, p.session, p.human)?
@@ -335,15 +361,14 @@ pub(in crate::store) fn current(
         if !lanes::current_on(conn, p.human, p.entry, activation)? {
             return Ok(false);
         }
+        if purpose_on(conn, p).is_err() {
+            return Ok(false);
+        }
     }
-    // Accepted execution narration remains owned by this entry even when its
-    // actions consume or change the offered sources. This grants no new work.
-    if !admission {
-        return Ok(true);
-    }
-    if purpose_on(conn, p).is_err() {
-        return Ok(false);
-    }
+    Ok(true)
+}
+fn offers_current(conn: &Connection, p: &Parent, r: &WorkflowReturn) -> Result<bool> {
+    let admission = true;
     let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
     for offer in offers {
         if offer.key == "matrix-inbox-status" {

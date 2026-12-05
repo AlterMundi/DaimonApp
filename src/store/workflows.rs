@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod native_returns;
-pub(crate) use native_returns::{ReturnDispatch, WorkflowReturn};
+pub(crate) use native_returns::{ReturnDispatch, WorkflowReturn, WorkflowReturnSuperseded};
 pub(super) use native_returns::{
     only_on as native_only_on, publication_on as native_publication_on,
     reconcile_on as native_reconcile_on, return_sources_on as native_return_sources_on,
@@ -5351,6 +5351,174 @@ mod tests {
         let status = s.heartbeat_control(100, entry.key, H::Status).unwrap();
         assert_eq!(status["producer"]["checks"], 1);
         assert_eq!(status["resources"]["reserved_provider_attempts"], 3);
+    }
+
+    #[test]
+    fn heartbeat_review_change_source_superseded_at_submission_retires_quietly() {
+        use crate::store::{
+            HeartbeatCommand as H, HeartbeatPurpose, HeartbeatReviewContract, HeartbeatReviewTask,
+        };
+        let (_file, s, e, plan) = setup();
+        producer_configure(&s, &e, 4);
+        let paused = s.heartbeat_control(100, e.key, H::Pause).unwrap();
+        let generation = paused["generation"].as_u64().unwrap();
+        s.heartbeat_enable_continuous(100, e.key, generation, 576)
+            .unwrap();
+        s.heartbeat_production_defaults(100, e.key, generation, "existing owner direction")
+            .unwrap();
+        let report = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(report.path(), br#"{"state":"pending"}"#).unwrap();
+        let alerts = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(alerts.path(), br#"{"open":1}"#).unwrap();
+        let purpose = HeartbeatPurpose {
+            input_ref: plan.input_ref,
+            channel: "conversation".into(),
+        };
+        s.heartbeat_select_review(
+            100,
+            e.key,
+            generation,
+            HeartbeatReviewContract {
+                purpose: purpose.clone(),
+                reports: vec![crate::store::HeartbeatReportSource {
+                    id: "work".into(),
+                    path: report.path().into(),
+                    pointers: vec!["/state".into()],
+                }],
+                interval_seconds: 900,
+                max_checks: None,
+                expires_at_unix_ms: None,
+                production: true,
+            },
+        )
+        .unwrap();
+        s.heartbeat_select_review_task(
+            100,
+            e.key,
+            generation,
+            HeartbeatReviewTask {
+                cadence: None,
+                change_source: Some(crate::store::HeartbeatReportSource {
+                    id: "alerts".into(),
+                    path: alerts.path().into(),
+                    pointers: vec!["/open".into()],
+                }),
+                id: "matrix-alerts".into(),
+                purpose,
+                purpose_revision: String::new(),
+                instructions: "Review the selected open alerts.".into(),
+            },
+        )
+        .unwrap();
+        let state = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        s.heartbeat_control(100, e.key, H::Resume { generation })
+            .unwrap();
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::ResumeLane {
+                lane: super::heartbeat::HeartbeatLane::Reports,
+                generation: state["lanes"]["reports"]["generation"].as_u64().unwrap(),
+            },
+        )
+        .unwrap();
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::PauseLane {
+                lane: super::heartbeat::HeartbeatLane::WorkflowReturns,
+            },
+        )
+        .unwrap();
+        let check = |s: &Store| {
+            producer_edit(s, &e, |p| {
+                p["next_check_ms"] = json!(0);
+                p["review"]["next_check_ms"] = json!(0);
+            });
+            let check = s.heartbeat_begin_check(100, e.key).unwrap().unwrap();
+            s.heartbeat_finish_observation(&check, None, false).unwrap();
+            let conn = s.conn.lock().unwrap();
+            super::heartbeat::producer::load(&conn, 100, e.id)
+                .unwrap()
+                .unwrap()
+                .native_returns
+                .last()
+                .map(|r| r.id.clone())
+        };
+        let task_revision = |s: &Store, id: &str| {
+            let conn = s.conn.lock().unwrap();
+            let (parent, index) = super::heartbeat::producer::load_return(&conn, id)
+                .unwrap()
+                .unwrap();
+            let r = &parent.native_returns[index];
+            let offers = r.envelope["offers"].as_array().unwrap();
+            let offer = offers
+                .iter()
+                .find(|o| o["key"] == "review-task:matrix-alerts")
+                .unwrap();
+            (
+                r.phase.clone(),
+                offer["revision"].as_str().unwrap().to_owned(),
+            )
+        };
+        let reserve = |s: &Store, id: &str| {
+            assert_eq!(task_revision(s, id).0, "retained_unsent");
+            let selected = s.heartbeat_returns_recover_unsent(100, e.key).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, id);
+            assert_eq!(task_revision(s, id).0, "reserved");
+        };
+        let selected = check(&s).unwrap();
+        reserve(&s, &selected);
+        let (_, first_revision) = task_revision(&s, &selected);
+        let local = turn(&s, &e, "");
+        s.workflow_native_link_fresh(&selected, local).unwrap();
+        // The change source moves on between reservation and native submission.
+        std::fs::write(alerts.path(), br#"{"open":2}"#).unwrap();
+        let error = s.workflow_native_submitting(&selected).unwrap_err();
+        assert!(
+            error.is::<crate::store::WorkflowReturnSuperseded>(),
+            "{error:#}"
+        );
+        assert_eq!(task_revision(&s, &selected).0, "retired_unsent");
+        // The worker's known-unsent settlement cannot revive it for retry.
+        s.heartbeat_native_not_submitted(local).unwrap();
+        s.workflow_native_outcome(&selected, "retained_unsent", None)
+            .unwrap();
+        s.workflow_native_outcome(&selected, "uncertain", None)
+            .unwrap();
+        assert_eq!(task_revision(&s, &selected).0, "retired_unsent");
+        assert!(
+            s.heartbeat_returns_recover_unsent(100, e.key)
+                .unwrap()
+                .is_empty()
+        );
+        // The next check offers the newer revision once.
+        let next = check(&s).unwrap();
+        assert_ne!(next, selected);
+        let (_, next_revision) = task_revision(&s, &next);
+        reserve(&s, &next);
+        assert_ne!(next_revision, first_revision);
+        assert_eq!(check(&s).as_deref(), Some(next.as_str()));
+        // Still current: the queued pre-check leaves it reserved.
+        assert!(!s.workflow_native_retire_superseded(&next).unwrap());
+        // A pause is not a supersession: the queued return stays retained.
+        std::fs::write(alerts.path(), br#"{"open":3}"#).unwrap();
+        let paused = s.heartbeat_control(100, e.key, H::Pause).unwrap();
+        assert!(!s.workflow_native_retire_superseded(&next).unwrap());
+        assert_eq!(task_revision(&s, &next).0, "reserved");
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::Resume {
+                generation: paused["generation"].as_u64().unwrap(),
+            },
+        )
+        .unwrap();
+        // Superseded while still queued: retired before any local turn exists.
+        assert!(s.workflow_native_retire_superseded(&next).unwrap());
+        assert_eq!(task_revision(&s, &next).0, "retired_unsent");
+        assert!(s.workflow_native_dispatch(&next).is_err());
     }
 
     #[test]
