@@ -3460,6 +3460,83 @@ mod tests {
     }
 
     #[test]
+    fn coordination_event_log_appends_and_flags_regressed_receipts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let target = setup(&store, 8);
+        let p = parent(&store, &caller);
+        let (call, helper, _) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &p.id,
+                "first",
+                target.key,
+                "Selected",
+                &Default::default(),
+            )
+            .unwrap();
+        let set = |phase: &str| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET phase=?2 WHERE id=?1",
+                    params![helper.id, phase],
+                )
+                .unwrap();
+        };
+        let drill = |store: &Store| {
+            serde_json::to_value(
+                store
+                    .coordination_graph(
+                        100,
+                        100,
+                        None,
+                        serde_json::from_value(json!({"request_id": call.id})).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(store.observe_coordination().unwrap(), 1);
+        assert_eq!(drill(&store)["edges"][0]["history"], json!([]));
+        set("uncertain");
+        store.observe_coordination().unwrap();
+        store.observe_coordination().unwrap();
+        let edge = drill(&store)["edges"][0].clone();
+        assert_eq!(edge["history"].as_array().unwrap().len(), 1);
+        assert_eq!(edge["history"][0]["event"]["event"], "delivery_uncertain");
+        assert_eq!(edge["anomalies"], json!([]));
+        set("queued");
+        store.observe_coordination().unwrap();
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &defaults).unwrap();
+        let edge = drill(&reopened)["edges"][0].clone();
+        assert_eq!(
+            edge["history"].as_array().unwrap().len(),
+            1,
+            "history is never rewritten"
+        );
+        assert_eq!(edge["anomalies"][0]["kind"], "receipt_regressed");
+        assert!(
+            serde_json::to_value(
+                reopened
+                    .coordination_graph(100, 100, None, Default::default())
+                    .unwrap()
+            )
+            .unwrap()["edges"][0]
+                .get("history")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn coordination_graph_reads_retained_stages_and_scope_across_restart() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
@@ -3548,9 +3625,12 @@ mod tests {
         store
             .record_turn_finished(local, "completed", None)
             .unwrap();
-        edge(Some("TASK_STATE_COMPLETED"));
-        let completed = query(&store, 100, None, args.clone());
-        assert_eq!(completed["edges"][0]["return"], "none");
+        // The destination's turn ended without declaring the request done:
+        // nobody is working on it, so the caller must continue or close it.
+        edge(Some("TASK_STATE_INPUT_REQUIRED"));
+        let ended = query(&store, 100, None, args.clone());
+        assert_eq!(ended["edges"][0]["return"], "none");
+        assert_eq!(ended["edges"][0]["actions"][0], "provide_input");
 
         let (with_result, work, _) = send("returns");
         let delivery = result(&store, &target, &work);

@@ -69,6 +69,10 @@ struct Edge {
     finished_at: Option<String>,
     receipts: Receipts,
     actions: Option<Vec<Action>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<Vec<LoggedEvent>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anomalies: Option<Vec<Anomaly>>,
 }
 
 #[derive(Serialize)]
@@ -105,17 +109,24 @@ pub(crate) struct GraphPage {
 }
 
 impl Evidence {
-    // This is a read-time interpretation of legacy receipts. Only the shared
-    // reducer advances the snapshot. No events or inferred reasons are stored.
-    fn fold(&self, request: &str, final_return: bool) -> (Coordination, Option<ProjectionGap>) {
+    // A read-time interpretation of legacy receipts. Only the shared reducer
+    // advances the snapshot. The applied events are returned so the caller can
+    // append the ones it has not observed before to the coordination event log.
+    fn fold(
+        &self,
+        request: &str,
+        final_return: bool,
+    ) -> (Coordination, Option<ProjectionGap>, Vec<Event>) {
         use TransportPhase as P;
 
         let mut state = Coordination::admitted();
+        let mut applied = Vec::new();
         let mut replay = || -> std::result::Result<(), ProjectionGap> {
             let mut apply = |event| {
                 state = state
                     .apply(event)
                     .map_err(|_| ProjectionGap::InconsistentTransition)?;
+                applied.push(event);
                 Ok(())
             };
 
@@ -192,9 +203,10 @@ impl Evidence {
                         apply(Event::Failed(FailureReason::Quota))?
                     }
                     Some("failed") => return Err(ProjectionGap::FailureReasonUnavailable),
-                    Some("completed") if confirmed && !self.result_deferred => {
-                        apply(Event::Completed)?
-                    }
+                    // The destination's turn ended without declaring the request
+                    // done (a progress result, a deferral or no result at all).
+                    // Nobody is working on it now: the caller has to continue or close it.
+                    Some("completed") if confirmed => apply(Event::InputRequired)?,
                     Some("completed") if !confirmed => {
                         return Err(ProjectionGap::InconsistentDelivery);
                     }
@@ -213,8 +225,93 @@ impl Evidence {
             Ok(())
         };
         let gap = replay().err();
-        (state, gap)
+        (state, gap, applied)
     }
+}
+
+/// Append newly observed events for one request to the append-only log.
+///
+/// The derived sequence must extend what was already recorded. If it does not,
+/// a receipt moved backwards; the log keeps what it saw and records an anomaly
+/// instead of rewriting history. A projection gap is recorded the same way.
+fn record_events(
+    conn: &Connection,
+    request: &str,
+    events: &[Event],
+    gap: Option<ProjectionGap>,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let stored: Vec<String> = conn
+        .prepare_cached("SELECT event FROM coordination_events WHERE request_id=?1 ORDER BY seq")?
+        .query_map([request], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let derived = events
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    if derived.len() >= stored.len() && derived[..stored.len()] == stored[..] {
+        for (seq, event) in derived.iter().enumerate().skip(stored.len()) {
+            conn.execute(
+                "INSERT INTO coordination_events(request_id,seq,event,observed_at) VALUES(?1,?2,?3,?4)",
+                params![request, seq as i64, event, now],
+            )?;
+        }
+    } else {
+        conn.execute(
+            "INSERT OR IGNORE INTO coordination_anomalies(request_id,kind,detail,observed_at)
+             VALUES(?1,'receipt_regressed',?2,?3)",
+            params![request, derived.join(","), now],
+        )?;
+    }
+    if let Some(gap) = gap {
+        conn.execute(
+            "INSERT OR IGNORE INTO coordination_anomalies(request_id,kind,detail,observed_at)
+             VALUES(?1,?2,'',?3)",
+            params![request, enum_name(gap)?, now],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct LoggedEvent {
+    seq: i64,
+    event: serde_json::Value,
+    observed_at: String,
+}
+
+#[derive(Serialize)]
+struct Anomaly {
+    kind: String,
+    observed_at: String,
+}
+
+fn history(conn: &Connection, request: &str) -> Result<(Vec<LoggedEvent>, Vec<Anomaly>)> {
+    let events = conn
+        .prepare_cached(
+            "SELECT seq,event,observed_at FROM coordination_events WHERE request_id=?1 ORDER BY seq",
+        )?
+        .query_map([request], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?))
+        })?
+        .map(|row| {
+            let (seq, event, observed_at) = row?;
+            Ok(LoggedEvent { seq, event: serde_json::from_str(&event)?, observed_at })
+        })
+        .collect::<Result<_>>()?;
+    let anomalies = conn
+        .prepare_cached(
+            "SELECT kind,min(observed_at) FROM coordination_anomalies WHERE request_id=?1
+             GROUP BY kind ORDER BY 2",
+        )?
+        .query_map([request], |row| {
+            Ok(Anomaly {
+                kind: row.get(0)?,
+                observed_at: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((events, anomalies))
 }
 
 fn enum_name(value: impl Serialize) -> Result<String> {
@@ -225,6 +322,55 @@ fn enum_name(value: impl Serialize) -> Result<String> {
 }
 
 impl Store {
+    pub(super) fn init_coordination_events(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("store mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS coordination_events(
+                request_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>=0),
+                event TEXT NOT NULL CHECK(json_valid(event)), observed_at TEXT NOT NULL,
+                PRIMARY KEY(request_id,seq));
+             CREATE TABLE IF NOT EXISTS coordination_anomalies(
+                request_id TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL,
+                observed_at TEXT NOT NULL, PRIMARY KEY(request_id,kind,detail));",
+            )?;
+        Ok(())
+    }
+
+    /// Fold every retained request of every owner once, appending newly
+    /// observed events. Model-free; reads receipts and writes only the log.
+    pub(crate) fn observe_coordination(&self) -> Result<usize> {
+        let owners: Vec<(i64, i64)> = {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            conn.prepare("SELECT DISTINCT human_id,caller_chat FROM interaction_session_requests")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut seen = 0;
+        for (human, chat) in owners {
+            let mut before = None;
+            loop {
+                let page = self.coordination_graph(
+                    human,
+                    chat,
+                    None,
+                    GraphQuery {
+                        before,
+                        limit: Some(MAX_PAGE),
+                        request_id: None,
+                    },
+                )?;
+                seen += page.edges.len();
+                match page.next_before {
+                    Some(next) => before = Some(next),
+                    None => break,
+                }
+            }
+        }
+        Ok(seen)
+    }
+
     /// Read all of the owner's retained local requests, or the edges incident
     /// to one selected work topic. No prompts, responses or provider text are returned.
     pub(crate) fn coordination_graph(
@@ -394,8 +540,15 @@ impl Store {
                 return_native_confirmed,
                 return_claim,
             };
-            let (coordination, projection_gap) =
+            let (coordination, projection_gap, applied) =
                 evidence.fold(&row.get::<_, String>(6)?, final_return.is_some());
+            record_events(&conn, &id, &applied, projection_gap)?;
+            let (history, anomalies) = if query.request_id.is_some() {
+                let (events, anomalies) = history(&conn, &id)?;
+                (Some(events), Some(anomalies))
+            } else {
+                (None, None)
+            };
             let state = projection_gap.is_none().then_some(coordination.state);
             let actions = projection_gap.is_none().then(|| coordination.actions());
             let key = state
@@ -440,12 +593,14 @@ impl Store {
                     disposition,
                 },
                 actions,
+                history,
+                anomalies,
             });
         }
         Ok(GraphPage {
             schema: "daimon.coordination-graph/v1",
             observed_at: Utc::now().to_rfc3339(),
-            coverage: "retained_local_requests; unrecorded refusals are outside coverage; incorporation is declared coverage",
+            coverage: "retained_local_requests; unrecorded refusals are outside coverage; incorporation is declared coverage; event log records first observation, not exact transition time",
             counters_scope: "page",
             task_counts,
             return_counts,
