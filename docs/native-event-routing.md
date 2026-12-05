@@ -90,3 +90,15 @@ Telegram interaction. Approval publication and expiry notices cannot hold the
 native response path; a late UI interaction cannot answer an already retired
 native request. The pending-approval fixture submits a correlated steer, verifies
 its acceptance, then interrupts that exact turn before any approval is supplied.
+
+Codex Code Mode (`tool_mode=code_mode_only` from the model catalog) can keep a
+cell running after its turn ends, so a nested `commandExecution` can complete
+seconds after `turn/completed` with the old `turnId`. The collector routes only
+the active turn's items; a late item of a closed turn is logged as a diagnostic and
+never becomes progress or output of the next turn. `turn/interrupt` ends the cell
+but, in an ordinary turn, not the unified-exec process it launched (bounded turns
+already end them with their execution). After this client's interruption is
+confirmed by `turn/completed status=interrupted`, the collector asks the
+app-server to end exactly the interrupted turn's processes whose items never
+completed, through `thread/backgroundTerminals/terminate`. Background work of
+other turns is left running; cleanup outcomes are diagnostics only.
