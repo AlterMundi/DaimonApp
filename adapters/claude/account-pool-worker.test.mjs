@@ -31,7 +31,8 @@ async function pool(root, operation, request) {
   return out ? JSON.parse(out) : undefined;
 }
 
-test('a pooled topic balances, records window usage and resumes its native session on another slot',
+for (const reason of ['quota', 'balance']) {
+test(`a pooled topic resumes its native session on another slot after ${reason}`,
   { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'claude-pool-worker-'));
     try {
@@ -134,12 +135,19 @@ test('a pooled topic balances, records window usage and resumes its native sessi
       await turn({ freshNativeSessionId: other, resume: null });
       assert.deepEqual((await exposures()).at(-1), { config: slots[1], resume: null });
 
-      // The first slot reaches its quota after the topic recorded history there.
+      // The topic has history on its pinned slot before capacity triggers a move.
       const transcript = join(slots[0], 'projects', slug(root), native + '.jsonl');
       await mkdir(join(slots[0], 'projects', slug(root)), { recursive: true, mode: 0o700 });
       await writeFile(transcript, '{"type":"user"}\n', { mode: 0o600 });
       await chmod(transcript, 0o600);
-      await pool(root, 'limit', { native, resetsAt: Math.floor(Date.now() / 1000) + 3600 });
+      const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+      if (reason === 'quota') {
+        await pool(root, 'limit', { native, resetsAt });
+      } else {
+        await pool(root, 'observe', { native, observations: [
+          { window: 'seven_day', status: 'allowed_warning', utilization: 0.79, resetsAt },
+        ] });
+      }
 
       // A retained scope that was not recorded under the pinned slot never moves it.
       const refused = await turn({ freshNativeSessionId: other,
@@ -159,8 +167,9 @@ test('a pooled topic balances, records window usage and resumes its native sessi
       assert.equal(await readFile(join(slots[1], 'projects', slug(root), native + '.jsonl'), 'utf8'),
         '{"type":"user"}\n');
       report = await pool(root, 'report');
-      assert.deepEqual(report.recentTransitions.map(({ origin, target }) => [origin, target]), [['ai001', 'ai002']]);
-      assert.equal(report.slots[0].state, 'limited');
+      assert.deepEqual(report.recentTransitions.map(row => [row.origin, row.target, row.reason]),
+        [['ai001', 'ai002', reason]]);
+      assert.equal(report.slots[0].state, reason === 'quota' ? 'limited' : 'available');
 
       // The recorded new scope resumes on the new slot without another move.
       const continued = await turn({ freshNativeSessionId: other,
@@ -172,3 +181,4 @@ test('a pooled topic balances, records window usage and resumes its native sessi
       await rm(root, { recursive: true, force: true });
     }
   });
+}
