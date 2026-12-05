@@ -1607,7 +1607,9 @@ impl Store {
                             "The prerequisite must be a retained request from this conversation"
                         );
                     }
-                    HoldCondition::Capacity { .. } | HoldCondition::Time { .. } => {}
+                    HoldCondition::Capacity { .. }
+                    | HoldCondition::Time { .. }
+                    | HoldCondition::Idle { .. } => {}
                 }
             }
             i.phase = crate::interaction::TransportPhase::RetainedUnsent;
@@ -2298,6 +2300,93 @@ mod tests {
         );
         assert_eq!(
             reopened
+                .interaction_instruction(&child.id, 100)
+                .unwrap()
+                .unwrap()
+                .phase,
+            P::Queued
+        );
+    }
+
+    #[test]
+    fn an_idle_target_hold_waits_while_the_target_topic_is_busy() {
+        use crate::interaction::session_hold::{HoldIdle, HoldStart};
+        use chrono::TimeDelta;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let a = setup(&store, 7);
+        let b = setup(&store, 8);
+        let parent = parent(&store, &a);
+        let now = Utc::now();
+        let hold = HoldSpec {
+            start: HoldStart::Single(HoldCondition::Idle {
+                idle: HoldIdle::Target,
+            }),
+            expires_at: now + TimeDelta::hours(1),
+        };
+        let (request, child, _) = store
+            .interaction_session_request_scoped(
+                a.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "harvest",
+                b.key,
+                "What did you learn since the last harvest?",
+                &Default::default(),
+                None,
+                None,
+                Some(false),
+                Some(hold),
+                false,
+            )
+            .unwrap();
+        let origin_local = parent.local_turn.unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            super::super::execution::pin_codex_turn_on(&conn, origin_local).unwrap();
+        }
+        store
+            .record_turn_finished(origin_local, "completed", None)
+            .unwrap();
+        let set_busy = |busy: i64| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET busy=?1 WHERE id=?2",
+                rusqlite::params![busy, b.id],
+            )
+            .unwrap();
+        };
+
+        set_busy(1);
+        assert!(
+            store
+                .release_session_hold(100, &request.id, now, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .session_hold(100, &request.id)
+                .unwrap()
+                .hold
+                .unwrap()
+                .phase,
+            HoldPhase::Held
+        );
+
+        set_busy(0);
+        assert!(
+            store
+                .release_session_hold(100, &request.id, now, false, false)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
                 .interaction_instruction(&child.id, 100)
                 .unwrap()
                 .unwrap()
