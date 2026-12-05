@@ -10,6 +10,7 @@ from routing_io import Routing
 
 
 class Interview(Observer, Routing):
+    managed_workspace_root = True
     def __init__(self,binary):
         self.entry=None;self.entry_turn=None;self.entry_send=None
         self.tool_results={};self.topic_calls=0

@@ -208,7 +208,12 @@ def canonical_routes(binary):
             journey.wait(lambda: journey.has('Initial goal turn delivered.', topic))
             journey.idle()
         journey.stop()
-        journey.config.write_text(journey.config.read_text()+journey.target_config)
+        # Managed creation requires an isolated permanent workspace root (13918ed7).
+        folders = journey.root / 'managed-conversation-folders'
+        folders.mkdir(mode=0o700)
+        journey.config.write_text(journey.config.read_text().replace(
+            '[interaction]\n', '[interaction]\ntopic_workspace_root=' + json.dumps(str(folders)) + '\n', 1)
+            + journey.target_config)
         journey.start(); journey.wait_control_socket(journey.socket)
         binding = journey.read('presentation', 'list', '0', '0')['result']['binding']
         journal = journey.row('SELECT count(*) FROM incoming_updates')

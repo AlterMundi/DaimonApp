@@ -16,6 +16,7 @@ from routing_io import Routing
 
 
 class Creation(Semantic):
+    managed_workspace_root = True
     def __init__(self,binary,unknown=False,retired=False,name="Gamma"):
         self.name=name
         self.retired=retired
@@ -99,6 +100,7 @@ class InvalidTitle(Creation):
 
 
 class Standalone(Creation):
+    managed_workspace_root = False  # configures its own root below
     def handle_extra_rpc(self, message, send):
         if not self.routed:
             return Routing.handle_extra_rpc(self, message, send)
@@ -319,6 +321,7 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False
             return {} if unknown else {'message_thread_id': 77, 'name': payload['name']}
 
     j = RelayCreation(binary)
+    j.managed_workspace_root = not codex_empty  # codex_empty configures its own root below
     try:
         j.prepare(seed_entry=True)
         if codex_empty:
@@ -983,6 +986,20 @@ timeout_seconds=5
         assert j.topic_calls == 0
         assert j.read('creation', 'status-original', str(original))['result']['phase'] == 'not_found'
         before = sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc)
+        if harness in ('antigravity', 'qwen', 'minimax'):
+            # 13918ed7: a fixed-directory worker cannot create a managed conversation
+            # until it supports a per-topic directory. No intent, topic or native work.
+            owner_args = {**args, 'origin_topic': 7} if harness == 'qwen' else args
+            refused = j.read('creation', 'empty', json.dumps(owner_args), ok=False)
+            assert 'requires a fixed directory' in json.dumps(refused), refused
+            if harness != 'qwen':
+                refused = j.cli(entry, 'create', args, ok=False)
+                assert 'fixed_topic_workspace_unavailable' in refused.stdout, refused.stdout
+            assert j.topic_calls == 0
+            assert j.read('creation', 'status-original', str(original))['result']['phase'] == 'not_found'
+            assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+            print(f'PASS {label} empty topic creation is refused before any effect: fixed worker directory')
+            return
         if harness in ('claude', 'qwen', 'minimax'):
             j.read('creation', 'empty', json.dumps({**args, 'empty_profile': None}), ok=False)
             j.read('creation', 'empty', json.dumps({**args, 'context_selectors': ['Alpha']}), ok=False)
