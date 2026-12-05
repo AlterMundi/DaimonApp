@@ -1739,5 +1739,137 @@ class ConsoleQuota(unittest.TestCase):
             self.assertIn("aebd2415d4cdc3899", pasted)
 
 
+class ConsoleSpecificGuards(unittest.TestCase):
+    """Specific regressions for #1256 (long /goal, pause controls) and the console start path."""
+
+    def _console(self, root):
+        module = load_console()
+        module.STATE_ROOT = Path(root)
+        return module, module.Console("guard-fixture")
+
+    def test_long_goal_is_typed_in_bounded_literal_writes(self):
+        # #1256: a long /goal sent as one bracketed paste stayed pasted text in Claude.
+        with TemporaryDirectory(prefix="claude-console-goal-") as root:
+            module, console = self._console(root)
+            calls = []
+            text = "/goal " + " ".join(f"criterion-{n}" for n in range(60))
+            with patch.object(console, "tmux", lambda *args, **_: calls.append(args)), \
+                    patch.object(module.time, "sleep", lambda _: None):
+                console.command(text)
+        self.assertFalse([c for c in calls if c[0] in ("load-buffer", "paste-buffer")])
+        writes, enter = calls[:-1], calls[-1]
+        self.assertEqual(enter, ("send-keys", "-t", "main", "Enter"))
+        self.assertGreater(len(writes), 1)
+        for call in writes:
+            self.assertEqual(call[:5], ("send-keys", "-l", "-t", "main", "--"))
+            self.assertLessEqual(len(call[5]), 40)
+        self.assertEqual("".join(call[5] for call in writes), text)
+
+    def test_multiline_goal_becomes_one_command_line(self):
+        module = load_console()
+        self.assertEqual(module.command_input("/goal finish the audit\n  and report\n\n", True),
+                         "/goal finish the audit and report")
+        with self.assertRaises(ValueError):
+            module.command_input("finish the audit", True)
+        self.assertIsNone(module.command_input("/goal finish\x07", True))
+        self.assertEqual(module.command_input("/status", False), "/status")
+        self.assertIsNone(module.command_input("plain work", False))
+
+    def test_goal_pause_and_resume_never_reach_claude_as_a_condition(self):
+        # "/goal pause" used to become a native goal whose condition was "pause".
+        module = load_console()
+        module.cmw.account_verified = lambda *_: True
+        touched = []
+
+        class Untouchable:
+            def __getattr__(self, name):
+                touched.append(name)
+                raise AssertionError(f"console.{name} used for a goal control")
+
+        with TemporaryDirectory(prefix="claude-console-pause-") as root:
+            base = Path(root)
+            for text in ("/goal pause", "/goal Resume", "/goal  PAUSE ", "/goal resume\n"):
+                outcomes = []
+                start = dict(type="start", text=text, nativeGoalCommand=True, humanOriginal=True,
+                             freshNativeSessionId=str(uuid4()), workspace=str(base))
+                module.run_turn({"workspace": str(base)}, "fixture-scope", str(base), {}, start,
+                                {}, outcomes.append, Untouchable(), False, None)
+                self.assertEqual(outcomes, [{"phase": "not_submitted",
+                                             "reason": "claude_goal_control_unavailable"}], text)
+        self.assertEqual(touched, [])
+
+    def test_tmux_clients_never_start_a_server_outside_the_console_unit(self):
+        # Without -N, a tmux client started its own server in the per-turn worker
+        # cgroup, so the console died with every turn and was relaunched.
+        with TemporaryDirectory(prefix="claude-console-client-") as root:
+            module, console = self._console(root)
+            calls = []
+
+            def run(argv, **_):
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            with patch.object(module.subprocess, "run", run), \
+                    patch.object(module.time, "sleep", lambda _: None):
+                console.server_alive()
+                console.screen()
+                console.server_pid()
+                console.key("Enter")
+                console.command("/status")
+        clients = [argv for argv in calls if argv[0] == "/usr/bin/tmux"]
+        self.assertTrue(clients)
+        for argv in clients:
+            self.assertEqual(argv[1:4], ["-N", "-S", str(console.socket)])
+
+    def test_start_refuses_a_server_outside_the_console_unit(self):
+        with TemporaryDirectory(prefix="claude-console-foreign-") as root:
+            module, console = self._console(root)
+            calls = []
+
+            def run(argv, **_):
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            # A server already answers on the socket but is not the unit's MainPID.
+            with patch.object(module.subprocess, "run", run), \
+                    patch.object(console, "server_pid", lambda: 4242), \
+                    patch.object(console, "owned_server", lambda: False):
+                with self.assertRaisesRegex(ValueError, "outside its systemd unit"):
+                    console.start(["claude"], root, {})
+            self.assertFalse([argv for argv in calls if argv[0] in ("systemd-run", "/usr/bin/tmux")])
+            # The unit started, but the session landed in another server.
+            calls.clear()
+            owned = iter([True, False])
+            with patch.object(module.subprocess, "run", run), \
+                    patch.object(console, "server_pid", lambda: None), \
+                    patch.object(console, "clear_stale_socket", lambda: None), \
+                    patch.object(console, "owned_server", lambda: next(owned)), \
+                    patch.object(console, "server_alive", lambda: True):
+                with self.assertRaisesRegex(ValueError, "did not start inside its systemd unit"):
+                    console.start(["claude"], root, {})
+            self.assertTrue(any(argv[0] == "systemd-run" for argv in calls))
+
+    def test_stale_socket_is_removed_only_when_no_server_answers(self):
+        # #1256: the previous turn's dead server left its socket; the start wait
+        # then ended at once and tmux new-session started a server of its own.
+        with TemporaryDirectory(prefix="ccs-", dir="/tmp") as root:
+            module, console = self._console(root)
+            console.socket = Path(root) / "s"
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(console.socket))
+            stale.close()
+            console.clear_stale_socket()
+            self.assertFalse(console.socket.exists())
+            console.clear_stale_socket()  # absent: nothing to do
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as live:
+                live.bind(str(console.socket))
+                live.listen(1)
+                with self.assertRaisesRegex(ValueError, "still served"):
+                    console.clear_stale_socket()
+                self.assertTrue(console.socket.exists())
+            console.socket.unlink()
+            console.socket.write_text("")
+            with self.assertRaisesRegex(ValueError, "not owned"):
+                console.clear_stale_socket()
+
+
 if __name__ == "__main__":
     unittest.main()
