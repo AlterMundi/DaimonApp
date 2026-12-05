@@ -1895,6 +1895,88 @@ class ConsoleSpecificGuards(unittest.TestCase):
             console.socket.write_text("")
             with self.assertRaisesRegex(ValueError, "not owned"):
                 console.clear_stale_socket()
+class ConsolePoolFailover(unittest.TestCase):
+    """A limited pinned slot moves a resumed console session with failover on."""
+
+    def setUp(self):
+        self.module = load_console()
+        self.profile = {"home": "/fixture-home", "workspace": "/fixture-ws", "subscriptionEmail": "a@example.invalid",
+                        "binary": "/fixture/claude", "configurationDirectory": "/fixture/a"}
+        self.origin = {"email": "a@example.invalid", "configurationDirectory": "/fixture/a",
+                       "binary": "/fixture/claude", "slot": "ai001"}
+        self.target = {"email": "b@example.invalid", "configurationDirectory": "/fixture/b",
+                       "binary": "/fixture/claude", "slot": "ai002"}
+        self.native = str(uuid4())
+        self.events = []
+        self.console = SimpleNamespace(working=lambda: False, stop=lambda: self.events.append("stop"))
+
+    def offer(self, *_, **__):
+        return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": 1,
+                "handoff": {"from": self.origin, "to": self.target}}
+
+    def hand_off(self, pool, **kwargs):
+        self.events.append(("hand_off", kwargs["origin"], kwargs["target"], kwargs["native"]))
+        return {**self.target, "handedOff": True}
+
+    def select(self, prior, **patches):
+        pool = self.module.account_pool
+        with patch.object(pool, "select_account", patches.get("select", self.offer)), \
+                patch.object(pool, "hand_off", patches.get("hand_off", self.hand_off)):
+            return self.module.pooled_account({}, self.profile, "base-scope", prior, self.native, self.console,
+                                              allow_handoff=patches.get("allow", True))
+
+    def test_limited_pinned_slot_moves_the_session_and_restarts_the_console(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        member, scope, moved = self.select(prior)
+        self.assertTrue(moved)
+        self.assertEqual(member["email"], self.target["email"])
+        self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+        # The console on the pinned slot stops before its transcript is copied.
+        self.assertEqual(self.events, ["stop", ("hand_off", self.origin["email"], self.target["email"], self.native)])
+
+    def test_pre_pool_session_scope_also_moves(self):
+        member, scope, moved = self.select({"sessionId": self.native, "scope": "base-scope"})
+        self.assertTrue(moved)
+        self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+
+    def test_scope_of_another_slot_is_refused_without_a_move(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.target)}
+        member, _, moved = self.select(prior)
+        self.assertFalse(moved)
+        self.assertEqual(member["reason"], "claude_pinned_subscription_scope_unavailable")
+        self.assertEqual(self.events, [])
+
+    def test_busy_console_and_failed_copy_do_not_move(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        self.console.working = lambda: True
+        member, _, moved = self.select(prior)
+        self.assertEqual((member["reason"], moved), ("console_writer_busy", False))
+        self.assertEqual(self.events, [])
+        self.console.working = lambda: False
+        member, scope, moved = self.select(prior, hand_off=lambda pool, **_: {"reason": "claude_continuation_history_unverified"})
+        self.assertEqual((member["reason"], moved, scope), ("claude_continuation_history_unverified", False, "base-scope"))
+
+    def test_no_offer_or_acknowledgement_keeps_the_refusal(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        refusal = {"reason": "claude_pinned_subscription_unavailable", "resetsAt": 5}
+        member, _, moved = self.select(prior, select=lambda *_, **__: refusal)
+        self.assertEqual((member, moved), (refusal, False))
+        seen = {}
+        def select(*_, **kwargs):
+            seen.update(kwargs)
+            return self.offer()
+        member, _, moved = self.select(prior, select=select, allow=False)
+        self.assertFalse(seen["allowHandoff"])
+        self.assertFalse(moved)
+        self.assertIn("reason", member)
+
+    def test_fresh_and_pinned_sessions_keep_their_scopes(self):
+        fresh = {**self.origin}
+        member, scope, moved = self.select(None, select=lambda *_, **__: fresh)
+        self.assertEqual((scope, moved), (self.module.account_scope("base-scope", self.origin), False))
+        prior = {"sessionId": self.native, "scope": "kept"}
+        member, scope, moved = self.select(prior, select=lambda *_, **__: fresh)
+        self.assertEqual((scope, moved), ("base-scope", False))
 
 
 if __name__ == "__main__":
