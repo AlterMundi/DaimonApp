@@ -5,6 +5,10 @@ Identity first replaces a harness's own base prompt with the standing identity
 followed by a reviewed operational appendix: the harness's default prompt minus
 its role framing. Each appendix `<name>.md` has a `<name>.source.json` holding
 every block of the captured default prompt, in order, tagged keep or drop.
+A kept block may also carry `appendix`: the reviewed trim of that block (for
+example without a line that tells the being how to sound or hands people local
+paths). The appendix uses the trim; captures are still compared with the
+block's captured `text`, so a harness upgrade is detected the same way.
 
   static            every appendix equals the kept blocks of its source
   claude --binary   capture Claude Code's default system prompt inertly and
@@ -47,7 +51,12 @@ def sources():
 
 
 def appendix_text(source):
-    return "\n\n".join(b["text"] for b in source["blocks"] if b["keep"]).strip() + "\n"
+    return "\n\n".join(b.get("appendix", b["text"]) for b in source["blocks"] if b["keep"]).strip() + "\n"
+
+
+def trims_valid(source):
+    """A trim belongs to a kept block and changes it."""
+    return all(b["keep"] and b["appendix"] != b["text"] for b in source["blocks"] if "appendix" in b)
 
 
 def check_static():
@@ -55,7 +64,8 @@ def check_static():
     for harness, path in sources():
         source = json.loads(path.read_text(encoding="utf-8"))
         appendix = path.with_name(path.name[: -len(".source.json")] + ".md")
-        report[appendix.name] = appendix.is_file() and appendix.read_text(encoding="utf-8") == appendix_text(source)
+        report[appendix.name] = (appendix.is_file() and trims_valid(source)
+                                 and appendix.read_text(encoding="utf-8") == appendix_text(source))
     return report, all(report.values())
 
 
