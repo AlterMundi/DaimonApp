@@ -388,6 +388,10 @@ def console_profile(template, p, slot):
                     'effort': p['to']['effort'], 'codeMode': True,
                     'configurationDirectory': slot['configurationDirectory'],
                     'subscriptionEmail': slot['subscriptionEmail']})
+    if isinstance(template.get('forward'), dict):
+        # The console forwards its replies to this Telegram topic; a template
+        # copied from another topic's console would otherwise post them there.
+        profile['forward'] = dict(template['forward'], thread=str(p['topic']))
     return profile
 
 
