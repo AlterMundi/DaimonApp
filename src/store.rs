@@ -45,6 +45,12 @@ pub use heartbeat::{
     HeartbeatPurpose, HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
 };
 mod execution;
+
+tokio::task_local! {
+    /// The local turn of a portable (Claude) integrating execution while it
+    /// runs a controller operation; it may select its own active original.
+    pub(crate) static PORTABLE_ORIGINAL_TURN: Option<i64>;
+}
 mod interaction;
 mod interactions;
 mod live_context;

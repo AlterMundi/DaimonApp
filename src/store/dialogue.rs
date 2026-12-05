@@ -126,7 +126,11 @@ pub(super) fn original_owned_on(
         InputReference::Conversation(id) => {
             let input = super::conversation_inputs::read_on(conn, id, human)?;
             super::conversation_inputs::eligible_on(conn, &input)?;
-            let linked:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3 AND native_thread_id=?4)",params![input.local_turn,input.session,human,native],|r|r.get(0))?;
+            // A portable (Claude) original runs in its own native session; its
+            // entry binding identity is still the retained input.native.
+            let linked:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3
+                AND (native_thread_id=?4 OR (?5 AND execution_harness<>'codex' AND native_thread_id IS NOT NULL)))",
+                params![input.local_turn,input.session,human,native,input.portable.is_some()],|r|r.get(0))?;
             let routed=input.phase=="routed" && input.routing.as_ref().and_then(|r|r.instruction.as_ref()).is_some_and(|id|conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN interaction_sources x ON x.id=i.input_id WHERE i.id=?1 AND x.channel='conversation' AND x.event_id=?2 AND x.human_id=?3)",params![id,input.id,human],|r|r.get::<_,bool>(0)).unwrap_or(false));
             let retained_creation=committed && input.phase=="uncertain" && conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_creations WHERE human_id=?1 AND entry_chat=?2 AND entry_topic=?3 AND input_update=?4)",params![human,key.chat_id,key.thread_id,id],|r|r.get::<_,bool>(0))?;
             if input.entry != key
