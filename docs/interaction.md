@@ -2499,6 +2499,16 @@ reports only digests, positions and the commit, and exits 1 when a harness is
 unselected or differs. CI runs it against the built executable with a fixture
 repository (`tests/standing_identity_parity_io.py`).
 
+Each being's standing identity is rendered from one shared template, so every
+daimon receives its own text: its name, and the sections that apply to it (for
+example, the Claude team-pool section only for beings that use that pool). The
+template and the being's fields live in the identity repository; render with
+`scripts/standing_identity_render.py TEMPLATE FIELDS` and commit the result as
+the identity file. Add `--template TEMPLATE_PATH --fields FIELDS_PATH` (paths
+inside the identity repository) to the parity check to also require that the
+identity file at the ref is exactly the rendered template
+(`tests/standing_identity_render_io.py`).
+
 Real-binary readback without accounts or provider traffic:
 
 ```sh

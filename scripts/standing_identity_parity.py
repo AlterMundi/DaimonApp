@@ -4,7 +4,10 @@
 Reads what the installed Gateway would place for each harness with
 `daimon-gateway --identity-prompt CONFIG TOPIC HARNESS` and compares those
 exact bytes with the identity file at a Git ref (normally the identity
-repository's main). Exits 1 when any harness is unselected or differs.
+repository's main). With --template and --fields, that file must also equal
+the shared template rendered with the being's fields, both read at the same
+ref (scripts/standing_identity_render.py). Exits 1 when any harness is
+unselected or differs, or when the file is not the rendered template.
 
 The report names harnesses, digests and the commit only; it never prints the
 identity text or the served file path.
@@ -14,16 +17,31 @@ import hashlib
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import standing_identity_render as render  # noqa: E402
 
 HARNESSES = ("claude", "antigravity", "muse", "codex")
+
+
+def blob(repo, commit, path):
+    return subprocess.run(["git", "-C", repo, "show", f"{commit}:{path}"],
+                          check=True, capture_output=True).stdout.decode("utf-8")
 
 
 def main_text(repo, ref, path):
     commit = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", f"{ref}^{{commit}}"],
                             check=True, capture_output=True, text=True).stdout.strip()
-    blob = subprocess.run(["git", "-C", repo, "show", f"{commit}:{path}"],
-                          check=True, capture_output=True).stdout
-    return commit, blob.decode("utf-8")
+    return commit, blob(repo, commit, path)
+
+
+def rendered_equal(repo, commit, expected, template, fields):
+    try:
+        text = render.render(blob(repo, commit, template), json.loads(blob(repo, commit, fields)))
+    except (render.TemplateError, ValueError):
+        return False
+    return text == expected
 
 
 def served(gateway, config, topic, harness):
@@ -32,10 +50,14 @@ def served(gateway, config, topic, harness):
     return json.loads(out)
 
 
-def check(gateway, config, topic, harnesses, repo, ref, path):
+def check(gateway, config, topic, harnesses, repo, ref, path, template=None, fields=None):
     commit, expected = main_text(repo, ref, path)
     digest = hashlib.sha256(expected.encode("utf-8")).hexdigest()
     report = {"ref": ref, "commit": commit, "main_sha256": digest, "served": {}, "equal": True}
+    if template or fields:
+        same = bool(template and fields) and rendered_equal(repo, commit, expected, template, fields)
+        report["rendered_from_template"] = same
+        report["equal"] = same
     for harness in harnesses:
         preview = served(gateway, config, topic, harness)
         if preview is None:
@@ -62,12 +84,14 @@ def parse(argv):
     parser.add_argument("--repo", required=True, help="identity repository checkout")
     parser.add_argument("--ref", default="origin/main")
     parser.add_argument("--path", required=True, help="identity file path inside the repository")
+    parser.add_argument("--template", help="shared template path inside the repository")
+    parser.add_argument("--fields", help="the being's template fields (JSON) inside the repository")
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse(sys.argv[1:])
     result = check(args.gateway, args.config, args.topic, args.harness or HARNESSES,
-                   args.repo, args.ref, args.path)
+                   args.repo, args.ref, args.path, args.template, args.fields)
     print(json.dumps(result, indent=2, sort_keys=True))
     sys.exit(0 if result["equal"] else 1)
