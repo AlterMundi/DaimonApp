@@ -43,14 +43,14 @@ class Notices:
         return self.default
 
     def owner(self, projection):
-        return 'human' if projection['problem_code'] in self.human_codes else 'daimon'
+        return 'human' if projection.get('problem_code') in self.human_codes else 'daimon'
 
     def notify_human(self, projection):
         """Human-actionable incidents, or daimon-owned ones severe enough to affect the human."""
         return self.owner(projection) == 'human' or projection['severity'] in self.human_severities
 
     def subject(self, projection):
-        text = ' '.join(projection[key] for key in ('producer_id', 'phase', 'resource_ref', 'problem_code'))
+        text = ' '.join(str(projection.get(key, '')) for key in ('producer_id', 'phase', 'resource_ref', 'problem_code'))
         return next((key for pattern, key in self.subjects if pattern.search(text)), 'default')
 
     def render(self, projection):
@@ -72,7 +72,7 @@ class Notices:
         words = self.languages[self.language]
         subject = words['subjects'][self.subject(projection)]
         names = {'subject': subject, 'Subject': subject[:1].upper() + subject[1:]}
-        code = projection['problem_code']
+        code = projection.get('problem_code')
         following = (words['human_next'].get(code, words['human_next']['default'])
                      if self.owner(projection) == 'human' else words['daimon_next'])
         return f"{words['headline'].format(**names)} {following}"
