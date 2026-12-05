@@ -193,10 +193,19 @@ pool.
 
 ## Current limits
 
-- Only the SDK topic worker uses the broker on this branch. The resident
-  console worker's pool integration (DaimonApp #1260) depends on an unmerged
-  console stack. It should call the same `select`/`observe` operations
-  once rebased.
+- Both Claude workers use the broker: the SDK topic worker and the resident
+  console worker (since #1282). The console selects a slot for fresh
+  sessions, records a provider rejection with its reset, and, with failover
+  on, moves a resumed session whose pinned slot is unavailable. It stops the
+  resident console before the copy and restarts it on the new slot with
+  `--resume`. The console does not yet forward per-request usage
+  observations (`observe`), so balancing uses the SDK worker's
+  observations and recorded rejections.
+- A provider rejection in the middle of a turn does not move that turn. The
+  slot is excluded until its reset, and the next admitted input (or the quota
+  continuation) moves the session. A console turn settles a mid-turn
+  rejection only once the console is idle. Running background agents can keep
+  it busy until they end or the turn is interrupted.
 - Gateway's `/status` does not show the per-slot report yet. Use the
   `report` command.
 - Failover copies local history only. Server-side state tied to the old

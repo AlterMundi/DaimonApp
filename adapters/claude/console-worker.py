@@ -1516,6 +1516,49 @@ def settled_console_reply(terminal_at, now, submitted, answered):
 
 
 
+def account_scope(scope, account):
+    """The native scope of a pooled session: the profile scope bound to its slot."""
+    bound = [scope, account["email"], account["configurationDirectory"], account["binary"]]
+    return hashlib.sha256(json.dumps(bound).encode()).hexdigest()
+
+
+def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True):
+    """Select this turn's subscription slot; return (member, scope, moved).
+
+    With failover on, a resumed session whose pinned slot is limited, expired
+    or logged out is offered another slot. As in the SDK worker, the move
+    commits only after Gateway's retained scope is proven to belong to the
+    pinned slot. The resident console still runs on the pinned slot, so it is
+    stopped before the broker copies the transcript; the turn then restarts
+    the console on the new slot and resumes the same native session.
+    """
+    member = account_pool.select_account(
+        pool, home=profile["home"], workspace=profile["workspace"], native=native,
+        resumed=bool(prior), scope=prior.get("scope") if prior else None,
+        original={"email": profile["subscriptionEmail"],
+                  "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
+        allowHandoff=allow_handoff,
+    )
+    if "reason" in member and "handoff" in member and prior and allow_handoff:
+        origin, target = member["handoff"]["from"], member["handoff"]["to"]
+        # A pre-pool session kept the profile scope; a pooled one is bound to its slot.
+        if prior.get("scope") not in (scope, account_scope(scope, origin)):
+            return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
+        if console.working():
+            return {"reason": "console_writer_busy"}, scope, False
+        console.stop()
+        moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
+                                      native=native, origin=origin["email"], target=target["email"])
+        if "reason" in moved:
+            return moved, scope, False
+        return moved, account_scope(scope, moved), True
+    if "reason" in member:
+        return member, scope, False
+    if not prior or member.get("previousScope") is not None:
+        scope = account_scope(scope, member)
+    return member, scope, member.get("previousScope") is not None
+
+
 def main(path):
     profile, scope = load_profile(path)
     start = cmw.frame(10)
@@ -1572,12 +1615,8 @@ def main(path):
         native = prior["sessionId"] if prior else start["freshNativeSessionId"]
         if "accountPoolFile" in profile:
             pool = account_pool.load_pool(profile["accountPoolFile"])
-            member = account_pool.select_account(
-                pool, home=profile["home"], workspace=profile["workspace"], native=native,
-                resumed=bool(prior), scope=prior.get("scope") if prior else None,
-                original={"email": profile["subscriptionEmail"],
-                    "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
-            )
+            member, scope, moved = pooled_account(pool, profile, scope, prior, native, console,
+                                                  allow_handoff=not acknowledgement)
             if "reason" in member:
                 refused = {"phase": "not_submitted", "reason": member["reason"]}
                 if "resetsAt" in member:
@@ -1585,10 +1624,7 @@ def main(path):
                 return outcome(refused)
             profile.update(binary=member["binary"], subscriptionEmail=member["email"])
             profile["configurationDirectory"] = member["configurationDirectory"]
-            if not prior or member.get("previousScope") is not None:
-                account_scope = [scope, member["email"], member["configurationDirectory"], member["binary"]]
-                scope = hashlib.sha256(json.dumps(account_scope).encode()).hexdigest()
-            start = dict(start, resumeAlternates=[], ownerAccountContinuation=member.get("previousScope") is not None)
+            start = dict(start, resumeAlternates=[], ownerAccountContinuation=moved)
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
         env = dict(cmw.launcher.environment(profile.get("codeMode", False) is True,
                                             profile.get("configurationDirectory")), HOME=profile["home"])
