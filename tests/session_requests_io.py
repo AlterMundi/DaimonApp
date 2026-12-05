@@ -217,8 +217,10 @@ def attributed_steers_yield_to_human(binary):
             assert source['author']['session']['thread_id']==7
         assert first_source['author']['parent_instruction']==second_source['author']['parent_instruction']==parent
         assert first_source['author']!=second_source['author']
+        # Each steer settles its instruction when Gateway processes the native
+        # receipt, shortly after the RPC above is observed.
+        j.wait(lambda:all(phase=='accepted' for _,phase,_ in j.instructions(8)))
         rows={json.loads(doc)['text']:(ident,json.loads(doc)['requests']) for ident,phase,doc in j.instructions(8)}
-        assert all(phase=='accepted' for _,phase,_ in j.instructions(8))
         # Each attributed request receives its own declared result inside the
         # same running turn, and each returns to its caller separately.
         for marker,answer in ((second_text,'Second scoped answer.'),(first_text,'First scoped answer.')):
