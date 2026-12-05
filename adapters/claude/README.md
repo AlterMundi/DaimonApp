@@ -435,6 +435,37 @@ Select one authentication mode in the owner profile:
 Source content cannot select these settings. See
 [Claude plan usage with the Agent SDK](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
 
+For subscription pooling, the SDK worker accepts an optional
+`accountPoolFile` in its owner profile. It names one private JSON with an
+absolute direct Claude binary, a private `stateDirectory` and an ordered
+`accounts` list. Each account records `email`, its private absolute
+`configurationDirectory` (or `null` for the default home login) and an
+optional `slot` name such as `ai003`; reports use only slot names. Optional
+`drainingAt` and `expiresAt` are UNIX seconds. Drain excludes a slot from
+fresh sessions. Expiry excludes it from every future invocation. Neither
+interrupts an already running writer.
+
+`account-pool.py` is the host's broker. Every adapter on the host serializes
+on its SQLite state. A fresh session takes the verified slot with the most
+headroom in its observed 5-hour and weekly windows, then the least live load,
+then rotation order. The worker records each provider `rate_limit_event`
+for the bound slot. A rejection with a known reset excludes the slot until
+that reset. A native session stays pinned to its slot.
+
+With `"failover": true` in the pool file, a resumed session whose slot is
+limited, expired or logged out is offered the best other slot. The worker
+first proves that Gateway's retained scope was recorded under the pinned slot.
+Only then does the broker copy that session's transcript and session
+directory into the new slot on the same host, verify the copy, move the pin
+and record the transition. The original history stays in place. The broker
+replaces a target copy only when it is an earlier prefix of the same
+transcript. Any other case retains the input without submitting it. Failover
+never replays an uncertain input. It only chooses where the next admitted
+input runs. A pending workspace relocation disables failover for that turn.
+
+See [the credential pool runbook](../../docs/claude-credential-pool.md) for
+the inventory, the per-slot report and how a human adds a plan.
+
 Leave `maxBudgetUsd` unset for ordinary use. Gateway then passes neither an
 SDK dollar estimate ceiling nor a maximum number of SDK turns. The provider's
 quota and the existing Gateway worker deadline still apply. An operator may

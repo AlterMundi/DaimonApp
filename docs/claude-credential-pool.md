@@ -1,0 +1,166 @@
+# Claude credential pool
+
+Gateway can run Claude topics on several Claude subscription plans, called
+**pool slots**. One broker on the receiving host (ITACA) owns the choice of
+slot. This document describes the design, the operations and how a human
+adds a plan. It never names accounts. Refer to a plan only by its slot name,
+for example `ai003`.
+
+## Design
+
+- **One host, no credential movement.** Each slot is a private
+  `CLAUDE_CONFIG_DIR` on ITACA, created by one interactive `claude` login.
+  Credentials never leave that directory. Do not copy them to another host,
+  directory or artifact. A body on another host does not use these slots.
+  Serving it would need remote execution on ITACA, which this pool does not
+  provide.
+- **Broker.** `adapters/claude/account-pool.py` with the private pool file
+  and `rotation.sqlite3` in its `stateDirectory`. Every Claude worker on the
+  host calls it and serializes on one immediate SQLite transaction.
+  Operations: `select`, `handoff`, `observe`, `limit`, `report`,
+  `prepare-slot` and `enroll`.
+- **Assignment.** A native Claude session is pinned to one slot. Topic turns
+  of the SDK worker select through the broker. Native subagents run inside
+  their parent session's process and use its slot.
+- **Balancing.** A fresh session takes the verified slot with the most
+  headroom: one minus the highest utilization among its observed windows
+  (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`).
+  Ties go to the slot with fewer sessions active in the last five hours, then
+  to rotation order. A window whose reset has passed counts as free.
+- **Usage observations.** The SDK worker forwards each provider
+  `rate_limit_event`: window, status, utilization and reset. A rejection
+  with a known reset excludes the slot until that reset.
+- **Failover.** Off by default. With `"failover": true`, a resumed session
+  whose slot is limited, expired or logged out is offered the best other
+  verified slot. The worker checks that Gateway's retained scope belongs to
+  the pinned slot. The broker then copies the transcript
+  `projects/<workspace>/<session>.jsonl` and the session directory
+  (subagents) into the target slot, verifies the copy, moves the pin and
+  records a transition. The same native session resumes with `--resume` on
+  the new slot. The original copy stays in place. A diverged target copy, a
+  missing transcript or a raced pin leave everything unchanged and retain
+  the input as `not_submitted`.
+- **Input safety.** The pool decides only where the next admitted input runs.
+  Gateway's existing quota boundary and resume rules decide whether to
+  continue. An input with an uncertain effect is never replayed. No goal is
+  paused, resumed or cleared by the pool, and the pool never issues a global
+  Stop.
+
+## Pool file
+
+Private (`0600`, owner only), at most 32 slots:
+
+```json
+{
+  "binary": "/home/<user>/.local/share/claude/versions/<version>",
+  "stateDirectory": "/home/<user>/.local/state/claude-altermundi/rotation",
+  "failover": false,
+  "accounts": [
+    {"slot": "ai001", "email": "<account>", "configurationDirectory": "<private slot dir>/config"},
+    {"slot": "ai002", "email": "<account>", "configurationDirectory": "<private slot dir>/config",
+     "drainingAt": 1798000000, "expiresAt": 1798600000}
+  ]
+}
+```
+
+`email` exists only to verify that the slot's login is the expected account.
+It stays in this private file. An unnamed account is reported as
+`slot-<position>`. Existing `continuations` entries (owner-selected moves
+bound to an exact prior scope) remain valid.
+
+The SDK owner profile selects the pool with `"accountPoolFile": "<path>"`
+next to its `subscriptionEmail`.
+
+## Per-slot report
+
+```sh
+python3 -B adapters/claude/account-pool.py report "$pool_file"           # usage only
+python3 -B adapters/claude/account-pool.py report "$pool_file" --verify  # also checks each login
+```
+
+For each slot the report gives `state` (`available`, `limited`,
+`draining`, `expired`, and with `--verify` `login_required`), the observed windows with utilization and reset,
+`headroom`, pinned and active sessions, turns and `limitedUntil`. It also
+lists recent transitions by slot name. With `--verify`, `login` is
+`valid`, `missing` or `other_account`, and `plan` is the subscription
+type. The report contains no account names, paths or credential data.
+
+## Adding a plan
+
+A human with the new plan's login does this once. The credential is created
+directly in the new slot directory on ITACA and never travels.
+
+1. Prepare an empty private slot (choose the next free name):
+
+   ```sh
+   python3 -B adapters/claude/account-pool.py prepare-slot "$pool_file" ai008
+   ```
+
+   This prints the slot's new `configurationDirectory` (`0700`).
+
+2. Log in once inside that directory, as the Gateway user on ITACA:
+
+   ```sh
+   CLAUDE_CONFIG_DIR="$slot_config" claude auth login --claudeai
+   ```
+
+   - **Human at a terminal on ITACA:** open the printed URL, sign in with the
+     new plan, and paste the code back into the same terminal.
+   - **Human on a phone or another machine:** the operator runs the command
+     in a private tmux pane on ITACA and sends only the login URL. The human
+     signs in and returns the one-time code through a purpose-bound
+     **secure-drop**. The operator loads the dropped code into the pane with
+     `tmux load-buffer <drop-file> && tmux paste-buffer` without printing it,
+     then deletes the drop. Never put the code in a chat, log, issue or
+     commit.
+
+3. Check the login without printing it, then enroll the slot:
+
+   ```sh
+   CLAUDE_CONFIG_DIR="$slot_config" claude auth status >/dev/null && echo logged-in
+   python3 -B adapters/claude/account-pool.py enroll "$pool_file" ai008 "$slot_config"
+   ```
+
+   `enroll` reads the account from `claude auth status` and appends it to the
+   private pool file atomically. It prints only the slot, `enrolled` and the
+   plan type. It refuses a slot without a first-party login, or an account or
+   directory that is already enrolled.
+
+4. Confirm with `report --verify`. New fresh sessions start using the slot
+   at once. Workers need no restart.
+
+To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
+(no further turns) on its entry. With failover on, its pinned sessions then
+move at their next turn. Do not delete a slot directory while sessions are
+pinned to it.
+
+## Inventory (ITACA, 2026-12-05)
+
+Checked with `claude auth status` per directory. Only the login state and
+plan type were read; no credential content was read.
+
+| Slot | Login | Plan type | In the active pool |
+| --- | --- | --- | --- |
+| ai001 | valid | team | yes |
+| ai002 | valid | team | yes |
+| ai003 | missing | - | candidate only |
+| ai004 | missing | - | candidate only |
+| ai005 | missing | - | candidate only |
+| ai006 | missing | - | candidate only |
+| home (default login) | valid | max | candidate only |
+
+Slots ai003 to ai006 need the one-time login above. One empty login
+directory left over from an earlier attempt has no login and is not in any
+pool.
+
+## Current limits
+
+- Only the SDK topic worker uses the broker on this branch. The resident
+  console worker's pool integration (DaimonApp #1260) depends on an unmerged
+  console stack. It should call the same `select`/`observe` operations
+  once rebased.
+- Gateway's `/status` does not show the per-slot report yet. Use the
+  `report` command.
+- Failover copies local history only. Server-side state tied to the old
+  account, such as prompt cache, does not move. The first turn after a move
+  can cost more.
