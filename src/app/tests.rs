@@ -4623,3 +4623,177 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
         );
     }
 }
+
+/// A Claude-served general conversation receives a human original and an
+/// integrator return through the same native session; the return is an
+/// attributed next-turn input that is delivered once and never replayed.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_served_general_takes_originals_and_attributed_returns_in_one_session() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("general.sqlite");
+    let log = root.path().join("starts.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, r#"
+import json, sys
+log = sys.argv[1]
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(log, "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack == dict(ids, type="submission_decision", committed=True)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                      text="Reviewed: " + first["text"][:40]))), flush=True)
+"#).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    // The retained Codex thread is only the binding anchor and rollback.
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let session = app.shared.store.get_session(entry).unwrap().unwrap();
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. A human original takes the Claude route without an explicit target.
+    let id = uuid::Uuid::now_v7().to_string();
+    let submitted = stopping::command(
+        &app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":binding,"id":id,"text":"Hello general"})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["target"], "claude");
+    let mut reply = serde_json::Value::Null;
+    for _ in 0..200 {
+        reply = stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap();
+        if reply["claude_reply"].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(reply["claude_reply"]["text"], "Reviewed: Hello general");
+
+    // 2. An integrator return is reserved and delivered as attributed context.
+    let dialogue = uuid::Uuid::now_v7().to_string();
+    let generation = uuid::Uuid::now_v7().to_string();
+    let live = |value: serde_json::Value| {
+        app.shared
+            .store
+            .live_context(100, entry, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    live(json!({"action":"open","dialogue":dialogue,"generation":generation,"binding":binding}));
+    live(
+        json!({"action":"append","dialogue":dialogue,"generation":generation,
+        "source":uuid::Uuid::now_v7().to_string(),"role":"assistant","text":"Spoken context","interrupted":true}),
+    );
+    live(
+        json!({"action":"checkpoint_needed","dialogue":dialogue,"generation":generation,
+        "reason":"tokens","tokens":105000,"usage_kind":"observed"}),
+    );
+    let selected = app
+        .shared
+        .store
+        .native_foreground_reserve(100, entry, &dialogue)
+        .unwrap()
+        .unwrap();
+    let (return_id, attempt, name) = (selected.id.clone(), selected.attempts, selected.name);
+    workflows::deliver(&app, selected).await.unwrap();
+    let delivery = crate::store::general_delivery_id(name, &return_id, attempt);
+    let mut record = None;
+    for _ in 0..200 {
+        record = app.shared.store.general_delivery(&delivery).unwrap();
+        if record.as_ref().is_some_and(|r| r.phase == "delivered") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let record = record.unwrap();
+    assert_eq!(record.phase, "delivered");
+
+    let starts: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    let (human, duty) = (&starts[0], &starts[1]);
+    assert_eq!(human["humanOriginal"], true);
+    assert_eq!(human["topicId"], session.id.to_string());
+    assert!(human["controller"].is_object() || human.get("controller").is_some());
+    assert_eq!(duty["humanOriginal"], false);
+    assert_eq!(duty["routedHuman"], true);
+    assert_eq!(duty["routedHostAccess"], true);
+    assert_eq!(duty["topicId"], session.id.to_string());
+    assert!(
+        duty["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Gateway internal return")
+    );
+    // Same native session: the delivery resumed the human turn's session.
+    let native = record.native_session.clone().unwrap();
+    assert_eq!(duty["resume"]["sessionId"], native);
+
+    // The reservation's receipt is accepted; it is never delivered again.
+    assert!(
+        app.shared
+            .store
+            .workflow_native_dispatch(&return_id)
+            .is_err()
+    );
+    let status = stopping::command(&app, 100, "general deliveries", None)
+        .await
+        .unwrap();
+    assert_eq!(status["harness"], "claude");
+    assert_eq!(status["deliveries"][0]["phase"], "delivered");
+}

@@ -33,6 +33,7 @@ mod dialogue;
 mod execution_status;
 mod foreground;
 mod forum;
+mod general;
 mod goal_controls;
 mod goal_recovery;
 mod goals;

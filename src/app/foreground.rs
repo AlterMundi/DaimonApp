@@ -1,6 +1,8 @@
 //! Native worker protocol shared by the Gateway's foreground entrypoints.
+mod general_delivery;
 #[cfg(target_os = "linux")]
 mod resident;
+pub(in crate::app) use general_delivery::{attributed_packet, general_topic, run_general_delivery};
 
 use super::AppShared;
 #[cfg(target_os = "linux")]
@@ -2153,6 +2155,14 @@ pub(super) async fn run_portable_turn(
             let body = format!("{context}\n\n[Current input]\n{}", input.text);
             (body.len() <= 16 * 1024).then_some(body)
         });
+        // A Claude-served general names its topic and workspace, so a console
+        // keeps one native session for it, shared with its deliveries.
+        let general = match cfg.general_claude(request.session_key) {
+            Some(_) => store.get_session(request.session_key)?.and_then(|session| {
+                general_topic(config, &session).map(|topic| (topic, session.cwd))
+            }),
+            None => None,
+        };
         execute_worker(
             &config.worker_command,
             engine,
@@ -2168,8 +2178,8 @@ pub(super) async fn run_portable_turn(
                 routed_host_access: false,
                 session_instructions: None,
                 standing_identity: standing_identity.as_ref(),
-                workspace: None,
-                topic_id: None,
+                workspace: general.as_ref().map(|(_, cwd)| cwd.as_path()),
+                topic_id: general.as_ref().map(|(topic, _)| *topic),
                 selection: portable_selection.as_ref(),
                 selected_profile: None,
                 output_directory: None,

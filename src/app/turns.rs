@@ -44,6 +44,18 @@ pub(super) async fn process_turn(
         return super::foreground::run_portable_turn(&app, &queued.request, input, cancel_slot)
             .await;
     }
+    if let Some(id) = queued.workflow_return.as_deref()
+        && super::general::claude(&app.shared, queued.request.session_key).is_some()
+    {
+        return super::foreground::run_general_delivery(
+            &app,
+            &queued.request,
+            id,
+            &queued.admission_epoch,
+            cancel_slot,
+        )
+        .await;
+    }
     let shared = app.shared.clone();
     let recovering = queued
         .goal

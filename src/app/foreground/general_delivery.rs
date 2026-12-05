@@ -1,0 +1,219 @@
+//! One integrator duty carried to a Claude-served general conversation as an
+//! attributed next-turn input of its native session.
+//!
+//! The reservation, its idempotency and its no-replay rule stay those of the
+//! existing native return (`workflow_native_*`); the delivery journal
+//! (`general_deliveries`) records the Claude side. Before the worker commits
+//! the input to a native session the attempt is known unsent; after that a
+//! failure is uncertain and is never retried.
+use super::*;
+
+/// The packet a Claude-served general receives for one internal return. It is
+/// labelled as Gateway context, never as human speech.
+pub(in crate::app) fn attributed_packet(selected: &crate::store::ReturnDispatch) -> String {
+    format!(
+        "[Gateway internal return · {name}]\nAttribution: Gateway duty {name}, return {id}, attempt {attempt}. \
+This is internal context delivered to the general conversation, not human speech. \
+Follow its schema; report through the interaction controller as it asks.\n\n{output}",
+        name = selected.name,
+        id = selected.id,
+        attempt = selected.attempts,
+        output = selected.output,
+    )
+}
+
+pub(in crate::app) async fn run_general_delivery(
+    app: &super::super::App,
+    request: &crate::models::TurnRequest,
+    return_id: &str,
+    epoch: &str,
+    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+) -> Result<()> {
+    use crate::{interaction::MatrixDestination, store::MatrixAuthor};
+    let store = &app.shared.store;
+    let cfg = super::super::routing::profile(&app.shared)?;
+    let config = cfg
+        .general_claude(request.session_key)
+        .context("The general conversation is no longer served by Claude")?;
+    let selected = store.workflow_native_dispatch(return_id)?;
+    anyhow::ensure!(
+        selected.entry == request.session_key
+            && selected.human == request.from_user_id
+            && selected.epoch == epoch,
+        "Workflow return execution binding changed"
+    );
+    let id = crate::store::general_delivery_id(selected.name, &selected.id, selected.attempts);
+    let record = store
+        .general_delivery(&id)?
+        .context("General delivery was not retained")?;
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &config.transport.source
+    else {
+        anyhow::bail!("Portable execution requires an authenticated body");
+    };
+    let source = MatrixAuthor {
+        being_ref: being_ref.clone(),
+        embodiment_id: embodiment_id.clone(),
+    };
+    let unsent = |error: anyhow::Error| -> Result<()> {
+        store.general_delivery_unsent(&id)?;
+        store.workflow_native_outcome_attempt(
+            return_id,
+            selected.attempts,
+            "retained_unsent",
+            None,
+        )?;
+        Err(error)
+    };
+    let session = match store.get_session(request.session_key)? {
+        Some(session) => session,
+        None => return unsent(anyhow::anyhow!("General conversation session missing")),
+    };
+    let local = match store.general_delivery_begin(&id, request) {
+        Ok(local) => local,
+        Err(error) => return unsent(error),
+    };
+    // The reservation becomes this turn's; a heartbeat also claims its exact
+    // execution so its lifecycle stays observable.
+    let linked = if selected.attention_generation.is_some() {
+        store.workflow_native_link_fresh(return_id, local)
+    } else {
+        store.workflow_native_link(return_id, local)
+    }
+    .and_then(|()| store.workflow_native_submitting(return_id));
+    let cancel = app.shared.shutdown.child_token();
+    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let physical = format!("claude-delivery:{local}");
+    let outcome = async {
+        linked?;
+        let (_, body) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("Delivery worker cancelled")),
+            observed = super::super::matrix::authenticate_foreground_body(&config.transport, &source) => observed,
+        }?;
+        let resume = store.general_delivery_resume(&id, local, &body)?;
+        if store
+            .topic_native_predecessor(local)?
+            .is_some_and(|previous| {
+                resume
+                    .as_ref()
+                    .is_none_or(|candidate| candidate.session_id != previous)
+            })
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+        }
+        let standing_identity = match &app.shared.config.identity_prompt {
+            Some(identity) => identity.for_claude(Some(session.id), &body)?,
+            None => None,
+        };
+        let (selection, _) = super::super::model_selection::turn_selection(
+            &app.shared,
+            ForegroundEngine::Claude,
+            config,
+            session.id,
+        )?;
+        let topic = general_topic(config, &session);
+        execute_worker(
+            &config.worker_command,
+            ForegroundEngine::Claude,
+            WorkerTurn {
+                id: &record.input_id,
+                session: &record.input_id,
+                resume: resume.as_slice(),
+                acp_topic: None,
+                bounded_acp_resume: None,
+                // Attributed Gateway context with the general's host access,
+                // never a human original.
+                human_original: false,
+                native_goal_command: false,
+                routed_human: true,
+                routed_host_access: true,
+                session_instructions: None,
+                standing_identity: standing_identity.as_ref(),
+                workspace: topic.map(|_| session.cwd.as_path()),
+                topic_id: topic,
+                selection: selection.as_ref(),
+                selected_profile: None,
+                output_directory: None,
+                history_seed: None,
+                continuity_seed: None,
+                interruption: None,
+                project_checkpoint: None,
+                project_checkpoint_required: false,
+                relocation: None,
+                text: &record.body,
+                attachments: &[],
+                body: body.clone(),
+                cancel: &cancel,
+                shutdown: &app.shared.shutdown,
+                steering: None,
+                acceptance: None,
+                progress: None,
+                resident: None,
+                controller: Some(WorkerController {
+                    app,
+                    key: request.session_key,
+                    human: request.from_user_id,
+                    local_turn: local,
+                    routed: false,
+                }),
+            },
+            |prepared| {
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                let exposed = store.general_delivery_expose(&id, local, &body, &prepared)?;
+                if exposed {
+                    store.heartbeat_native_started(local, &physical)?;
+                }
+                Ok(exposed)
+            },
+        )
+        .await
+    }
+    .await
+    .unwrap_or(Value::Null);
+    log_topic_continuation_failure(local, ForegroundEngine::Claude, &outcome);
+    let phase = store.general_delivery_finish(&id, local, &outcome)?;
+    let (receipt, native) = match phase.as_str() {
+        "delivered" => (
+            "accepted",
+            store.general_delivery(&id)?.and_then(|r| r.native_session),
+        ),
+        "uncertain" => ("uncertain", None),
+        _ => ("retained_unsent", None),
+    };
+    if receipt == "retained_unsent" {
+        store.heartbeat_native_not_submitted(local)?;
+    } else {
+        let status = if receipt == "accepted" {
+            "completed"
+        } else {
+            "failed"
+        };
+        store.heartbeat_native_terminal(local, &physical, status)?;
+    }
+    store.workflow_native_outcome_attempt(
+        return_id,
+        selected.attempts,
+        receipt,
+        native.as_deref(),
+    )?;
+    super::super::topic_publications::wake(app.shared.clone(), request.session_key);
+    Ok(())
+}
+
+/// The topic coordinate a Claude-served general names, so a console keeps one
+/// native session for it, with its workspace.
+pub(in crate::app) fn general_topic(
+    config: &crate::interaction::ForegroundConfig,
+    session: &crate::models::SessionRecord,
+) -> Option<i64> {
+    config
+        .worker_command
+        .iter()
+        .any(|arg| arg == "--topic-models-v1")
+        .then_some(session.id)
+}

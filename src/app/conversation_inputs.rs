@@ -994,7 +994,10 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         )
     };
     let request: Submit = serde_json::from_str(raw)?;
-    if let Some(InputTarget::Claude) = request.target {
+    // A Claude-served general takes every original through its Claude route.
+    if matches!(request.target, Some(InputTarget::Claude))
+        || cfg.general_claude(cfg.entry()).is_some()
+    {
         anyhow::ensure!(
             request.visual.is_none()
                 && request.files.is_empty()
