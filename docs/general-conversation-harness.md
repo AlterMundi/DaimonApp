@@ -81,9 +81,30 @@ Role contract: [integrator-role-contract.md](integrator-role-contract.md). Boot:
 [daimon-boot-checklist.md](daimon-boot-checklist.md). Cut-over and rollback:
 [general-conversation-cutover.md](general-conversation-cutover.md).
 
+### Heartbeat and mailbox
+
+Mail is read and admitted without a model, keyed by the general's binding
+identity (the fresh anchor or a retained Codex thread). The heartbeat offers it
+only to an idle general: while a Claude turn runs it keeps the observation and
+reserves nothing. When idle it delivers one attributed batch; the delivery turn
+(its prompt is the batch) claims the heartbeat execution, so it settles
+`completed` with the `claude-delivery:<turn>` identity, and the echo pair is
+published once. Switching back to Codex (configuration plus restart) keeps the
+binding and the Claude receipts, and dispatches the next batch through the
+Codex sink again.
+
+Fixtures: `src/app/general_fixtures_tests.rs` (heartbeat with mailbox offers on
+both binding identities, routed returns across a restart, switch back to Codex).
+
 ## Remaining gaps
 
-Steer of a running Claude turn, voice and files to the general, Telegram `/goal`
-forwarding, and heartbeat- and mailbox-specific fixtures.
+Steer of a running Claude turn, voice and files to the general, and Telegram
+`/goal` forwarding.
+
+After an `uncertain` delivery (a restart while the worker held the input) the
+general's native session cannot be continued automatically: the next delivery
+is refused before submission (`topic_native_session_unavailable`) and stays
+known unsent (fixture `claude_general_routed_returns_survive_a_restart_without_replay`). Nothing is replayed or forked; resolving it needs an
+explicit owner decision about that native session.
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

@@ -34,10 +34,30 @@ class Qualification(unittest.TestCase):
             self.assertEqual(status['observer_card_for_entry'], ('not_required', False))
             tests = {d['duty']: d['evidence']['tests'] for d in result['duties'] if d['duty'] in status
                      and isinstance(d['evidence'], dict) and 'tests' in d['evidence']}
-            self.assertTrue(all(tests[d] for d in ('entry_routing', 'returns_to_general', 'mandatory_echo')))
+            self.assertTrue(all(tests[d] for d in ('entry_routing', 'returns_to_general', 'mandatory_echo',
+                                                   'heartbeat_attention', 'mailbox_intake')))
+            self.assertIn('switching_the_general_back_to_codex_keeps_heartbeat_on_codex',
+                          tests['heartbeat_attention'])
             self.assertFalse(result['ready'])
             # Everything it wrote stays in the fixture.
             self.assertTrue((fixture / 'long-history' / 'console-state' / 'mcp.json').is_file())
+
+
+class FixtureNames(unittest.TestCase):
+    def test_every_named_fixture_has_its_exact_libtest_path(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('integrator_claude_qualification', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        root = SCRIPT.parents[1] / 'src'
+        for duty in module.GATEWAY_DUTIES.values():
+            for name in duty['tests']:
+                path = module.full_name(name).split('::')[:-1]
+                source = root.joinpath(*path[:-1], path[-1] + '.rs')
+                if not source.is_file():  # an inline `mod tests` of its parent module
+                    source = root.joinpath(*path[:-2], path[-2] + '.rs')
+                self.assertIn(f'fn {name}(', source.read_text(), name)
 
 
 if __name__ == '__main__':

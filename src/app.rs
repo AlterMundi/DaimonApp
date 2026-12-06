@@ -3970,4 +3970,6 @@ fn format_stale_history_page(
 }
 
 #[cfg(test)]
+mod general_fixtures_tests;
+#[cfg(test)]
 mod tests;

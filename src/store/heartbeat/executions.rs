@@ -112,7 +112,10 @@ pub(in crate::store) fn claim_on(
         load(conn, local)?.is_none(),
         "Heartbeat execution already claimed"
     );
-    let fresh:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=?1 AND t.status='running' AND t.prompt='' AND t.from_user_id=?2 AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=t.session_id AND s.creator_user_id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND s.codex_thread_id=?5) AND NOT EXISTS(SELECT 1 FROM native_collections n WHERE n.local_turn=t.id) AND NOT EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.local_turn=t.id) AND NOT EXISTS(SELECT 1 FROM incoming_updates i WHERE i.turn_id=t.id))",params![local,human,entry.chat_id,entry.thread_id,native],|r|r.get(0))?;
+    // A Codex heartbeat turn has no prompt (its batch is a native tool output);
+    // a Claude-served general carries the batch as the prompt of the exact
+    // delivery turn retained for this return (general_deliveries).
+    let fresh:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t WHERE t.id=?1 AND t.status='running' AND (t.prompt='' OR EXISTS(SELECT 1 FROM general_deliveries d WHERE d.local_turn=t.id AND d.source=?6 AND d.harness='claude')) AND t.from_user_id=?2 AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=t.session_id AND s.creator_user_id=?2 AND s.chat_id=?3 AND s.thread_id=?4 AND s.codex_thread_id=?5) AND NOT EXISTS(SELECT 1 FROM native_collections n WHERE n.local_turn=t.id) AND NOT EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.local_turn=t.id) AND NOT EXISTS(SELECT 1 FROM incoming_updates i WHERE i.turn_id=t.id))",params![local,human,entry.chat_id,entry.thread_id,native,source],|r|r.get(0))?;
     anyhow::ensure!(fresh, "Heartbeat requires its own fresh physical execution");
     let retained = selected(conn, human, entry)?;
     anyhow::ensure!(
