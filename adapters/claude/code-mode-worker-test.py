@@ -384,6 +384,16 @@ class Worker(unittest.TestCase):
             write([rows[0], dict(type="user", message={"content": "Different input"}), *rows[1:]])
             with self.assertRaises(ValueError):
                 console.retained_terminal_receipt(path, native, original)
+            # Claude can record its prompt snapshot between the answer and the Stop summary.
+            snapshot = str(uuid4())
+            trailing = dict(type="attachment", uuid=snapshot, parentUuid=answer,
+                            attachment={"type": "prompt_snapshot", "systemPrompt": ["fixture"]})
+            write([*rows[:2], trailing, dict(rows[2], parentUuid=snapshot), rows[3]])
+            self.assertEqual(console.retained_terminal_receipt(path, native, original)["terminalId"], terminal)
+            # A snapshot that does not follow the answer does not close it.
+            write([*rows[:2], dict(trailing, parentUuid=str(uuid4())), dict(rows[2], parentUuid=snapshot), rows[3]])
+            with self.assertRaises(ValueError):
+                console.retained_terminal_receipt(path, native, original)
 
     def test_console_finishes_from_native_transcript_without_stop_event(self):
         harness = r"""import importlib.util, json, sys
@@ -396,18 +406,23 @@ worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 state = Path(sys.argv[2])
 native = sys.argv[3]
+trailing_snapshot = sys.argv[4] == "snapshot"
 transcript = state / "transcript.jsonl"
 worker.cmw.workspace_transcript = lambda *_: transcript
 worker.cmw.account_verified = lambda *_: True
 
 def paste(packet):
-    root, answer, summary = [str(uuid4()) for _ in range(3)]
+    root, answer, snapshot, summary = [str(uuid4()) for _ in range(4)]
     rows = [
         dict(type="user", uuid=root, message={"content": packet}),
         dict(type="assistant", uuid=answer, parentUuid=root,
              message={"content": "Native answer", "stop_reason": "end_turn"}),
-        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
-             preventedContinuation=False),
+        # Claude 2.1.325 can record its prompt snapshot between the answer and the Stop summary.
+        *([dict(type="attachment", uuid=snapshot, parentUuid=answer,
+                attachment={"type": "prompt_snapshot", "systemPrompt": ["fixture"]})]
+          if trailing_snapshot else []),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary,
+             parentUuid=snapshot if trailing_snapshot else answer, preventedContinuation=False),
         dict(type="system", subtype="turn_duration", parentUuid=summary),
     ]
     transcript.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
@@ -422,28 +437,29 @@ def outcome(value):
 worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
                 console, False, None)
 """
-        with TemporaryDirectory(prefix="claude-console-terminal-") as root:
-            native = str(uuid4())
-            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
-            child = subprocess.Popen(
-                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-            )
-            with child:
-                try:
-                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
-                                     text="Fixture original", humanOriginal=True))
-                    self.assertEqual(read(child)["type"], "prepare_submission")
-                    send(child, dict(**coords, type="submission_decision", committed=True,
-                                     observeAcceptance=True))
-                    self.assertEqual(read(child)["type"], "input_accepted")
-                    result = read(child)["outcome"]
-                    self.assertEqual(result, dict(phase="completed", sessionId=native,
-                                                  text="Native answer", steerSubmitted=[]))
-                    self.assertEqual(child.wait(timeout=4), 0)
-                finally:
-                    if child.poll() is None:
-                        child.kill()
+        for shape in ("direct", "snapshot"):
+            with self.subTest(shape), TemporaryDirectory(prefix="claude-console-terminal-") as root:
+                native = str(uuid4())
+                coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                child = subprocess.Popen(
+                    ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native, shape],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                )
+                with child:
+                    try:
+                        send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                         text="Fixture original", humanOriginal=True))
+                        self.assertEqual(read(child)["type"], "prepare_submission")
+                        send(child, dict(**coords, type="submission_decision", committed=True,
+                                         observeAcceptance=True))
+                        self.assertEqual(read(child)["type"], "input_accepted")
+                        result = read(child)["outcome"]
+                        self.assertEqual(result, dict(phase="completed", sessionId=native,
+                                                      text="Native answer", steerSubmitted=[]))
+                        self.assertEqual(child.wait(timeout=4), 0)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
 
     def test_steer_decider_cuts_only_effect_free_waits(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)

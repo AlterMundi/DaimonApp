@@ -980,7 +980,7 @@ def quota_continuation_packet(packet, transcript):
 def retained_terminal_receipt(path, native, input_id, *, correction=False):
     """Read a finished original from the pinned console's native transcript."""
     marker = f"[Gateway original {input_id}]"
-    root = answer = summary = terminal = met = None
+    root = answer = summary = terminal = met = snapshot = None
     parents = {}
     for row in retained_transcript_rows(path, native):
         if row.get("uuid") and row.get("parentUuid"):
@@ -998,13 +998,18 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
             if row.get("type") == "assistant":
                 message = row.get("message") or {}
                 answer = row if message.get("stop_reason") == "end_turn" and text_of(row).strip() else None
-                summary = met = None
+                summary = met = snapshot = None
             if (answer and summary is None and row.get("parentUuid") == answer.get("uuid")
                     and completed_goal_status(row, None)):
                 met = row  # The answer met a native goal set earlier in the session.
+            if (answer and summary is None and row.get("type") == "attachment"
+                    and (row.get("attachment") or {}).get("type") == "prompt_snapshot"
+                    and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid")} - {None}):
+                snapshot = row  # Claude can record its prompt snapshot before the Stop summary.
             if answer and row.get("type") == "system":
                 if (row.get("subtype") == "stop_hook_summary"
-                        and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid")} - {None}
+                        and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid"),
+                                                      snapshot and snapshot.get("uuid")} - {None}
                         and row.get("preventedContinuation") is False):
                     summary = row
                 elif (summary and row.get("subtype") == "turn_duration"
@@ -2454,9 +2459,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                             **full_reply(last_text, start)})
                     if parent == final_answer_id and completed_goal_status(row, goal_condition):
                         final_goal_status_id = row.get("uuid")
-                    elif (goal_cleared and parent == final_answer_id and row.get("type") == "attachment"
+                    elif (parent in {final_answer_id, final_goal_status_id} - {None}
+                          and row.get("type") == "attachment"
                           and (row.get("attachment") or {}).get("type") == "prompt_snapshot"
                           and cmw.canonical_uuid(row.get("uuid"))):
+                        # Claude can record its prompt snapshot between the
+                        # answer and the Stop summary, also outside a goal.
                         final_prompt_snapshot_id = row["uuid"]
                     elif row.get("type") == "system":
                         if (row.get("subtype") == "stop_hook_summary" and parent
