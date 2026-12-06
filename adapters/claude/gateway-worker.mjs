@@ -1240,8 +1240,8 @@ async function main() {
         hostTools, fullAccess, scopeController, sessionInstructions];
       const beforeContinuity = turnScope(...beforeInputs);
       const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
-      const prior = candidates.find(item => item?.sessionId === first.resume.sessionId
-        && [beforeContinuity, beforeActive, handoff.from.previousScope].includes(item.scope));
+      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope].includes(first.resume.scope)
+        ? first.resume : undefined;
       const committed = prior && await subscriptionPool(profile, 'handoff', {
         home: profile.home, workspace: profile.cwd, native: prior.sessionId,
         origin: handoff.from.email, target: handoff.to.email,
@@ -1299,7 +1299,7 @@ async function main() {
       }, stop.signal);
       return;
     }
-    const scope = continuedAccount ? continuityScope : (retained?.scope ?? continuityScope);
+    const scope = handedOff?.scope ?? (continuedAccount ? continuityScope : (retained?.scope ?? continuityScope));
     const resume = retained !== undefined;
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {

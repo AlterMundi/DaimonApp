@@ -383,10 +383,10 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 # Persist legacy identity too. A later profile edit cannot move it.
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
                 current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
-                room = headroom(db, email, now)
-                if pool.get("failover") and allowHandoff and resumed and room <= .15:
+                room = round(100 * headroom(db, email, now))
+                if pool.get("failover") and allowHandoff and resumed and room <= 15:
                     for target in ranked(db, pool, now, exclude={email})[0]:
-                        if headroom(db, target["email"], now) - room >= .15 and authenticate(
+                        if round(100 * headroom(db, target["email"], now)) - room >= 15 and authenticate(
                                 pool["binary"], target, home, workspace):
                             return {"reason": "claude_pool_headroom_handoff", "handoff": {
                                 "from": current, "to": account_result(target, pool["binary"]),
@@ -443,6 +443,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
     """Commit an offered handoff: copy the history, then move the pin, atomically per host."""
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
+    if sdk_scope is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", sdk_scope):
+            raise ValueError("Invalid SDK handoff scope")
+        console_scopes = ("sdk/v1", sdk_scope)
     now = int(time.time()) if now is None else now
     accounts = {a["email"]: a for a in named(pool)["accounts"]}
     account = accounts.get(target)
@@ -470,10 +474,6 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
                                 (native, origin_slot, account["slot"],
                                  reason if reason in {"quota", "expired", "auth", "headroom"} else "quota", now)).lastrowid
-        if sdk_scope is not None:
-            if not re.fullmatch(r"[0-9a-f]{64}", sdk_scope):
-                raise ValueError("Invalid SDK handoff scope")
-            console_scopes = ("sdk/v1", sdk_scope)
         if console_scopes is not None:
             profile_scope, previous_scope = console_scopes
             db.execute("INSERT OR REPLACE INTO console_handoffs VALUES(?,?,?,?,?,?,?)",
