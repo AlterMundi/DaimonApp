@@ -8,6 +8,7 @@ mod config;
 mod control_client;
 mod execution;
 mod files;
+mod home_publisher;
 mod identity_prompt;
 mod interaction;
 mod limits;

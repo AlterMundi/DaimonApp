@@ -317,6 +317,18 @@ accepting steering. Enabling the binding resumes the existing same-scope
 paired history, including sessions already indexed with a messaging
 fingerprint. Setup and discovery do not read an inbox or send anything.
 
+Optional `homePublisher` registers the scoped Home publisher tool
+(`adapters/home/home_publisher_mcp.py`) for paired host-access turns of a
+topic the owner granted. It takes `command` (absolute interpreter and adapter),
+`base` (the receiving Gateway origin, HTTPS or loopback HTTP) and `grants`
+(an owner-private directory). The topic is opted in only while
+`<grants>/<topicId>.json` holds its enrolled credential; otherwise no tool is
+registered. The registration is not part of the native session scope, so
+granting or revoking it keeps resuming the same session. The worker checks the
+`home_publisher` catalog before exposure and requires the same grant bytes
+before releasing input or accepting steering. See
+[Gateway client API v1](../../docs/gateway-client-api-v1.md#harness-registration).
+
 For Claude CLI versions that omit tools with a root union schema, use
 `matrixMessaging: { "connection": "/path/to/connection.json", "objectToolSchemas": true }`
 with a Matrix client that supports `agent_chat mcp --object-tool-schemas`.

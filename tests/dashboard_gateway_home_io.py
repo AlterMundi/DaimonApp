@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 from threading import Thread
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -226,6 +227,105 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                                          headers=headers).status_code, 401)
         entries = self.home_get('/resources/pair-home', 'Ada')['data']['publications']
         self.assertEqual(entries, [])
+
+    def test_registered_worker_tool_reaches_only_its_topic(self):
+        """The per-topic registration a harness adds, served over loopback HTTP."""
+        import shutil
+        import socket
+        import subprocess
+        import uvicorn
+        node = shutil.which('node')
+        if node is None:
+            self.skipTest('node is required for the harness registration')
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        base = 'http://127.0.0.1:' + str(listener.getsockname()[1])
+        server = uvicorn.Server(uvicorn.Config(self.client.app, lifespan='off', log_level='error'))
+        serving = Thread(target=server.run, kwargs={'sockets': [listener]}, daemon=True)
+        serving.start()
+        self.addCleanup(serving.join, 4)
+        self.addCleanup(setattr, server, 'should_exit', True)
+        grants = self.root / 'topic-grants'
+        selection = {'command': [sys.executable, '-I', str(ROOT / 'adapters/home/home_publisher_mcp.py')],
+                     'base': base, 'grants': str(grants)}
+
+        def registration(topic='7'):
+            script = ("import { homePublisherRegistration } from " + json.dumps(str(ROOT / 'adapters/home/registration.mjs'))
+                      + "; const [selection, topic, home] = process.argv.slice(-3);"
+                      + " console.log(JSON.stringify(await homePublisherRegistration(JSON.parse(selection), topic, home) ?? null));")
+            done = subprocess.run([node, '--input-type=module', '-e', script, json.dumps(selection), topic, str(self.root)],
+                                  capture_output=True, text=True, timeout=20, check=True)
+            return json.loads(done.stdout)
+
+        self.assertIsNone(registration())  # No grant: no tool.
+        grant = self.publisher.enroll(self.worker, grants / '7.json', 3600)
+        registered = registration()
+        self.assertIsNone(registration('1'))  # The entry topic on the same host has no grant.
+        server_args = registered['server']['args']
+        self.assertEqual(registered['server']['command'], '/usr/bin/env')
+        self.assertEqual(server_args[:3], ['-i', 'PATH=/usr/bin:/bin', 'HOME=' + str(self.root)])
+        self.assertEqual(server_args[-4:], ['--base', base, '--credential', str(grants / '7.json')])
+        stored = json.loads((grants / '7.json').read_text())
+        for secret in (self.tokens['Muse'], stored['authorization'].split()[1]):
+            self.assertNotIn(secret, json.dumps(registered))
+        while not server.started:
+            time.sleep(.02)
+        worker = subprocess.Popen([registered['server']['command'], *server_args], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(worker.wait, 5)
+        self.addCleanup(worker.stdout.close)
+        self.addCleanup(worker.stdin.close)
+        ids = iter(range(1, 100))
+
+        def call(name, arguments):
+            worker.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': next(ids), 'method': 'tools/call',
+                                           'params': {'name': name, 'arguments': arguments}}) + '\n')
+            worker.stdin.flush()
+            result = json.loads(worker.stdout.readline())['result']
+            self.assertNotIn(self.tokens['Muse'], json.dumps(result))
+            self.assertNotIn(stored['authorization'], json.dumps(result))
+            return result
+
+        def publish(key, title):
+            return call('publish', {'expectedRevision': self.revision(), 'idempotencyKey': key,
+                                    'args': {'kind': 'note', 'title': title, 'content': 'Synthetic', 'readers': []}})
+
+        read = json.loads(call('read', {})['content'][0]['text'])
+        self.assertEqual(read['topic'], self.worker)
+        arguments = {'expectedRevision': read['home']['revision'], 'idempotencyKey': 'registered-note',
+                     'args': {'kind': 'note', 'title': 'Registered note', 'content': 'Synthetic', 'readers': []}}
+        first = call('publish', arguments)
+        retry = call('publish', arguments)  # Identical retry: the same Home result, one publication.
+        self.assertNotIn('isError', first, first)
+        self.assertEqual(retry, first)
+        entries = self.home_get('/resources/pair-home', 'Ada')['data']['publications']
+        entry, = [e for e in entries if e['title'] == 'Registered note']
+        self.assertEqual(entry['author'], 'Muse')  # Home records the being's daimon actor.
+
+        def refused(reason, key):
+            before = self.revision()
+            result = publish(key, key)
+            self.assertEqual((result.get('isError'), result['content'][0]['text']), (True, reason))
+            self.assertEqual(self.revision(), before)
+
+        # A grant file whose credential names another topic of the same host.
+        (grants / '7.json').write_text(json.dumps({**stored, 'topic': self.entry}))
+        refused('wrong_topic', 'same-host-wrong-topic')
+        (grants / '7.json').write_text(json.dumps(stored))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE sessions SET codex_thread_id='replacement' WHERE id=2")
+        refused('topic_changed', 'stale-binding')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE sessions SET codex_thread_id='worker' WHERE id=2")
+        self.bind('Ada')
+        refused('publisher_binding_mismatch', 'human-author')
+        self.bind('Muse')
+        self.publisher.revoke(grant['grant_id'])
+        refused('publisher_credential_unavailable', 'revoked')
+        (grants / '7.json').unlink()
+        self.assertIsNone(registration())
+        titles = [e['title'] for e in self.home_get('/resources/pair-home', 'Ada')['data']['publications']]
+        self.assertEqual(titles, ['Registered note'])
 
     def test_foreign_topic_is_never_enrolled(self):
         foreign = next(self.provider.identity(row) for row in [

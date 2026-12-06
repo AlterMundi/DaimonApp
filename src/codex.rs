@@ -87,6 +87,7 @@ pub struct CodexRunner {
     dynamic_tools: Vec<Value>,
     session_profiles: Vec<SessionModelProfile>,
     standing_identity: Option<Arc<crate::identity_prompt::IdentityPromptConfig>>,
+    home_publisher: Option<Arc<crate::home_publisher::HomePublisherSelection>>,
 }
 
 /// Only model routing is taken from the existing native profile. Bridge-owned
@@ -1120,7 +1121,30 @@ impl CodexRunner {
             dynamic_tools: vec![],
             session_profiles: vec![],
             standing_identity: None,
+            home_publisher: None,
         }
+    }
+    /// Owner-selected per-topic Home publisher registration.
+    pub fn with_home_publisher(
+        mut self,
+        selection: Option<crate::home_publisher::HomePublisherSelection>,
+    ) -> Self {
+        self.home_publisher = selection.map(Arc::new);
+        self
+    }
+    /// Thread config that registers the publisher while this topic holds a
+    /// current grant. Every load of the topic's thread uses the same set.
+    fn home_publisher_config(
+        &self,
+        session: &SessionRecord,
+    ) -> Option<serde_json::Map<String, Value>> {
+        self.home_publisher.as_deref().and_then(|selection| {
+            selection.codex_overrides(
+                session.key,
+                Path::new(&std::env::var_os("HOME")?),
+                chrono::Utc::now().timestamp(),
+            )
+        })
     }
     pub fn with_shared_app_server(mut self, shared: bool) -> Self {
         self.shared_app_server = shared;
@@ -1273,6 +1297,7 @@ impl CodexRunner {
                 &[],
                 Some(&profile),
                 base.as_deref(),
+                self.home_publisher_config(session).as_ref(),
             )
             .await;
         process.shutdown().await?;
@@ -1308,6 +1333,7 @@ impl CodexRunner {
             selected.reasoning_effort = p.effort.clone();
         }
         let base = self.place_standing_identity(&mut selected)?;
+        let publisher = self.home_publisher_config(session);
         let mut process = AppServerProcess::spawn(&self.binary, true).await?;
         let outcome = async {
             process.initialize().await?;
@@ -1320,6 +1346,7 @@ impl CodexRunner {
                     dynamic_tools,
                     profile.as_ref(),
                     base.as_deref(),
+                    publisher.as_ref(),
                 ),
             )
             .await
@@ -1781,6 +1808,10 @@ impl CodexRunner {
             .place_standing_identity(&mut selected_session)
             .map_err(|e| e.context(NativeInputNotSubmitted))?;
         let session = &selected_session;
+        // Bounded Tribe and idle heartbeat turns never register the publisher.
+        let home_publisher = self
+            .home_publisher_config(session)
+            .filter(|_| self.bounded_turn.is_none() && !self.idle_only);
         if let Some(spec) = self.build_review_command(session, request) {
             if self.bounded_turn.is_some() {
                 bail!("bounded Tribu turns do not run a separate review process");
@@ -1799,6 +1830,7 @@ impl CodexRunner {
             &self.dynamic_tools,
             profile.as_ref(),
             base_instructions.as_deref(),
+            home_publisher.as_ref(),
             session,
             request,
             cancel,
@@ -1911,6 +1943,7 @@ async fn run_app_server_turn<F, Fut>(
     dynamic_tools: &[Value],
     profile: Option<&NativeModelProfile>,
     base_instructions: Option<&str>,
+    extra_config: Option<&serde_json::Map<String, Value>>,
     session: &SessionRecord,
     request: &TurnRequest,
     cancel: CancellationToken,
@@ -1983,6 +2016,7 @@ where
             dynamic_tools,
             profile,
             base_instructions,
+            extra_config,
         )
         .await;
     let (thread_id, native_model, cold_project) = match initial {
@@ -2002,7 +2036,7 @@ where
             let mut fresh = session.clone();
             fresh.codex_thread_id = None;
             let (thread, model) = tokio::time::timeout(
-                Duration::from_secs(15), process.start_or_resume_thread(&fresh, false, dynamic_tools, profile, base_instructions),
+                Duration::from_secs(15), process.start_or_resume_thread(&fresh, false, dynamic_tools, profile, base_instructions, extra_config),
             ).await.context("Codex successor creation acknowledgment is unconfirmed")??;
             anyhow::ensure!(matches!(on_event(CodexEvent::ProjectSuccessor {
                 previous, candidate: Some(thread.clone()),
@@ -4254,10 +4288,16 @@ impl AppServerProcess {
         dynamic_tools: &[Value],
         profile: Option<&NativeModelProfile>,
         base_instructions: Option<&str>,
+        extra_config: Option<&serde_json::Map<String, Value>>,
     ) -> Result<(String, Option<String>)> {
         let (method, mut params) = build_thread_request(session);
         if let Some(profile) = profile {
             profile.apply(&mut params);
+        }
+        // Owner-granted per-topic tools. A thread already loaded by a shared
+        // App Server keeps its MCP set until it is next loaded.
+        for (key, value) in extra_config.into_iter().flatten() {
+            params["config"][key] = value.clone();
         }
         // Identity first: the standing identity and the reviewed operational
         // appendix replace Codex's base instructions on start and resume.
@@ -6936,7 +6976,7 @@ model = "ignored-tui-field"
         let mut process = AppServerProcess::spawn(&binary, true).await.unwrap();
         process.initialize().await.unwrap();
         let (thread, _) = process
-            .start_or_resume_thread(&session, false, &[], None, None)
+            .start_or_resume_thread(&session, false, &[], None, None, None)
             .await
             .unwrap();
         assert_eq!(thread, "same-history");
@@ -7027,6 +7067,7 @@ model = "ignored-tui-field"
             false,
             &[],
             Some(&profile),
+            None,
             None,
             &session,
             &request,

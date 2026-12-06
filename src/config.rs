@@ -221,6 +221,10 @@ pub struct CodexConfig {
     /// Named native model profiles selected by exact local conversation key.
     #[serde(default)]
     pub session_profiles: Vec<SessionModelProfile>,
+    /// Owner-selected per-topic Home publisher tool; a topic without its grant
+    /// file gets no tool and an unchanged thread request.
+    #[serde(default)]
+    pub home_publisher: Option<crate::home_publisher::HomePublisherSelection>,
     pub default_reasoning_effort: Option<String>,
     #[serde(default = "default_sandbox")]
     pub default_sandbox: String,
@@ -358,6 +362,9 @@ impl Config {
             {
                 bail!("Invalid scoped goal-recovery Alerts configuration");
             }
+        }
+        if let Some(publisher) = &self.codex.home_publisher {
+            publisher.validate()?;
         }
         let mut profile_keys = std::collections::HashSet::new();
         for profile in &self.codex.session_profiles {
