@@ -1960,6 +1960,26 @@ class ConsoleQuota(unittest.TestCase):
                                                     "reason": "console_native_continued_after_quota"})])
             self.assertFalse((Path(root) / "pasted.txt").exists())
 
+    def test_only_work_after_the_last_refusal_counts_as_continued(self):
+        # Game Mode, 2026-12-06: refusal, hours of work, then a new refusal at
+        # the end. The earlier recovery must not block the new continuation.
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            transcript = Path(root) / "transcript.jsonl"
+            refusal = dict(sessionId=native, type="assistant", error="rate_limit",
+                           quotaLimits={"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"},
+                           message={"model": "<synthetic>", "content": []})
+            work = dict(sessionId=native, type="assistant", message={"model": "claude-fixture", "content": []})
+            other = dict(work, sessionId=str(uuid4()))
+            sidechain = dict(work, isSidechain=True)
+            for rows, expected in (([refusal, work, refusal], False),
+                                   ([refusal, work, refusal, other, sidechain], False),
+                                   ([refusal, work, refusal, work], True),
+                                   ([work, refusal], False), ([work], False)):
+                transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                self.assertIs(console.native_continued_after_quota(transcript, native), expected, rows)
+
     def test_continuation_carries_the_quota_context_when_still_paused(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
             native = str(uuid4())
