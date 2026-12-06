@@ -1,6 +1,8 @@
 "use strict";
 window.Conversation = (() => {
   const $ = (selector) => document.querySelector(selector);
+  // Originals use the Gateway client API v1 routes (gateway-client.js).
+  const gatewayClient = () => window.GatewayClientV1;
   const node = (tag, text, cls) => {
     const value = document.createElement(tag);
     if (text !== undefined) value.textContent = text;
@@ -907,7 +909,7 @@ window.Conversation = (() => {
       busy:()=>posting||captureBusy||!!transcriptPreview,
       async check(id,text){
         const owned=inputGeneration,selected=inputBinding;
-        const result=await api(`interaction/inputs/${encodeURIComponent(id)}`);
+        const result=await api(gatewayClient().receipt(id));
         if(owned!==inputGeneration||!selected||selected!==inputBinding||result.id!==id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==selected)return;
@@ -920,7 +922,7 @@ window.Conversation = (() => {
       async retry(original){
         if(posting||captureBusy||!ready||original.binding!==binding||inputBinding!==binding)return;
         const owned=inputGeneration;
-        const result=await api('interaction/inputs',original);
+        const result=await api(gatewayClient().submit(),original);
         if(owned!==inputGeneration||result.id!==original.id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==original.binding)return;
@@ -1193,7 +1195,7 @@ window.Conversation = (() => {
       card.traceBusy=true;card.traceRefresh.disabled=true;
       card.traceState.textContent="Reading saved routing evidence…";
       try {
-        const value=await api(`interaction/inputs/${encodeURIComponent(card.value.id)}/trace`);
+        const value=await api(gatewayClient().trace(card.value.id));
         if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
         if(value.id!==card.value.id || value.schema!=="telecodex.conversation-trace/v1")throw new Error("Wrong routing observation");
         const original=node("section");
@@ -1334,7 +1336,7 @@ window.Conversation = (() => {
           const owned = inputGeneration, observation = ++inputObservation;
           check.disabled = true;
           try {
-            const result = await api(`interaction/inputs/${encodeURIComponent(value.id)}`);
+            const result = await api(gatewayClient().receipt(value.id));
             if (owned !== inputGeneration || inputs.get(value.id) !== card) return;
             inputCard(result, observation);
             if(savedWaiting(card.value))status.textContent="Still in queue · waiting for a turn";
@@ -1351,7 +1353,7 @@ window.Conversation = (() => {
           const owned = inputGeneration, observation = ++inputObservation;
           card.retryBusy=true;retry.disabled = true;
           try {
-            const result = recovery ? await api(`interaction/inputs/${card.value.id}/retry`,{binding:card.value.binding,instruction:recovery.instruction}) : await api("interaction/inputs", {id:card.value.id,binding:card.value.binding,text:card.value.text,...(card.value.reply?{reply:card.value.reply}:{}),...(card.value.visual?{visual:card.value.visual}:{}),...(card.value.files?.length?{files:card.value.files}:{}),...(card.value.playback?{playback:card.value.playback}:{})});
+            const result = recovery ? await api(`interaction/inputs/${card.value.id}/retry`,{binding:card.value.binding,instruction:recovery.instruction}) : await api(gatewayClient().submit(), {id:card.value.id,binding:card.value.binding,text:card.value.text,...(card.value.reply?{reply:card.value.reply}:{}),...(card.value.visual?{visual:card.value.visual}:{}),...(card.value.files?.length?{files:card.value.files}:{}),...(card.value.playback?{playback:card.value.playback}:{})});
             if (owned === inputGeneration) inputCard(result, observation);
           } catch(e) {
             if (owned !== inputGeneration) return;
@@ -1467,7 +1469,7 @@ window.Conversation = (() => {
     }
     async function inputPage(before = 0, direction = "before", remember = true) {
       const owned = inputGeneration, observation = ++inputObservation;
-      const result = await api(`interaction/inputs?before=${before}&direction=${direction}${draftState&&before===0&&direction==='before'?'&draft=text':''}`);
+      const result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));
       if (owned !== inputGeneration) return;
       if (result.binding !== binding) throw new Error("Conversation changed. Refresh before sending.");
       if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
@@ -1571,7 +1573,7 @@ window.Conversation = (() => {
         const original={binding:selectedBinding,id,text,...(reply?{reply}:{}),...(selectedVisual?{visual:selectedVisual}:{}),...(selectedFiles?.length?{files:selectedFiles}:{}),...(playback?{playback}:{})};
         draftState?.attempt(original);
         workspace?.previewSubmission?.(reply,id,text);
-        const result=await api("interaction/inputs",original);
+        const result=await api(gatewayClient().submit(),original);
         if (owned !== inputGeneration) return;
         if(result.id!==id || result.binding!==undefined&&result.binding!==selectedBinding || !result.phase)throw Error('Wrong message receipt');
         hostSurface?.status(result);retainedCorrection(result);

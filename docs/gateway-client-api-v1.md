@@ -11,7 +11,14 @@ The per-topic publisher registration is implemented for Claude and Codex
 (`adapters/claude/home-publisher.test.mjs`, `src/home_publisher.rs`, and the
 registered worker tool in `tests/dashboard_gateway_home_io.py`). Antigravity
 and Muse cannot register it yet; see [Harness registration](#harness-registration).
-Nothing in this document records a deployment. The client migrations remain open.
+The original operations (`original.list`, `original.trace`, `original.updates`)
+and the owner-local binding are fixture-qualified in
+`tests/dashboard_gateway_client_io.py` and against the real owner socket in
+`tests/conversation_http_io.py`. The web Conversation (including the frame hosted
+in Holodeck, which is the same page) lists, submits, reads receipts and traces
+originals through the v1 routes (`dashboard/web/gateway-client.js`). Holodeck's
+sidecar and TeleDaimon move to the owner-local binding in their own changes.
+Nothing in this document records a deployment.
 
 ## One versioned surface
 
@@ -31,11 +38,64 @@ takes effect at once.
 | --- | --- | --- |
 | `topic.history` | `GET /api/gateway/v1/topics/{topic}/history` | owned session reader |
 | `topic.events` | `GET /api/gateway/v1/topics/{topic}/events` | same projection as SSE |
+| `original.list` | `GET /api/gateway/v1/originals` | retained originals page (same handler and query as `/api/interaction/inputs`) |
 | `original.submit` | `POST /api/gateway/v1/originals` | paired Conversation entry writer |
 | `original.receipt` | `GET /api/gateway/v1/originals/{original}` | original receipt |
+| `original.trace` | `GET /api/gateway/v1/originals/{original}/trace` | saved routing observation |
+| `original.updates` | `GET /api/gateway/v1/originals/{original}/updates` | native items of the original's local turn |
 | `home.read` | `GET /api/gateway/v1/topics/{topic}/home` | scoped Home publisher |
 | `home.publish` | `POST /api/gateway/v1/topics/{topic}/home/publications` | scoped Home publisher |
 | `home.set-visibility` | `POST /api/gateway/v1/topics/{topic}/home/visibility` | scoped Home publisher |
+
+Each v1 original route has the device permission of its interaction route;
+`original.updates` reads the receipt first and has the receipt's permission. A
+device descriptor lists only what that permission allows.
+
+`original.updates` returns `daimon.gateway-original-updates/v1`
+(`originalUpdates` in the schema): the original's local `turn` (`status`,
+`completed_at`, or `null`) and at most eight native reply/progress `items`
+(`source`, `text`, `native_thread`, `native_turn`, `item`, `phase`,
+`observed_at`), oldest first. It reads only rows of the paired owner's session
+and native thread named by the receipt's `entry_binding` and `local_turn` that
+name this original. An item is an observation, not proof of completion or
+delivery.
+
+## Bindings
+
+One operation vocabulary and one schema have two bindings, because each client
+keeps its own credential.
+
+### HTTP binding
+
+The routes above, for the browser session, the shared Home browser session and
+Companion device grants. The web Conversation uses them through
+`dashboard/web/gateway-client.js` (`window.GatewayClientV1`), a frozen route
+table; the page's existing request function keeps credentials, CSRF, timeouts
+and error handling. Image, files, route, retry, voice, uploads, draft, Telegram
+observation, trace text and workspace routes stay where they are.
+
+### Owner-local binding
+
+Owner-local adapters that already hold the paired owner's authority use the same
+operation names and result objects without HTTP:
+
+- Python in-process: `from dashboard.gateway_local import LocalClient`
+  (also re-exported by `dashboard.gateway_client`). The module imports no web
+  framework. `LocalClient(provider)` offers `list`, `submit`, `receipt`,
+  `lookup`, `trace`, `updates` and `topic_history`. `submit(body, *,
+  private_host_access=False)` keeps the provider's meaning: the default is the
+  ordinary writer, `True` is the one the paired owner's own browser session uses;
+  an adapter keeps the value it used before. `lookup(original)` returns `None`
+  when no retained original has that ID, raises `Refusal(409,
+  "original_foreign")` when it belongs to another human and otherwise returns the
+  receipt. Provider errors (`ValueError`, `ProviderUnavailable`, `OSError`,
+  `sqlite3.Error`) propagate unchanged.
+- Gateway owner socket: TeleDaimon submits each Telegram update as a v1
+  `original.submit` with `transport: "telegram"` and keeps its own delivery
+  receipts. That change lands in TeleDaimon's own pull request.
+
+An identical retry returns the existing receipt in both bindings. An uncertain
+submission is resolved by reading its receipt, never by submitting again.
 
 ## Authentication per client
 
@@ -158,12 +218,10 @@ Home bearer nor the publisher token appears in the registration or results.
 - Qualify the Claude console and Code Mode workers. Console topic profiles are
   already per topic and accept owner `mcpServers`; this slice covers only the
   SDK worker.
-- Migrate the standalone web Conversation to the v1 routes. Holodeck follows
-  through its hosted Conversation frame, retaining its situation attachment
-  handshake; its sidecar topic-room reads move to `topic.history` and
-  `topic.events`. TeleDaimon maps its transport IDs into originals and stores
-  its own delivery receipts. Voice, upload preparation and administrative
-  controls stay on their existing routes for now.
+- Move Holodeck's sidecar to `LocalClient` (retaining its situation attachment
+  handshake; topic-room reads move to `topic.history` and `topic.events`) and
+  TeleDaimon to `original.submit` on the owner socket. Voice, upload preparation
+  and administrative controls stay on their existing routes for now.
 - Conformance runs all three adapters against one synthetic Gateway fixture:
   same ordered native items in history and stream, stable IDs across reconnect
   and restart, one original after a disconnected POST and receipt lookup, own,

@@ -15,17 +15,22 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .companion import permitted
+from .gateway_local import LocalClient, cursor, parse_cursor, public_page  # noqa: F401  (LocalClient is re-exported)
 from .home_publisher import Refusal
 from .live import changes
 
 API = "daimon.gateway-client/v1"
 # One operation table. A client sees the subset its credential permits; the
 # sample path is what the existing permission check evaluates.
+ORIGINAL_SAMPLE = "/api/gateway/v1/originals/" + "0" * 8 + "-0000-4000-8000-" + "0" * 12
 OPERATIONS = {
     "topic.history": ("GET", "/api/gateway/v1/topics/{topic}/history", "/api/gateway/v1/topics/" + "0" * 24 + "/history"),
     "topic.events": ("GET", "/api/gateway/v1/topics/{topic}/events", "/api/gateway/v1/topics/" + "0" * 24 + "/events"),
+    "original.list": ("GET", "/api/gateway/v1/originals", "/api/gateway/v1/originals"),
     "original.submit": ("POST", "/api/gateway/v1/originals", "/api/gateway/v1/originals"),
-    "original.receipt": ("GET", "/api/gateway/v1/originals/{original}", "/api/gateway/v1/originals/" + "0" * 8 + "-0000-4000-8000-" + "0" * 12),
+    "original.receipt": ("GET", "/api/gateway/v1/originals/{original}", ORIGINAL_SAMPLE),
+    "original.trace": ("GET", "/api/gateway/v1/originals/{original}/trace", ORIGINAL_SAMPLE + "/trace"),
+    "original.updates": ("GET", "/api/gateway/v1/originals/{original}/updates", ORIGINAL_SAMPLE + "/updates"),
 }
 HOME_OPERATIONS = {
     "home.read": ("GET", "/api/gateway/v1/topics/{topic}/home"),
@@ -61,25 +66,10 @@ def refusal(error):
 
 
 def resume_cursor(value):
-    match = re.fullmatch(r"([a-f0-9]{64}):([0-9]{1,19}):(0|1)", value or "")
-    if match is None or int(match[2]) >= 2**63:
-        raise HTTPException(400, "Invalid history cursor")
-    return match[1], int(match[2]), match[3] == "1"
-
-
-def cursor(page, direction):
-    return f"{page['revision']}:{page[direction]}:{int(page[direction + '_scan'])}"
-
-
-def public_page(page):
-    return {
-        "schema": "daimon.gateway-history/v1",
-        "items": page["items"],
-        "pending_items": page.get("pending_items", []),
-        "earlier": cursor(page, "before") if page["has_earlier"] else None,
-        "resume": cursor(page, "after"),
-        "more": page["more"],
-    }
+    try:
+        return parse_cursor(value)
+    except ValueError:
+        raise HTTPException(400, "Invalid history cursor") from None
 
 
 def install(app, read_owned_history, db_path, authorize_async=None, home_publisher=None):

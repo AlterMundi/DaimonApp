@@ -41,8 +41,10 @@ def permitted(method, path, scope='interaction_only', artifact_access=False, ale
         return method == 'GET' and scope in ('interaction_only', 'monitor_readonly')
     if topic := re.fullmatch(r'/api/gateway/v1/topics/([a-f0-9]{24})/(?:history|events)', path):
         path = '/api/interaction/sessions/' + topic[1]
-    if original := re.fullmatch(r'/api/gateway/v1/originals(/[a-f0-9-]{36})?', path):
-        path = '/api/interaction/inputs' + (original[1] or '')
+    if original := re.fullmatch(r'/api/gateway/v1/originals(?:(/[a-f0-9-]{36}|/telegram:[0-9]+)(/trace|/updates)?)?', path):
+        # Each v1 original route has its interaction route's permission;
+        # original.updates reads the same receipt first, so it has its permission.
+        path = '/api/interaction/inputs' + (original[1] or '') + ('/trace' if original[2] == '/trace' else '')
     if method=='POST' and re.fullmatch(r'/api/interaction/requests/[a-f0-9]{32}',path):
         return scope=='interaction_only' and native_decision_access is True
     if path in ('/api/interaction/avatars/voice','/api/interaction/avatars/voice/previews'):

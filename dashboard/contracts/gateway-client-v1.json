@@ -62,8 +62,11 @@
             "enum": [
               "topic.history",
               "topic.events",
+              "original.list",
               "original.submit",
-              "original.receipt"
+              "original.receipt",
+              "original.trace",
+              "original.updates"
             ]
           },
           "additionalProperties": {
@@ -254,6 +257,93 @@
         "schema",
         "ok",
         "reason"
+      ],
+      "additionalProperties": false
+    },
+    "original": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "originalUpdates": {
+      "description": "Result of original.updates: native reply and progress items associated with one retained original, oldest first, at most eight. The same object is returned by the HTTP route and by the owner-local LocalClient. An item is an observation; it is not proof of completion or delivery.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-original-updates/v1"
+        },
+        "original": {
+          "$ref": "#/$defs/original"
+        },
+        "turn": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string"
+                },
+                "completed_at": {}
+              },
+              "required": [
+                "status",
+                "completed_at"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "pattern": "^native:[0-9]+$"
+              },
+              "text": {
+                "type": "string"
+              },
+              "native_thread": {},
+              "native_turn": {},
+              "item": {},
+              "phase": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "commentary",
+                      "final_answer"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "observed_at": {}
+            },
+            "required": [
+              "source",
+              "text",
+              "native_thread",
+              "native_turn",
+              "item",
+              "phase",
+              "observed_at"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "original",
+        "turn",
+        "items"
       ],
       "additionalProperties": false
     }

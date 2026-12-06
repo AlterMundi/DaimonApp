@@ -462,6 +462,7 @@ jobs:
       - run: python -B tests/dashboard_gateway_home_io.py
         env:
           DAIMON_HOME_SOURCE: .home-core
+      - run: python -B tests/dashboard_gateway_client_io.py
       - run: python -B tests/dashboard_alerts_io.py
         env:
           ALERTS_CORE_SOURCE: .alerts-core
@@ -533,6 +534,7 @@ jobs:
       - run: node --check dashboard/web/companion.js
       - run: node --check dashboard/web/sonic.js
       - run: node --check dashboard/web/conversation.js
+      - run: node --check dashboard/web/gateway-client.js
       - run: node tests/dashboard_ui.js
       - run: node tests/routing_graph_ui.js
       - run: node tests/companion_ui.js

@@ -98,7 +98,7 @@ async function api(route, body) {
       ? { "Content-Type": "application/json", "X-Dashboard-CSRF": csrf || "" }
       : {};
     if(monitorOnly && body)throw new Error('This monitor is read-only');
-    if(deviceMode && !route.startsWith('interaction'))throw new Error('This access is limited to your conversation');
+    if(deviceMode && !route.startsWith('interaction') && !route.startsWith('gateway/v1/'))throw new Error('This access is limited to your conversation');
     if(route!=="session")Object.assign(headers,authorizationHeaders());
     // A reply revision and offset identify a read, with no work submission.
     const sourceRead = !body && route.startsWith("interaction/part?");
@@ -847,7 +847,7 @@ const conversationView = window.Conversation?.mount({
       deviceAuthorization=value.authorization;
       // The receiving grant is authoritative, including a renewed device whose
       // unchanged issuance file carries an earlier expiry. Never use cookies.
-      const source=await api('interaction/inputs');
+      const source=await api(window.GatewayClientV1.list());
       if(version!==accessVersion)return;
       const sourceLabel=source.viewer?.label || value.label || 'Selected receiver';
       csrf=source.csrf;

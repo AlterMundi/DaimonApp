@@ -31,7 +31,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
   };
   const context = vm.createContext({
     document,
-    window: { addEventListener() {}, InteractionLive:{mount(){return {start(){},stop(){}};}}, Telegram: { WebApp: { initData: standalone ? undefined : "synthetic", ready() {} } },
+    window: { addEventListener() {}, GatewayClientV1: require("../dashboard/web/gateway-client.js"), InteractionLive:{mount(){return {start(){},stop(){}};}}, Telegram: { WebApp: { initData: standalone ? undefined : "synthetic", ready() {} } },
       DaimonHomeAccess:{createClient(){return {async signIn(){signIns++;return {status:'redirecting'};}};}},
       ...(device?{Conversation:{mount(options){monitorHeaders=options.headers;unauthorized=options.onUnauthorized;options.modeChanged(true,true);return {authenticated(){},refresh:async()=>{}};}}}:{}) },
     sessionStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)},
@@ -198,6 +198,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(monitor.nodes.get("#feedback").children[0].textContent,"Source: TEST <fixture>");
   assert.equal(monitor.headers().Authorization,credential.authorization,"Direct image reads use the same restricted grant");
   assert.equal(monitor.requests[0].options.headers.Authorization,credential.authorization);
+  assert.equal(monitor.requests[0].route,"api/gateway/v1/originals","The access check reads original.list");
   assert(monitor.requests.every(r=>r.options.method==="GET"));
   upload.files=[{size:400,text:async()=>JSON.stringify({...credential,scope:"interaction_only"})}];await upload.handlers.change();
   assert.equal(monitor.context.document.title,"Routing monitor");
@@ -213,8 +214,9 @@ const hung = (options) => new Promise((resolve, reject) => {
   accessFile.files=[{size:400,text:async()=>JSON.stringify(access)}];await accessFile.handlers.change();
   assert.equal(client.context.document.title,"Daimon Interaction · Phone");
   assert.equal(client.headers().Authorization,access.authorization);
-  await vm.runInContext('api("interaction/inputs",{id:"synthetic",text:"Continue while a worker is active"})',client.context);
+  await vm.runInContext('api("gateway/v1/originals",{id:"synthetic",text:"Continue while a worker is active"})',client.context);
   const submitted=client.requests.at(-1);
+  assert.equal(submitted.route,"api/gateway/v1/originals","A device submits through original.submit");
   assert.equal(submitted.options.method,"POST");
   assert.equal(submitted.options.headers["X-Dashboard-CSRF"],"server-csrf");
   assert.equal(submitted.options.headers.Authorization,access.authorization);

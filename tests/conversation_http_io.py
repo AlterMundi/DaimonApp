@@ -56,6 +56,27 @@ def qualify(binary):
         status=client.get('/api/interaction/inputs/'+body['id'],headers=headers)
         assert status.status_code==200 and status.json()['text']==text
         assert len(journey.packets)==1
+        # Gateway client API v1: the same list, receipt and writer over HTTP and owner-local.
+        from dashboard.gateway_local import LocalClient
+        local=LocalClient(provider)
+        legacy=client.get('/api/interaction/inputs',headers=headers).json()
+        listed=client.get('/api/gateway/v1/originals',headers=headers)
+        assert listed.status_code==200 and listed.json()['binding']==legacy['binding']
+        assert [i['id'] for i in listed.json()['items']]==[i['id'] for i in legacy['items']]==[i['id'] for i in local.list()['items']]
+        receipt=client.get('/api/gateway/v1/originals/'+body['id'],headers=headers).json()
+        assert receipt['text']==text and local.lookup(body['id'])['entry_binding']==receipt['entry_binding']
+        assert local.lookup(str(uuid.uuid4())) is None
+        retried=local.submit(body,private_host_access=True)
+        assert retried['id']==body['id'] and retried['new_input'] is False
+        assert client.post('/api/gateway/v1/originals',json=body,headers=headers).json()['new_input'] is False
+        updates=client.get('/api/gateway/v1/originals/'+body['id']+'/updates',headers=headers)
+        assert updates.status_code==200,updates.text
+        owned=local.updates(body['id'],receipt['entry_binding'],receipt.get('local_turn'))        for value in (updates.json(),owned):
+            assert set(value)=={'schema','original','turn','items'} and isinstance(value['items'],list)
+            assert value['schema']=='daimon.gateway-original-updates/v1' and value['original']==body['id']
+        assert client.get('/api/gateway/v1/originals/'+body['id']+'/trace',headers=headers).json()['id']==body['id']
+        assert journey.row('SELECT count(*) FROM conversation_inputs WHERE id=?',(body['id'],))==[(1,)]
+        assert len(journey.packets)==1
         # Bounded newest-first history survives restart; page overlap does not replay.
         for n in range(9):
             reply=post({**body,'id':str(uuid.uuid4()),'text':f'Correction {n}'})

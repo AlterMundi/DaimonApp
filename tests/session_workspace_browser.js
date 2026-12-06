@@ -117,10 +117,10 @@ const server=http.createServer(async(req,res)=>{
      ...(technical?[{id:'tool',kind:'tool_call',name:'inspect_result',text:'{"result":"prototype"}',position:150,next_position:200},
       {id:'summary',kind:'reasoning_summary',role:'assistant',text:'Compare the measured result with our original question.',position:200,next_position:250}]:[])]});
   }
-  if(sourceReadCase&&route==='interaction/inputs'&&req.method==='POST'&&url.searchParams.get('qualification')==='unavailable'){
+  if(sourceReadCase&&route==='gateway/v1/originals'&&req.method==='POST'&&url.searchParams.get('qualification')==='unavailable'){
    unavailableWrites++;res.writeHead(502);res.end('');return;
   }
-  if(route==='interaction/inputs'&&req.method==='POST'){
+  if(route==='gateway/v1/originals'&&req.method==='POST'){
    let raw='';for await(const block of req)raw+=block;const body=JSON.parse(raw);posts.push(body);
    if(selectedInputCase){
     await new Promise(resolve=>{releaseInput=resolve;});
@@ -128,7 +128,7 @@ const server=http.createServer(async(req,res)=>{
    }
    const value={...body,phase:body.reply?'routed':'accepted',sequence:++seen,received_at:new Date().toISOString(),...(body.reply?{routing:{phase:'accepted',label:'Materials',target:{thread_id:7},instruction:'fixture-instruction'}}:{})};originals.push(value);return writeRejected?json({detail:"Synthetic lost authorization response"},401):json(value);
   }
-  if(route==='interaction/inputs')return json({...base(),items:originals,cursor:seen,newest:seen});
+  if(route==='gateway/v1/originals')return json({...base(),items:originals,cursor:seen,newest:seen});
   if(route===`interaction/goals/${goalProposal.id}`)return json(goalProposal);
   if(route==='interaction')return json({...base(),items:sources,
    cursor:{delivery:0,native:30,matrix:0},newest:{delivery:0,native:30,matrix:0},can_converse_codex:codexCase,can_converse_public_live:publicCase,can_converse_public_live_native:publicDefaultCase,avatar_voice_default:publicDefaultCase?'gpt-live-native':null,can_reply_updates:true,can_decide_requests:nativeDecisionGranted,can_download_files:appearanceCase||imageCase&&imageAccess,can_listen:listenCase,can_speak:countdownCase||hudCase||publicDefaultCase,activity:{connected:true,sessions:[],observed_at:Date.now()/1000},goal_controls:{binding,items:settingsCase?[goalProposal]:unifiedAttentionCase?[retainedGoal]:[],cursor:1,more:false}});
@@ -148,7 +148,7 @@ const server=http.createServer(async(req,res)=>{
   if(route==='interaction/sonic')return json({configured:false,connected:true,sources:[]});
   if(route==='interaction/alerts')return json({state:'available',producers:[],incidents:[],csrf:'fixture-csrf'});
   if(route==='interaction/events'){res.writeHead(200,{'content-type':'text/event-stream'});res.write(': synthetic fixture\n\n');return;}
-  if(route.startsWith('interaction/inputs/'))return json({schema:'telecodex.conversation-trace/v1',routes:[],text:'Exact synthetic input',read_only:true});
+  if(route.startsWith('interaction/inputs/')||route.startsWith('gateway/v1/originals/'))return json({schema:'telecodex.conversation-trace/v1',routes:[],text:'Exact synthetic input',read_only:true});
   return json({...base(),schema:route==='interaction/telegram-inputs'?'telecodex.telegram-input-list/v1':undefined});
  }
  const name=url.pathname.startsWith('/assets/avatar-workshop/')?url.pathname.slice('/assets/'.length):url.pathname.startsWith('/assets/')?path.basename(url.pathname):'index.html';
@@ -341,7 +341,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
   assert.equal(partRecoveryReads,4,'A short restart and cut response can recover the exact read');
   const stale=await page.evaluate(()=>api('interaction/part?qualification=stale').catch(error=>error.status));
   assert.equal(stale,409);assert.equal(staleReads,1,'A changed revision is never retried');
-  const write=await page.evaluate(()=>api('interaction/inputs?qualification=unavailable',{text:'Synthetic never accepted'}).catch(error=>error.status));
+  const write=await page.evaluate(()=>api('gateway/v1/originals?qualification=unavailable',{text:'Synthetic never accepted'}).catch(error=>error.status));
   assert.equal(write,502);assert.equal(unavailableWrites,1,'An ambiguous write is never replayed');
   assert.equal(posts.length,0);assert.equal(errors.length,0,errors.join('\n'));
   report.state='qualified-saved-text-recovery';return;
@@ -643,7 +643,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
   assert.equal(await page.locator('#conversation-message').inputValue(),'Keep my unsent draft.');
   assert.equal(posts.length,0);assert.equal(voiceUploads.length,0);
   writeRejected=true;const beforeWrite=accessReads;
-  assert.equal(await page.evaluate(()=>api('interaction/inputs',{id:'once',text:'Only one write'}).catch(e=>e.status)),401);
+  assert.equal(await page.evaluate(()=>api('gateway/v1/originals',{id:'once',text:'Only one write'}).catch(e=>e.status)),401);
   assert.equal(posts.length,1);assert.equal(accessReads,beforeWrite,'Writes are never repeated or silently reauthenticated');
   report.state='qualified-shared-session-recovery';report.accessReads=accessReads;return;
  }
