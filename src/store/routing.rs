@@ -460,6 +460,9 @@ pub(super) fn result_on(
         ));
     }
     selected.sort_by_key(|(order, sequence, _, _, _, _)| std::cmp::Reverse((*order, *sequence)));
+    // A request reserves one delivery per result. When it was selected both as
+    // internal work and as the direct public reply, keep the public entry.
+    let selected = one_entry_per_request(selected);
     // An explicitly shared entry is one requesting conversation across both carriers.
     let shared_entry: Option<(i64, i64)> = tx
         .query_row(
@@ -527,6 +530,20 @@ pub(super) fn result_on(
         deliveries.push(delivery);
     }
     Ok(deliveries)
+}
+
+fn one_entry_per_request<O, S>(
+    selected: Vec<(O, S, ReturnRoute, Option<String>, bool, String)>,
+) -> Vec<(O, S, ReturnRoute, Option<String>, bool, String)> {
+    let mut kept: Vec<(O, S, ReturnRoute, Option<String>, bool, String)> = Vec::new();
+    for entry in selected {
+        match kept.iter().position(|prior| prior.5 == entry.5) {
+            Some(index) if kept[index].4 && !entry.4 => kept[index] = entry,
+            Some(_) => {}
+            None => kept.push(entry),
+        }
+    }
+    kept
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1208,6 +1225,50 @@ pub(super) fn source_on(
 mod tests {
     use super::*;
     use crate::interaction::{RequestRelation as R, SourceInput, TransportPhase as P};
+
+    #[test]
+    fn a_request_selected_as_internal_and_public_reserves_one_public_delivery() {
+        // Game Mode 12276: the answer carried a declaration, so the root
+        // original was selected as internal work and again as the direct reply.
+        let route = |message| crate::interaction::ReturnRoute {
+            chat_id: 100,
+            thread_id: 7,
+            message_id: message,
+        };
+        let kept = one_entry_per_request(vec![
+            (
+                3,
+                3,
+                route(None),
+                Some("root".to_owned()),
+                true,
+                "root".to_owned(),
+            ),
+            (
+                2,
+                2,
+                route(None),
+                Some("steer".to_owned()),
+                true,
+                "steer".to_owned(),
+            ),
+            (1, 3, route(Some(9)), None, false, "root".to_owned()),
+            (
+                0,
+                1,
+                route(None),
+                Some("steer".to_owned()),
+                true,
+                "steer".to_owned(),
+            ),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            (kept[0].4, kept[0].5.as_str(), kept[0].2.message_id),
+            (false, "root", Some(9))
+        );
+        assert_eq!((kept[1].4, kept[1].5.as_str()), (true, "steer"));
+    }
     use crate::models::{SessionRecord, TurnRequest};
 
     fn target(s: &Store, topic: i64) -> SessionRecord {
