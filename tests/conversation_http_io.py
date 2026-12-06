@@ -71,7 +71,8 @@ def qualify(binary):
         assert client.post('/api/gateway/v1/originals',json=body,headers=headers).json()['new_input'] is False
         updates=client.get('/api/gateway/v1/originals/'+body['id']+'/updates',headers=headers)
         assert updates.status_code==200,updates.text
-        owned=local.updates(body['id'],receipt['entry_binding'],receipt.get('local_turn'))        for value in (updates.json(),owned):
+        owned=local.updates(body['id'],receipt['entry_binding'],receipt.get('local_turn'))
+        for value in (updates.json(),owned):
             assert set(value)=={'schema','original','turn','items'} and isinstance(value['items'],list)
             assert value['schema']=='daimon.gateway-original-updates/v1' and value['original']==body['id']
         assert client.get('/api/gateway/v1/originals/'+body['id']+'/trace',headers=headers).json()['id']==body['id']
