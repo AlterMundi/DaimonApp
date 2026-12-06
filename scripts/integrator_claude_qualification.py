@@ -91,11 +91,15 @@ GATEWAY_DUTIES = {
         'tests': ['claude_integrating_execution_reaches_every_controller_operation'],
         'paths': ['src/app/dialogue.rs portable_operation / entry_bound']},
     'goal_controls': {
-        'status': 'gap',
-        'detail': 'The controller goal operation sends Claude /goal; Telegram /goal in the Claude general '
-                  'refuses Codex RPC cleanly but does not yet forward to the Claude route.',
-        'tests': [],
-        'paths': ['src/app/goals.rs command / portable_goal_unavailable']},
+        'status': 'implemented',
+        'detail': 'The controller goal operation sends Claude /goal; a paired human\'s Telegram /goal in the '
+                  'Claude general (set, status with no argument, clear) is one native Claude goal command '
+                  'original on its Claude route, once per update. Pause and resume are answered without '
+                  'submission. A Codex general keeps its Codex goal RPC.',
+        'tests': ['claude_general_forwards_telegram_goal_set_status_and_clear_once',
+                  'codex_general_keeps_telegram_goal_on_the_codex_goal_rpc'],
+        'paths': ['src/app/general.rs telegram_goal', 'src/app.rs process_update (Claude general)',
+                  'src/app/conversation_inputs.rs submit_general_telegram', 'src/app/foreground.rs run_portable_turn']},
     'steer_interrupt': {
         'status': 'gap',
         'detail': 'run_portable_turn passes steering: None; follow-ups queue as next turns.',
