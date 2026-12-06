@@ -782,6 +782,9 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         ) {
             return response(app, &input, false);
         }
+        // A Claude-routed clip was captured by its paired actor; its recovery
+        // keeps that same selected route. Other recoveries are unchanged.
+        let portable_paired = input.portable.is_some() && input.paired_actor;
         let voice = input.voice.context("Original voice capture unavailable")?;
         let mut payload = json!({"binding":selected.binding,"id":selected.id,
             "audio_sha256":voice.audio_sha256,"mime":voice.mime,"capture_stop":voice.capture_stop,"files":input.files,"visual":input.visual,"reply":input.reply,"playback":input.playback,"capture_questions":input.capture_questions});
@@ -791,7 +794,15 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         if let Some(dialogue) = input.foreground_dialogue {
             payload["foreground_dialogue"] = json!(dialogue);
         }
-        return voice_submit(app, human, cfg.entry(), &payload.to_string(), true, false).await;
+        return voice_submit(
+            app,
+            human,
+            cfg.entry(),
+            &payload.to_string(),
+            true,
+            portable_paired,
+        )
+        .await;
     }
     if let Some((body, paired)) = args
         .strip_prefix("retry-human ")
@@ -994,13 +1005,15 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         )
     };
     let request: Submit = serde_json::from_str(raw)?;
-    // A Claude-served general takes every original through its Claude route.
+    // A Claude-served general takes every original through its Claude route,
+    // files and a visual selection included (the routed Claude attachments
+    // contract). An explicit Claude target of a Codex general stays text.
     if matches!(request.target, Some(InputTarget::Claude))
         || cfg.general_claude(cfg.entry()).is_some()
     {
+        let attachments = cfg.general_claude(cfg.entry()).is_some();
         anyhow::ensure!(
-            request.visual.is_none()
-                && request.files.is_empty()
+            (attachments || (request.visual.is_none() && request.files.is_empty()))
                 && request.reply.is_none()
                 && request.playback.is_none(),
             "The private Claude route currently accepts plain text"
@@ -1023,15 +1036,12 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 &request.id,
                 &request.text,
                 &receiver.transport.source,
+                request.visual,
+                request.files,
+                None,
             )?;
-            if fresh && input.phase == "retained" && store.queue_portable_turn(&input)? {
-                let scheduled = app
-                    .worker_for(input.entry)
-                    .await
-                    .and_then(|worker| enqueue(app, &input, worker.sender));
-                if scheduled.is_err() {
-                    store.conversation_input_finish(human, &input.id)?;
-                }
+            if fresh {
+                admit_portable(app, &input).await?;
             }
             return response(
                 app,
@@ -1148,6 +1158,25 @@ pub(super) async fn submit_general_telegram(
     update: i64,
     text: &str,
 ) -> Result<Value> {
+    let (_, binding, id) = general_telegram_original(app, human, update)?;
+    command(
+        app,
+        human,
+        &format!(
+            "submit-human {}",
+            json!({"binding": binding, "id": id, "text": text})
+        ),
+    )
+    .await
+}
+
+/// The owner, binding and update-derived identity of a Telegram original of
+/// a Claude-served general.
+fn general_telegram_original(
+    app: &App,
+    human: i64,
+    update: i64,
+) -> Result<(crate::interaction::InteractionConfig, String, String)> {
     let cfg = super::routing::profile(&app.shared)?;
     anyhow::ensure!(
         cfg.human_id == human && cfg.general_claude(cfg.entry()).is_some(),
@@ -1165,15 +1194,79 @@ pub(super) async fn submit_general_telegram(
         format!("telegram:{}:{update}", app.shared.bot_id).as_bytes(),
     )
     .to_string();
-    command(
-        app,
+    Ok((cfg, binding, id))
+}
+
+/// Whether the original of this Telegram update is already retained, so a
+/// repeated update neither downloads its media nor captures it again.
+pub(super) fn general_telegram_original_retained(
+    app: &App,
+    human: i64,
+    update: i64,
+) -> Result<bool> {
+    let (cfg, _, id) = general_telegram_original(app, human, update)?;
+    Ok(app
+        .shared
+        .store
+        .conversation_input_read(human, cfg.entry(), &id)
+        .is_ok())
+}
+
+/// A Telegram voice clip (after its committed transcription) or a direct
+/// file/photo original of a Claude-served general takes the same Claude route
+/// as its text, with the routed Claude attachments contract. Its identity
+/// derives from the retained update, so a repeated update is the same
+/// original and never a second turn.
+pub(super) async fn submit_general_telegram_original(
+    app: &App,
+    human: i64,
+    update: i64,
+    text: &str,
+    files: Vec<crate::files::FileReference>,
+    voice: Option<crate::store::ConversationVoice>,
+) -> Result<Value> {
+    let (cfg, binding, id) = general_telegram_original(app, human, update)?;
+    let receiver = cfg
+        .general_claude(cfg.entry())
+        .context("The general conversation is not served by Claude")?;
+    let _ingress = app.shared.conversation_ingress.lock().await;
+    let (input, fresh) = app.shared.store.capture_portable_turn(
         human,
-        &format!(
-            "submit-human {}",
-            json!({"binding": binding, "id": id, "text": text})
-        ),
+        cfg.entry(),
+        &binding,
+        &id,
+        text,
+        &receiver.transport.source,
+        None,
+        files,
+        voice,
+    )?;
+    if fresh {
+        admit_portable(app, &input).await?;
+    }
+    response(
+        app,
+        &app.shared
+            .store
+            .conversation_input_read(human, cfg.entry(), &input.id)?,
+        fresh,
     )
-    .await
+}
+
+/// Queue a retained original of the selected Claude route on its worker.
+/// An original that cannot be scheduled is finished known unsent.
+pub(super) async fn admit_portable(app: &App, input: &ConversationInput) -> Result<()> {
+    let store = &app.shared.store;
+    if input.phase == "retained" && store.queue_portable_turn(input)? {
+        let scheduled = app
+            .worker_for(input.entry)
+            .await
+            .and_then(|worker| enqueue(app, input, worker.sender));
+        if scheduled.is_err() {
+            store.conversation_input_finish(input.human, &input.id)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn admit_tribu(app: &App, record: Value) -> Result<Value> {
@@ -1767,6 +1860,33 @@ async fn voice_submit(
     {
         super::conversation_requests::validate_reply(app, human, request.reply.as_ref()).await?;
     }
+    // An ordinary paired clip of a Claude-served general is prepared as usual
+    // and its transcript then takes the general's Claude route. Foreground
+    // and Avatar captures keep their own paths.
+    // A retry or recovery keeps the route frozen when the clip was captured.
+    let portable = match app
+        .shared
+        .store
+        .conversation_input_read(human, entry, &request.id)
+        .ok()
+    {
+        Some(original) => original.portable.map(|target| target.body),
+        None => {
+            let portable = app
+                .shared
+                .config
+                .interaction
+                .as_ref()
+                .and_then(|cfg| cfg.general_claude(entry))
+                .filter(|_| request.foreground_dialogue.is_none() && !request.avatar_interrupt)
+                .map(|worker| worker.transport.source.clone());
+            anyhow::ensure!(
+                portable.is_none() || paired_actor,
+                "Claude requires the paired Interaction actor"
+            );
+            portable
+        }
+    };
     let avatar_target = if request.avatar_interrupt {
         avatar_interrupt_snapshot(app, entry, human).await
     } else {
@@ -1823,6 +1943,7 @@ async fn voice_submit(
             request.capture_questions,
             request.files,
             paired_actor,
+            portable.as_ref(),
         )?
     };
     if recover {
@@ -1887,6 +2008,8 @@ async fn voice_submit(
                         } else {
                             Err(anyhow!("Prepared transcript does not confirm the explicit Avatar interruption"))
                         }
+                    } else if ready.portable.is_some() {
+                        admit_portable(&worker, &ready).await
                     } else {
                         deliver(&worker, ready, None).await
                     };

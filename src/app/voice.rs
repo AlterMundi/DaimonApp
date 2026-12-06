@@ -111,6 +111,20 @@ pub(super) async fn handle(
             if portable_topic {
                 return routing::admit_portable_voice(&app, &message, update, key, &text, proof).await;
             }
+            // A Claude-served general admits the committed transcript through
+            // its Claude route with the clip's proof; Codex stays below.
+            if super::general::claude(&app.shared, key).is_some() {
+                let voice = crate::store::ConversationVoice {
+                    transcription_profile: None,
+                    avatar_interrupt: None,
+                    preserve_original: None,
+                    audio_sha256: proof.audio_sha256.clone(),
+                    mime: "audio/ogg".into(),
+                    capture_stop: None,
+                    transcription: Some(proof),
+                };
+                return super::conversation_inputs::submit_general_telegram_original(&app, human, update, &text, Vec::new(), Some(voice)).await.map(|_| ());
+            }
             if routing::handle(&app,&message,human,&text).await? {return Ok(());}
             // Voice bypasses the general slash-command dispatcher. Routing/status
             // and scoped controls above retain their existing trusted path; other
