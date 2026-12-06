@@ -3915,6 +3915,18 @@ pub(super) async fn run_routed_portable(
         }
     }
     notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    // A provider that refused because it is exhausted: the topic answers
+    // through its fallback without waiting for the next delivery pass.
+    if human_authored
+        && direct_original
+        && app
+            .shared
+            .store
+            .provider_fallback_candidate(&input.id, input.human_id)?
+            .is_some_and(|candidate| candidate.exhausted.is_some())
+    {
+        super::provider_fallback::nudge(app, input.human_id, input.id.clone(), input.target);
+    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     super::goals::continue_gateway_goal(app, input, &outcome);

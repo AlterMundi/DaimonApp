@@ -1404,6 +1404,9 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::NativeTurnFailure { thread_id: native, id: native_turn, error } => {
+                                if error["codexErrorInfo"]=="usageLimitExceeded" {
+                                    super::provider_fallback::codex_usage_limited(&shared).await;
+                                }
                                 if recovering && error["codexErrorInfo"]=="serverOverloaded" && shared.store.goal_retry_quiet_capacity(turn_id).unwrap_or(false) {
                                     capacity_failure.store(true,std::sync::atomic::Ordering::Release);
                                 }
@@ -2881,6 +2884,15 @@ fn codex_switch_context(
     conversation: Option<&str>,
     routed: Option<&str>,
 ) -> Result<Option<String>> {
+    // A provider fallback seed (Codex standing in, or the topic back on its
+    // native Codex session) rides with the first Codex turn that completes.
+    let fallback = if update.is_some() || conversation.is_some() || routed.is_some() {
+        shared
+            .store
+            .provider_fallback_codex_seed(session.id, local)?
+    } else {
+        None
+    };
     let Some((prior, exchange)) = shared.store.codex_claude_predecessor(
         local,
         session,
@@ -2890,7 +2902,7 @@ fn codex_switch_context(
         routed,
     )?
     else {
-        return Ok(None);
+        return Ok(fallback.map(|seed| serde_json::json!({"providerFallback": seed}).to_string()));
     };
     let verified = match super::routing::profile(shared) {
         Ok(cfg) if cfg.human_id == human => shared
@@ -2907,13 +2919,17 @@ fn codex_switch_context(
             .topic_folder_claim(session.key, human)?
             .and_then(|(folder, claim)| super::creation::topic_project_checkpoint(&folder, &claim))
     };
-    if exchange.is_none() && checkpoint.is_none() {
+    if exchange.is_none() && checkpoint.is_none() && fallback.is_none() {
         return Ok(None);
     }
-    Ok(Some(serde_json::to_string(&serde_json::json!({
+    let mut context = serde_json::json!({
         "previousHarness": "claude", "previousTurn": prior,
         "ownedExchanges": exchange, "projectCheckpoint": checkpoint,
-    }))?))
+    });
+    if let Some(seed) = fallback {
+        context["providerFallback"] = seed;
+    }
+    Ok(Some(serde_json::to_string(&context)?))
 }
 
 fn enrich_runtime_request_with_codex_history(
@@ -2999,7 +3015,7 @@ fn spawn_chat_action_task(
     })
 }
 
-async fn latest_limits_snapshot_from_shared(
+pub(super) async fn latest_limits_snapshot_from_shared(
     shared: &Arc<AppShared>,
 ) -> Result<Option<LimitsSnapshot>> {
     let mut cache = shared.limits_cache.lock().await;

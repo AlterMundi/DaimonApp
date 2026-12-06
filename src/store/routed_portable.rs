@@ -4504,6 +4504,28 @@ impl Store {
                     params![input.id, reason],
                 )?;
             }
+            // The provider refused before native submission because it is
+            // exhausted. Keep the evidence for the provider fallback.
+            if outcome["phase"] == "not_submitted"
+                && let Some(reason) = outcome["reason"]
+                    .as_str()
+                    .filter(|reason| super::provider_fallback::exhaustion_reason(reason))
+                && let Some(harness) = current.target_execution.as_ref().map(|b| b.harness)
+            {
+                // Workers report the next account reset in milliseconds.
+                let resets = outcome["nextAccountReset"]
+                    .as_i64()
+                    .map(|ms| if ms > 100_000_000_000 { ms / 1000 } else { ms })
+                    .filter(|reset| chrono::DateTime::from_timestamp(*reset, 0).is_some());
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.provider_exhausted',json(?2)) WHERE id=?1",
+                    params![
+                        input.id,
+                        json!({"harness":harness.name(),"reason":reason,"resets_at":resets,
+                            "observed_at":now_string()}).to_string()
+                    ],
+                )?;
+            }
         }
         let missing = (outcome["reason"] == "claude_resume_session_missing")
             .then_some(&outcome["resumeUnavailable"]);
