@@ -1713,6 +1713,8 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
                                       console_scopes=(scope, prior["scope"]),
                                       reason=member["handoff"].get("reason", "quota"))
         if "reason" in moved:
+            if member["handoff"].get("reason") == "headroom":
+                return origin, scope, False
             return moved, scope, False
         return moved, account_scope(scope, moved), True
     if "reason" in member:

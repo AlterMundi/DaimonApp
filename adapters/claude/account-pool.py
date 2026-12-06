@@ -338,7 +338,7 @@ def previous_sdk_scope(db, native, pin, requested):
 
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
-                   authenticate=verified, allowHandoff=True, sdk=False):
+                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False):
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
@@ -384,7 +384,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
                 current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
                 room = round(100 * headroom(db, email, now))
-                if pool.get("failover") and allowHandoff and resumed and room <= 15:
+                if pool.get("failover") and allowHandoff and allowProactive and resumed and room <= 15:
                     for target in ranked(db, pool, now, exclude={email})[0]:
                         if round(100 * headroom(db, target["email"], now)) - room >= 15 and authenticate(
                                 pool["binary"], target, home, workspace):
@@ -462,6 +462,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
                 or headroom(db, target, now) <= 0
                 or not authenticate(pool["binary"], account, home, workspace)):
             return {"reason": "claude_pinned_subscription_unavailable"}
+        if reason == "headroom":
+            room = round(100 * headroom(db, origin, now))
+            if room > 15 or round(100 * headroom(db, target, now)) - room < 15:
+                return {"reason": "claude_pool_headroom_changed"}
         try:
             source_root = config_root(pin[1], home)
             target_root = config_root(account["configurationDirectory"], home)

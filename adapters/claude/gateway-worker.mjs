@@ -1122,6 +1122,9 @@ async function main() {
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
         resumed: !!first.resume, scope: first.resume?.scope,
         sdk: true,
+        // SDK moves before a refusal need a verified retry on the usable origin
+        // if the offered move changes. Until then, only console turns opt in.
+        allowProactive: false,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
         allowHandoff: !relocation && !handoffAcknowledgement && !nativeGoalCommand,
         original: { email: profile.subscriptionEmail,

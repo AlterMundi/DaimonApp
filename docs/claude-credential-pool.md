@@ -30,7 +30,7 @@ for example `ai003`.
   (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`).
   Ties go to the slot with fewer sessions active in the last five hours, then
   to rotation order. A window whose reset has passed counts as free.
-- **Before the limit.** At the next turn boundary, an active subscription
+- **Before the console limit.** At the next turn boundary, an active subscription
   with at most 15% observed headroom can move if another verified slot has
   at least 15 percentage points more. A busy console keeps using its usable
   slot. The pool reads provider observations and never estimates a reset from
