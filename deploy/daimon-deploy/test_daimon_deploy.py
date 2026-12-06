@@ -43,6 +43,27 @@ class Templates(unittest.TestCase):
         self.assertEqual(template, 'x = "@RELEASE@/scripts/a.py"')
 
 
+class OutsideCopies(unittest.TestCase):
+    def test_a_profile_serving_another_copy_of_a_release_file_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / "gateway-2026.12.06.4"
+            (release / "scripts").mkdir(parents=True)
+            (release / "scripts" / "matrix_operator.py").write_text("new\n")
+            old = root / "profiles" / "scripts"
+            old.mkdir(parents=True)
+            (old / "matrix_operator.py").write_text("old\n")
+            (root / "other.py").write_text("x\n")
+            text = (f'a = ["/usr/bin/python3", "{old}/matrix_operator.py", "--binding", "/b.json"]\n'
+                    f'b = ["{release}/scripts/matrix_operator.py"]\n'
+                    f'c = "{root}/other.py"\n')
+            found = dd.outside_release_copies(text, release, release)
+            self.assertEqual(found, [{"path": f"{old}/matrix_operator.py",
+                                      "release_file": "scripts/matrix_operator.py", "equal": False}])
+            (old / "matrix_operator.py").write_text("new\n")
+            self.assertTrue(dd.outside_release_copies(text, release, release)[0]["equal"])
+
+
 class Drain(unittest.TestCase):
     def fake_clock(self):
         now = [0.0]
