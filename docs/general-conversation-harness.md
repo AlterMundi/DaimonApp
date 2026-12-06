@@ -126,5 +126,8 @@ native session. Telegram cannot issue it.
 Steer of a running Claude turn, voice and files to the general, and Telegram
 `/goal` forwarding.
 
+The heartbeat follows a topic_id cut-over through the owner command
+`heartbeat carry-entry` (docs/interaction-heartbeat.md); fixture
+`carried_heartbeat_reaches_the_claude_general_after_a_topic_cut_over`.
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

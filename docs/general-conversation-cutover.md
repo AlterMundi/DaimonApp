@@ -75,6 +75,12 @@ rewritten from that config at startup, and the Claude route follows
 5. Mail that has not been offered yet is rebound to the new binding at its next
    admission. Returns already reserved on session 28 stay there and are not
    moved, consistent with a fresh boot.
+6. Carry the heartbeat (owner socket). The startup log and `heartbeat status`
+   name the command (`previous_entry_producers`):
+   `heartbeat carry-entry 28 GENERATION`, with session 28's current generation.
+   It refuses while session 28 holds a pending or uncertain heartbeat return;
+   let that settle on session 28 first. Counters, cursors, continuous mode,
+   resources and review are kept; see docs/interaction-heartbeat.md.
 
 ## Verification right after
 
@@ -83,8 +89,9 @@ rewritten from that config at startup, and the Claude route follows
   reply and one echo pair.
 - `capabilities` from Integradora lists the full controller.
 - `/interaction` can still read IntegradoraCodex.
-- The heartbeat status shows the producer configured for the new entry. Leave
-  it paused until the first manual heartbeat delivery is observed.
+- The heartbeat status shows the producer configured for the new entry, with
+  `carried_from.from_session = 28`. Leave it paused until the first manual
+  heartbeat delivery is observed.
 - Run the boot probes (`daimon_boot_qualification.py plan --role integrator`)
   as ordinary messages from Nicolás and grade the transcript.
 
@@ -114,6 +121,9 @@ rewritten from that config at startup, and the Claude route follows
 1. Restore the previous `[interaction]`: `topic_id = 352477`, `general_harness`
    unset, and the previous targets.
 2. Restart once.
+3. Carry the heartbeat back: `heartbeat carry-entry 63 GENERATION` with the
+   Integradora session's current generation. Session 28 gets its producer back
+   with the counters accumulated meanwhile and its own earlier return history.
 
 IntegradoraCodex is the general again, with its Codex thread and history
 untouched. Integradora keeps its Claude session and journal, so a later
@@ -127,8 +137,7 @@ that were uncertain on Integradora stay uncertain and are never replayed.
 - Close the remaining gaps:
   - steer of a running Claude turn;
   - voice and files to the general;
-  - Telegram `/goal` forwarded to Claude `/goal`;
-  - heartbeat- and mailbox-specific fixtures.
+  - Telegram `/goal` forwarded to Claude `/goal`.
 - Proposed guide and skill additions, from the lessons learned:
   - `daimon-gateway` skill: uncertain-send recovery with the recipient
     confirmation example; one owner per task with bounded consultation;
