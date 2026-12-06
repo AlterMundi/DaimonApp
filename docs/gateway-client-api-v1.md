@@ -17,8 +17,10 @@ and the owner-local binding are fixture-qualified in
 `tests/conversation_http_io.py`. The web Conversation (including the frame hosted
 in Holodeck, which is the same page) lists, submits, reads receipts and traces
 originals through the v1 routes (`dashboard/web/gateway-client.js`). Holodeck's
-sidecar and TeleDaimon move to the owner-local binding in their own changes.
-Nothing in this document records a deployment.
+native bridge reads and writes originals only through `LocalClient`, and
+TeleDaimon submits each Telegram update as a v1 `original.submit` on the owner
+socket. The three clients are fixture-qualified together against one Gateway
+(see [Conformance](#conformance)). Nothing in this document records a deployment.
 
 ## One versioned surface
 
@@ -91,11 +93,45 @@ operation names and result objects without HTTP:
   receipt. Provider errors (`ValueError`, `ProviderUnavailable`, `OSError`,
   `sqlite3.Error`) propagate unchanged.
 - Gateway owner socket: TeleDaimon submits each Telegram update as a v1
-  `original.submit` with `transport: "telegram"` and keeps its own delivery
-  receipts. That change lands in TeleDaimon's own pull request.
+  `original.submit` with `transport: "telegram"` (original ID
+  `telegram:<update_id>`) after its Ready negotiation, and keeps its own
+  delivery receipts.
 
 An identical retry returns the existing receipt in both bindings. An uncertain
 submission is resolved by reading its receipt, never by submitting again.
+
+## Conformance
+
+`tests/gateway_client_conformance_io.py BINARY` runs the three client adapters
+against one test Gateway: the release binary as Gateway with the fixture native
+peer and the fake Bot API, the Sessions dashboard served over loopback HTTP on
+that Gateway, the web adapter (`dashboard/web/gateway-client.js` under node,
+driven by `tests/gateway_client_conformance_web.js` with the owner's dashboard
+session), Holodeck's `NativeBridge` from a checkout pinned by commit and file
+SHA-256 (CI checks it out; locally pass `--holodeck CHECKOUT` or
+`HOLODECK_CHECKOUT`) over `LocalClient`, and the same binary as `teledaimon`
+polling the fake Bot API through an owner-socket observer. It checks:
+
+- anonymous `GET /api/gateway/v1` is 401, `/api/gateway/v2` is 404, and the web
+  adapter's route table equals the owner descriptor;
+- web `original.submit`, identical retry (`new_input: false`), receipt, list,
+  trace and updates; Holodeck `inspect`, `lookup`, `submit` (also repeated)
+  and `status`; each original reaches the native peer once;
+- web and Holodeck originals appear to the other client with the same IDs
+  through `original.list` and `original.receipt`; Holodeck refuses to adopt a
+  web original, and reuse of an ID with other bytes is refused;
+- an interrupted POST (request written, connection closed unread) is resolved
+  by reading `original.receipt`, with one original and one native turn;
+- a wrong binding (web and Holodeck), another pair, a revoked device grant and
+  finally a revoked owner are refused with nothing written;
+- TeleDaimon's owner-socket frame is v1 `original.submit` (never a legacy
+  Admit) and `telegram:<update_id>` is admitted once; a redelivered update is a
+  `duplicate` at the same cursor with no new turn; a bot-authored Telegram echo
+  of a reply enters no native turn and no original.
+
+Not covered yet: the topic history/event stream items, reconnect and restart
+ID stability, expired cursors, stale writes and a slow subscriber (see
+[Next slices](#next-slices)).
 
 ## Authentication per client
 
@@ -218,15 +254,14 @@ Home bearer nor the publisher token appears in the registration or results.
 - Qualify the Claude console and Code Mode workers. Console topic profiles are
   already per topic and accept owner `mcpServers`; this slice covers only the
   SDK worker.
-- Move Holodeck's sidecar to `LocalClient` (retaining its situation attachment
-  handshake; topic-room reads move to `topic.history` and `topic.events`) and
-  TeleDaimon to `original.submit` on the owner socket. Voice, upload preparation
-  and administrative controls stay on their existing routes for now.
-- Conformance runs all three adapters against one synthetic Gateway fixture:
-  same ordered native items in history and stream, stable IDs across reconnect
-  and restart, one original after a disconnected POST and receipt lookup, own,
-  wrong-binding, anonymous and revoked clients, expired cursors, stale writes
-  and a slow subscriber. A Telegram echo cannot enter the native writer as a
-  new human input.
+- Move Holodeck's topic-room reads to `topic.history` and `topic.events`.
+  Voice, upload preparation and administrative controls stay on their existing
+  routes for now.
+- `original.receipt` (input status) accepts only UUID originals, so a Telegram
+  original `telegram:<update_id>` is readable through `original.trace` but not
+  through `original.receipt`. Serve its receipt under the same ID.
+- Extend [Conformance](#conformance) to the same ordered native items in
+  history and stream, stable IDs across reconnect and restart, expired cursors,
+  stale writes and a slow subscriber.
 - Release through the supported route with rollback and an effect receipt, and
   verify the served publisher with an authenticated readback.
