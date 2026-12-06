@@ -645,6 +645,16 @@ fn idle_capacity_rejection(error: &RpcError) -> bool {
         })
 }
 impl RpcError {
+    /// App Server is still closing this thread (for example after an idle
+    /// unload) and asks for a new resume once the close completes.
+    fn is_thread_closing_for(&self, thread: &str) -> bool {
+        self.code == Some(-32600)
+            && self
+                .message
+                .strip_prefix("thread ")
+                .and_then(|rest| rest.strip_prefix(thread))
+                .is_some_and(|rest| rest.starts_with(" is closing"))
+    }
     fn is_missing_rollout_for(&self, thread: &str) -> bool {
         self.code == Some(-32600)
             && self.message.strip_prefix("no rollout found for thread id ") == Some(thread)
@@ -3694,6 +3704,10 @@ fn native_handoff_text(item: &Value) -> Option<(&'static str, String)> {
     }
 }
 
+/// Waits before resuming a thread App Server reported as closing (about 16 s
+/// in total). Each attempt is metadata only; no input has been written.
+const THREAD_CLOSING_RESUME_DELAYS_MS: [u64; 6] = [250, 500, 1000, 2000, 4000, 8000];
+
 fn build_thread_request(session: &SessionRecord) -> (&'static str, Value) {
     // Runtime context changes every turn. A warm thread/resume can ignore overrides.
     // Keep only the durable session preference here; send runtime context with turn/start.
@@ -4259,17 +4273,44 @@ impl AppServerProcess {
             params["config"]["features.goals"] = json!(false);
             params["config"]["features.multi_agent"] = json!(false);
         }
-        let request_id = self.send_request(method, params).await?;
-        let response = self.await_response(request_id).await.map_err(|error| {
-            if let Some(thread) = &session.codex_thread_id
-                && error
-                    .downcast_ref::<RpcError>()
-                    .is_some_and(|rpc| rpc.is_missing_rollout_for(thread))
-            {
-                return error.context(MissingNativeRollout);
+        // A resume sent while App Server is still closing the thread is
+        // refused before any input exists: wait for the close and resume
+        // again. Only metadata is repeated; turn/start follows once.
+        let mut closing_waits = THREAD_CLOSING_RESUME_DELAYS_MS.iter();
+        let response = loop {
+            let request_id = self.send_request(method, params.clone()).await?;
+            match self.await_response(request_id).await {
+                Err(error)
+                    if method == "thread/resume"
+                        && session.codex_thread_id.as_deref().is_some_and(|thread| {
+                            error
+                                .downcast_ref::<RpcError>()
+                                .is_some_and(|rpc| rpc.is_thread_closing_for(thread))
+                        }) =>
+                {
+                    let Some(delay) = closing_waits.next() else {
+                        return Err(error);
+                    };
+                    tracing::debug!(
+                        delay_ms = delay,
+                        "Codex thread is closing; resuming after it closes"
+                    );
+                    tokio::time::sleep(Duration::from_millis(*delay)).await;
+                }
+                result => {
+                    break result.map_err(|error| {
+                        if let Some(thread) = &session.codex_thread_id
+                            && error
+                                .downcast_ref::<RpcError>()
+                                .is_some_and(|rpc| rpc.is_missing_rollout_for(thread))
+                        {
+                            return error.context(MissingNativeRollout);
+                        }
+                        error
+                    })?;
+                }
             }
-            error
-        })?;
+        };
         if let Some(profile) = profile {
             profile.verify(&response)?;
         }
@@ -6851,6 +6892,73 @@ model = "ignored-tui-field"
         assert!(invalid.validate().is_err());
         profile.verify(&json!({"model":"fixture-model","modelProvider":"fixture-provider","reasoningEffort":"high"})).unwrap();
         assert!(profile.verify(&json!({"model":"fixture-model","modelProvider":"openai","reasoningEffort":"high"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_thread_is_resumed_after_it_closes_before_any_input() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut methods = Vec::new();
+            let mut closing = 2;
+            while let Some(Ok(frame)) = socket.next().await {
+                if !frame.is_text() {
+                    continue;
+                }
+                let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let method = value["method"].as_str().unwrap_or("").to_owned();
+                methods.push(method.clone());
+                let reply = match method.as_str() {
+                    "initialize" => json!({"id":value["id"],"result":{}}),
+                    "thread/resume" if closing > 0 => {
+                        closing -= 1;
+                        json!({"id":value["id"],"error":{"code":-32600,
+                            "message":"thread same-history is closing; retry thread/resume after the thread is closed"}})
+                    }
+                    "thread/resume" => {
+                        json!({"id":value["id"],"result":{"thread":{"id":"same-history"},"model":"gpt-5.4"}})
+                    }
+                    _ => continue,
+                };
+                socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            methods
+        });
+        let mut session = session_with_sandbox("read-only");
+        session.codex_thread_id = Some("same-history".into());
+        let mut process = AppServerProcess::spawn(&binary, true).await.unwrap();
+        process.initialize().await.unwrap();
+        let (thread, _) = process
+            .start_or_resume_thread(&session, false, &[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(thread, "same-history");
+        process.shutdown().await.unwrap();
+        let methods = server.await.unwrap();
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| method.as_str() == "thread/resume")
+                .count(),
+            3
+        );
+        assert!(!methods.iter().any(|method| method.starts_with("turn/")));
+        // Another thread's closing message is not this thread's.
+        let other = RpcError {
+            code: Some(-32600),
+            message: "thread other is closing; retry thread/resume after the thread is closed"
+                .into(),
+            data: None,
+        };
+        assert!(!other.is_thread_closing_for("same-history"));
+        assert!(other.is_thread_closing_for("other"));
     }
 
     #[cfg(unix)]
