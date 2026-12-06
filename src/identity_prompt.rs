@@ -79,10 +79,16 @@ fn default_identity_first() -> bool {
 /// minus their role framing, captured per Codex version and model. The first
 /// entry also serves a session without an explicit model. Refresh and check
 /// them with `scripts/harness_identity_appendix.py`.
-const CODEX_APPENDICES: &[(&str, &str)] = &[(
-    "gpt-6.1-sol",
-    include_str!("../adapters/codex/identity-first/codex-0.167.0-gpt-6.1-sol.md"),
-)];
+const CODEX_APPENDICES: &[(&str, &str)] = &[
+    (
+        "gpt-6.1-sol",
+        include_str!("../adapters/codex/identity-first/codex-0.167.0-gpt-6.1-sol.md"),
+    ),
+    (
+        "gpt-6.2-sol",
+        include_str!("../adapters/codex/identity-first/codex-0.167.0-gpt-6.2-sol.md"),
+    ),
+];
 
 /// Codex base instructions for identity first: the standing identity, then the
 /// operational appendix for this model. `None` when no reviewed appendix
