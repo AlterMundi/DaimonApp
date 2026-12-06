@@ -96,15 +96,35 @@ Codex sink again.
 Fixtures: `src/app/general_fixtures_tests.rs` (heartbeat with mailbox offers on
 both binding identities, routed returns across a restart, switch back to Codex).
 
+### Tribu originals
+
+With `[tribu] mode = "interaction"` on the entry, a Tribu original of a
+Claude-served general becomes one attributed delivery (`general_deliveries`
+kind `tribu`, keyed by its conversation input): `humanOriginal: false`, no
+host access, its authenticated source record carried as attributed data. The
+conversation input is handed to the journal in the same commit
+(`general_delivery` phase), so no original route or Codex thread takes it. A
+repeated admission is the same delivery; a restart leaves it known unsent
+(requeued at most three times) or uncertain (never resent). The echo pair is
+`Tribu · public request` and the reply. A Codex general keeps its route.
+
+### Settling an uncertain delivery
+
+An `uncertain` delivery (a restart while the worker held the input) blocks
+the general's native session: the next delivery is refused before
+submission (`topic_native_session_unavailable`). The owner settles it on the
+owner socket with the evidence observed:
+
+    general settle-uncertain DELIVERY_ID EVIDENCE
+
+The delivery becomes `settled` with `{evidence, settled_at, native_session,
+replayed: false}`; its input is never resent and later turns continue the same
+native session. Telegram cannot issue it.
+
 ## Remaining gaps
 
 Steer of a running Claude turn, voice and files to the general, and Telegram
 `/goal` forwarding.
 
-After an `uncertain` delivery (a restart while the worker held the input) the
-general's native session cannot be continued automatically: the next delivery
-is refused before submission (`topic_native_session_unavailable`) and stays
-known unsent (fixture `claude_general_routed_returns_survive_a_restart_without_replay`). Nothing is replayed or forked; resolving it needs an
-explicit owner decision about that native session.
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

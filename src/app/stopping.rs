@@ -47,6 +47,7 @@ pub(super) async fn telegram_command(
         bail!("Paired Conversation input controls require the local owner socket");
     }
     if args.starts_with("quota ")
+        || args.starts_with("general settle-uncertain ")
         || args.starts_with("coordination graph")
         || args.starts_with("hold ")
         || args.starts_with("rollout ")
@@ -283,6 +284,9 @@ pub(super) async fn command(
     }
     if args == "general deliveries" {
         return general::owner_status(app, human);
+    }
+    if let Some(selected) = args.strip_prefix("general settle-uncertain ") {
+        return general::settle(app, human, selected);
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("owner-action ") {
