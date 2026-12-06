@@ -163,6 +163,10 @@ pub struct TelegramConfig {
     /// Experimental receipt-only capture; never starts or steers a native turn.
     #[serde(default)]
     pub capture_message_reactions: bool,
+    /// React to each allowed human message as soon as the Gateway receives
+    /// it, so a long or blocked turn never leaves the human without a receipt.
+    #[serde(default = "default_true")]
+    pub acknowledge_human_messages: bool,
     #[serde(default)]
     pub human_request_language: HumanRequestLanguage,
     #[serde(default = "default_telegram_api_base")]
@@ -855,6 +859,7 @@ mod tests {
         assert!(!config.background_maintenance);
         assert!(!config.telegram.lifecycle_notifications);
         assert!(!config.telegram.capture_message_reactions);
+        assert!(config.telegram.acknowledge_human_messages);
         assert!(!config.codex.auto_attach_latest_history);
         assert!(!config.codex.shared_app_server);
         assert_eq!(config.codex.default_search_mode, SearchMode::Live);

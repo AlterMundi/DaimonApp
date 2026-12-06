@@ -47,6 +47,16 @@ TEXT_NORMAL = (
     "不要停", "为什么停了？", "再加一个测试", "停车场在哪里",
     "Check the JSON and HTTP output", "",
 )
+# A stop order closing a longer message, exclaimed or in capitals.
+TEXT_TAIL_STOP = (
+    "sigo sin ver respuestas desde hace un rato.  probemos si esto anda:  PARA!!!",
+    "te estás yendo por las ramas, pará!", "this is going nowhere. STOP",
+)
+# Closing clauses that are not exactly an exclaimed or shouted stop phrase.
+TEXT_TAIL_NOT_STOP = (
+    "revisá el log, para mañana!", "hacelo así, para", "this is the plan: stop the build after the tests!",
+    "seguí con eso, no pares!", "hay un problema: por qué paraste?",
+)
 VOICE_STOP = (
     "para", "para para", "pará, pará, pará", "PARA PARA PARA", "para ya", "esperá", "espera un poco",
     "para un poco", "un momento", "momento", "oliva, para",
@@ -74,6 +84,12 @@ class Intent(unittest.TestCase):
     def test_text_normal_including_negations_and_questions(self):
         for text in TEXT_NORMAL:
             self.assertEqual(si.classify(text, "text")[0], "normal", text)
+
+    def test_text_stop_order_closing_a_longer_message(self):
+        for text in TEXT_TAIL_STOP:
+            self.assertEqual(si.classify(text, "text"), ("stop", "stop_phrase"), text)
+        for text in TEXT_TAIL_NOT_STOP:
+            self.assertNotEqual(si.classify(text, "text")[0], "stop", text)
 
     def test_text_never_takes_the_looser_voice_rules(self):
         for text in ("esperá", "momento", "wait", "para para", "待って"):

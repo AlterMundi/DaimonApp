@@ -140,10 +140,11 @@ pub(crate) enum JsonMethod {
     SendMessageDraft,
     GetChatMenuButton,
     SetChatMenuButton,
+    SetMessageReaction,
 }
 
 impl JsonMethod {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::SendMessage,
         Self::SendChatAction,
         Self::EditMessageText,
@@ -157,6 +158,7 @@ impl JsonMethod {
         Self::SendMessageDraft,
         Self::GetChatMenuButton,
         Self::SetChatMenuButton,
+        Self::SetMessageReaction,
     ];
 
     pub(crate) fn from_api(method: &str) -> Option<Self> {
@@ -180,6 +182,7 @@ impl JsonMethod {
             Self::SendMessageDraft => "sendMessageDraft",
             Self::GetChatMenuButton => "getChatMenuButton",
             Self::SetChatMenuButton => "setChatMenuButton",
+            Self::SetMessageReaction => "setMessageReaction",
         }
     }
 }

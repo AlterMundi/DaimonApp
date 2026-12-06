@@ -357,6 +357,42 @@ impl TelegramClient {
         .await
     }
 
+    /// Best-effort visible receipt on a human's original message. A reaction
+    /// says the Gateway received the message; it is not a reply and not proof
+    /// that the native session read it.
+    pub async fn set_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: &str,
+    ) -> Result<bool> {
+        #[derive(Serialize)]
+        struct Reaction<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            emoji: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            chat_id: i64,
+            message_id: i64,
+            reaction: [Reaction<'a>; 1],
+        }
+
+        self.post(
+            "setMessageReaction",
+            Some(&Payload {
+                chat_id,
+                message_id,
+                reaction: [Reaction {
+                    kind: "emoji",
+                    emoji,
+                }],
+            }),
+        )
+        .await
+    }
+
     pub async fn edit_message_text(&self, request: EditMessageText) -> Result<Message> {
         let chat_id = request.chat_id;
         self.post_outbound(chat_id, "editMessageText", Some(&request))

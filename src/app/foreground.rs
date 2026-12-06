@@ -79,7 +79,7 @@ pub(in crate::app) struct WorkerSteering<'a> {
     )>,
 }
 
-const MAX_WORKER_STEERS: usize = 8;
+const MAX_WORKER_STEERS: usize = 32;
 
 /// Labels the console steer decider may report. A decision is diagnostics:
 /// it goes to the Gateway log only, never to a reply, draft or user surface.

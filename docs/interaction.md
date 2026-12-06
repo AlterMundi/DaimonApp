@@ -3245,3 +3245,16 @@ such as `t123`. Omitting the selector searches the current topic. Gateway checks
 the target's ownership and currently selected local body and returns up to
 three attributed completed exchanges from its current conversation generation.
 The read never dispatches work or changes the selected conversation.
+
+Every allowed human message in a Telegram topic gets an immediate 👀 reaction
+when Gateway receives it (`telegram.acknowledge_human_messages`, default true),
+before routing, so a long, quota-blocked or queued turn never leaves the human
+without a visible receipt. The reaction acknowledges receipt only; it is not a
+reply and not proof the native session read the message. A turn accepts up to
+32 live corrections. A typed correction whose closing clause is exactly one stop
+phrase, exclaimed or in capitals ("probemos si anda: PARA!!!"), is a stop order.
+A committed human original that waits more than ten seconds for another
+console's shared workspace shows one plain notice in its topic, and a turn
+refused by a provider usage limit shows the reset time once. The Claude console
+records both waits in its bounded local `turn-waits.jsonl` (lease holder and
+duration, quota reset); that file is diagnostics, never a user surface.

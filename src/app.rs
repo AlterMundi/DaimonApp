@@ -765,6 +765,24 @@ impl App {
         Ok(true)
     }
 
+    /// An immediate visible receipt for a human message, before any routing:
+    /// a running or blocked turn must never leave the human without one.
+    /// Best effort and detached; a failed reaction never affects the input.
+    fn acknowledge_human_message(&self, message: &crate::telegram::Message) {
+        if !self.shared.config.telegram.enabled
+            || !self.shared.config.telegram.acknowledge_human_messages
+        {
+            return;
+        }
+        let telegram = self.shared.telegram.clone();
+        let (chat, id) = (message.chat.id, message.message_id);
+        tokio::spawn(async move {
+            if let Err(error) = telegram.set_message_reaction(chat, id, "👀").await {
+                tracing::debug!(%error, "Telegram did not accept the receipt reaction");
+            }
+        });
+    }
+
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
         if update.message_reaction.is_some() {
             // Receipt only: no inferred topic, ACL grant, native input or reply.
@@ -874,6 +892,7 @@ impl App {
         {
             return Ok(());
         }
+        self.acknowledge_human_message(&message);
         if voice::handle(self, &message, from.id, direct_human_attachment).await? {
             return Ok(());
         }
