@@ -43,12 +43,18 @@ for example `ai003`.
   the new slot. The original copy stays in place. A diverged target copy, a
   missing transcript or a raced pin leave everything unchanged and retain
   the input as `not_submitted`.
-- **Console restart after a pool move.** If startup failed after the move
-  committed, the next attempt can prove the previous scope through the latest
-  transition for the same native session and an exact transcript prefix.
-  Gateway can then confirm the change of slot without resuming divergent
-  history. A native quota countdown owns its retry until it ends or is
-  explicitly cancelled.
+- **Console restart after a pool move.** The broker records Gateway's previous
+  scope in the transaction that advances the session pin after verifying the
+  transcript copy. The receipt follows consecutive moves and matches only
+  the latest transition, exact worker profile and current slot. Legacy moves can
+  still be proved by the same native session's latest transition and an exact
+  transcript prefix.
+- **Console quota countdown.** When the pool offers another verified slot,
+  the adapter can cancel the retry countdown on the exact owned console.
+  It requires an empty composer, the quota-only footer, and no reported
+  foreground or background work. It confirms the countdown ended before
+  stopping the old console. A busy or ambiguous console keeps the original
+  queued until it can move safely.
 - **Input safety.** The pool decides only where the next admitted input runs.
   Gateway's existing quota boundary and resume rules decide whether to
   continue. An input with an uncertain effect is never replayed. No goal is

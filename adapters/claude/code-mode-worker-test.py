@@ -2125,7 +2125,8 @@ class ConsolePoolFailover(unittest.TestCase):
         self.native = str(uuid4())
         self.events = []
         self.console = SimpleNamespace(working=lambda: False, screen=lambda: "",
-                                       stop=lambda: self.events.append("stop"))
+                                       stop=lambda: self.events.append("stop"),
+                                       owned_server=lambda: True, running_session=lambda: self.native)
 
     def offer(self, *_, **__):
         return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": 1,
@@ -2179,8 +2180,20 @@ class ConsolePoolFailover(unittest.TestCase):
         self.console.screen = lambda: screen
         prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
         self.assertTrue(self.select(prior)[2])
-        self.console.screen = lambda: screen + "\nContinuing automatically at 2:50am · Esc to cancel"
+        countdown = "\nContinuing automatically at 2:50am · Esc to cancel"
+        self.console.screen = lambda: screen + countdown
+        self.console.key = lambda key: (
+            self.events.append(key), setattr(self.console, "screen", lambda: screen))
+        self.events.clear()
+        self.assertTrue(self.select(prior)[2])
+        self.assertEqual(self.events[:2], ["Escape", "stop"])
+        self.console.screen = lambda: screen + countdown + "\n2 background tasks"
+        self.events.clear()
         self.assertEqual(self.select(prior)[0]["reason"], "console_writer_busy")
+        self.assertEqual(self.events, [])
+        self.console.screen = lambda: screen.replace("❯", "❯ draft") + countdown
+        self.assertEqual(self.select(prior)[0]["reason"], "console_writer_busy")
+        self.assertEqual(self.events, [])
 
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}

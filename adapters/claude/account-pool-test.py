@@ -239,6 +239,28 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(move(emails[0], emails[1]), {"reason": "claude_continuation_history_unverified"})
             self.assertEqual(slots.select(native, resumed=True)["slot"], "ai001")
 
+    def test_console_scope_survives_consecutive_moves_before_gateway_accepts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native)
+            _, source, _ = slots.transcript(0, native)
+            private_write(source, b'{"turn":1}\n')
+            scopes = ("a" * 64, "b" * 64)
+            def move(origin, target_index, console_scopes=None):
+                return pooler.hand_off(
+                    slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                    origin=origin["email"], target=slots.pool["accounts"][target_index]["email"],
+                    authenticate=slots.authenticate, console_scopes=console_scopes)
+            second = move(first, 1, scopes)
+            self.assertTrue(pooler.console_handoff_matches(slots.pool, native, *scopes, second))
+            third = move(second, 2, scopes)
+            self.assertTrue(pooler.console_handoff_matches(slots.pool, native, *scopes, third))
+            self.assertFalse(pooler.console_handoff_matches(slots.pool, native, *scopes, second))
+            self.assertFalse(pooler.console_handoff_matches(slots.pool, native, scopes[0], "c" * 64, third))
+            back = move(third, 1)
+            self.assertFalse(pooler.console_handoff_matches(slots.pool, native, *scopes, back))
+
     def test_handoff_without_history_or_to_an_unauthenticated_slot_keeps_the_pin(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=3)

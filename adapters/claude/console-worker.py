@@ -1287,17 +1287,39 @@ def quota_waiting(console):
                     for line in footer.splitlines()))
 
 
-def quota_retry_cancelled(screen):
-    # Conversation history can still contain "Esc to cancel" after the
-    # native countdown ends. Use the current empty composer and quota footer.
+def idle_quota_footer(screen):
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     if len(sections) < 3:
-        return False
+        return ""
     composer, footer = sections[-2:]
-    return bool(re.fullmatch(r"\s*❯\s*", composer)
-                and "usage limit reached · limit resets" in footer
-                and "continuing automatically" not in footer
-                and "esc to interrupt" not in screen.lower())
+    if (not re.fullmatch(r"\s*❯\s*", composer)
+            or "usage limit reached · limit resets" not in footer
+            or "esc to interrupt" in screen.lower()):
+        return ""
+    return footer
+
+
+def release_quota_retry(console, native):
+    footer = idle_quota_footer(console.screen())
+    if not footer or re.search(r"\b(?:background tasks?|shells?|agents?)\b", footer):
+        return False
+    if not console.owned_server() or console.running_session() != native:
+        return False
+    if "continuing automatically" not in footer:
+        return True
+    if not any(line.strip().startswith("continuing automatically at ")
+               and line.strip().endswith(" · esc to cancel") for line in footer.splitlines()):
+        return False
+    deadline = time.monotonic() + 2
+    console.key("Escape")
+    while time.monotonic() < deadline:
+        footer = idle_quota_footer(console.screen())
+        if not footer or re.search(r"\b(?:background tasks?|shells?|agents?)\b", footer):
+            return False
+        if "continuing automatically" not in footer:
+            return True
+        time.sleep(.1)
+    return False
 
 
 def goal_reply_body(text, correction):
@@ -1620,6 +1642,8 @@ def account_scope(scope, account):
 
 def matches_previous_handoff(pool, profile, scope, native, pinned, previous_scope):
     """A pool move can commit before Gateway receives the successor's scope."""
+    if account_pool.console_handoff_matches(pool, native, scope, previous_scope, pinned):
+        return True
     accounts = {row["slot"]: row for row in account_pool.named(pool)["accounts"]}
     with account_pool.closing(account_pool.database(pool)) as db:
         transition = db.execute(
@@ -1669,11 +1693,15 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         if (prior.get("scope") not in (scope, account_scope(scope, origin))
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
-        if console.working() and not quota_retry_cancelled(console.screen()):
+        if console.running_session() not in (None, native):
+            return {"reason": "console_writer_busy"}, scope, False
+        footer = idle_quota_footer(console.screen())
+        if (footer or console.working()) and not release_quota_retry(console, native):
             return {"reason": "console_writer_busy"}, scope, False
         console.stop()
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
-                                      native=native, origin=origin["email"], target=target["email"])
+                                      native=native, origin=origin["email"], target=target["email"],
+                                      console_scopes=(scope, prior["scope"]))
         if "reason" in moved:
             return moved, scope, False
         return moved, account_scope(scope, moved), True
@@ -1758,6 +1786,17 @@ def main(path):
             profile.update(binary=member["binary"], subscriptionEmail=member["email"])
             profile["configurationDirectory"] = member["configurationDirectory"]
             start = dict(start, resumeAlternates=[], ownerAccountContinuation=moved)
+            if moved and not member.get("handedOff") and console.running_session() == native:
+                transcript = cmw.workspace_transcript(
+                    profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude"),
+                    profile["workspace"], native)
+                try:
+                    same_account = (console.state / "transcript-path").read_text() == str(transcript)
+                except FileNotFoundError:
+                    same_account = False
+                if not same_account and console.working():
+                    return outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
+                start["accountRestart"] = not same_account
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
         env = dict(cmw.launcher.environment(code_mode_requested(profile),
                                             profile.get("configurationDirectory")), HOME=profile["home"])
@@ -1909,7 +1948,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     quota_resume = resumed.get("quotaBoundary") is True and resumed.get("sessionId") == native and not command_turn
 
     try:
-        if (start.get("ownerAccountContinuation") is True or restart
+        if ((start.get("ownerAccountContinuation") is True and start.get("accountRestart", True)) or restart
                 or console_workspace(console) not in (None, workspace) or console.running_session() != native or not console.owned_server()):
             trust_workspace(config, workspace)
             launch = launch_command(profile, native, transcript.exists(), console.state, start)

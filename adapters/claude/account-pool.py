@@ -151,6 +151,9 @@ def database(pool):
                 turns INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS transitions(id INTEGER PRIMARY KEY, native TEXT NOT NULL, origin TEXT NOT NULL,
                 target TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS console_handoffs(
+                native TEXT PRIMARY KEY, transition INTEGER NOT NULL, profile_scope TEXT NOT NULL,
+                previous_scope TEXT NOT NULL, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
         """)
     except Exception:
         db.close()
@@ -401,7 +404,20 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
         return result
 
 
-def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified):
+def console_handoff_matches(pool, native, profile_scope, previous_scope, account):
+    with closing(database(pool)) as db:
+        return db.execute("""
+            SELECT 1 FROM console_handoffs h JOIN pins p ON p.native=h.native
+            WHERE h.native=? AND h.profile_scope=? AND h.previous_scope=?
+              AND h.email=? AND h.config IS ? AND h.binary=?
+              AND p.email=h.email AND p.config IS h.config AND p.binary=h.binary
+              AND h.transition=(SELECT max(id) FROM transitions WHERE native=h.native)
+        """, (native, profile_scope, previous_scope, account["email"],
+              account["configurationDirectory"], account["binary"])).fetchone() is not None
+
+
+def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
+             console_scopes=None):
     """Commit an offered handoff: copy the history, then move the pin, atomically per host."""
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -429,8 +445,16 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         db.execute("UPDATE pins SET email=?, config=?, binary=? WHERE native=?",
                    (target, account["configurationDirectory"], pool["binary"], native))
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
-        db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
-                   (native, origin_slot, account["slot"], reason if reason in {"quota", "expired", "auth"} else "quota", now))
+        transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
+                                (native, origin_slot, account["slot"],
+                                 reason if reason in {"quota", "expired", "auth"} else "quota", now)).lastrowid
+        if console_scopes is not None:
+            profile_scope, previous_scope = console_scopes
+            db.execute("INSERT OR REPLACE INTO console_handoffs VALUES(?,?,?,?,?,?,?)",
+                       (native, transition, profile_scope, previous_scope, target,
+                        account["configurationDirectory"], pool["binary"]))
+        else:
+            db.execute("DELETE FROM console_handoffs WHERE native=?", (native,))
         touch(db, native, target, now)
         return account_result(account, pool["binary"], handedOff=True)
 
