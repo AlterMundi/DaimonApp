@@ -1,0 +1,23 @@
+# daimon-deploy host configuration (copy to ~/.config/daimon-deploy/daimon-deploy.toml).
+# Paths here are examples; each host keeps its own file outside the repository.
+
+[gateway]
+repo = "/home/operator/Projects/DaimonApp"          # canonical checkout; tags are fetched from origin
+default_branch = "master"
+releases = "/srv/releases/daimon-gateway"           # <tag>/, current, previous, retired/, history.jsonl
+build_worktree = "/srv/worktrees/daimonapp-release-build"   # one reused detached worktree
+cargo_target = "/srv/build/daimonapp-release-target"        # one reused build output
+unit = "compaii-telegram.service"
+teledaimon_unit = "compaii-teledaimon.service"
+selector = "/srv/gateway-selector/select.py"         # the host's supported rolling selector (--roll)
+legacy_locks = ["/srv/gateway-selector/.gateway-roll.lock"]
+journal_db = "~/.local/state/compaii-telegram/telegram.sqlite3"
+consoles = "~/.local/state/dm-claude-console"
+protected_units = ["compaii-teledaimon.service", "compaii-telegram-activity.service"]
+drain_minutes = 10
+watch_minutes = 10
+
+[teledaimon]
+unit = "compaii-teledaimon.service"
+dropin = "zzzzzzzzzzzzzzzz-daimon-deploy.conf"
+watch_minutes = 3

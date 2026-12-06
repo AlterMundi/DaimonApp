@@ -145,6 +145,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -B tests/routing_eval.py
       - run: python3 -B scripts/routing_eval.py tests/fixtures/routing-eval-synthetic.json --baseline
+  deploy-tool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15
