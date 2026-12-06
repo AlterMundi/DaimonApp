@@ -3863,6 +3863,7 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_interrupted_claude_console(
         &self,
         input: &Instruction,
