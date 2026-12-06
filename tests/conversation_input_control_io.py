@@ -731,6 +731,17 @@ def independent_telegram_polling(binary, *, named_roles=False, embedded_binary=N
         fake_identity = {"id": 123, "is_bot": False, "first_name": "Not a bot"}
         assert not ingress({"operation": "ready", "bot_id": 123, "identity": fake_identity})["ok"]
         assert not ingress({"operation": "admit", "bot_id": 123, "update": {"update_id": 199}})["ok"]
+        # daimon.gateway-client/v1 over the owner socket: a previous TeleDaimon's
+        # plain Ready never sees the offer; an advertising Ready receives it.
+        assert "gateway_client" not in ingress({"operation": "ready", "bot_id": 123})["result"]
+        api = "daimon.gateway-client/v1"
+        assert ingress({"operation": "ready", "bot_id": 123, "gateway_client": api})["result"][
+            "gateway_client"] == {"api": api, "operations": ["original.submit"]}
+        submit = {"api": api, "operation": "original.submit", "bot_id": 123, "original": {
+            "transport": "telegram", "id": "telegram:199", "update": {"update_id": 199}}}
+        assert owner_operation("gateway_client", submit) == {
+            "schema": api, "ok": False, "reason": "not_identified"}
+        assert journey.row("SELECT COUNT(*) FROM incoming_updates WHERE update_id=199") == [(0,)]
         first = journey.admit("Telegram through the separate adapter", topic=1)
         with journey.lock:
             duplicate = journey.updates[-1]

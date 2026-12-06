@@ -3,7 +3,10 @@ use super::*;
 use crate::{
     commands::default_bot_commands,
     store::TelegramUpdateAdmission,
-    tele_daimon::{self, GatewayIngress, IngressReply, IngressRequest, Lifecycle},
+    tele_daimon::{
+        self, GATEWAY_CLIENT_API, GatewayClientOffer, GatewayClientReply, GatewayClientRequest,
+        GatewayIngress, IngressReply, IngressRequest, Lifecycle, ORIGINAL_SUBMIT, OriginalReceipt,
+    },
     telegram::Update,
 };
 
@@ -280,18 +283,13 @@ impl TelegramGateway {
             | IngressRequest::ProjectionReady { bot_id }
             | IngressRequest::Admit { bot_id, .. } => *bot_id,
         };
+        self.ensure_selected(bot_id)?;
         let shared = &self.app.shared;
-        anyhow::ensure!(
-            shared.config.telegram.external_polling
-                && shared.telegram.is_available()
-                && shared.bot_id > 0
-                && shared.bot_id == bot_id,
-            "External Telegram ingress is unavailable for the selected bot"
-        );
         match request {
             IngressRequest::Ready {
                 identity,
                 credential_fingerprint,
+                gateway_client,
                 ..
             } => {
                 anyhow::ensure!(
@@ -331,6 +329,9 @@ impl TelegramGateway {
                     next_offset: self.next_offset().await?,
                     menu: self.app.telegram_menu(),
                     identified: self.adapter_identified,
+                    // Only a TeleDaimon that advertised v1 can read this field.
+                    gateway_client: (gateway_client.as_deref() == Some(GATEWAY_CLIENT_API))
+                        .then(GatewayClientOffer::current),
                 })
             }
             IngressRequest::ProjectionReady { .. } => {
@@ -360,17 +361,70 @@ impl TelegramGateway {
     }
 }
 
-impl GatewayIngress for TelegramGateway {
-    async fn next_offset(&self) -> Result<Option<i64>> {
-        self.app
-            .shared
-            .store
-            .last_update_id()?
-            .map(|id| id.checked_add(1).context("Telegram offset is exhausted"))
-            .transpose()
+impl TelegramGateway {
+    fn ensure_selected(&self, bot_id: i64) -> Result<()> {
+        let shared = &self.app.shared;
+        anyhow::ensure!(
+            shared.config.telegram.external_polling
+                && shared.telegram.is_available()
+                && shared.bot_id > 0
+                && shared.bot_id == bot_id,
+            "External Telegram ingress is unavailable for the selected bot"
+        );
+        Ok(())
     }
 
-    async fn accept(&mut self, mut update: Update) -> Result<Option<i64>> {
+    /// The owner-socket binding of `daimon.gateway-client/v1`. An
+    /// `original.submit` takes the same admission path as a legacy Admit and
+    /// answers with the journal's admission and durable cursor. Every refusal
+    /// is decided before admission and admits nothing.
+    pub(super) async fn gateway_client(&mut self, frame: serde_json::Value) -> GatewayClientReply {
+        let refuse = |reason: &str| GatewayClientReply::refusal(reason, None);
+        if frame["api"] != GATEWAY_CLIENT_API {
+            return refuse("unsupported_api");
+        }
+        if frame["operation"] != ORIGINAL_SUBMIT {
+            return refuse("unsupported_operation");
+        }
+        let Ok(request) = serde_json::from_value::<GatewayClientRequest>(frame) else {
+            return refuse("invalid_original");
+        };
+        if request.original.transport != "telegram" {
+            return refuse("unsupported_transport");
+        }
+        if self.ensure_selected(request.bot_id).is_err() {
+            return refuse("unavailable");
+        }
+        if !self.adapter_identified {
+            return refuse("not_identified");
+        }
+        let update = *request.original.update;
+        if !(0..i64::MAX).contains(&update.update_id)
+            || request.original.id != tele_daimon::telegram_original_id(update.update_id)
+        {
+            return refuse("original_id_mismatch");
+        }
+        let id = request.original.id;
+        match self.admit(update).await {
+            Ok((admission, next_offset)) => GatewayClientReply::receipt(
+                OriginalReceipt {
+                    original: id,
+                    transport: "telegram".into(),
+                    admission: admission_name(admission).into(),
+                },
+                next_offset,
+            ),
+            // The same failure a legacy Admit reports; it claims no admission.
+            Err(error) => GatewayClientReply::refusal("admission_failed", Some(error.to_string())),
+        }
+    }
+
+    /// Admit one Telegram original in the ingress journal and dispatch it when
+    /// the journal selects it. Shared by the legacy Admit and v1 `original.submit`.
+    async fn admit(
+        &mut self,
+        mut update: Update,
+    ) -> Result<(TelegramUpdateAdmission, Option<i64>)> {
         anyhow::ensure!(
             (0..i64::MAX).contains(&update.update_id),
             "Invalid Telegram update ID"
@@ -384,7 +438,7 @@ impl GatewayIngress for TelegramGateway {
         let admission = self.app.shared.store.admit_telegram_update(&update)?;
         let next_offset = self.next_offset().await?;
         if admission != TelegramUpdateAdmission::Dispatch {
-            return Ok(next_offset);
+            return Ok((admission, next_offset));
         }
         // Capture independently of per-topic dispatch and further polling.
         let capture_input = nexus::prepare_ingress(&self.app.shared, &update)?;
@@ -410,7 +464,31 @@ impl GatewayIngress for TelegramGateway {
             },
         );
         enqueue(&self.app, key, Dispatch::Live(Box::new(update), capture))?;
-        Ok(next_offset)
+        Ok((admission, next_offset))
+    }
+}
+
+/// Stable v1 names for the journal's admission outcomes.
+fn admission_name(admission: TelegramUpdateAdmission) -> &'static str {
+    match admission {
+        TelegramUpdateAdmission::Dispatch => "admitted",
+        TelegramUpdateAdmission::Duplicate => "duplicate",
+        TelegramUpdateAdmission::HeldForTopic => "held_for_topic",
+    }
+}
+
+impl GatewayIngress for TelegramGateway {
+    async fn next_offset(&self) -> Result<Option<i64>> {
+        self.app
+            .shared
+            .store
+            .last_update_id()?
+            .map(|id| id.checked_add(1).context("Telegram offset is exhausted"))
+            .transpose()
+    }
+
+    async fn accept(&mut self, update: Update) -> Result<Option<i64>> {
+        Ok(self.admit(update).await?.1)
     }
 }
 

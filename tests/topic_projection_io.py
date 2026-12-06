@@ -5,7 +5,9 @@ import http.client
 import http.server
 import json
 import re
+import os
 import signal
+import socket
 import subprocess
 from pathlib import Path
 import sys
@@ -435,6 +437,149 @@ def direct_download_ownership(binary):
             j.close()
 
 
+GATEWAY_CLIENT = "daimon.gateway-client/v1"
+
+
+class OwnerSocketObserver:
+    """Stands between TeleDaimon and the Gateway owner socket and records each
+    request it relays. With previous_gateway it answers exactly as the previous
+    Gateway release does: a Ready carrying a field that release does not know
+    is refused before the Gateway sees it."""
+
+    def __init__(self, gateway_socket, adapter_socket, *, previous_gateway=False):
+        self.gateway_socket, self.adapter_socket = str(gateway_socket), str(adapter_socket)
+        self.previous_gateway = previous_gateway
+        self.seen, self.offers = [], []
+        self.listeners = []
+        # Gateway opens projections at its own socket path; TeleDaimon binds
+        # beside the socket it was configured with.
+        self.listen(self.adapter_socket, self.control)
+        self.listen(self.gateway_socket + ".projection",
+                    lambda client: self.pipe(client, self.adapter_socket + ".projection", b""))
+
+    def listen(self, path, handler):
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(path)
+        os.chmod(path, 0o600)
+        server.listen(16)
+        self.listeners.append(server)
+
+        def accept():
+            while True:
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                threading.Thread(target=handler, args=(client,), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+
+    def control(self, client):
+        with client.makefile("rb") as stream:
+            line = stream.readline()
+        request = json.loads(line)
+        if "gateway_client" in request:
+            frame = request["gateway_client"]
+            assert frame["api"] == GATEWAY_CLIENT
+            assert frame["original"]["id"] == f"telegram:{frame['original']['update']['update_id']}"
+            self.seen.append(frame["operation"])
+            if self.previous_gateway:
+                self.seen.append("unexpected")
+        else:
+            ingress = request["telegram_ingress"]
+            advertised = "gateway_client" in ingress
+            self.seen.append(ingress["operation"] + ("+v1" if advertised else ""))
+            if self.previous_gateway and advertised:
+                client.sendall(b'{"ok":false,"error":"Invalid Telegram ingress request"}\n')
+                client.close()
+                return
+        self.pipe(client, self.gateway_socket, line)
+
+    def pipe(self, client, target, first):
+        upstream = socket.socket(socket.AF_UNIX)
+        upstream.connect(target)
+        upstream.sendall(first)
+
+        def copy(source, sink, observe):
+            buffered = b""
+            try:
+                while data := source.recv(65536):
+                    if observe and b"\n" not in buffered:
+                        buffered += data
+                        if b"\n" in buffered:
+                            reply = json.loads(buffered.split(b"\n", 1)[0])
+                            offer = (reply.get("result") or {}).get("gateway_client")
+                            if offer:
+                                self.offers.append(offer)
+                    sink.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    sink.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        replies = threading.Thread(target=copy, args=(upstream, client, bool(first)), daemon=True)
+        replies.start()
+        copy(client, upstream, False)
+        replies.join(timeout=30)
+        client.close(); upstream.close()
+
+    def close(self):
+        for server in self.listeners:
+            server.close()
+
+
+def gateway_client_negotiation(binary, *, previous_gateway):
+    """The real binary pair submits Telegram originals as v1 original.submit;
+    against the previous Gateway's answers the same TeleDaimon uses Admit."""
+    class Negotiated(Projected):
+        observer = None
+
+        def start_adapter(self):
+            if self.observer is None:
+                adapter_socket = self.root / "adapter-owner.sock"
+                config = self.adapter_config.read_text()
+                assert f'socket_path="{self.socket}"' in config
+                self.adapter_config.write_text(
+                    config.replace(f'socket_path="{self.socket}"', f'socket_path="{adapter_socket}"'))
+                self.observer = OwnerSocketObserver(
+                    self.socket, adapter_socket, previous_gateway=previous_gateway)
+            super().start_adapter()
+
+    j = Negotiated(str(Path(binary).resolve()))
+    j.external = True
+    try:
+        j.start()
+        with j.lock:
+            first = j.admit('Establish an existing native conversation', topic=7)
+            redelivery = json.loads(json.dumps(j.updates[-1]))
+        j.wait(lambda: j.has('Initial goal turn delivered.', 7))
+        j.idle()
+        # A redelivered original keeps its journal row and starts no new turn.
+        with j.lock:
+            j.updates.append(redelivery)
+        second = j.admit('/status@FixtureBot', topic=7)
+        j.wait(lambda: j.row("SELECT status FROM incoming_updates WHERE update_id=?", (second,))
+               == [('handled',)])
+        assert len(j.row("SELECT id FROM turns")) == 1
+        assert j.row("SELECT COUNT(*) FROM incoming_updates WHERE update_id=?", (first,)) == [(1,)]
+        seen = j.observer.seen
+        if previous_gateway:
+            assert "original.submit" not in seen and "unexpected" not in seen, seen
+            assert seen.count("admit") >= 3 and not j.observer.offers, seen
+            # The advertisement is refused once and not repeated to the same Gateway.
+            assert seen[:2] == ["ready+v1", "ready"] and seen.count("ready+v1") == 1, seen
+            print("PASS TeleDaimon falls back to legacy Admit against the previous Gateway's answers")
+        else:
+            assert "admit" not in seen and seen.count("original.submit") >= 3, seen
+            assert j.observer.offers and all(offer == {"api": GATEWAY_CLIENT, "operations": ["original.submit"]}
+                                             for offer in j.observer.offers)
+            print("PASS TeleDaimon submits Telegram originals as daimon.gateway-client/v1 original.submit")
+    finally:
+        j.close()
+        if j.observer is not None:
+            j.observer.close()
+
 
 if __name__ == '__main__':
     external = "--external" in sys.argv[2:]
@@ -443,3 +588,5 @@ if __name__ == '__main__':
     if external:
         direct_json_ownership(sys.argv[1])
         direct_download_ownership(sys.argv[1])
+        gateway_client_negotiation(sys.argv[1], previous_gateway=False)
+        gateway_client_negotiation(sys.argv[1], previous_gateway=True)

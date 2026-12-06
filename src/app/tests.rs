@@ -5328,3 +5328,163 @@ async fn session_goal_plans_each_harness_and_attributes_the_change() {
             .starts_with("Goal last paused by you")
     );
 }
+
+/// The owner-socket binding of daimon.gateway-client/v1 on the Gateway side:
+/// negotiation for previous and current TeleDaimon, admission through the
+/// legacy path, duplicate redelivery and refusals that admit nothing.
+#[tokio::test]
+async fn gateway_client_v1_original_submit_shares_the_telegram_admission_path() {
+    use crate::tele_daimon::{
+        GATEWAY_CLIENT_API, GatewayClientOffer, IngressReply, IngressRequest,
+        previous_release_wire as previous,
+    };
+    use serde_json::json;
+
+    let (mut app, db) = sample_app();
+    Arc::get_mut(&mut app.shared)
+        .unwrap()
+        .config
+        .telegram
+        .external_polling = true;
+    let mut gateway = telegram_ingress::TelegramGateway::new(app.clone());
+    let submit = |id: &str, update: i64| {
+        json!({"api":GATEWAY_CLIENT_API,"operation":"original.submit","bot_id":123,
+            "original":{"transport":"telegram","id":id,"update":{"update_id":update}}})
+    };
+    let reply =
+        |value: crate::tele_daimon::GatewayClientReply| serde_json::to_value(value).unwrap();
+    let store = &app.shared.store;
+
+    // Before TeleDaimon identifies the bot nothing is admitted.
+    assert_eq!(
+        reply(gateway.gateway_client(submit("telegram:41", 41)).await),
+        json!({"schema":GATEWAY_CLIENT_API,"ok":false,"reason":"not_identified"})
+    );
+    assert_eq!(store.last_update_id().unwrap(), None);
+
+    // A previous TeleDaimon's exact Ready bytes get a reply it can parse.
+    let identity = json!({"id":123,"is_bot":true,"first_name":"Fixture"});
+    let old_ready = json!({"operation":"ready","bot_id":123,"identity":identity,
+        "credential_fingerprint":"a".repeat(64)});
+    let answer = gateway
+        .external(serde_json::from_value(old_ready).unwrap())
+        .await
+        .unwrap();
+    let answer = serde_json::to_value(answer).unwrap();
+    assert!(answer.get("gateway_client").is_none());
+    assert!(serde_json::from_value::<previous::IngressReply>(answer).is_ok());
+
+    // A current TeleDaimon advertises v1 and receives the offer.
+    let IngressReply::Ready { gateway_client, .. } = gateway
+        .external(IngressRequest::Ready {
+            bot_id: 123,
+            identity: None,
+            credential_fingerprint: None,
+            gateway_client: Some(GATEWAY_CLIENT_API.into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected readiness");
+    };
+    assert_eq!(gateway_client, Some(GatewayClientOffer::current()));
+    // An unknown API is not refused; it simply gets no offer.
+    let IngressReply::Ready { gateway_client, .. } = gateway
+        .external(IngressRequest::Ready {
+            bot_id: 123,
+            identity: None,
+            credential_fingerprint: None,
+            gateway_client: Some("daimon.gateway-client/v9".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected readiness");
+    };
+    assert_eq!(gateway_client, None);
+
+    // Every refusal is typed and admits nothing.
+    let mut unknown_field = submit("telegram:41", 41);
+    unknown_field["original"]["later"] = json!(true);
+    let mut other_transport = submit("telegram:41", 41);
+    other_transport["original"]["transport"] = json!("matrix");
+    let mut other_bot = submit("telegram:41", 41);
+    other_bot["bot_id"] = json!(124);
+    for (frame, reason) in [
+        (
+            json!({"api":"daimon.gateway-client/v2","operation":"original.submit"}),
+            "unsupported_api",
+        ),
+        (
+            json!({"api":GATEWAY_CLIENT_API,"operation":"original.receipt"}),
+            "unsupported_operation",
+        ),
+        (unknown_field, "invalid_original"),
+        (other_transport, "unsupported_transport"),
+        (other_bot, "unavailable"),
+        (submit("telegram:42", 41), "original_id_mismatch"),
+        (submit("telegram:041", 41), "original_id_mismatch"),
+        (submit("41", 41), "original_id_mismatch"),
+        (submit("telegram:-1", -1), "original_id_mismatch"),
+    ] {
+        assert_eq!(
+            reply(gateway.gateway_client(frame).await),
+            json!({"schema":GATEWAY_CLIENT_API,"ok":false,"reason":reason})
+        );
+    }
+    assert_eq!(store.last_update_id().unwrap(), None);
+
+    // Admission through the same journal and cursor as a legacy Admit.
+    let receipt = |admission: &str, original: &str, next: i64| {
+        json!({"schema":GATEWAY_CLIENT_API,"ok":true,"receipt":{
+            "original":original,"transport":"telegram","admission":admission},"next_offset":next})
+    };
+    assert_eq!(
+        reply(gateway.gateway_client(submit("telegram:41", 41)).await),
+        receipt("admitted", "telegram:41", 42)
+    );
+    let db = rusqlite::Connection::open(db.path()).unwrap();
+    let phase = || {
+        db.query_row(
+            "SELECT status FROM incoming_updates WHERE update_id=41",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while phase() != "handled" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Redelivery in either form returns the same cursor without new work.
+    assert_eq!(
+        reply(gateway.gateway_client(submit("telegram:41", 41)).await),
+        receipt("duplicate", "telegram:41", 42)
+    );
+    let IngressReply::Accepted { next_offset } = gateway
+        .external(
+            serde_json::from_value(
+                json!({"operation":"admit","bot_id":123,"update":{"update_id":41}}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected acceptance");
+    };
+    assert_eq!(next_offset, Some(42));
+    let counts: (i64, i64, String) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM incoming_updates),
+                (SELECT count(*) FROM original_ingress_order WHERE channel='telegram'),
+                (SELECT status FROM incoming_updates WHERE update_id=41)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 1, "handled".into()));
+}

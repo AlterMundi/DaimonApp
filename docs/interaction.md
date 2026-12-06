@@ -305,6 +305,76 @@ owner socket and read back the durable cursor before claiming recovery.
 Admission and publication acknowledgements retain their original uncertainty
 semantics.
 
+#### Gateway client API v1 on the owner socket
+
+TeleDaimon submits each Telegram original with the `original.submit`
+operation of `daimon.gateway-client/v1`, the operation vocabulary and schema
+that web and Holodeck clients use over HTTP under `/api/gateway/v1`. The
+owner socket is a second binding of the same API for an adapter that already
+holds owner authority; the bot credential stays with TeleDaimon.
+
+Negotiation keeps every mix of releases working. Both peers of earlier
+releases reject unknown fields in the ingress frames, so neither ever receives
+one:
+
+- TeleDaimon's Ready request carries the optional
+  `"gateway_client":"daimon.gateway-client/v1"`. A previous Gateway release
+  refuses that Ready with `Invalid Telegram ingress request` before acting on
+  it. TeleDaimon then asks the same readiness again without the field and
+  keeps using the legacy Admit with that Gateway process. Readiness admits
+  nothing, so that repeat is safe. After a Gateway restart (readiness reports
+  the bot as not identified) TeleDaimon advertises again once.
+- A Gateway adds `"gateway_client":{"api":"daimon.gateway-client/v1",
+  "operations":["original.submit"]}` to its Ready reply only when the request
+  advertised v1. A previous TeleDaimon release never advertises it, and therefore
+  never receives the offer.
+
+TeleDaimon checks readiness before each original, as before. It sends the
+original as v1 only when that readiness announced `original.submit`. Otherwise
+it sends the legacy Admit. Each update is sent once in one form; neither form is
+repeated after a lost or uncertain answer. The v1 frame is the only key of
+the owner request:
+
+```json
+{"gateway_client":{"api":"daimon.gateway-client/v1","operation":"original.submit",
+  "bot_id":123,"original":{"transport":"telegram","id":"telegram:41",
+  "update":{"update_id":41}}}}
+```
+
+The Gateway admits it through the same path as Admit: the same ingress
+journal, topicless-to-general routing, album, command and rollout-hold handling
+and durable cursor. It answers with the bare v1 object:
+
+```json
+{"schema":"daimon.gateway-client/v1","ok":true,
+ "receipt":{"original":"telegram:41","transport":"telegram","admission":"admitted"},
+ "next_offset":42}
+```
+
+`admission` is `admitted` (journaled and dispatched), `duplicate` (already
+journaled; the same cursor and no new work) or `held_for_topic` (journaled
+and retained until its created topic is ready). It records admission only.
+Native acceptance, completion and delivery remain separate, later facts. A
+refusal is `{"schema":"daimon.gateway-client/v1","ok":false,"reason":…}` with
+`unsupported_api`, `unsupported_operation`, `invalid_original`,
+`unsupported_transport`, `unavailable`, `not_identified`,
+`original_id_mismatch` or `invalid_envelope`, and admits nothing.
+`admission_failed` reports the same failure a legacy Admit returns as an
+error and claims no admission. Any refusal, or an answer without the v1
+schema, ends the adapter run exactly as a refused Admit does.
+
+The canonical ID of a Telegram original is `telegram:` followed by the Bot
+API `update_id` in decimal without leading zeros. The ingress journal keys
+the original by that update ID. The Gateway's conversation input readers
+already name it `telegram:<update_id>`, for example in the routing trace and
+the Telegram input list. The Gateway refuses a frame whose `id` does not match
+its update.
+
+Rollout order is Gateway first, then TeleDaimon. Rolling the Gateway back to
+the previous release under a new TeleDaimon returns that pair to Admit through
+the refusal above. Rolling TeleDaimon back leaves a new Gateway serving the
+previous adapter's Admit unchanged.
+
 For an adapter-only release, check the candidate against the running Gateway
 and retain the previous adapter selector. Restart TeleDaimon through the
 receiving supervisor, leaving Gateway and its other clients running. Confirm
