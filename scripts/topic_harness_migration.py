@@ -313,9 +313,13 @@ def plan(gw, topic, keep_codex=(), model='opus', effort='medium', pool_slot=None
         session, thread, cwd = row[0], row[1], row[2]
         card = observer_card(conn, session, thread) if thread else None
         exchanges, pending, truncated = delta(conn, session, card['observed_at'] if card else None)
-    if truncated and card:
+    # A Codex thread is archived, so its seed must summarise it. A Claude
+    # SDK-worker topic has no Codex Observer source; its older Gateway history
+    # stays readable through the controller conversation reads, and the seed
+    # carries the latest bounded exchanges and says so.
+    if source == 'codex' and truncated and card:
         refusals.append('observer_refresh_required')
-    if not card and entry['turns'] > DELTA_LIMIT:
+    if source == 'codex' and not card and entry['turns'] > DELTA_LIMIT:
         refusals.append('observer_card_missing')
     goals = gw.goals({thread}) if thread else {}
     rollouts = rollout_files(gw.codex_home, thread)
@@ -361,6 +365,9 @@ def seed_text(gw, p):
     else:
         lines += ['', 'No retained Observer card; the delta below is the whole retained history.']
     lines += ['', f'Retained exchanges after the card: {pending}' + (' (bounded, older ones omitted)' if truncated else '')]
+    if truncated and p['from'].get('harness', 'codex') != 'codex':
+        lines += ['Older exchanges of this topic stay in Gateway history; read them through the controller '
+                  'conversation reads when needed.']
     for e in exchanges:
         lines += ['', f"[turn {e['turn']} · {e['harness']} · {e['status']} · {e['started_at']}]",
                   'Human original:', neutral(e['human']), 'Reply:', neutral(e['reply']) or '(none retained)']
