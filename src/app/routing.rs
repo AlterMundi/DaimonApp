@@ -781,11 +781,11 @@ pub(super) fn notice_provider_quota(
         limit.window.as_deref().unwrap_or("unknown"),
         limit.resets_at.unwrap_or_default()
     );
-    let claimed = match shared.store.bot_state_value(&key) {
-        Ok(None) => shared.store.save_bot_state(&key, "\"noticed\"").is_ok(),
-        _ => false,
-    };
-    if !claimed {
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
         return;
     }
     let text = super::provider_fallback::quota_wait_text(

@@ -691,8 +691,10 @@ impl Store {
     }
 
     /// The latest bound Muse quota refusal of this topic whose reset has
-    /// passed, for one model-free capacity observation. At most four
-    /// observations, five minutes apart, within a day after the reset.
+    /// passed, for one model-free capacity observation: four observations
+    /// five minutes apart, then hourly, at most 24 within a day after the
+    /// reset. A subscription that stays exhausted longer keeps the original
+    /// retained and continues nothing.
     pub(crate) fn due_muse_quota(
         &self,
         key: SessionKey,
@@ -717,8 +719,10 @@ impl Store {
                AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
                AND json_extract(i.doc,'$.quota_recovery.profile')=?4
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<4
-               AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-300
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<24
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-
+                   (CASE WHEN coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<4
+                    THEN 300 ELSE 3600 END)
                AND json_extract(i.doc,'$.subscription_limit.window')='provider_tier'
                AND json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5-86400 AND ?5
                AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer

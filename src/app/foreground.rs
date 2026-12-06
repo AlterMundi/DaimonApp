@@ -4208,6 +4208,7 @@ fn notice_routed_outcome(
                 // Continued by itself only after a bound refusal before work
                 // in a topic the owner selected for Muse quota recovery.
                 let resumes = instruction.phase == crate::interaction::TransportPhase::Rejected
+                    && store.quota_continuation_bound(&instruction.id)?
                     && app
                         .shared
                         .config

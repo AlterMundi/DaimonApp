@@ -64,10 +64,13 @@ human once per topic and quota window, in
 (`provider_quota_wait`), when Muse is available again (UTC). For topics in
 `[interaction] muse_quota_resume_topics` (a list or `"all"`), the existing
 recovery tick continues the work once after the reset: it observes the
-subscription with `--observe-capacity` (at most four times, five minutes
-apart, within a day), then admits one attributed `quota_recovery` turn that
-quotes the retained originals of that quota window as history. A newer human
-original supersedes it. Uncertain results are never replayed.
+subscription with `--observe-capacity` (four times five minutes apart, then
+hourly, at most 24 times within a day), then admits one attributed
+`quota_recovery` turn that quotes the retained originals of that quota window
+as history. A newer human original supersedes it. Uncertain results are never
+replayed. The notice promises the continuation only when the refused original
+is bound for it (a direct text original in a selected topic with a known
+reset); otherwise it asks the human to write again once Muse is available.
 
 ## Lean resume
 
