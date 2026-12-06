@@ -183,6 +183,38 @@ profile = "pinned"
         self.assertEqual(profile['forward'], {'chat': '7', 'thread': '3', 'gateway': '/bin/gateway-control', 'config': '-'})
         self.assertEqual(self.template['forward']['thread'], '409000')
 
+    def test_claude_sdk_topic_moves_to_a_new_console_without_a_gateway_target(self):
+        p = self.plan(7)
+        self.assertTrue(p['eligible'], p['refusals'])
+        self.assertEqual((p['from']['harness'], p['session']), ('claude', 5))
+        self.assertEqual(self.run_apply(p)['phase'], 'staged')
+        stage = self.dirs['staging'] / p['migration_id']
+        self.assertFalse((stage / 'gateway-target.toml').exists())
+        self.assertIn('claude -> claude (Code Mode console)', (stage / 'seed.md').read_text())
+        self.assertIn('Claude SDK-worker session is retained unchanged', (stage / 'seed.md').read_text())
+        self.assertEqual(json.loads((stage / 'console-profile.json').read_text())['topicId'], '5')
+        self.assertEqual(self.activate(p, self.owner()[1])['phase'], 'activated')
+        receipt = json.loads((self.dirs['receipts'] / (p['migration_id'] + '.json')).read_text())
+        self.assertEqual(receipt['phases'][-1]['gateway_target_patch'], 'not_required')
+        # Once a console is selected the topic is not planned again.
+        moved = m.Gateway(self.config, self.codex, self.console / 'topics.json')
+        self.assertIn('console_already_selected', m.plan(moved, 7, pool_slot='slot-1')['refusals'])
+        self.assertIn('not_codex_default:unclear', self.plan(8)['refusals'])
+
+    def test_claude_sdk_topic_without_observer_card_carries_the_latest_bounded_exchanges(self):
+        for i in range(10, 10 + m.DELTA_LIMIT + 2):
+            self.c.execute('INSERT INTO turns(id,session_id,prompt,assistant_text,status,started_at,execution_harness) '
+                           'VALUES(?,5,?,"a","completed","2026-12-04","claude")', (i, f'question {i}'))
+        self.c.commit()
+        p = self.plan(7)
+        self.assertTrue(p['eligible'], p['refusals'])
+        self.assertTrue(p['delta']['truncated'])
+        self.run_apply(p)
+        seed = (self.dirs['staging'] / p['migration_id'] / 'seed.md').read_text()
+        self.assertIn('read them through the controller conversation reads', seed)
+        self.assertIn(f'question {10 + m.DELTA_LIMIT + 1}', seed)
+        self.assertNotIn('question 10\n', seed)
+
     def test_changed_topic_or_plan_refuses(self):
         p = self.plan()
         self.c.execute('INSERT INTO turns(id,session_id,prompt,assistant_text,status,started_at) VALUES(3,1,"new","r","completed","2026-12-04")')
