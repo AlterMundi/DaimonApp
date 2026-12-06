@@ -1674,6 +1674,41 @@ mod tests {
         );
         (instruction, delivery)
     }
+    impl Store {
+        /// One completed routed result of a human original of the general
+        /// conversation (`entry`), answered by `target`: the source of a
+        /// routed return to the general. Test fixture for app journeys.
+        pub(crate) fn test_routed_result(
+            &self,
+            entry: SessionKey,
+            target: SessionKey,
+            text: &str,
+        ) -> Delivery {
+            let entry = self.get_session(entry).unwrap().unwrap();
+            let reference = original(self, &entry, text);
+            let native = entry.codex_thread_id.clone().unwrap();
+            let (mut source, _) = self
+                .interaction_entry_original(entry.key, 100, &native, &reference, "conversation")
+                .unwrap();
+            source.target_sessions = vec![self.get_session(target).unwrap().unwrap().id];
+            let (instruction, _) = self
+                .interaction_admit(&source, target, RequestRelation::New)
+                .unwrap();
+            let local = accept(self, &instruction);
+            let instruction = self
+                .interaction_instruction(&instruction.id, 100)
+                .unwrap()
+                .unwrap();
+            answer(
+                self,
+                &instruction,
+                local,
+                "ordinary-source",
+                vec![instruction.id.clone()],
+                &format!("Result for {text}"),
+            )
+        }
+    }
     fn selected_primary(s: &Store, e: &SessionRecord, reference: &InputReference) -> Instruction {
         let (mut source, _) = s
             .interaction_entry_original(e.key, 100, "native-1", reference, "conversation")

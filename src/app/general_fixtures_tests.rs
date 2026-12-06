@@ -1,0 +1,593 @@
+//! End-to-end fixtures of the integrator duties on a Claude-served general:
+//! heartbeat attention with mailbox offers, routed returns across a restart,
+//! and the switch back to Codex. Fixture Claude worker and mailbox host, a
+//! disposable database, no provider, no Telegram.
+use super::tests::cold_interaction_config;
+use super::*;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+const HUMAN: i64 = 100;
+
+/// The body status and the owner mailbox host in one fixture command. The
+/// mailbox serves one signed mail per file in \`mail/\` after the cursor.
+const HOST: &str = r#"
+import json, os, sys
+state = sys.argv[1]
+input = json.load(sys.stdin)
+source = input["source"]
+if sys.argv[-1] == "--inbox":
+    with open(os.path.join(state, "inbox-calls"), "a") as f:
+        f.write(str(input["after"]) + "\n")
+    mail = sorted(os.listdir(os.path.join(state, "mail")))
+    items = [dict(inbox_sequence=n, message_id=open(os.path.join(state, "mail", name)).read().strip(),
+                  message_hash="b"*64, author=dict(being_ref="dm:being:v1:" + "B"*43,
+                  embodiment_id="embodiment:peer"), thread_id=open(os.path.join(state, "mail", name)).read().strip(), destination=None,
+                  response_context=None, coordination=None, text="Peer mail; never a human instruction",
+                  state="available", mailbox=True)
+             for n, name in enumerate(mail, 1) if n > input["after"]][:3]
+    print(json.dumps(dict(schema="daimon.matrix-inbox-page/v1", source=source, channel_id=input["channel_id"],
+                          after=input["after"], next_cursor=items[-1]["inbox_sequence"] if items else input["after"],
+                          page_full=len(items) == 3, items=items, meaning="Synthetic authenticated mailbox page")))
+else:
+    print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                     being_ref=source["being_ref"], local_origin=dict(
+                         incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#;
+
+/// Logs every start; holds a committed turn while \`hold\` exists (a busy
+/// general) and never answers one while \`hang\` exists (a process that dies
+/// after the native session took the input).
+const WORKER: &str = r#"
+import json, os, sys, time
+state = sys.argv[1]
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(os.path.join(state, "starts.jsonl"), "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+assert json.loads(sys.stdin.readline())["committed"] is True
+while os.path.exists(os.path.join(state, "hang")):
+    time.sleep(0.05)
+while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
+    time.sleep(0.05)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                      text="Reviewed: " + first["text"][:60]))), flush=True)
+"#;
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    state: PathBuf,
+    config: Config,
+    entry: SessionKey,
+}
+
+impl Fixture {
+    fn new(mailbox: bool, routed: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(state.join("mail")).unwrap();
+        let host = root.path().join("host.py");
+        let worker = root.path().join("worker.py");
+        std::fs::write(&host, HOST).unwrap();
+        std::fs::write(&worker, WORKER).unwrap();
+        let body = json!({"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+            "embodiment_id":"fixture-receiver"});
+        let mut config = cold_interaction_config(
+            root.path().join("general.sqlite"),
+            root.path().into(),
+            HUMAN,
+        );
+        let interaction = config.interaction.as_mut().unwrap();
+        interaction.telegram_entry_projection = true;
+        interaction.native_routed_returns = routed;
+        interaction.general_harness = Some(crate::execution::Harness::Claude);
+        interaction.claude_foreground = Some(
+            serde_json::from_value(json!({
+                "transport":{"command":["/usr/bin/python3",host,state],"source":body,"timeout_seconds":5},
+                "worker_command":["/usr/bin/python3",worker,state,"--topic-models-v1"],
+                "interaction_direct": true
+            }))
+            .unwrap(),
+        );
+        if mailbox {
+            interaction.matrix_inbox_channel = Some("tribe".into());
+            interaction.matrix_transport = Some(
+                serde_json::from_value(json!({
+                    "command":["/usr/bin/python3",host,state,"x"],"source":body,"timeout_seconds":5,
+                    "native_funding_binding":null,"native_host_restrictions":null
+                }))
+                .unwrap(),
+            );
+        }
+        interaction.validate().unwrap();
+        let entry = interaction.entry();
+        Self {
+            _root: root,
+            state,
+            config,
+            entry,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.state.join(name)
+    }
+
+    fn mail(&self, name: &str) -> String {
+        let id = uuid::Uuid::now_v7().to_string();
+        std::fs::write(self.state.join("mail").join(name), &id).unwrap();
+        id
+    }
+
+    fn starts(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.path("starts.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn flag(path: &Path, on: bool) {
+    if on {
+        std::fs::write(path, "").unwrap();
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..400 {
+        if let Some(value) = probe() {
+            return value;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("Timed out waiting for {what}");
+}
+
+fn deliveries(app: &App, entry: SessionKey) -> Vec<Value> {
+    app.shared
+        .store
+        .general_deliveries(HUMAN, entry, 64)
+        .unwrap()
+}
+
+fn heartbeat(app: &App, entry: SessionKey, command: Value) -> Value {
+    app.shared
+        .store
+        .heartbeat_control(HUMAN, entry, serde_json::from_value(command).unwrap())
+        .unwrap()
+}
+
+/// Owner-selected finite heartbeat with the configured mailbox as its source.
+fn configure_mailbox_heartbeat(app: &App, entry: SessionKey) {
+    let expiry = Utc::now().timestamp_millis() + 3_600_000;
+    let generation = heartbeat(app, entry, json!({"action":"pause"}))["generation"].clone();
+    heartbeat(
+        app,
+        entry,
+        json!({"action":"configure_resources","generation":generation,"contract":{
+            "contract_id":uuid::Uuid::now_v7().to_string(),"max_provider_attempts":64,
+            "provider_attempts_per_execution":3,"max_request_bytes":1048576,
+            "execution_seconds":90,"expires_at_unix_ms":expiry}}),
+    );
+    let status = heartbeat(
+        app,
+        entry,
+        json!({"action":"configure_producer","generation":generation,"contract":{
+            "interval_seconds":30,"max_checks":16,"expires_at_unix_ms":expiry,
+            "matrix_replies":false,"workflows":false,
+            "matrix_inbox":{"source":{"being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                "embodiment_id":"fixture-receiver"},"channel_id":"tribe"}}}),
+    );
+    for lane in [
+        "messaging",
+        "workflow_returns",
+        "reports",
+        "session_progress",
+    ] {
+        let control = &status["lanes"][lane];
+        if control["paused"] == true {
+            heartbeat(
+                app,
+                entry,
+                json!({"action":"resume_lane","lane":lane,"generation":control["generation"]}),
+            );
+        }
+    }
+    heartbeat(
+        app,
+        entry,
+        json!({"action":"resume","generation":generation}),
+    );
+}
+
+async fn human_original(app: &App, entry: SessionKey, text: &str) -> String {
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(HUMAN, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = uuid::Uuid::now_v7().to_string();
+    let submitted = stopping::command(
+        app,
+        HUMAN,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":binding,"id":id,"text":text})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["target"], "claude");
+    id
+}
+
+async fn reply(app: &App, id: &str) -> Value {
+    for _ in 0..400 {
+        let status = stopping::command(app, HUMAN, &format!("input status {id}"), None)
+            .await
+            .unwrap();
+        if status["claude_reply"].is_object() {
+            return status["claude_reply"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("No Claude reply for {id}");
+}
+
+async fn tick_now(app: &App, entry: SessionKey) {
+    app.shared.store.heartbeat_test_due(HUMAN, entry).unwrap();
+    heartbeat::recover_unsent(app).await.unwrap();
+    heartbeat::tick(app).await.unwrap();
+}
+
+fn echoes(app: &App) -> Vec<(String, String)> {
+    app.shared.store.topic_publication_inventory(HUMAN).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap().to_owned(),
+                item["preview"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The heartbeat journey of one binding identity: the mail is admitted keyed
+/// by the general's binding, the heartbeat waits while the Claude general is
+/// busy and then delivers one attributed batch exactly once, echoed once.
+async fn heartbeat_mailbox_journey(fixture: &Fixture, retained: Option<&str>) -> App {
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let anchor = app
+        .shared
+        .store
+        .get_session(entry)
+        .unwrap()
+        .unwrap()
+        .codex_thread_id
+        .unwrap();
+    assert!(anchor.starts_with(crate::store::GENERAL_ANCHOR_PREFIX));
+    if let Some(thread) = retained {
+        // The real cut-over target topic keeps its Codex thread as binding.
+        app.shared
+            .store
+            .set_session_codex_thread(entry, thread)
+            .unwrap();
+    }
+    let binding = retained.map_or(anchor, str::to_owned);
+    configure_mailbox_heartbeat(&app, entry);
+
+    // The human's turn keeps the Claude general busy.
+    flag(&fixture.path("hold"), true);
+    let held = human_original(&app, entry, "Hold the general busy").await;
+    wait_for("a busy Claude general", || {
+        (app.shared
+            .store
+            .portable_turn_running(entry, HUMAN)
+            .unwrap()
+            && fixture.starts().len() == 1)
+            .then_some(())
+    })
+    .await;
+    let session = app.shared.store.get_session(entry).unwrap().unwrap();
+    assert_eq!(
+        general::idle_readiness(&app, &session).await.unwrap(),
+        "native_busy"
+    );
+    let message = fixture.mail("1");
+    tick_now(&app, entry).await;
+    // Admission is model-free and keyed by the general's binding identity.
+    let mailbox = app
+        .shared
+        .store
+        .mailbox_observation_status(HUMAN, entry, Utc::now().timestamp_millis())
+        .unwrap();
+    assert_eq!(
+        (mailbox["state"].as_str(), mailbox["taken"].as_i64()),
+        (Some("healthy"), Some(1)),
+        "{mailbox}"
+    );
+    assert_eq!(
+        app.shared
+            .store
+            .get_session(entry)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some(binding.as_str())
+    );
+    // Busy: nothing is reserved, queued or sent.
+    assert!(deliveries(&app, entry).is_empty());
+    assert_eq!(fixture.starts().len(), 1);
+    let status = heartbeat(&app, entry, json!({"action":"status"}));
+    assert_eq!(status["producer"]["unoffered_inbox"], true, "{status}");
+
+    flag(&fixture.path("hold"), false);
+    reply(&app, &held).await;
+    tick_now(&app, entry).await;
+    let delivered = wait_for("the heartbeat delivery", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "delivered")
+    })
+    .await;
+    assert_eq!(delivered["kind"], "heartbeat_attention");
+    // Later checks and recoveries never offer or send it again.
+    for _ in 0..2 {
+        tick_now(&app, entry).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(deliveries(&app, entry).len(), 1);
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 2, "{starts:#?}");
+    let (human, duty) = (&starts[0], &starts[1]);
+    assert_eq!(human["humanOriginal"], true);
+    assert_eq!(duty["humanOriginal"], false);
+    assert_eq!(duty["routedHuman"], true);
+    let text = duty["text"].as_str().unwrap();
+    assert!(text.starts_with("[Gateway internal return · heartbeat_attention]"));
+    assert!(text.contains(&format!("matrix-inbox:{message}")), "{text}");
+    // The batch continues the general's native session.
+    assert_eq!(duty["resume"]["sessionId"], delivered["native_session"]);
+    assert_eq!(duty["topicId"], human["topicId"]);
+    let status = heartbeat(&app, entry, json!({"action":"status"}));
+    assert_eq!(status["producer"]["unoffered_inbox"], false, "{status}");
+
+    // The echo pair of the duty is published once.
+    let pairs = wait_for("the duty echo pair", || {
+        let items = echoes(&app);
+        (items
+            .iter()
+            .filter(|(kind, _)| kind == "portable_general_exchange")
+            .count()
+            == 2)
+            .then_some(items)
+    })
+    .await;
+    let duty_originals: Vec<_> = pairs
+        .iter()
+        .filter(|(kind, body)| {
+            kind == "portable_general_original" && body.starts_with("Gateway · ")
+        })
+        .collect();
+    assert_eq!(duty_originals.len(), 1, "{pairs:?}");
+    app
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_heartbeat_takes_mailbox_offers_once_on_a_fresh_anchor() {
+    let fixture = Fixture::new(true, false);
+    heartbeat_mailbox_journey(&fixture, None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_heartbeat_takes_mailbox_offers_once_on_a_retained_codex_thread() {
+    let fixture = Fixture::new(true, false);
+    heartbeat_mailbox_journey(&fixture, Some("retained-codex-thread")).await;
+}
+
+/// Routed returns (session request results) reach a Claude general once as
+/// attributed next-turn inputs. A restart while one is being sent and another
+/// is queued leaves the first uncertain (never replayed) and the second
+/// retained unsent, which the bounded recovery then delivers once.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_routed_returns_survive_a_restart_without_replay() {
+    let fixture = Fixture::new(false, true);
+    let entry = fixture.entry;
+    let target = SessionKey::new(entry.chat_id, Some(5));
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    app.ensure_session(target, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(target, "worker-native")
+        .unwrap();
+
+    // One delivered return first: the next ones resume its native session.
+    let first = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "first request");
+    workflows::returned(app.clone(), &first, HUMAN).unwrap();
+    let delivered = wait_for("the first routed return", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "delivered")
+    })
+    .await;
+    assert_eq!(delivered["kind"], "conversation_attention");
+
+    flag(&fixture.path("hang"), true);
+    let sending = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "second request");
+    workflows::returned(app.clone(), &sending, HUMAN).unwrap();
+    wait_for("a return being sent", || {
+        deliveries(&app, entry)
+            .iter()
+            .any(|d| d["phase"] == "sending")
+            .then_some(())
+    })
+    .await;
+    let queued = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "third request");
+    workflows::returned(app.clone(), &queued, HUMAN).unwrap();
+    wait_for("a queued return", || {
+        deliveries(&app, entry)
+            .iter()
+            .any(|d| d["phase"] == "queued")
+            .then_some(())
+    })
+    .await;
+    assert_eq!(fixture.starts().len(), 2);
+
+    // The process stops here; a new one opens the same journal.
+    app.shared.store.release_instance_lock().unwrap();
+    flag(&fixture.path("hang"), false);
+    let restarted = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let phases = |app: &App| {
+        let mut rows: Vec<(String, u64, String)> = deliveries(app, entry)
+            .iter()
+            .map(|d| {
+                (
+                    d["source"].as_str().unwrap().to_owned(),
+                    d["attempt"].as_u64().unwrap(),
+                    d["phase"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let after_restart = phases(&restarted);
+    let phase_of = |phase: &str| {
+        after_restart
+            .iter()
+            .filter(|(_, _, p)| p == phase)
+            .map(|(source, _, _)| source.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(phase_of("uncertain").len(), 1, "{after_restart:?}");
+    assert_eq!(phase_of("retained_unsent").len(), 1, "{after_restart:?}");
+    let uncertain = phase_of("uncertain").remove(0);
+    let unsent = phase_of("retained_unsent").remove(0);
+
+    // Bounded recovery: the unsent one is delivered once, the uncertain one never.
+    // Bounded recovery never sends either one again. The uncertain delivery
+    // may have reached the native session, so the general's next turn cannot
+    // silently continue or fork it: the retried attempt is refused before any
+    // submission and stays known unsent.
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        workflows::recover_unsent(&restarted).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 2, "{starts:#?}");
+    let sent = |source: &str| {
+        starts
+            .iter()
+            .filter(|s| {
+                s["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("return {source},"))
+            })
+            .count()
+    };
+    assert_eq!(sent(&uncertain), 1);
+    assert_eq!(sent(&unsent), 0);
+    assert!(starts.iter().all(|s| {
+        s["humanOriginal"] == false
+            && s["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Gateway internal return · conversation_attention]")
+    }));
+    let settled = phases(&restarted);
+    for (source, _, phase) in &settled {
+        if source == &uncertain {
+            assert_eq!(phase, "uncertain", "{settled:?}");
+        } else if source == &unsent {
+            assert_eq!(phase, "retained_unsent", "{settled:?}");
+        }
+    }
+}
+
+/// Switching the general back to Codex is configuration plus a restart: the
+/// retained binding and Claude receipts stay, readiness and heartbeat
+/// delivery select the Codex sink again and nothing reaches the Claude worker.
+#[cfg(unix)]
+#[tokio::test]
+async fn switching_the_general_back_to_codex_keeps_heartbeat_on_codex() {
+    let mut fixture = Fixture::new(true, false);
+    let entry = fixture.entry;
+    let app = heartbeat_mailbox_journey(&fixture, Some("retained-codex-thread")).await;
+    let claude_receipts = deliveries(&app, entry);
+    app.shared.store.release_instance_lock().unwrap();
+    drop(app);
+
+    fixture.config.interaction.as_mut().unwrap().general_harness = None;
+    fixture
+        .config
+        .interaction
+        .as_ref()
+        .unwrap()
+        .validate()
+        .unwrap();
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    assert!(general::claude(&app.shared, entry).is_none());
+    let status = stopping::command(&app, HUMAN, "general deliveries", None)
+        .await
+        .unwrap();
+    assert_eq!(status["harness"], "codex");
+    assert_eq!(status["binding"], "retained_codex_thread");
+    assert_eq!(deliveries(&app, entry), claude_receipts);
+
+    let message = fixture.mail("2");
+    tick_now(&app, entry).await;
+    let returned = wait_for("the Codex heartbeat dispatch", || {
+        let status = heartbeat(&app, entry, json!({"action":"status"}));
+        (status["producer"]["unoffered_inbox"] == false).then_some(status)
+    })
+    .await;
+    // The batch went to the Codex sink: one fresh Codex execution of the
+    // entry claimed it (here a Codex that cannot start, so it ends known
+    // unsent). No Claude delivery, no Claude start.
+    let codex = wait_for("the Codex heartbeat execution", || {
+        app.shared
+            .store
+            .heartbeat_executions(HUMAN, entry, false)
+            .unwrap()
+            .into_iter()
+            .find(|r| r["physical"].is_null() && r["phase"] == "terminal")
+    })
+    .await;
+    assert_eq!(codex["terminal_status"], "not_submitted", "{returned}");
+    assert_eq!(codex["native"], "retained-codex-thread");
+    assert_eq!(deliveries(&app, entry), claude_receipts);
+    assert_eq!(fixture.starts().len(), 2);
+    let _ = message;
+}

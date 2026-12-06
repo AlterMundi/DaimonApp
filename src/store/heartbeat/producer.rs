@@ -1331,6 +1331,21 @@ impl Store {
     ) -> Result<Option<ReturnDispatch>> {
         self.heartbeat_finish_observation(c, read, true)
     }
+    /// Test clock: make the next heartbeat check and mailbox read due now.
+    #[cfg(test)]
+    pub(crate) fn heartbeat_test_due(&self, human: i64, entry: SessionKey) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = crate::store::presentation::entry_on(&conn, human, entry)?;
+        if let Some(mut p) = load(&conn, human, session)? {
+            p.next_check_ms = 0;
+            save(&conn, &p)?;
+        }
+        conn.execute(
+            "UPDATE mailbox_observations SET attempted_ms=attempted_ms-60000 WHERE session_id=?1",
+            [session],
+        )?;
+        Ok(())
+    }
     /// Retain model-free source observations while ordinary native work is busy.
     /// A busy entry cannot reserve attention, advance offer selection or spend attempts.
     pub(crate) fn heartbeat_finish_observation(

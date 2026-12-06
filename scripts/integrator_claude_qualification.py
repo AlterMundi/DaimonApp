@@ -59,20 +59,26 @@ GATEWAY_DUTIES = {
                   'journaled in general_deliveries; uncertain is never replayed.',
         'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session',
                   'one_attributed_delivery_per_attempt_reaches_the_general_session_once',
-                  'a_restart_keeps_unsent_deliveries_and_never_replays_a_sent_one'],
+                  'a_restart_keeps_unsent_deliveries_and_never_replays_a_sent_one',
+                  'claude_general_routed_returns_survive_a_restart_without_replay'],
         'paths': ['src/app/workflows.rs deliver', 'src/app/general.rs deliver_claude',
                   'src/app/foreground/general_delivery.rs run_general_delivery']},
     'heartbeat_attention': {
         'status': 'implemented',
-        'detail': 'Readiness and unsent recovery follow the general harness; heartbeat batches use the same '
-                  'delivery sink and wait for an idle general. A heartbeat-specific fixture is still pending.',
-        'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session'],
-        'paths': ['src/app/general.rs idle_readiness', 'src/app/heartbeat.rs tick / recover_unsent']},
+        'detail': 'The heartbeat waits while the Claude general is busy, then claims its execution and delivers '
+                  'one attributed batch once, echoed once; a switch back to Codex (config + restart) keeps the '
+                  'retained binding and dispatches through the Codex sink again.',
+        'tests': ['claude_general_heartbeat_takes_mailbox_offers_once_on_a_fresh_anchor',
+                  'claude_general_heartbeat_takes_mailbox_offers_once_on_a_retained_codex_thread',
+                  'switching_the_general_back_to_codex_keeps_heartbeat_on_codex'],
+        'paths': ['src/app/general.rs idle_readiness / deliver_claude', 'src/app/heartbeat.rs tick / recover_unsent',
+                  'src/store/heartbeat/executions.rs claim_on']},
     'mailbox_intake': {
         'status': 'implemented',
-        'detail': 'Admission is model-free and keyed by the binding identity (the anchor); offers reach the '
-                  'model inside heartbeat batches through the same sink. Mailbox-specific fixture pending.',
-        'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session'],
+        'detail': 'Mail is read and admitted model-free, keyed by the binding identity (fresh anchor or retained '
+                  'Codex thread); its offer reaches the Claude general inside one heartbeat batch.',
+        'tests': ['claude_general_heartbeat_takes_mailbox_offers_once_on_a_fresh_anchor',
+                  'claude_general_heartbeat_takes_mailbox_offers_once_on_a_retained_codex_thread'],
         'paths': ['src/store/matrix/inbox.rs mailbox_admit', 'src/app/heartbeat.rs tick']},
     'mandatory_echo': {
         'status': 'implemented',
@@ -351,8 +357,11 @@ def qualify(root, rust_results=None):
 
 def full_name(name):
     """Exact libtest path of a fixture."""
-    return ('store::general_deliveries::tests::' if name.startswith(('one_attributed', 'a_restart'))
-            else 'app::tests::') + name
+    if name.startswith(('one_attributed', 'a_restart')):
+        return 'store::general_deliveries::tests::' + name
+    if name.startswith(('claude_general_', 'switching_the_general_')):
+        return 'app::general_fixtures_tests::' + name
+    return 'app::tests::' + name
 
 
 def run_rust(names):
