@@ -2449,15 +2449,29 @@ impl Store {
                                     AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=exposed.native_thread_id
                                     AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=exposed.id
                               )
-                              -- A later turn that completed in the same native session and
-                              -- scope shows that session was resumed and settled after the
-                              -- uncertain input. That input stays retained; it is not replayed.
+                              -- A later settled writer in the same session and scope
+                              -- proves continuity independently of earlier reply outcomes.
                               AND NOT EXISTS (
                                   SELECT 1 FROM prior settled
-                                  WHERE settled.status='completed'
-                                    AND settled.native_thread_id=exposed.native_thread_id
+                                  WHERE settled.native_thread_id=exposed.native_thread_id
                                     AND settled.scope=exposed.scope
-                                    AND settled.id>exposed.id
+                                    AND ((settled.status='completed' AND settled.id>exposed.id)
+                                      OR (settled.status='failed' AND settled.id>=exposed.id
+                                        AND EXISTS (
+                                          SELECT 1 FROM interaction_instructions root
+                                          JOIN bot_state binding ON binding.key='execution_root:'||settled.id
+                                            AND binding.value=json_quote(root.id)
+                                          WHERE root.session_id=i.session_id AND root.phase='cancelled'
+                                            AND json_extract(root.doc,'$.native_interrupt_confirmed')=1
+                                            AND json_extract(root.doc,'$.native_thread')=settled.native_thread_id
+                                            AND (settled.id>exposed.id OR EXISTS (
+                                              SELECT 1 FROM json_each(root.doc,
+                                                '$.console_interrupt_reconciliation.uncertainCorrections')
+                                              WHERE value=i.id
+                                            ))
+                                        )
+                                      )
+                                    )
                               )))
                ))
                AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
