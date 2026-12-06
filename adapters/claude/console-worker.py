@@ -95,6 +95,15 @@ REPLY_FIELDS_LIMIT = 480 * 1024
 COMPLETE_TEXT_LIMIT = 256 * 1024
 REPLY_LIMIT = 65000
 PROGRESS_INTERVAL_SECONDS = 600
+# A Gateway turn on a living console closes after this long; a native goal
+# continues and its later replies reach the topic through the forwarder.
+TURN_DEADLINE_SECONDS = 6 * 3600
+# Corrections arriving this close to the deadline stay in Gateway unsent, so
+# none is pasted that the turn could not confirm before it closes.
+DEADLINE_STEER_CUTOFF_SECONDS = 15 * 60
+# At the deadline the turn waits this long at most for pasted corrections to
+# be accepted and for a native Stop receipt after them.
+DEADLINE_GRACE_SECONDS = 10 * 60
 PASTE_DRAFT_TIMEOUT = 5
 NATIVE_ACCEPTANCE_TIMEOUT = 20
 
@@ -1778,6 +1787,22 @@ def matches_previous_handoff(pool, profile, scope, native, pinned, previous_scop
         return False
 
 
+SUBAGENT_ACTIVE_SECONDS = 600
+
+
+def active_subagents(profile, native, now=None):
+    """Subagent transcripts of this session written recently: they spend the same account."""
+    try:
+        config = selected_config(profile, native)
+        folder = cmw.workspace_transcript(config, profile["workspace"], native).with_suffix("") / "subagents"
+        now = time.time() if now is None else now
+        return sum(1 for path in folder.iterdir()
+                   if AGENT_FILE.fullmatch(path.name) and not path.is_symlink()
+                   and now - path.stat().st_mtime <= SUBAGENT_ACTIVE_SECONDS)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        return 0
+
+
 def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True):
     """Select this turn's subscription slot; return (member, scope, moved).
 
@@ -1788,12 +1813,13 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
     stopped before the broker copies the transcript; the turn then restarts
     the console on the new slot and resumes the same native session.
     """
+    agents = active_subagents(profile, native) if prior else 0
     member = account_pool.select_account(
         pool, home=profile["home"], workspace=profile["workspace"], native=native,
         resumed=bool(prior), scope=prior.get("scope") if prior else None,
         original={"email": profile["subscriptionEmail"],
                   "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
-        allowHandoff=allow_handoff,
+        allowHandoff=allow_handoff, activeAgents=agents,
     )
     if "reason" in member and "handoff" in member and prior and allow_handoff:
         origin, target = member["handoff"]["from"], member["handoff"]["to"]
@@ -1816,7 +1842,7 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
                                       native=native, origin=origin["email"], target=target["email"],
                                       console_scopes=(scope, prior["scope"]),
-                                      reason=member["handoff"].get("reason", "quota"))
+                                      reason=member["handoff"].get("reason", "quota"), activeAgents=agents)
         if "reason" in moved:
             if member["handoff"].get("reason") == "headroom":
                 return origin, scope, False
@@ -2220,7 +2246,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     stop_requested = False
     interrupted = False
     interrupted_at = 0.0
-    deadline = time.monotonic() + 6 * 3600
+    deadline = time.monotonic() + TURN_DEADLINE_SECONDS
+    boundary_at = None
+    last_accepted_at = 0.0
     try:
         try:
             if command_turn:
@@ -2234,7 +2262,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         pasted_at = time.monotonic()
         if steering:
             cmw.send(coordinates, "steer_ready")
-        while time.monotonic() < deadline:
+        while True:
             clear = None
             # Gateway frames: interrupt, steer, controller replies (via bridge).
             buffered = cmw.buffered_frame()
@@ -2254,7 +2282,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                                   "nativeSessionId", "condition"}):
                         clear = message
                 elif (message.get("type") == "steer" and steering and not (stop_requested or interrupted)
-                      and len(pending_steers) < STEER_LIMIT):
+                      and len(pending_steers) < STEER_LIMIT
+                      and time.monotonic() < deadline - DEADLINE_STEER_CUTOFF_SECONDS):
                     sid = message.get("id")
                     if (cmw.canonical_uuid(sid) and sid not in submitted_steers
                             and isinstance(message.get("text"), str)):
@@ -2301,6 +2330,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             for row in journal.poll():
                 if decider is not None:
                     decider.observe(row, native)
+                if (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
+                        and row.get("sessionId") == native and not row.get("isSidechain")):
+                    boundary_at = time.monotonic()
                 if goal_verified and native_goal_cleared(row, native, goal_condition):
                     goal_cleared = True
                     if submitted_control is not None:
@@ -2331,6 +2363,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             and steer_id not in accepted_steers:
                         sid = steer_id
                         accepted_steers.add(sid)
+                        last_accepted_at = time.monotonic()
                         if decider is not None:
                             decider.accepted(sid)
                         last_text = ""
@@ -2490,7 +2523,14 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
             if not console.server_alive():
                 return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
-        return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_turn_deadline"})
+            if now >= deadline:
+                # Close at a confirmed boundary: every pasted correction has a
+                # native receipt and Claude stopped (or reached a Stop receipt)
+                # after the last one. Later corrections were never pasted.
+                confirmed = set(submitted_steers).issubset(accepted_steers)
+                settled = (boundary_at is not None and boundary_at >= last_accepted_at) or idle_now(console)
+                if (confirmed and settled) or now >= deadline + DEADLINE_GRACE_SECONDS:
+                    return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_turn_deadline"})
     finally:
         try:
             size = transcript.stat().st_size if transcript.exists() else 0

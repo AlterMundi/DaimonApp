@@ -105,6 +105,46 @@ class FakeSlots:
 
 class BrokerTest(unittest.TestCase):
 
+    def test_a_fast_burning_slot_with_many_subagents_moves_before_it_is_exhausted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native)
+            private_write(slots.transcript(0, native)[1], b'{"turn":1}\n')
+            now = int(time.time())
+            reset = now + 3 * 3600
+            def observe(utilization, at):
+                pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "allowed",
+                                                          "utilization": utilization, "resetsAt": reset}], now=at)
+            # One observation at 80% leaves 20% headroom: above the fixed floor, no early move.
+            observe(.80, now)
+            def offered(agents=0, at=now):
+                result = slots.select(native, resumed=True, scope="a" * 64, now=at, activeAgents=agents)
+                return result.get("handoff", {}).get("reason")
+            self.assertIsNone(offered(agents=20))
+            # Twenty parallel subagents burned 30 points in ten minutes: at that
+            # rate the slot is exhausted long before the next turn boundary.
+            observe(.50, now - 600)
+            observe(.65, now - 300)
+            observe(.80, now)
+            with pooler.closing(pooler.database(slots.pool)) as db:
+                self.assertEqual(round(pooler.proactive_threshold(db, first["email"], now)), 60)
+            self.assertEqual(offered(agents=20), "headroom")
+            # Load spreading: a new session avoids the slot that is burning fastest.
+            other = slots.select(str(uuid4()), now=now)
+            self.assertNotEqual(other["slot"], first["slot"])
+            # The early move commits once; the session does not move early again at once.
+            target = slots.select(native, resumed=True, scope="a" * 64, now=now, activeAgents=20)["handoff"]["to"]
+            moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                    origin=first["email"], target=target["email"], reason="headroom",
+                                    authenticate=slots.authenticate, now=now, activeAgents=20)
+            self.assertTrue(moved["handedOff"])
+            pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "allowed",
+                                                      "utilization": .95, "resetsAt": reset}], now=now + 60)
+            self.assertIsNone(offered(agents=20, at=now + 120))
+            self.assertEqual(offered(agents=20, at=now + pooler.PROACTIVE_INTERVAL_SECONDS + 60), "headroom")
+
+
     def write_pool(self, slots):
         path = Path(slots.root) / "pool.json"
         private_write(path, json.dumps(slots.pool).encode())

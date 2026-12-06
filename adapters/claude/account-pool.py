@@ -37,6 +37,19 @@ PROFILE_EXTRAS = ("CLAUDE.md", "agents", "commands", "hooks", "output-styles", "
 PROVIDER_SKILLS = {"synced", ".trash"}
 # Sessions touched within the short window count as live load on their slot.
 ACTIVE_SECONDS = 5 * 3600
+# Early (headroom) moves. A session moves before its slot is exhausted when its
+# headroom is at most the larger of the floor and the usage the slot is
+# expected to burn before the session's next turn boundary.
+PROACTIVE_FLOOR = 15
+PROACTIVE_CEILING = 90
+# Expected minutes until a session's next turn boundary, where it can move again.
+BOUNDARY_MINUTES = 20
+# Each running subagent adds this share of the observed burn to the projection.
+SUBAGENT_SCALE = .1
+# Consecutive observations further apart than this do not give a burn rate.
+BURN_WINDOW_SECONDS = 3600
+# A session does not move early again within this interval.
+PROACTIVE_INTERVAL_SECONDS = 15 * 60
 
 
 def private_directory(value):
@@ -151,6 +164,8 @@ def database(pool):
                 turns INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS transitions(id INTEGER PRIMARY KEY, native TEXT NOT NULL, origin TEXT NOT NULL,
                 target TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS usage_history(email TEXT NOT NULL, window TEXT NOT NULL,
+                utilization REAL NOT NULL, resets INTEGER, observed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS console_handoffs(
                 native TEXT PRIMARY KEY, transition INTEGER NOT NULL, profile_scope TEXT NOT NULL,
                 previous_scope TEXT NOT NULL, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
@@ -192,6 +207,40 @@ def headroom(db, email, now):
     return 1.0 - used
 
 
+def burn(db, email, now):
+    """Observed usage per minute (fraction) of the slot's fastest window, from consecutive observations."""
+    fastest = 0.0
+    for window in WINDOWS:
+        latest = db.execute("""SELECT utilization, resets, observed FROM usage_history
+                               WHERE email=? AND window=? AND observed>? ORDER BY observed DESC LIMIT 1""",
+                            (email, window, now - BURN_WINDOW_SECONDS)).fetchone()
+        if latest is None:
+            continue
+        later, reset, at = latest
+        previous = db.execute("""SELECT utilization, resets, observed FROM usage_history
+                                 WHERE email=? AND window=? AND observed>? AND observed<=?
+                                 ORDER BY observed DESC LIMIT 1""",
+                              (email, window, now - BURN_WINDOW_SECONDS, at - 60)).fetchone()
+        if previous is None:
+            continue
+        earlier, previous_reset, before = previous
+        if reset != previous_reset or later < earlier:
+            continue  # A reset or too close a pair says nothing about the rate.
+        fastest = max(fastest, (later - earlier) / ((at - before) / 60))
+    return fastest
+
+
+def proactive_threshold(db, email, now, agents=0):
+    """Headroom percent at or below which a session on this slot moves early."""
+    projected = 100 * burn(db, email, now) * BOUNDARY_MINUTES * (1 + SUBAGENT_SCALE * max(0, int(agents)))
+    return min(PROACTIVE_CEILING, max(PROACTIVE_FLOOR, projected))
+
+
+def recently_moved_early(db, native, now):
+    return db.execute("SELECT 1 FROM transitions WHERE native=? AND reason='headroom' AND at>?",
+                      (native, now - PROACTIVE_INTERVAL_SECONDS)).fetchone() is not None
+
+
 def load(db, email, now):
     return db.execute("SELECT COUNT(*) FROM activity WHERE email=? AND last>?",
                       (email, now - ACTIVE_SECONDS)).fetchone()[0]
@@ -223,7 +272,10 @@ def ranked(db, pool, now, exclude=(), fresh=True):
         room = headroom(db, email, now)
         if room <= 0:
             continue
-        candidates.append((-round(room, 2), load(db, email, now), order[email], account))
+        # Spread load: rank by headroom left after the usage this slot is
+        # already burning would consume before the next boundary.
+        score = room - burn(db, email, now) * BOUNDARY_MINUTES
+        candidates.append((-round(score, 2), load(db, email, now), order[email], account))
     candidates.sort(key=lambda item: item[:3])
     return [item[3] for item in candidates], resets
 
@@ -338,7 +390,7 @@ def previous_sdk_scope(db, native, pin, requested):
 
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
-                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False):
+                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0):
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
@@ -384,7 +436,9 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
                 current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
                 room = round(100 * headroom(db, email, now))
-                if pool.get("failover") and allowHandoff and allowProactive and resumed and room <= 15:
+                if (pool.get("failover") and allowHandoff and allowProactive and resumed
+                        and room <= proactive_threshold(db, email, now, activeAgents)
+                        and not recently_moved_early(db, native, now)):
                     for target in ranked(db, pool, now, exclude={email})[0]:
                         if round(100 * headroom(db, target["email"], now)) - room >= 15 and authenticate(
                                 pool["binary"], target, home, workspace):
@@ -439,7 +493,7 @@ def console_handoff_matches(pool, native, profile_scope, previous_scope, account
 
 
 def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
-             console_scopes=None, sdk_scope=None):
+             console_scopes=None, sdk_scope=None, activeAgents=0):
     """Commit an offered handoff: copy the history, then move the pin, atomically per host."""
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -464,7 +518,8 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
             return {"reason": "claude_pinned_subscription_unavailable"}
         if reason == "headroom":
             room = round(100 * headroom(db, origin, now))
-            if room > 15 or round(100 * headroom(db, target, now)) - room < 15:
+            if (room > proactive_threshold(db, origin, now, activeAgents) or recently_moved_early(db, native, now)
+                    or round(100 * headroom(db, target, now)) - room < 15):
                 return {"reason": "claude_pool_headroom_changed"}
         try:
             source_root = config_root(pin[1], home)
@@ -547,6 +602,11 @@ def record_usage(pool, native, observations, now=None, directory=None):
             db.execute("""INSERT INTO usage VALUES(?,?,?,?,?,?) ON CONFLICT(email, window) DO UPDATE SET
                           utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
                           observed=excluded.observed""", (pin[0], window, utilization, resets, status, now))
+            if utilization is not None:
+                db.execute("INSERT INTO usage_history VALUES(?,?,?,?,?)", (pin[0], window, utilization, resets, now))
+                db.execute("""DELETE FROM usage_history WHERE email=? AND window=? AND observed NOT IN
+                              (SELECT observed FROM usage_history WHERE email=? AND window=?
+                               ORDER BY observed DESC LIMIT 8)""", (pin[0], window, pin[0], window))
             if status == "rejected" and resets is not None and resets > now:
                 db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
