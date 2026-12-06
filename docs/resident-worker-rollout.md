@@ -297,9 +297,13 @@ in the signed foreground fixture with the installed Claude CLI and SDK.
 The loopback provider holds its final SSE event after publishing the draft.
 The fixture restarts Gateway, checks the same resident service PID, native
 session and TeleDaimon projection socket, then verifies one canonical result
-and one Telegram final without another provider request. Readiness can be
-retried during owner socket replacement. Telegram admissions retain their
-existing offset and receipt checks.
+and one Telegram final without another provider request. Readiness,
+re-identification and projection readiness can be retried during owner socket
+replacement or while the owner sheds a connection, so a Gateway roll keeps the
+same TeleDaimon process. TeleDaimon never sends an admission again in-process:
+when the owner cannot complete one, it resumes polling from the Gateway's
+retained offset, exactly as a restarted TeleDaimon would. Telegram admissions
+retain their existing offset and receipt checks.
 
 After replacement, verify that the current writer adopted each running
 instruction. A surviving service PID only establishes worker continuity.
