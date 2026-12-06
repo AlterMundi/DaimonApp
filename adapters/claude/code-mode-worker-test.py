@@ -2111,6 +2111,38 @@ class ConsoleSpecificGuards(unittest.TestCase):
             console.socket.write_text("")
             with self.assertRaisesRegex(ValueError, "not owned"):
                 console.clear_stale_socket()
+class GoalContinuationReply(unittest.TestCase):
+    """Game Mode 12400: an ordinary reply, then the active goal's Stop hook continues."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def chain(self, met=False, prevented=False):
+        answer = "answer"
+        return answer, [
+            {"type": "user", "isMeta": True, "uuid": "feedback", "parentUuid": answer,
+             "message": {"content": [{"type": "text", "text": "Stop hook feedback:\n[goal]"}]}},
+            {"type": "attachment", "uuid": "goal", "parentUuid": "feedback",
+             "attachment": {"type": "goal_status", "met": met, "condition": "goal"}},
+            {"type": "system", "subtype": "stop_hook_summary", "uuid": "summary", "parentUuid": "goal",
+             "preventedContinuation": prevented},
+        ]
+
+    def test_reply_is_final_when_the_goal_continues_after_it(self):
+        answer, rows = self.chain()
+        state = {}
+        self.assertEqual([self.module.goal_continues_after_reply(state, row, answer) for row in rows],
+                         [False, False, True])
+
+    def test_met_or_prevented_goal_is_not_a_continuation(self):
+        for met, prevented in ((True, False), (False, True)):
+            answer, rows = self.chain(met, prevented)
+            state = {}
+            self.assertFalse(any(self.module.goal_continues_after_reply(state, row, answer) for row in rows))
+
+
 class ConsolePoolFailover(unittest.TestCase):
     """A limited pinned slot moves a resumed console session with failover on."""
 

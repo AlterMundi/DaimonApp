@@ -1693,6 +1693,27 @@ def native_goal_set(row, native, condition):
 
 
 
+def goal_continues_after_reply(state, row, answer):
+    """answer -> Stop hook feedback -> unmet goal_status -> stop_hook_summary that continues.
+
+    Returns True on the final link of that chain after the given answer.
+    """
+    parent = row.get("parentUuid")
+    if (parent == answer and row.get("type") == "user" and row.get("isMeta") is True
+            and text_of(row).startswith("Stop hook feedback")):
+        state["feedback"] = row.get("uuid")
+    elif state.get("feedback") and parent == state["feedback"] and row.get("type") == "attachment":
+        status = row.get("attachment") or {}
+        if (status.get("type") == "goal_status" and status.get("met") is False
+                and not status.get("failed") and not status.get("sentinel")
+                and isinstance(status.get("condition"), str)):
+            state["goal"] = row.get("uuid")
+    elif (state.get("goal") and parent == state["goal"] and row.get("type") == "system"
+          and row.get("subtype") == "stop_hook_summary" and row.get("preventedContinuation") is False):
+        return True
+    return False
+
+
 def completed_goal_status(row, condition):
     """A met native goal recorded after the answer.
 
@@ -2236,6 +2257,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     last_text = ""
     final_answer_id = None
     final_goal_status_id = None
+    continued_goal = {}
     final_prompt_snapshot_id = None
     final_summary_id = None
     transcript_finished_at = None
@@ -2413,10 +2435,20 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     message = row.get("message") or {}
                     if body and row.get("sessionId") == native and message.get("stop_reason") == "end_turn":
                         final_answer_id = row.get("uuid")
+                    continued_goal = {}
                     final_goal_status_id = final_prompt_snapshot_id = None
                     final_summary_id = transcript_finished_at = None
                 if final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
                     parent = row.get("parentUuid")
+                    # An ordinary reply while an earlier session goal is active: the
+                    # goal's Stop hook continues the work after the reply. The reply
+                    # is this turn's answer; the goal keeps running natively.
+                    continued = goal_continues_after_reply(continued_goal, row, final_answer_id)
+                    if continued is True:
+                        if (root_seen and last_text and not goal_condition and not interrupted
+                                and set(submitted_steers).issubset(published_steers.union(answered_steers))):
+                            return outcome({"phase": "completed", "sessionId": native,
+                                            **full_reply(last_text, start)})
                     if parent == final_answer_id and completed_goal_status(row, goal_condition):
                         final_goal_status_id = row.get("uuid")
                     elif (goal_cleared and parent == final_answer_id and row.get("type") == "attachment"
