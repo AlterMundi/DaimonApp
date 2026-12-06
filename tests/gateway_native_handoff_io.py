@@ -4,7 +4,6 @@ import argparse
 import json
 from pathlib import Path
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -17,8 +16,7 @@ from native_handoff_permissions_io import message, tool
 
 ORIGINAL = "Ask Beta to enlist Alpha to review the checkout fixture."
 HANDOFF = "Review the checkout fixture."
-ACKNOWLEDGEMENT = "I inspected the checkout fixture. Which checkout is current?"
-CHECKOUT = "This isolated checkout is the acknowledgement fixture."
+CHECKOUT = "This isolated checkout is the handoff fixture."
 FINISHED = "The original review ran on the retained checkout session."
 
 
@@ -63,20 +61,17 @@ def qualify(gateway, codex, sandbox):
         texts = [part["text"] for item in items if item.get("type") == "message" and item.get("role") == "user"
                  for part in item["content"] if "text" in part]
         latest = texts[-1]
-        if latest.startswith("[Gateway: handoff acknowledgement]"):
-            assert "Seed Alpha's persistent context." in history
-            assert HANDOFF in latest and "exec_command" in tools, tools
-            if "ack-read" not in outputs:
-                return "ack-read", tool("exec_command", "ack-read", {"cmd": "cat checkout.txt"})
-            assert CHECKOUT in json.dumps(outputs["ack-read"]), outputs
-            assert not work_marker.exists()
-            return "ack-final", message(ACKNOWLEDGEMENT)
-
-        if latest.startswith("[Gateway: handoff work]"):
-            assert HANDOFF in latest and ACKNOWLEDGEMENT in history
-            assert "consult the requesting session" in latest and "paired_human_clarification" not in latest
+        if '"kind":"session_result"' in latest:
+            return "return", message("I received the attributed review.")
+        if HANDOFF in latest and not latest.startswith("[Original conversation input]"):
+            # The receiving topic works on the attributed handoff in its first turn.
+            assert not latest.startswith("[Gateway: handoff"), latest[:120]
+            assert '"kind":"session_request"' in latest, latest[:400]
             assert "Seed Alpha's persistent context." in history
             assert "exec_command" in tools and "interaction_controller" in tools, tools
+            if "work-read" not in outputs:
+                return "work-read", tool("exec_command", "work-read", {"cmd": "cat checkout.txt"})
+            assert CHECKOUT in json.dumps(outputs["work-read"]), outputs
             if "work-write" not in outputs:
                 return "work-write", tool("exec_command", "work-write", {"cmd": "touch ordinary-work"})
             assert work_marker.is_file(), outputs["work-write"]
@@ -86,8 +81,6 @@ def qualify(gateway, codex, sandbox):
                                        if line.startswith("Addressed requests: ")))
             claim = {"requests": requests, "completed": requests, "covered": [instruction]}
             return "work", message(FINISHED + "\n<daimon-result>" + json.dumps(claim) + "</daimon-result>")
-        if '"kind":"session_result"' in latest:
-            return "return", message("I received the attributed review.")
         if latest.startswith("[Interaction controller]") and ORIGINAL in latest:
             if "parent" not in outputs:
                 return "parent", controller("parent", "coordination_inputs", {})
@@ -218,8 +211,6 @@ topic_id=8
 
 
 def exercise(journey, original, stages, errors):
-    from dashboard.session_view import read_handoff_acknowledgements
-
     def seen(phrase, topic):
         assert not errors, errors
         return journey.has(phrase, topic)
@@ -228,9 +219,8 @@ def exercise(journey, original, stages, errors):
         journey.admit(f"Seed {name}'s persistent context.", topic=topic)
         journey.wait(lambda: seen("Fixture history retained.", topic), seconds=25)
         journey.idle()
-    (receiving, original_native), = journey.row(
+    (_, original_native), = journey.row(
         "SELECT id,codex_thread_id FROM sessions WHERE thread_id=7")
-    (caller,), = journey.row("SELECT id FROM sessions WHERE thread_id=8")
     journey.stop()
     config = journey.config.read_text().replace("[telegram]\n", "[telegram]\nenabled=false\n", 1)
     journey.config.write_text(config)
@@ -239,21 +229,14 @@ def exercise(journey, original, stages, errors):
     binding = journey.read("presentation", "list", "0", "0")["result"]["binding"]
     journey.read("input", "submit-human", json.dumps({"id": original, "binding": binding, "text": ORIGINAL}))
 
-    def answered():
+    def admitted():
         assert not errors, errors
-        rows = journey.row("SELECT instruction,native_session,phase FROM interaction_handoff_acknowledgements")
-        assert all(phase not in {"uncertain", "not_submitted"} for _, _, phase in rows), rows
-        return [(ident, native) for ident, native, phase in rows if phase == "answered"]
+        return journey.row("""SELECT target_instruction,caller_topic FROM interaction_session_requests
+            WHERE target_instruction IS NOT NULL""")
 
-    journey.wait(answered, seconds=40)
-    (instruction, ack_native), = answered()
-    assert ack_native == original_native
-    journey.wait(lambda: journey.row("SELECT count(*) FROM visible_handoff_acknowledgements") == [(2,)])
-    with sqlite3.connect(journey.root / "state.sqlite") as db:
-        prompt, = read_handoff_acknowledgements(db, receiving, 100)
-        copy, = read_handoff_acknowledgements(db, caller, 100)
-    assert all(item["role"] == "assistant" and ACKNOWLEDGEMENT in item["text"]
-               and "reply" not in item for item in (prompt, copy))
+    journey.wait(admitted, seconds=40)
+    (instruction, caller_topic), = admitted()
+    assert caller_topic == 8
 
     def finished():
         assert not errors, errors
@@ -264,9 +247,11 @@ def exercise(journey, original, stages, errors):
 
     journey.wait(finished, seconds=40)
     assert finished() == [(original_native,)]
-    assert [stages.count(stage) for stage in ("ack-read", "ack-final", "work-write", "work")] == [1] * 4, stages
+    assert [stages.count(stage) for stage in ("work-read", "work-write", "work")] == [1] * 3, stages
+    assert journey.row("SELECT count(*) FROM interaction_handoff_acknowledgements") == [(0,)]
+    assert journey.row("SELECT count(*) FROM visible_handoff_acknowledgements") == [(0,)]
     print("PASS real Gateway and Codex App Server on DaimonApp with Telegram disabled; "
-          "ordinary acknowledgement, two destinations, no clarification gate and one same-thread work turn.")
+          "the retired acknowledgement setting is ignored and the attributed handoff works in its first turn.")
 
 
 if __name__ == "__main__":

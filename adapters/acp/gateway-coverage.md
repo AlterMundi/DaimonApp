@@ -76,12 +76,9 @@ Observations recorded on 2026-11-29.
 | MiniMax Code | The signed body and Gateway worker are available. A standalone Global Token Plan run completed. The designated topic was created and verified in Telegram and Conversation before its first native turn. [Worker](https://github.com/AlterMundi/DaimonApp/pull/1165) | Verify the live OAuth route and the same history across both surfaces. The [native steer probe](README.md#minimax-code) qualifies admission and model uptake in isolation. Gateway steering and lost-ack recovery remain open. The [native goal probe](README.md#minimax-code) verifies controls, accounting fields and paused-state persistence without model calls. |
 
 The [handoff acknowledgement](https://github.com/AlterMundi/DaimonApp/pull/1252)
-uses the topic's ordinary native turn and permissions, then admits work once in
-the same session after the acknowledgement is published. It uses the same
-Gateway contract in DaimonApp and Telegram. A question in the acknowledgement
-does not wait for human confirmation. The earlier restricted Qwen adapter
-was selected on Ítaca and can also serve ordinary turns. Live acknowledgement
-qualification requires an enabled Gateway topic and actual receiving evidence.
+turn is retired. A routed handoff now starts work in the receiving topic's
+first turn, with the same attribution and receipts in DaimonApp and Telegram.
+The read-only and ack rows above record earlier qualification history.
 
 The [empty-topic creation change](https://github.com/AlterMundi/DaimonApp/pull/1169)
 qualifies Qwen and MiniMax through the owning Gateway path with an isolated

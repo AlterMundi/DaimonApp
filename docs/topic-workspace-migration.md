@@ -58,8 +58,7 @@ selected new `workspace` and the usual `resume` candidates. The worker then:
    profile, and hence their scope, moves with the topic.
 2. Closes the previous writer. The console worker stops a resident console
    that was started in another directory, refuses when it is still working, and
-   records the directory of each console it starts. A handoff acknowledgement
-   never stops a resident console.
+   records the directory of each console it starts.
 3. Relocates the transcript: it hard-links the file into the new project
    directory and then unlinks the previous name, moving the session directory
    alongside. The transcript keeps its inode and contents. A retry finishes a

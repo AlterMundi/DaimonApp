@@ -127,18 +127,6 @@ pub(super) async fn process_turn(
                 .target_execution
                 .as_ref()
                 .is_some_and(|binding| !binding.harness.is_portable());
-        #[cfg(unix)]
-        if !acknowledged_codex_work
-            && super::handoff_acknowledgement::codex_selected(&shared, &instruction)?
-        {
-            return super::handoff_acknowledgement::run_codex(
-                &app,
-                &queued.request,
-                &instruction,
-                cancel_slot,
-            )
-            .await;
-        }
         if instruction
             .target_execution
             .as_ref()

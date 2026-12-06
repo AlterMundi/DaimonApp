@@ -83,7 +83,6 @@ pub struct CodexRunner {
     tool_output: Option<NativeToolOutput>,
     historical_context: Option<String>,
     idle_only: bool,
-    single_native_turn: bool,
     rollout_reads: Arc<tokio::sync::Semaphore>,
     dynamic_tools: Vec<Value>,
     session_profiles: Vec<SessionModelProfile>,
@@ -1107,7 +1106,6 @@ impl CodexRunner {
             tool_output: None,
             historical_context: None,
             idle_only: false,
-            single_native_turn: false,
             rollout_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             dynamic_tools: vec![],
             session_profiles: vec![],
@@ -1723,11 +1721,6 @@ impl CodexRunner {
         runner.tool_output = Some(output);
         runner
     }
-    /// Collect through the exact terminal receipt of this ordinary turn.
-    pub(crate) fn with_single_native_turn(mut self) -> Self {
-        self.single_native_turn = true;
-        self
-    }
     pub(crate) fn with_historical_context(mut self, context: String) -> Self {
         self.historical_context = Some(context);
         self
@@ -1793,7 +1786,6 @@ impl CodexRunner {
             self.tool_output.as_ref(),
             self.historical_context.as_deref(),
             self.idle_only,
-            self.single_native_turn,
             &self.dynamic_tools,
             profile.as_ref(),
             base_instructions.as_deref(),
@@ -1906,7 +1898,6 @@ async fn run_app_server_turn<F, Fut>(
     tool_output: Option<&NativeToolOutput>,
     historical_context: Option<&str>,
     idle_only: bool,
-    single_native_turn: bool,
     dynamic_tools: &[Value],
     profile: Option<&NativeModelProfile>,
     base_instructions: Option<&str>,
@@ -2370,7 +2361,7 @@ where
         // A heartbeat allowance owns one physical execution. An unrelated active
         // ordinary goal must not keep its completed collector open for the next
         // automatic continuation. This releases collection only, never the goal.
-        if (idle_only || single_native_turn) && turn_completed {
+        if idle_only && turn_completed {
             goal_active = false;
             goal_snapshot_request_id = None;
             goal_gap = None;
@@ -2618,7 +2609,7 @@ where
                 }
                 // Shared Core can announce idle before the exact terminal.
                 // Keep the live collector attached through that ordered receipt.
-                if (shared_app_server || idle_only || single_native_turn || cold_project) && method == "thread/status/changed" && params["status"]["type"]=="idle" {
+                if (shared_app_server || idle_only || cold_project) && method == "thread/status/changed" && params["status"]["type"]=="idle" {
                     continue;
                 }
                 if method == "thread/goal/updated" {
@@ -6925,7 +6916,6 @@ model = "ignored-tui-field"
             None,
             None,
             None,
-            false,
             false,
             &[],
             Some(&profile),

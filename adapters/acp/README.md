@@ -139,21 +139,14 @@ A TLS-enabled worker completed an isolated turn with the official DeepSeek
 endpoint and the selected model. The signed production topic is qualified
 separately from provider connectivity.
 
-## Read-only handoff acknowledgements on Goose
+## Handoffs on Goose
 
-For a Linux Goose topic with a pinned native store, Gateway can opt the topic
-into `handoff_acknowledgement_topics`. The receiving worker disables native
-skills and requires an exact catalog containing only the scoped workspace
-reader before it permits the acknowledgement. The reader rejects symlinks,
-path traversal and files above 16 KiB. The original requires the qualified
-acknowledgement, any needed reply, and the same native session, workspace
-and store. The ordinary turn loads its usual catalog.
-
-The real-binary case in `gateway-worker.test.mjs` verifies that the single
-workspace reader reaches the loopback provider, that the reader returns the
-exact file bytes, and that the ordinary turn resumes with its normal
-catalog. The Gateway fixture in `tests/handoff_acknowledgement_io.py`
-qualifies publication and single release across both conversation surfaces.
+A routed handoff starts work in the receiving Goose topic's first turn with
+its ordinary catalog. Gateway no longer requests the read-only acknowledgement
+mode. The worker still accepts the `handoffAcknowledgement` flag for
+compatibility, and `gateway-worker.test.mjs` keeps its real-binary case. The
+Gateway fixture in `tests/handoff_direct_work_io.py` qualifies the direct
+handoff across both conversation surfaces.
 
 ## Confirmed topic inputs across surfaces
 
@@ -321,12 +314,9 @@ submitted again automatically. The pinned real CLI test exercises the
 tool boundary with a loopback provider and checks the readback without
 additional inference. Attachments and native goals remain separate.
 
-On topics that require handoff acknowledgement, the pinned Qwen worker opens
-the same native session in bare plan mode. It excludes every built-in tool
-outside the read-only file catalog and registers no MCP servers, controller
-or corrections for that turn. The worker requires Gateway's confirmation
-of that boundary before submission. The ordinary work turn restores the
-configured tools and resumes the exact native session.
+The pinned Qwen worker keeps a bare plan mode for a `handoffAcknowledgement`
+request, which Gateway no longer sends. A routed handoff starts work in the
+topic's first turn with the configured tools.
 
 When selecting a Qwen adapter package, use the worker entry with
 `--check-profile PROFILE` as the launcher preflight. It checks the private
