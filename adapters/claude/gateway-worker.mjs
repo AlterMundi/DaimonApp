@@ -15,6 +15,7 @@ import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
 import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { quotaStoppedAgents, runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
+import { homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
 import { SESSION_GOAL } from '../session-goal.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 
@@ -135,12 +136,13 @@ async function ownerProfile(path) {
   const skillContinuity = Object.hasOwn(value ?? {}, 'skillContinuity') ? ['skillContinuity'] : [];
   const foundation = Object.hasOwn(value ?? {}, 'matrixFoundation') ? ['matrixFoundation'] : [];
   const messaging = Object.hasOwn(value ?? {}, 'matrixMessaging') ? ['matrixMessaging'] : [];
+  const homePublisher = Object.hasOwn(value ?? {}, 'homePublisher') ? ['homePublisher'] : [];
   const hostTools = Object.hasOwn(value ?? {}, 'hostTools') ? ['hostTools'] : [];
   const hostToolDirectory = Object.hasOwn(value ?? {}, 'hostToolDirectory') ? ['hostToolDirectory'] : [];
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
   const consoleDefault = Object.hasOwn(value ?? {}, 'consoleDefault') ? ['consoleDefault'] : [];
   if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool, ...consoleDefault,
-      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...hostTools,
+      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
       || (pool.length && (!subscription || typeof value.accountPoolFile !== 'string'
@@ -161,6 +163,7 @@ async function ownerProfile(path) {
           && typeof value.matrixMessaging.connection === 'string'
           && isAbsolute(value.matrixMessaging.connection)
           && value.matrixMessaging.objectToolSchemas === true))
+      || (homePublisher.length > 0 && !validHomePublisherSelection(value.homePublisher))
       || (hostTools.length > 0 && (!Array.isArray(value.hostTools)
         || value.hostTools.length !== new Set(value.hostTools).size
         || !value.hostTools.every(name => HOST_TOOLS.includes(name))))
@@ -1157,9 +1160,10 @@ async function main() {
     }
     const { query, createSdkMcpServer, tool } = await import(pathToFileURL(profile.sdk));
     const expectedBody = profile.body;
-    const [binding, skills, foundation, guidance, messaging] = await Promise.all([
+    const [binding, skills, foundation, guidance, messaging, homePublisher] = await Promise.all([
       sharedDmkBinding(profile), sharedSkillInventory(profile.sharedSkillsDirectory), matrixFoundation(profile),
       bodyGuidance(profile, fullAccess), matrixMessaging(profile, fullAccess),
+      fullAccess ? homePublisherRegistration(profile.homePublisher, topicId, profile.home) : undefined,
     ]);
     if (binding || skills.names.length) scratch = await mkdtemp(join(tmpdir(), 'daimon-claude-'));
     const sharedDmk = binding ? await sharedDmkServer(profile, binding, scratch) : undefined;
@@ -1343,14 +1347,18 @@ async function main() {
       }
       if (legacy && await directoryIdentity(profileCwd).catch(() => undefined) !== legacyDirectory) return false;
       if (!Object.keys(expectedBody).every(key => current.body[key] === expectedBody[key])) return false;
-      const [bytes, inventory, currentFoundation, currentGuidance, currentMessaging] = await Promise.all([
+      const [bytes, inventory, currentFoundation, currentGuidance, currentMessaging, currentPublisher] = await Promise.all([
         sharedDmkBinding(current), sharedSkillInventory(current.sharedSkillsDirectory), matrixFoundation(current),
         bodyGuidance(current, fullAccess), matrixMessaging(current, fullAccess),
+        // Expiry is enforced per call by the receiving boundary; here only a
+        // changed selection or grant ends the turn's exposure.
+        homePublisher ? homePublisherRegistration(current.homePublisher, topicId, current.home, 0) : undefined,
       ]);
       const currentTools = fullAccess ? [...(current.hostTools ?? HOST_TOOLS)].sort() : [];
       return current.bodyGuidanceFile === profile.bodyGuidanceFile && currentGuidance === guidance
         && inventory.revision === skills.revision
         && currentMessaging?.objectToolSchemas === messaging?.objectToolSchemas
+        && currentPublisher?.revision === homePublisher?.revision
         && turnScope(current, bytes ?? '', skillScopeRevision(current, inventory), currentFoundation, currentTools, fullAccess, scopeController, sessionInstructions, currentMessaging) === activeScope
         && (!currentFoundation || await probeFoundation(currentFoundation.server, expectedBody, current.cwd, stop.signal));
     }
@@ -1527,13 +1535,13 @@ async function main() {
         }),
         model: profile.model, effort: profile.effort, subscriptionEmail: profile.subscriptionEmail,
         displayName: profile.displayName,
-        sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, hostTools, controller,
+        sharedDmk, sharedDmkWriter, sharedSkills, matrixFoundation: foundation, matrixMessaging: messaging, homePublisher, hostTools, controller,
         nativeCatalog,
         fullAccess, routedHuman, bodyGuidance: guidance, standingIdentity, standingIdentityFirst, sessionInstructions, outputDirectory,
         persistSession: true,
         ...(profile.maxBudgetUsd === undefined ? {} : {
           maxBudgetUsd: profile.maxBudgetUsd,
-          maxTurns: sharedDmk || sharedSkills || foundation || messaging || hostTools.length || controller ? 6 : 2,
+          maxTurns: sharedDmk || sharedSkills || foundation || messaging || homePublisher || hostTools.length || controller ? 6 : 2,
         }),
         env,
       },

@@ -7,8 +7,11 @@ Clients keep their draft and presentation state.
 
 Status: the first slice below is implemented in the receiving dashboard and
 fixture-qualified (`tests/dashboard_gateway_home_io.py`, `tests/dashboard_sonic.py`).
-Nothing in this document records a deployment. The client migrations and the
-per-harness publisher registration remain open.
+The per-topic publisher registration is implemented for Claude and Codex
+(`adapters/claude/home-publisher.test.mjs`, `src/home_publisher.rs`, and the
+registered worker tool in `tests/dashboard_gateway_home_io.py`). Antigravity
+and Muse cannot register it yet; see [Harness registration](#harness-registration).
+Nothing in this document records a deployment. The client migrations remain open.
 
 ## One versioned surface
 
@@ -101,13 +104,60 @@ responses. The per-topic grant is visible to the worker that holds it. A
 same-UID private file does not isolate it from a native tool that can read host
 files; its reach is one topic's Home actions until expiry or revocation.
 
+## Harness registration
+
+The owner opts in per topic. One owner-private grants directory serves one
+being's Gateway; `<grants>/<topicId>.json` is the credential that `enroll`
+wrote for that Telegram topic. A missing, expired, broadly readable or
+malformed file registers nothing, and the turn is otherwise unchanged. The
+worker passes only the credential path; the publisher reads the grant per call.
+The registered server is `home_publisher` with the tools `read`, `publish`
+and `set-visibility`, launched as
+`/usr/bin/env -i PATH=/usr/bin:/bin HOME=<home> <command> --base <base> --credential <file>`.
+
+- **Claude** (`adapters/claude/gateway-worker.mjs`): owner profile field
+  `homePublisher: { "command": [...], "base": "...", "grants": "/abs/dir" }`.
+  Only paired host-access turns with a selected topic register it. The
+  registration is outside the native session scope, so adding, revoking or
+  removing it resumes the same session; a field added to that scope once
+  broke resumption of existing sessions. The worker checks the `home_publisher` catalog
+  before exposure and requires the same grant bytes before releasing input or
+  accepting steering; a grant removed in between sends nothing.
+- **Codex** (`src/home_publisher.rs`): Gateway profile
+  `[codex.home_publisher]` with `chat_id` (the forum chat whose topics may
+  hold grants), `command`, `base` and `grants`. A granted topic's
+  `thread/start` and `thread/resume` carry `mcp_servers.home_publisher.*`
+  config overrides; no grant leaves the request byte-identical. Bounded Tribe
+  and idle heartbeat turns never register it. A thread already loaded by the
+  shared App Server keeps its MCP set until it is next loaded. Codex CLI
+  0.167.0 was observed to connect the per-thread server and run its tools
+  through `mcpServer/tool/call`.
+- **Antigravity** cannot register it yet. Its start frame carries no topic,
+  and the worker admits only fixed no-argument observation callbacks behind
+  an exact provider catalog gate, each callable once. Registering the
+  publisher needs a topic in the Gateway's Antigravity start frame and an
+  argument-carrying callback in that gate.
+- **Muse** cannot register it yet. Muse Code 1.4.25 refuses
+  `session/start.config.admitSessionMcpServers` with
+  `session_mcp_admission_unserved`, and a host-wide MCP entry would reach
+  every topic rather than the granted one.
+
+Qualification per adapter covers no grant (no tool, same scope), the granted
+topic's real registration, a resumed session, another topic on the same host,
+a stale or readable grant and a revoked grant. The receiving journey runs the
+registered tool against daimon-home: identical retry returns the same result
+with one publication authored by the being's daimon actor; a credential naming
+another topic of the same host, a changed topic generation, a binding for the
+human actor and a revoked grant are refused with nothing written; neither the
+Home bearer nor the publisher token appears in the registration or results.
+
 ## Next slices
 
-- Register the publisher tool through each harness's supported topic path and
-  qualify one synthetic native turn per adapter through the real registration
-  and daimon-home's Gateway journey: identical retry, same-host wrong topic,
-  stale binding, Home author and absence of the bearer in worker-visible
-  material.
+- Register the publisher for Antigravity and Muse when their topic paths can
+  carry a per-topic MCP server (above).
+- Qualify the Claude console and Code Mode workers. Console topic profiles are
+  already per topic and accept owner `mcpServers`; this slice covers only the
+  SDK worker.
 - Migrate the standalone web Conversation to the v1 routes. Holodeck follows
   through its hosted Conversation frame, retaining its situation attachment
   handshake; its sidecar topic-room reads move to `topic.history` and

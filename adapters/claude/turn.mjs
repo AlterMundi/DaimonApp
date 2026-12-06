@@ -553,6 +553,11 @@ export async function runClaudeTurn({
       expected.push({ name: 'matrix_chat', source: 'dynamic', tools: profile.matrixMessaging.tools });
       mcpServers.matrix_chat = profile.matrixMessaging.server;
     }
+    if (profile.homePublisher) {
+      // Owner-granted for this topic only; absent grant, absent server.
+      expected.push({ name: 'home_publisher', source: 'dynamic', tools: profile.homePublisher.tools });
+      mcpServers.home_publisher = profile.homePublisher.server;
+    }
     if (profile.controller) {
       expected.push({ name: 'gateway', source: 'sdk', tools: ['interaction_controller', SESSION_GOAL.name] });
       mcpServers.gateway = profile.controller;
