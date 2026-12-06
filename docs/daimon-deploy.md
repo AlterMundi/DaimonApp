@@ -27,6 +27,13 @@ standard library. Every release carries its own copy of the tool.
   `teledaimon.toml`) are copied into each release with the same substitution.
   `daimon-deploy gateway adopt` creates both from the serving profile. It prints
   any path that still points outside the release root.
+- **Copies outside the release.** A profile path outside the release that names
+  a file the release ships (for example another directory's
+  `scripts/matrix_operator.py`) serves that copy instead of the tag. The build logs
+  a warning for each one and records it in `release.json` under
+  `outside_release_copies`; `daimon-deploy status` reads the serving profile and
+  lists them too, with `equal` telling whether the bytes match the release's file.
+  Point those lines at `@RELEASE@` in the host template.
 - **One build output.** One detached build worktree and one Cargo target directory
   are reused for every release. The build checks free space against the host floor
   (15 % or 100 GB, whichever is smaller) before it starts.

@@ -283,6 +283,30 @@ def rebase_text(text, rebase_from, tree_paths):
     return text, carried
 
 
+def outside_release_copies(text, release_root, final):
+    """Paths outside the release that name a file the release itself ships.
+
+    A profile line that runs <somewhere>/scripts/matrix_operator.py while the
+    release carries scripts/matrix_operator.py serves that other copy, not the
+    tag. Returns [{path, release_file, equal}] with equal = same bytes."""
+    found, seen = [], set()
+    for path in re.findall(r"/[^\"'\s,\]]+", text):
+        if path in seen or path.startswith(str(final) + "/"):
+            continue
+        seen.add(path)
+        for tree in RELEASE_TREES:
+            marker = f"/{tree}/"
+            if marker not in path:
+                continue
+            tail = tree + "/" + path.rsplit(marker, 1)[1]
+            shipped = Path(release_root) / tail
+            if shipped.is_file():
+                equal = Path(path).is_file() and sha256(path) == sha256(shipped)
+                found.append({"path": path, "release_file": tail, "equal": equal})
+                break
+    return found
+
+
 def free_enough(path, percent=15.0, absolute=100 * 2**30):
     usage = shutil.disk_usage(path)
     floor = min(usage.total * percent / 100.0, absolute)
@@ -553,11 +577,15 @@ class Gateway:
                                    capture_output=True, check=True).stdout
         with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
             tar.extractall(staging, filter="data")
-        self.render_into(staging, release)
+        outside = self.render_into(staging, release)
+        for item in outside:
+            log(f"warning: profile serves {item['path']} instead of the release's {item['release_file']}"
+                f" ({'same bytes' if item['equal'] else 'DIFFERENT bytes'})")
         rustc = run(["rustc", "--version"], cwd=str(tree), env=build_env, check=False).stdout.strip()
         meta = {"component": "daimon-gateway", "tag": tag, "commit": commit, "branch": self.branch,
                 "sha256": sha256(staging / "daimon-gateway"), "built_at": now_iso(), "rustc": rustc,
-                "profile_sha256": sha256(staging / "gateway.toml")}
+                "profile_sha256": sha256(staging / "gateway.toml"),
+                "outside_release_copies": outside}
         write_json(staging / "release.json", meta)
         (staging / "source-head").write_text(commit + "\n")
         (staging / "receipts").mkdir()
@@ -584,6 +612,12 @@ class Gateway:
                    if not (staging / Path(p).relative_to(final)).exists()]
         if missing:
             raise Refused(f"profile names release files that the tag does not contain: {missing[:5]}")
+        outside = []
+        for path in [staging / "gateway.toml", *sorted(p for p in staging.rglob("*") if p.is_file() and not p.is_symlink()
+                                                       and p.suffix in (".toml", ".json") and p.name != "gateway.toml"
+                                                       and p.relative_to(staging).parts[0] not in RELEASE_TREES)]:
+            outside.extend(outside_release_copies(path.read_text(), staging, final))
+        return outside
 
     def preflight(self, release):
         run([release / "daimon-gateway", "--preflight", release / "gateway.toml"], timeout=30)
@@ -611,10 +645,18 @@ class Gateway:
             tracked = {line.split("\t", 1)[1]: line.split()[2] for line in listing.splitlines()
                        if line.split()[1] == "blob"}
             drift = tree_drift(Path(live["exe"]).parent, tracked)
+        outside = None
+        if managed:
+            root = Path(live["exe"]).parent
+            profiles = [Path(live["profile"]), *sorted(p for p in root.iterdir() if p.is_file()
+                                                       and p.suffix == ".json" and p.name != "release.json")]
+            outside = [item for path in profiles if path.is_file()
+                       for item in outside_release_copies(path.read_text(), root, root)]
         return {"unit": self.unit, "pid": live["pid"], "exe": live["exe"], "profile": live["profile"],
                 "serving_sha256": sha256(live["exe"]), "managed": managed,
                 "binary_matches_release": bool(meta) and sha256(live["exe"]) == meta.get("sha256"),
                 "drift_from_tag": drift,
+                "outside_release_copies": outside,
                 "tag": meta and meta.get("tag"), "commit": meta and meta.get("commit"),
                 "current": str(link_target(self.releases, "current") or ""),
                 "previous": str(link_target(self.releases, "previous") or ""),
