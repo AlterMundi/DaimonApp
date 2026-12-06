@@ -35,7 +35,7 @@ impl<'de> Deserialize<'de> for ClaudeQuotaResumeTopics {
                 topics: Vec::new(),
             }),
             Selection::Word(_) => Err(serde::de::Error::custom(
-                "claude_quota_resume_topics is \"all\" or a list of topic IDs",
+                "quota resume topics are \"all\" or a list of topic IDs",
             )),
             Selection::List(topics) => Ok(Self { all: false, topics }),
         }
@@ -194,6 +194,12 @@ pub struct InteractionConfig {
     /// Claude-routed work topic. The integrating entry is never included.
     #[serde(default)]
     pub claude_quota_resume_topics: ClaudeQuotaResumeTopics,
+    /// Direct owned Muse topics eligible for one continuation after a
+    /// verified subscription quota refusal before any native work: a list of
+    /// topic IDs, or "all" for every Muse-routed work topic. The integrating
+    /// entry is never included.
+    #[serde(default)]
+    pub muse_quota_resume_topics: ClaudeQuotaResumeTopics,
     /// Gateway's own delivery of retained paired human originals.
     #[serde(default)]
     pub original_delivery: OriginalDeliveryConfig,
@@ -387,6 +393,11 @@ pub struct ForegroundConfig {
     pub goose_topic_store_id: Option<String>,
     /// Owner-fixed sending body and command for explicitly selected Interaction text.
     pub interaction_origin: Option<MatrixTransportConfig>,
+    /// Muse only. When the retained native session's latest model step
+    /// carried at least this many prompt tokens, the next turn starts a fresh
+    /// native session seeded with the topic checkpoint instead of resending
+    /// the whole history. The previous session is kept as history.
+    pub lean_resume_tokens: Option<u64>,
 }
 
 impl ForegroundConfig {
@@ -722,6 +733,40 @@ impl InteractionConfig {
                 }),
             "Claude quota recovery requires explicitly selected owned Claude work topics"
         );
+        anyhow::ensure!(
+            self.muse_quota_resume_topics.topics.len() <= 8
+                && (!self.muse_quota_resume_topics.all
+                    || self.muse_quota_resume_topics.topics.is_empty())
+                && self.muse_quota_resume_topics.topics.iter().all(|id| {
+                    *id > 0
+                        && *id != self.topic_id
+                        && self
+                            .configured_route(SessionKey::new(self.chat_id, Some(*id)))
+                            .is_some_and(|(engine, _)| engine == ForegroundEngine::Muse)
+                }),
+            "Muse quota recovery requires explicitly selected owned Muse work topics"
+        );
+        anyhow::ensure!(
+            self.muse_foreground
+                .as_ref()
+                .and_then(|worker| worker.lean_resume_tokens)
+                .is_none_or(|tokens| (1024..=4_000_000).contains(&tokens)),
+            "Muse lean_resume_tokens must be between 1024 and 4000000"
+        );
+        anyhow::ensure!(
+            [
+                &self.claude_foreground,
+                &self.qwen_foreground,
+                &self.minimax_foreground,
+                &self.antigravity_foreground,
+                &self.goose_foreground,
+            ]
+            .iter()
+            .all(|worker| worker
+                .as_ref()
+                .is_none_or(|w| w.lean_resume_tokens.is_none())),
+            "lean_resume_tokens is supported only for the Muse worker"
+        );
         let mut arbiters = std::collections::HashSet::new();
         for arbiter in &self.arbiter_topics {
             arbiter.validate()?;
@@ -1010,6 +1055,35 @@ impl InteractionConfig {
 
     pub(crate) fn claude_quota_resume_enabled(&self) -> bool {
         self.claude_quota_resume_topics.all || !self.claude_quota_resume_topics.topics.is_empty()
+    }
+
+    /// Whether Gateway may continue a verified Muse quota refusal in this topic.
+    pub(crate) fn muse_quota_resume(&self, topic: i64) -> bool {
+        let selected = &self.muse_quota_resume_topics;
+        topic > 0
+            && topic != self.topic_id
+            && (selected.all || selected.topics.contains(&topic))
+            && self
+                .portable_route(SessionKey::new(self.chat_id, Some(topic)))
+                .is_some_and(|(engine, _)| engine == ForegroundEngine::Muse)
+    }
+
+    pub(crate) fn muse_quota_resume_enabled(&self) -> bool {
+        self.muse_quota_resume_topics.all || !self.muse_quota_resume_topics.topics.is_empty()
+    }
+
+    /// The Muse topics a quota recovery tick visits, in configuration order.
+    pub(crate) fn muse_quota_resume_candidates(&self) -> Vec<i64> {
+        let selected = &self.muse_quota_resume_topics;
+        if selected.all {
+            self.targets
+                .iter()
+                .map(|target| target.topic_id)
+                .filter(|topic| self.muse_quota_resume(*topic))
+                .collect()
+        } else {
+            selected.topics.clone()
+        }
     }
 
     /// The topics a quota recovery tick visits, in configuration order.
@@ -1809,6 +1883,7 @@ mod tests {
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: Default::default(),
+            muse_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             provider_fallback: Default::default(),

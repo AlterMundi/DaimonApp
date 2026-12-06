@@ -11,16 +11,23 @@ pub(super) async fn run(app: App) {
         .interaction
         .as_ref()
         .is_some_and(|cfg| cfg.claude_quota_resume_enabled());
+    let muse_enabled = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| cfg.muse_quota_resume_enabled());
     let session_holds = app
         .shared
         .config
         .interaction
         .as_ref()
         .map(|cfg| cfg.human_id);
-    if !codex_enabled && !claude_enabled && session_holds.is_none() {
+    if !codex_enabled && !claude_enabled && !muse_enabled && session_holds.is_none() {
         return;
     }
     let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
+    let mut muse_capacity = super::execution_status::MuseCapacityCache::default();
     let mut interval = tokio::time::interval(Duration::from_secs(settings.interval_seconds));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -63,6 +70,9 @@ pub(super) async fn run(app: App) {
         }
         if claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
+        }
+        if muse_enabled && recover_muse_quota(&app, &mut muse_capacity).await.is_err() {
+            tracing::warn!("Muse quota continuation remains pending; no original replayed");
         }
         if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
@@ -409,6 +419,71 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
             }
         }
         // One bounded account observation per existing backend tick.
+        break;
+    }
+    Ok(())
+}
+
+/// Continue a bound Muse quota refusal once, after its reset, when the
+/// selected subscription reports available allowance again.
+async fn recover_muse_quota(
+    app: &App,
+    capacity: &mut super::execution_status::MuseCapacityCache,
+) -> Result<()> {
+    use crate::interaction::ForegroundEngine;
+    let Some(base) = app.shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    let cfg = app.shared.store.interaction_profile(base)?;
+    for topic in cfg.muse_quota_resume_candidates() {
+        if app.shared.shutdown.is_cancelled() {
+            break;
+        }
+        let key = SessionKey::new(cfg.chat_id, Some(topic));
+        if app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .contains_key(&key)
+            || app.shared.store.native_writer_held(key)?
+        {
+            continue;
+        }
+        let Some((ForegroundEngine::Muse, worker)) = cfg.portable_route(key) else {
+            continue;
+        };
+        let Some(profile) = super::execution_status::muse_quota_profile(&worker.worker_command)
+        else {
+            continue;
+        };
+        let Some((id, reset, _, _)) =
+            app.shared
+                .store
+                .due_muse_quota(key, cfg.human_id, &profile)?
+        else {
+            continue;
+        };
+        let available = tokio::select! {
+            biased;
+            _=app.shared.shutdown.cancelled()=>return Ok(()),
+            available=capacity.available(&worker.worker_command)=>available,
+        };
+        if available
+            && !app
+                .shared
+                .routing_runs
+                .lock()
+                .expect("routing mutex poisoned")
+                .contains_key(&key)
+            && let Some(next) = app
+                .shared
+                .store
+                .claim_muse_quota(&cfg, key, &id, &profile, reset)?
+        {
+            super::routing::dispatch(app, &next.id, cfg.human_id).await?;
+        }
+        // One bounded subscription observation per existing backend tick.
         break;
     }
     Ok(())

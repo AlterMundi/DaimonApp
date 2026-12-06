@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { museCommandId, observeMuseCapacity, readSystemPromptAppend, runMuseTurn } from './turn.mjs';
+import {
+  lastPromptTokens, museCommandId, observeMuseCapacity, quotaRunEvidence, readSystemPromptAppend, runMuseTurn,
+  validLeanResume,
+} from './turn.mjs';
 
 const exec = promisify(execFile);
 
@@ -136,8 +139,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       env: {MUSE_TEST_ACCOUNT:'accountLogin'}, commandId, text:'A synthetic subscription limit',
       timeoutMs:5000, beforeSubmit:() => true,
     });
+    // No durable session log: the refusal may have followed work.
     assert.deepEqual(limited, {
-      phase:'subscription_limited', sessionId, commandId, nativeTurn:commandId, terminalObserved:true,
+      phase:'subscription_limited', reason:'quota_exhausted', sessionId, commandId, nativeTurn:commandId,
+      terminalObserved:true, workObserved:true, quotaResumeBound:false, steerSubmitted:[],
       limit:{window:'provider_tier',resets_at:1796049048},
     });
     for (const [message, limit] of [
@@ -153,7 +158,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       });
       assert.equal(outcome.phase, limit ? 'subscription_limited' : 'uncertain');
       assert.deepEqual(outcome.limit, limit);
-      assert.equal(outcome.workObserved, undefined);
+      assert.equal(outcome.workObserved, limit ? true : undefined);
     }
   } finally {
     await rm(cwd, { recursive: true, force: true });
@@ -269,5 +274,183 @@ test('real Muse records the standing identity as its system prompt append', {
     assert.equal(await readSystemPromptAppend(stdout.trim(), outcome.nativeTurn), identity.trim());
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+
+// Records shaped like Muse 1.4.26's durable session log (observed 2026-12-06).
+const run = (runId, event) => ({schema_version:1, record_type:'event', payload_type:'runtime.session',
+  payload:{kind:'run', run_id:runId, event}});
+const task = (runId, event) => ({schema_version:1, record_type:'event', payload_type:'runtime.session',
+  payload:{kind:'task', run_id:runId, task_id:runId, event}});
+const refusal = runId => task(runId, {kind:'status', details:{facets:[
+  {attempt:1, error_kind:'tier_limit', http_status:429, kind:'external_attempt', max_attempts:10,
+    operation:'model.response', system:'meta'}], phase:'stream_failed'}});
+const modelStep = (runId, tokens) => run(runId, {kind:'model_completed', estimated_prompt_tokens:tokens,
+  usage:{input_tokens:tokens, cached_tokens:0, output_tokens:12}});
+const jsonl = records => records.map(record => JSON.stringify(record)).join('\n') + '\n';
+
+test('Muse quota evidence separates a refused request from a run that worked', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'muse-quota-evidence-'));
+  try {
+    const log = join(dir, 'session.jsonl');
+    const [refused, worked, earlier] = [museCommandId(), museCommandId(), museCommandId()];
+    await writeFile(log, jsonl([
+      run(earlier, {kind:'started'}), modelStep(earlier, 150_000), run(earlier, {kind:'terminal', terminal:'completed'}),
+      run(refused, {kind:'started'}), refusal(refused),
+      run(refused, {kind:'terminal', terminal:'failed', reason:'API error 429: Subscription quota exhausted.'}),
+      // A transaction keeps its records as nested children.
+      {children:[run(worked, {kind:'started'}), modelStep(worked, 210_000)]
+        .map(record => ({record_json: JSON.stringify(record)}))},
+      {schema_version:1, payload_type:'tool_batch.effect.started', payload:{}},
+      refusal(worked), run(worked, {kind:'terminal', terminal:'failed'}),
+    ]));
+    assert.deepEqual(await quotaRunEvidence(log, refused), {refused:true, work:false});
+    assert.deepEqual(await quotaRunEvidence(log, worked), {refused:true, work:true});
+    assert.deepEqual(await quotaRunEvidence(log, museCommandId()), {refused:false, work:false});
+    assert.equal(await lastPromptTokens(log), 210_000);
+    await assert.rejects(quotaRunEvidence('relative.jsonl', refused), TypeError);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Muse lean resume validates the offered seed exactly', () => {
+  const text = 'Topic checkpoint.';
+  const sha256 = createHash('sha256').update(text).digest('hex');
+  assert.ok(validLeanResume({thresholdTokens:120_000, seed:{sha256, text}}));
+  assert.ok(!validLeanResume({thresholdTokens:120_000, seed:{sha256:'0'.repeat(64), text}}));
+  assert.ok(!validLeanResume({thresholdTokens:12, seed:{sha256, text}}));
+  assert.ok(!validLeanResume({thresholdTokens:120_000, seed:{sha256, text}, extra:true}));
+  const marked = '[end Gateway continuity block]';
+  assert.ok(!validLeanResume({thresholdTokens:120_000,
+    seed:{sha256:createHash('sha256').update(marked).digest('hex'), text:marked}}));
+});
+
+/** An MSP fixture host with a durable log per session. */
+async function fixtureHost(dir) {
+  const fixture = join(dir, 'muse');
+  await writeFile(fixture, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const readline = require('node:readline');
+const dir = ${JSON.stringify(dir)};
+fs.appendFileSync(path.join(dir, 'hosts'), 'host\\n');
+const respond = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+const send = (method, params) => console.log(JSON.stringify({jsonrpc:'2.0', method, params}));
+const record = (log, value) => fs.appendFileSync(log, JSON.stringify(value) + '\\n');
+const session = id => ({sessionId:id, path:path.join(dir, id + '.jsonl'), workspaceRoot:process.cwd(),
+  status:'idle', approvalMode:{mode:'allowAll'}});
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const request = JSON.parse(line);
+  switch (request.method) {
+    case 'initialize':
+      return respond(request.id, {schema:{version:1},sessionDurability:'durable',experimentalApi:true});
+    case 'initialized': return;
+    case 'account/read': return respond(request.id, {state:'accountLogin',credentialRequired:true});
+    case 'session/resume':
+      if (!fs.existsSync(path.join(dir, request.params.sessionId + '.jsonl'))) process.exit(43);
+      return respond(request.id, {session:session(request.params.sessionId)});
+    case 'session/start': {
+      const id = crypto.randomUUID();
+      fs.writeFileSync(path.join(dir, id + '.jsonl'), '');
+      return respond(request.id, {session:session(id)});
+    }
+    case 'turn/start': {
+      const turnId = request.params.commandId;
+      const log = path.join(dir, request.params.sessionId + '.jsonl');
+      fs.appendFileSync(path.join(dir, 'inputs'), JSON.stringify(request.params) + '\\n');
+      const run = event => record(log, {payload_type:'runtime.session', payload:{kind:'run', run_id:turnId, event}});
+      run({kind:'started'});
+      respond(request.id, {commandId:turnId, turnId, status:'accepted', disposition:'started', startedNewTurn:true});
+      const params = {sessionId:request.params.sessionId, turnId};
+      send('item/completed', {...params, item:{kind:'userMessage', turnId, text:'original'}});
+      if (process.env.MUSE_TEST_MODE === 'quota') {
+        record(log, {payload_type:'runtime.session', payload:{kind:'task', run_id:turnId, event:{kind:'status',
+          details:{facets:[{kind:'external_attempt', http_status:429, error_kind:'tier_limit'}]}}}});
+        run({kind:'terminal', terminal:'failed'});
+        return send('turn/completed', {...params, terminal:'failed', error:{kind:'modelError',
+          message:'API error 429 [request_id=fixture]: Subscription quota exhausted. Your usage window resets at 2026-12-07T00:00:00Z. (rate_limit_error)'}});
+      }
+      run({kind:'model_completed', usage:{input_tokens:Number(process.env.MUSE_TEST_TOKENS ?? 1000)}});
+      run({kind:'terminal', terminal:'completed'});
+      send('item/completed', {...params, item:{kind:'agentMessage', messagePhase:'finalAnswer', turnId, text:'Fixture reply.'}});
+      return send('turn/completed', {...params, terminal:'completed'});
+    }
+    default: process.exit(42);
+  }
+});
+`, { mode: 0o700 });
+  return fixture;
+}
+
+test('Muse reports a quota refusal before work as a bound resume point', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'muse-quota-bound-'));
+  try {
+    const binary = await fixtureHost(dir);
+    const options = { binary, cwd: dir, provider: 'meta', model: 'muse-wonder-1.0-contributor', timeoutMs: 5000,
+      beforeSubmit: () => true };
+    const first = await runMuseTurn({ ...options, env: {}, commandId: museCommandId(), text: 'Create history' });
+    assert.equal(first.phase, 'completed', first.reason);
+    const commandId = museCommandId();
+    const limited = await runMuseTurn({ ...options, env: { MUSE_TEST_MODE: 'quota' }, commandId,
+      nativeSessionId: first.sessionId, text: 'Refused original' });
+    assert.deepEqual(limited, {
+      phase:'subscription_limited', reason:'quota_exhausted', sessionId:first.sessionId, commandId,
+      nativeTurn:commandId, terminalObserved:true, workObserved:false, quotaResumeBound:true, steerSubmitted:[],
+      limit:{window:'provider_tier', resets_at:1796601600},
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Muse starts a fresh seeded session when the retained context exceeds the threshold', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'muse-lean-resume-'));
+  try {
+    const binary = await fixtureHost(dir);
+    const submitted = [];
+    const options = { binary, cwd: dir, provider: 'meta', model: 'muse-wonder-1.0-contributor', timeoutMs: 5000,
+      beforeSubmit: selected => { submitted.push(selected); return true; } };
+    const first = await runMuseTurn({ ...options, env: { MUSE_TEST_TOKENS: '200000' },
+      commandId: museCommandId(), text: 'Large history' });
+    assert.equal(first.phase, 'completed', first.reason);
+    const text = 'Checkpoint: the guitar round is half done.';
+    const leanResume = { thresholdTokens: 120_000, seed: { sha256: createHash('sha256').update(text).digest('hex'), text } };
+
+    // Below the threshold the retained session continues.
+    const small = await runMuseTurn({ ...options, env: { MUSE_TEST_TOKENS: '1000' }, commandId: museCommandId(),
+      nativeSessionId: first.sessionId, text: 'Small turn', leanResume: { ...leanResume, thresholdTokens: 300_000 } });
+    assert.equal(small.phase, 'completed', small.reason);
+    assert.equal(small.sessionId, first.sessionId);
+    assert.equal(small.leanResume, undefined);
+
+    const grow = await runMuseTurn({ ...options, env: { MUSE_TEST_TOKENS: '250000' }, commandId: museCommandId(),
+      nativeSessionId: first.sessionId, text: 'Grow the context' });
+    assert.equal(grow.sessionId, first.sessionId);
+    const hostsBefore = (await readFile(join(dir, 'hosts'), 'utf8')).split('\n').filter(Boolean).length;
+    const commandId = museCommandId();
+    const lean = await runMuseTurn({ ...options, env: {}, commandId, nativeSessionId: first.sessionId,
+      text: 'Continue the guitar round', leanResume });
+    assert.equal(lean.phase, 'completed', lean.reason);
+    assert.notEqual(lean.sessionId, first.sessionId);
+    const receipt = { previousNativeSessionId: first.sessionId, contextTokens: 250_000, thresholdTokens: 120_000,
+      seedSha256: leanResume.seed.sha256 };
+    assert.deepEqual(lean.leanResume, receipt);
+    assert.deepEqual(submitted.at(-1), { sessionId: lean.sessionId, commandId, leanResume: receipt });
+    // A second host started the fresh session; the old log is untouched.
+    const hostsAfter = (await readFile(join(dir, 'hosts'), 'utf8')).split('\n').filter(Boolean).length;
+    assert.equal(hostsAfter - hostsBefore, 2);
+    const inputs = (await readFile(join(dir, 'inputs'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    const sent = inputs.at(-1).input[0].text;
+    assert.ok(sent.startsWith('[Gateway continuity block sha256:' + leanResume.seed.sha256 + ']\n'), sent);
+    assert.ok(sent.includes(text) && sent.endsWith('[end Gateway continuity block]\n\nContinue the guitar round'), sent);
+    assert.equal(await lastPromptTokens(join(dir, first.sessionId + '.jsonl')), 250_000);
+
+    await assert.rejects(runMuseTurn({ ...options, env: {}, commandId: museCommandId(), text: 'No session to slim',
+      leanResume }), TypeError);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

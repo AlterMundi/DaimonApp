@@ -112,6 +112,9 @@ pub(crate) fn album_text<'a>(captions: impl IntoIterator<Item = &'a str>) -> Str
 /// Instruction, window, reset, Gateway session and pinned native session of a due quota cut.
 pub(crate) type DueClaudeQuota = (String, String, i64, i64, String);
 
+/// Instruction, reset, Gateway session and pinned native session of a due Muse quota refusal.
+pub(crate) type DueMuseQuota = (String, i64, i64, String);
+
 fn newer_quota_original_on(conn: &Connection, id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM interaction_instructions prior
@@ -155,7 +158,7 @@ pub(super) fn quota_continuation_allowed_on(
          JOIN conversation_entry_generations g ON g.session_id=cut.session_id
            AND cut.execution_generation=g.generation
          WHERE prior.id=?1 AND prior.session_id=?2 AND prior.phase IN ('rejected','uncertain')
-           AND cut.status='failed' AND cut.execution_harness='claude'
+           AND cut.status='failed' AND cut.execution_harness IN ('claude','muse')
            AND json_extract(prior.doc,'$.quota_recovery.claim')=?4
            AND (CASE WHEN json_type(prior.doc,'$.quota_recovery.arm')='object'
               THEN EXISTS(SELECT 1 FROM turns pin
@@ -682,6 +685,219 @@ impl Store {
         if failover {
             tx.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.failover',json('true')) WHERE id=?1",
                 [id])?;
+        }
+        tx.commit()?;
+        Ok(Some(next))
+    }
+
+    /// The latest bound Muse quota refusal of this topic whose reset has
+    /// passed, for one model-free capacity observation. At most four
+    /// observations, five minutes apart, within a day after the reset.
+    pub(crate) fn due_muse_quota(
+        &self,
+        key: SessionKey,
+        human: i64,
+        profile: &str,
+    ) -> Result<Option<DueMuseQuota>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if super::stopping::fenced_on(&tx, key)? || super::maintenance_writer_held_on(&tx, key)? {
+            return Ok(None);
+        }
+        let now = Utc::now().timestamp();
+        let candidate: Option<DueMuseQuota> = tx
+            .query_row(
+                "SELECT i.id,json_extract(i.doc,'$.subscription_limit.resets_at'),s.id,t.native_thread_id
+             FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
+             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=s.id
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
+               AND i.phase='rejected' AND t.status='failed' AND t.execution_harness='muse'
+               AND t.native_thread_id IS NOT NULL
+               AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
+               AND json_extract(i.doc,'$.quota_recovery.profile')=?4
+               AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<4
+               AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-300
+               AND json_extract(i.doc,'$.subscription_limit.window')='provider_tier'
+               AND json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5-86400 AND ?5
+               AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
+                   JOIN interaction_sources x ON x.id=newer.input_id
+                   WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
+                     AND (x.channel='conversation' OR x.channel LIKE 'telegram:%'))
+             ORDER BY i.sequence DESC LIMIT 1",
+                params![key.chat_id, key.thread_id, human, profile, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((id, _, _, _)) = &candidate {
+            if newer_quota_original_on(&tx, id)? {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,
+                '$.quota_recovery.probes',coalesce(json_extract(doc,'$.quota_recovery.probes'),0)+1,
+                '$.quota_recovery.last_probe',?2) WHERE id=?1",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(candidate)
+    }
+
+    /// Claim the one continuation of a bound Muse quota refusal after its
+    /// reset and a verified capacity observation. Earlier refusals of the same
+    /// window that nothing accepted since are carried in the same turn, oldest
+    /// first, and claimed with it. Nothing is replayed: the continuation is a
+    /// new attributed turn that quotes the retained originals as history.
+    pub(crate) fn claim_muse_quota(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        key: SessionKey,
+        id: &str,
+        profile: &str,
+        reset: i64,
+    ) -> Result<Option<Instruction>> {
+        const ORIGINAL_BYTES: usize = 3 * 1024;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(prior) = super::interaction::instruction_on(&tx, id, cfg.human_id)? else {
+            return Ok(None);
+        };
+        let (Some(native), Some(epoch)) = (&prior.native_thread, &prior.admission_epoch) else {
+            return Ok(None);
+        };
+        let Some((engine, worker)) = cfg
+            .portable_route(key)
+            .filter(|(engine, _)| *engine == crate::interaction::ForegroundEngine::Muse)
+        else {
+            return Ok(None);
+        };
+        if prior.target != key
+            || !cfg.muse_quota_resume(key.thread_id)
+            || super::stopping::fenced_on(&tx, key)?
+            || super::maintenance_writer_held_on(&tx, key)?
+            || newer_quota_original_on(&tx, id)?
+            || !current_on(&tx, &prior, &self.instance_id)?
+        {
+            return Ok(None);
+        }
+        let now = Utc::now().timestamp();
+        let eligible = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
+             JOIN sessions s ON s.id=i.session_id AND t.session_id=s.id
+             JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
+             WHERE i.id=?1 AND i.phase='rejected' AND t.status='failed'
+               AND t.execution_harness='muse' AND t.native_thread_id=?3 AND s.busy=0
+               AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
+               AND json_extract(i.doc,'$.quota_recovery.profile')=?4
+               AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30
+               AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
+               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5
+               AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
+                   JOIN interaction_sources x ON x.id=newer.input_id
+                   WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
+                     AND (x.channel='conversation' OR x.channel LIKE 'telegram:%')))",
+            params![id, prior.local_turn, native, profile, reset, now],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !eligible || !(now - 86400..=now).contains(&reset) {
+            return Ok(None);
+        }
+        let earlier = {
+            let mut query = tx.prepare(
+                "SELECT i.id FROM interaction_instructions i
+                 JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=i.session_id
+                 WHERE i.session_id=?1 AND i.sequence<?2 AND i.phase='rejected'
+                   AND t.status='failed' AND t.execution_harness='muse'
+                   AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
+                   AND json_extract(i.doc,'$.quota_recovery.profile')=?3
+                   AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
+                   AND json_extract(i.doc,'$.subscription_limit.resets_at')=?4
+                   AND NOT EXISTS(SELECT 1 FROM interaction_instructions mid
+                     WHERE mid.session_id=i.session_id AND mid.sequence>i.sequence
+                       AND mid.sequence<?2 AND mid.phase<>'rejected')
+                 ORDER BY i.sequence DESC LIMIT 3",
+            )?;
+            let mut ids = query
+                .query_map(
+                    params![prior.target_session, prior.sequence, profile, reset],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.reverse();
+            ids
+        };
+        let mut originals = Vec::new();
+        for covered in earlier.iter().map(String::as_str).chain([id]) {
+            let source = super::routing::source_on(&tx, covered, cfg.human_id)?;
+            let mut text = source.text;
+            if text.len() > ORIGINAL_BYTES {
+                let mut cut = ORIGINAL_BYTES;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+                text.push_str(" [...]");
+            }
+            originals.push(text);
+        }
+        let retained = if let [only] = originals.as_slice() {
+            format!("Original paired human text, retained as history:\n\n{only}")
+        } else {
+            let mut listed =
+                String::from("Original paired human texts, oldest first, retained as history:");
+            for (index, text) in originals.iter().enumerate() {
+                listed.push_str(&format!("\n\n[{}] {text}", index + 1));
+            }
+            listed
+        };
+        let text = format!(
+            "The Muse subscription quota reset has been verified. Continue the exact retained task \
+             below in this topic. The prior turn ended on the subscription quota before any native work. \
+             {retained}"
+        );
+        let origin = super::routing::source_on(&tx, id, cfg.human_id)?.origin;
+        let source = SourceInput {
+            channel: "local-quota-recovery".into(),
+            event_id: Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("muse-quota:{id}:{reset}").as_bytes(),
+            )
+            .to_string(),
+            update_id: None,
+            human_id: cfg.human_id,
+            target_sessions: vec![prior.target_session],
+            origin,
+            text,
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let author = json!({"kind":"quota_recovery","authorized_human":cfg.human_id,
+            "original_instruction":id,"pinned_native_session":native,"profile":profile,
+            "observed_reset":reset,"harness":"muse","carried_instructions":earlier});
+        let (next, fresh) = super::interaction::admit_local_session_on(
+            &tx,
+            &source,
+            key,
+            crate::interaction::RequestRelation::Context(prior.requests.clone()),
+            &self.instance_id,
+            Some((engine, &worker.transport.source, worker.agy_cli)),
+            epoch,
+        )?;
+        anyhow::ensure!(fresh, "Quota continuation already exists");
+        crate::interaction::portable_handoff_packet(&next, &author)?;
+        tx.execute(
+            "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+            params![next.input_id, author.to_string()],
+        )?;
+        for claimed in earlier.iter().map(String::as_str).chain([id]) {
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.claim',?2) WHERE id=?1",
+                params![claimed, next.id],
+            )?;
         }
         tx.commit()?;
         Ok(Some(next))
@@ -2918,10 +3134,37 @@ impl Store {
         {
             return Ok(false);
         }
-        if crate::store::topic_native_predecessor_on(&tx, local)?
-            .is_some_and(|previous| previous != native)
+        // A verified Muse lean start names the exact predecessor it leaves
+        // as history; any other change of native session is refused.
+        let lean = prepared["lean_resume"]
+            .as_object()
+            .filter(|_| harness == Harness::Muse);
+        if let Some(previous) = crate::store::topic_native_predecessor_on(&tx, local)?
+            && previous != native
+            && lean.and_then(|lean| lean["previous_native_session"].as_str())
+                != Some(previous.as_str())
         {
             return Ok(false);
+        }
+        if let Some(lean) = lean {
+            anyhow::ensure!(
+                lean["previous_native_session"].as_str() != Some(native),
+                "A lean start must open a different native session"
+            );
+            tx.execute(
+                "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
+                 VALUES(?1,'muse_lean_resume',?2,?3)",
+                params![
+                    current.human_id,
+                    json!({"session":{"chat_id":current.target.chat_id,"thread_id":current.target.thread_id},
+                        "instruction":current.id,"local_turn":local,"native_session":native,
+                        "previous_native_session":lean["previous_native_session"],
+                        "context_tokens":lean["context_tokens"],"threshold_tokens":lean["threshold_tokens"],
+                        "seed_sha256":lean["seed_sha256"]})
+                    .to_string(),
+                    now_string()
+                ],
+            )?;
         }
         if paired_host_access
             && super::routing::source_on(&tx, &current.id, current.human_id)?
@@ -4554,9 +4797,14 @@ impl Store {
                          SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?2,'turn',?3)) WHERE id=?1",
                         params![input.id, native, local],
                     )?;
+                    let muse = current
+                        .target_execution
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness == Harness::Muse);
                     if before_work
                         && let Some(profile) = outcome["gatewayQuotaRecoveryProfile"].as_str()
-                        && matches!(limit.window.as_deref(), Some("five_hour" | "seven_day"))
+                        && (matches!(limit.window.as_deref(), Some("five_hour" | "seven_day"))
+                            || (muse && limit.window.as_deref() == Some("provider_tier")))
                         && limit
                             .resets_at
                             .is_some_and(|reset| reset > Utc::now().timestamp())
@@ -5050,6 +5298,318 @@ mod tests {
                 .as_deref(),
             Some("console_writer_busy")
         );
+    }
+
+    #[test]
+    fn muse_quota_refusal_before_work_is_continued_once_with_every_refused_original() {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,"muse_quota_resume_topics":[7],
+            "targets":[{"topic_id":7,"name":"Muse","harness":"muse"},
+                       {"topic_id":9,"name":"Notes","harness":"codex"}],
+            "muse_foreground":{"interaction_direct":true,"worker_command":["/fixture/muse"],
+                "lean_resume_tokens":120000,
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.muse_quota_resume(7));
+        assert!(
+            !cfg.muse_quota_resume(1),
+            "the integrating entry is never selected"
+        );
+        assert!(
+            !cfg.muse_quota_resume(9),
+            "only Muse-routed topics are selected"
+        );
+        assert_eq!(cfg.muse_quota_resume_candidates(), vec![7]);
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "018f0000-0000-7000-8000-00000000a001";
+        let workspace = session.cwd.to_str().unwrap().to_owned();
+        let command = |n: u8| format!("018f0000-0000-7000-8000-0000000c00{n:02x}");
+        let admit = |update: i64, text: &str| {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update + 1),
+                },
+                text: text.into(),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update + 1,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                [update],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+            drop(conn);
+            let (input, _) = store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Muse, &worker.transport.source, false),
+                    None,
+                )
+                .unwrap();
+            let request = TurnRequest {
+                session_key: key,
+                from_user_id: 100,
+                prompt: text.into(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            let (local, _) = store
+                .begin_routed_portable(&input, &request)
+                .unwrap()
+                .unwrap();
+            (input, local)
+        };
+        let reset = Utc::now().timestamp() + 3600;
+        let refuse = |input: &Instruction, local: i64, n: u8| {
+            assert!(
+                store
+                    .expose_routed_portable(
+                        input,
+                        local,
+                        &owner,
+                        &json!({"native_session_id":native,"adapter":"msp","workspace":workspace,
+                            "native_command_id":command(n)}),
+                        false,
+                        Default::default()
+                    )
+                    .unwrap()
+            );
+            store
+                .finish_routed_portable(
+                    input,
+                    local,
+                    &json!({"phase":"subscription_limited","reason":"quota_exhausted",
+                        "sessionId":native,"commandId":command(n),"nativeTurn":command(n),
+                        "limit":{"window":"provider_tier","resets_at":reset},
+                        "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
+                        "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"muse:fixture"}),
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        let (first, first_turn) = admit(41, "Finish the guitar round.");
+        refuse(&first, first_turn, 1);
+        let (second, second_turn) = admit(45, "Also report the interference overlaps.");
+        refuse(&second, second_turn, 2);
+        for input in [&first, &second] {
+            let (phase, profile, limit): (String, Option<String>, Option<i64>) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT phase,json_extract(doc,'$.quota_recovery.profile'),
+                        json_extract(doc,'$.subscription_limit.resets_at')
+                     FROM interaction_instructions WHERE id=?1",
+                    [&input.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            // A refusal before work is a definite rejection, not an uncertain effect.
+            assert_eq!(
+                (phase.as_str(), profile.as_deref(), limit),
+                ("rejected", Some("muse:fixture"), Some(reset))
+            );
+        }
+        // Nothing is due before the reset.
+        assert!(
+            store
+                .due_muse_quota(key, 100, "muse:fixture")
+                .unwrap()
+                .is_none()
+        );
+        let passed = Utc::now().timestamp() - 60;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit.resets_at',?1)
+                 WHERE session_id=?2",
+                params![passed, session.id],
+            )
+            .unwrap();
+        assert!(
+            store
+                .due_muse_quota(key, 100, "another-profile")
+                .unwrap()
+                .is_none()
+        );
+        let (due, due_reset, _, pinned) = store
+            .due_muse_quota(key, 100, "muse:fixture")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (due.as_str(), due_reset, pinned.as_str()),
+            (second.id.as_str(), passed, native)
+        );
+        // The next observation waits five minutes.
+        assert!(
+            store
+                .due_muse_quota(key, 100, "muse:fixture")
+                .unwrap()
+                .is_none()
+        );
+        let next = store
+            .claim_muse_quota(&cfg, key, &due, "muse:fixture", passed)
+            .unwrap()
+            .unwrap();
+        assert!(
+            next.text
+                .contains("The Muse subscription quota reset has been verified.")
+        );
+        assert!(
+            next.text.contains("[1] Finish the guitar round."),
+            "{}",
+            next.text
+        );
+        assert!(
+            next.text
+                .contains("[2] Also report the interference overlaps.")
+        );
+        let author = store.interaction_author(&next.id, 100).unwrap().unwrap();
+        assert_eq!(author["kind"], "quota_recovery");
+        assert_eq!(author["original_instruction"], second.id.as_str());
+        assert_eq!(author["carried_instructions"], json!([first.id]));
+        for input in [&first, &second] {
+            let claim: Option<String> = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT json_extract(doc,'$.quota_recovery.claim') FROM interaction_instructions WHERE id=?1",
+                    [&input.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(claim.as_deref(), Some(next.id.as_str()));
+        }
+        // One continuation per quota event.
+        assert!(
+            store
+                .claim_muse_quota(&cfg, key, &due, "muse:fixture", passed)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .due_muse_quota(key, 100, "muse:fixture")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::super::session_requests::session_input_allowed_on(
+                &store.conn.lock().unwrap(),
+                &next.id,
+                100
+            )
+            .unwrap()
+        );
+
+        // The continuation's lean start leaves the retained session as history.
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: next.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store
+            .begin_routed_portable(&next, &request)
+            .unwrap()
+            .unwrap();
+        let fresh = "018f0000-0000-7000-8000-00000000b002";
+        let lean = |previous: &str| {
+            json!({"native_session_id":fresh,"adapter":"msp","workspace":workspace,
+                "native_command_id":command(3),
+                "lean_resume":{"previous_native_session":previous,"context_tokens":200044,
+                    "threshold_tokens":120000,"seed_sha256":"a".repeat(64)}})
+        };
+        let receipts = || -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM audit_log WHERE action='muse_lean_resume'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let unexposed = |prepared: &Value| {
+            store
+                .expose_routed_portable(&next, local, &owner, prepared, false, Default::default())
+                .unwrap()
+        };
+        assert!(!unexposed(&lean("0a767c53-7740-4b98-8bab-f00b473602bb")));
+        let mut silent = lean(native);
+        silent.as_object_mut().unwrap().remove("lean_resume");
+        assert!(
+            !unexposed(&silent),
+            "another session needs the lean receipt"
+        );
+        assert_eq!(receipts(), 0);
+        assert!(unexposed(&lean(native)));
+        assert_eq!(receipts(), 1);
+        let thread: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT native_thread_id FROM turns WHERE id=?1",
+                [local],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(thread, fresh);
+        let conn = store.conn.lock().unwrap();
+        let exposed = super::super::interaction::instruction_on(&conn, &next.id, 100)
+            .unwrap()
+            .unwrap();
+        assert!(quota_continuation_allowed_on(&conn, &exposed, &author).unwrap());
     }
 
     #[test]

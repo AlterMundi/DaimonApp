@@ -763,6 +763,40 @@ pub(super) fn notice_held_original(shared: Arc<AppShared>, input: &Instruction, 
     notice(shared, input.origin.clone(), text.into());
 }
 
+/// Tell the human once per topic and quota window that the topic's own
+/// provider is out of subscription quota, when it is available again and
+/// whether Gateway continues the saved message by itself. Later refusals in
+/// the same window stay silent; a failed notice never affects the input.
+pub(super) fn notice_provider_quota(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    harness: crate::execution::Harness,
+    limit: &crate::interaction::SubscriptionLimit,
+    resumes: bool,
+) {
+    let key = format!(
+        "provider_quota_notice:{}:{}:{}:{}",
+        harness.name(),
+        input.target_session,
+        limit.window.as_deref().unwrap_or("unknown"),
+        limit.resets_at.unwrap_or_default()
+    );
+    let claimed = match shared.store.bot_state_value(&key) {
+        Ok(None) => shared.store.save_bot_state(&key, "\"noticed\"").is_ok(),
+        _ => false,
+    };
+    if !claimed {
+        return;
+    }
+    let text = super::provider_fallback::quota_wait_text(
+        shared.config.telegram.human_request_language,
+        harness,
+        limit.resets_at,
+        resumes,
+    );
+    notice(shared, input.origin.clone(), text);
+}
+
 fn claim_held_original_notice(store: &crate::store::Store, id: &str) -> bool {
     let key = format!("held_original_notice:{id}");
     match store.bot_state_value(&key) {

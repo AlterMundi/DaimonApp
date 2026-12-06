@@ -46,6 +46,45 @@ result to the original request and returns it to the caller. Visible handoff
 reports, outbound controller calls from Muse, mid-turn steering and Matrix
 messaging require separate adapter support.
 
+## Subscription quota
+
+Meta reports an exhausted Contributor subscription as `API error 429 ...
+Subscription quota exhausted. Your usage window resets at <UTC instant>`.
+The worker classifies that exact terminal as `subscription_limited` with
+`reason: "quota_exhausted"`, window `provider_tier` and the reset. It reads
+Muse's durable session log for the exact run: a run whose model request was
+refused (HTTP 429, `tier_limit`) with no completed model step, no tool effect
+and no native item other than the user message reports `workObserved: false`
+and `quotaResumeBound: true`. Any other evidence, or a missing log, reports
+`workObserved: true`, and Gateway keeps that result uncertain.
+
+Gateway records a bound refusal as rejected before work. It tells the paired
+human once per topic and quota window, in
+`telegram.human_request_language` from `dashboard/alert_lexicon.json`
+(`provider_quota_wait`), when Muse is available again (UTC). For topics in
+`[interaction] muse_quota_resume_topics` (a list or `"all"`), the existing
+recovery tick continues the work once after the reset: it observes the
+subscription with `--observe-capacity` (at most four times, five minutes
+apart, within a day), then admits one attributed `quota_recovery` turn that
+quotes the retained originals of that quota window as history. A newer human
+original supersedes it. Uncertain results are never replayed.
+
+## Lean resume
+
+`[interaction.muse_foreground] lean_resume_tokens = N` lets a topic whose
+retained native session has grown start a fresh one. On each turn that would
+resume a session, Gateway offers the threshold and a seed: the topic's
+`CONTINUITY.md` checkpoint, its Gateway goal and the latest completed
+exchanges (at most 24 KiB). The worker resumes the session, reads the prompt
+tokens of its latest completed model step from the durable log, and only when
+they reach the threshold opens a new host and a new session. The standing
+identity stays at the system rank, and the seed is placed before the original
+as a `[Gateway continuity block]`. `prepare_submission` carries the
+`leanResume` receipt. Gateway accepts the new session only for the exact
+offered predecessor, threshold and seed, and records `muse_lean_resume` in
+the audit log in the same transaction. The previous native session stays on
+disk as history; nothing is deleted.
+
 ## Standing identity
 
 A selected standing identity reaches Muse as `run.system_prompt_append`, the

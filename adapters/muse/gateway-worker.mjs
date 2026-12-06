@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
-import { museCommandId, observeMuseCapacity, runMuseTurn, validSystemPromptAppend } from './turn.mjs';
+import { museCommandId, observeMuseCapacity, runMuseTurn, validLeanResume, validSystemPromptAppend } from './turn.mjs';
 
 const schema = 'daimon-gateway.muse-turn/v1';
 
@@ -40,8 +40,11 @@ async function main() {
     const start = (await pipe.next()).value;
     if (!closed(start, ['schema', 'type', 'inputId', 'sessionId', 'text', 'body',
       'workspace', 'resumeNativeSessionId',
-      ...(Object.hasOwn(start ?? {}, 'standingIdentity') ? ['standingIdentity'] : [])])
+      ...(Object.hasOwn(start ?? {}, 'standingIdentity') ? ['standingIdentity'] : []),
+      ...(Object.hasOwn(start ?? {}, 'leanResume') ? ['leanResume'] : [])])
       || (start.standingIdentity !== undefined && !validSystemPromptAppend(start.standingIdentity))
+      || (start.leanResume !== undefined
+        && (start.resumeNativeSessionId === null || !validLeanResume(start.leanResume)))
       || start.schema !== schema || start.type !== 'start'
       || !UUID.test(start.inputId) || !UUID.test(start.sessionId)
       || typeof start.workspace !== 'string' || !isAbsolute(start.workspace)
@@ -55,11 +58,11 @@ async function main() {
       ...profile, cwd: start.workspace, nativeSessionId: start.resumeNativeSessionId ?? undefined,
       env: { HOME: profile.home, PATH: '/usr/bin:/bin' }, text: start.text,
       commandId: museCommandId(), signal: stop.signal, timeoutMs: 15 * 60 * 1_000,
-      systemPromptAppend: start.standingIdentity,
-      async beforeSubmit({ sessionId, commandId }) {
+      systemPromptAppend: start.standingIdentity, leanResume: start.leanResume,
+      async beforeSubmit({ sessionId, commandId, leanResume }) {
         await writeFrame(process.stdout, {
           ...correlation, type: 'prepare_submission', nativeSessionId: sessionId,
-          workspace: start.workspace, commandId, longTurn: true,
+          workspace: start.workspace, commandId, longTurn: true, ...(leanResume ? { leanResume } : {}),
         }, stop.signal);
         const decision = (await pipe.next()).value;
         return decision?.schema === schema && decision.type === 'submission_decision'
