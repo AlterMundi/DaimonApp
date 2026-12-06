@@ -1028,12 +1028,12 @@ impl App {
             )
             .await;
         }
-        // A Claude-served general takes Telegram text through its Claude route;
-        // commands and attachments keep their existing handlers.
+        // A Claude-served general takes Telegram text through its Claude route,
+        // and /goal as Claude's native goal command (as routed Claude topics
+        // do); other commands and attachments keep their existing handlers.
         if direct_human_text
             && !forwarded
             && !message.has_own_attachment()
-            && !text.trim_start().starts_with('/')
             && general::claude(&self.shared, topic_key).is_some()
             && self
                 .shared
@@ -1042,9 +1042,19 @@ impl App {
                 .as_ref()
                 .is_some_and(|cfg| cfg.human_id == from.id)
         {
-            conversation_inputs::submit_general_telegram(self, from.id, update.update_id, text)
-                .await?;
-            return Ok(());
+            // Boxed: keeps this large update future's own frame unchanged.
+            if Box::pin(general::take_telegram(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                update.update_id,
+                text,
+            ))
+            .await?
+            {
+                return Ok(());
+            }
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {
             return Ok(());

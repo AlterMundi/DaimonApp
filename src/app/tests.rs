@@ -4862,6 +4862,41 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     assert_eq!(status["deliveries"][0]["phase"], "delivered");
 }
 
+/// Switching the general back to Codex keeps Telegram /goal on its Codex goal
+/// RPC: no Claude forwarding and no Claude original.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_general_keeps_telegram_goal_on_the_codex_goal_rpc() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config =
+        cold_interaction_config(root.path().join("codex.sqlite"), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.general_harness = Some(crate::execution::Harness::Codex);
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config).await.unwrap();
+    assert!(general::claude(&app.shared, entry).is_none());
+    assert!(goals::portable_goal_unavailable(&app.shared, entry).is_none());
+    for text in [
+        "/goal",
+        "/goal Ship it",
+        "/goal clear",
+        "/goal pause",
+        "/goal resume",
+    ] {
+        assert_eq!(
+            general::telegram_goal(&app.shared, entry, text),
+            None,
+            "{text}"
+        );
+    }
+    assert!(
+        conversation_inputs::submit_general_telegram(&app, 100, 7001, "/goal Ship it")
+            .await
+            .is_err()
+    );
+}
+
 /// A fresh Claude-served general (no Codex thread) gets a stable binding
 /// anchor at startup, takes Telegram text through its Claude route once per
 /// update, and echoes its own exchanges and duty deliveries with attribution.

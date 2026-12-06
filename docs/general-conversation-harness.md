@@ -74,8 +74,12 @@ and name the general's topic and workspace as above.
 - The mandatory echo of a completed Claude exchange is one pair: the
   attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
-- Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
-  the controller's `goal` operation.
+- A paired human's Telegram `/goal` in a Claude-served general is Claude's
+  native goal command, as in a routed Claude topic: `/goal <condition>` sets
+  it, `/goal` shows its status and `/goal clear` ends it. Each is one
+  original of the general's Claude route (id from the update, never resent).
+  `/goal pause` and `/goal resume` are answered without submission. A Codex
+  general keeps its Codex goal RPC.
 
 Role contract: [integrator-role-contract.md](integrator-role-contract.md). Boot:
 [daimon-boot-checklist.md](daimon-boot-checklist.md). Cut-over and rollback:
@@ -98,8 +102,8 @@ both binding identities, routed returns across a restart, switch back to Codex).
 
 ## Remaining gaps
 
-Steer of a running Claude turn, voice and files to the general, and Telegram
-`/goal` forwarding.
+Steer of a running Claude turn (so `/goal clear` waits behind a running goal
+turn), `/goal pause`/`resume` in the general, and voice and files to the general.
 
 After an `uncertain` delivery (a restart while the worker held the input) the
 general's native session cannot be continued automatically: the next delivery
