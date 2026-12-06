@@ -7,6 +7,7 @@ default_branch = "master"
 releases = "/srv/releases/daimon-gateway"           # <tag>/, current, previous, retired/, history.jsonl
 build_worktree = "/srv/worktrees/daimonapp-release-build"   # one reused detached worktree
 cargo_target = "/srv/build/daimonapp-release-target"        # one reused build output
+toolchain_bin = "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin"   # optional: pinned toolchain
 unit = "compaii-telegram.service"
 teledaimon_unit = "compaii-teledaimon.service"
 selector = "/srv/gateway-selector/select.py"         # the host's supported rolling selector (--roll)

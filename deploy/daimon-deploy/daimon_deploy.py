@@ -510,8 +510,11 @@ class Gateway:
                 raise Refused(f"build worktree {tree} has local changes")
             git(str(tree), "checkout", "-q", "--detach", commit)
         log(f"building {tag} ({commit[:8]}) in {tree}")
+        build_env = {"CARGO_TARGET_DIR": str(target_dir)}
+        if self.cfg.get("toolchain_bin"):  # the pinned rust-toolchain.toml channel, when rustup is not on PATH
+            build_env["PATH"] = self.cfg["toolchain_bin"] + os.pathsep + os.environ.get("PATH", "")
         run([self.cfg.get("cargo", "cargo"), "build", "--locked", "--release"], cwd=str(tree), timeout=7200,
-            env={"CARGO_TARGET_DIR": str(target_dir)}, capture=False)
+            env=build_env, capture=False)
         staging = self.releases / f".{tag}.staging"
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
@@ -522,7 +525,7 @@ class Gateway:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
             tar.extractall(staging, filter="data")
         self.render_into(staging, release)
-        rustc = run(["rustc", "--version"], cwd=str(tree), check=False).stdout.strip()
+        rustc = run(["rustc", "--version"], cwd=str(tree), env=build_env, check=False).stdout.strip()
         meta = {"component": "daimon-gateway", "tag": tag, "commit": commit, "branch": self.branch,
                 "sha256": sha256(staging / "daimon-gateway"), "built_at": now_iso(), "rustc": rustc,
                 "profile_sha256": sha256(staging / "gateway.toml")}
