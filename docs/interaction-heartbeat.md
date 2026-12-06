@@ -575,7 +575,8 @@ lane/global resume controls; pause the Reports lane to stop this review while
 preserving Messaging.
 
 The contract contains the actual retained `purpose` (`input_ref` and `channel`),
-`reports` (the existing exact owner-file/JSON-pointer contract),
+`reports` (the existing exact owner-file/JSON-pointer contract, at most sixteen
+sources, each keeping its own stable `report:ID` cursor when others are added),
 `interval_seconds` (900 through3600), `max_checks` (1 through96) and
 `expires_at_unix_ms` (future and within24hours). Select milestone/blocker fields,
 excluding a report's changing clock. This is deterministic source observation;
@@ -741,8 +742,8 @@ requires current lane, source, native admission and resource checks.
 ### Additional periodic purposes in Reports
 
 `heartbeat select-review-task GENERATION TASK_JSON` selects up to four bounded
-periodic tasks on the existing production review. It does not replace its eight
-report sources, original purpose, cadence, next check, counters or funding.
+periodic tasks on the existing production review. It does not replace its
+(at most sixteen) report sources, original purpose, cadence, next check, counters or funding.
 The task contains `id`, `purpose` (actual retained input reference/channel),
 `purpose_revision` (empty on submission; the owner resolves it), and
 `instructions` (at most8000bytes). Exact same selection is idempotent; changing
