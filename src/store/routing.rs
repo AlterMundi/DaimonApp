@@ -185,6 +185,10 @@ pub(super) fn result_on(
         Some(author) if author["kind"] == "goal_continuation" => {
             super::gateway_goals::continuation_allowed_on(tx, &root, &author)?
         }
+        // A late packet is answered in its own topic, where the human wrote.
+        Some(author) if author["kind"] == super::late_originals::LATE_AUTHOR => {
+            super::late_originals::late_packet_allowed_on(tx, &root, &author)?
+        }
         _ => false,
     };
     let (body, claim) = worker_result(text);
@@ -397,7 +401,10 @@ pub(super) fn result_on(
                 )?;
             human_input = fresh && !pending && !already_completed;
         }
-        let internal = original_internal || (internal_input && !human_input);
+        // A late originals packet is the human's own (late) words: its answer
+        // belongs in the topic like an answer to the human.
+        let late_packet = quota_reply && request == root.id;
+        let internal = (original_internal && !late_packet) || (internal_input && !human_input);
         let authored = if internal {
             Some(request.clone())
         } else {

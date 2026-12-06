@@ -23,10 +23,21 @@ pub struct OriginalDeliveryConfig {
     /// RFC 3339 instant. Known-unsent originals captured since then are
     /// included; without it only those captured after first activation are.
     pub backfill_since: Option<String>,
+    /// Originals retained longer than this go to their session once, together,
+    /// as a late packet of historical context instead of live instructions.
+    #[serde(default = "original_delivery_late_after")]
+    pub late_after_seconds: u64,
+    /// The paired human's name in the late packet header.
+    #[serde(default)]
+    pub human_name: Option<String>,
 }
 
 fn original_delivery_enabled() -> bool {
     true
+}
+
+fn original_delivery_late_after() -> u64 {
+    30 * 60
 }
 
 fn original_delivery_interval() -> u64 {
@@ -39,6 +50,8 @@ impl Default for OriginalDeliveryConfig {
             enabled: original_delivery_enabled(),
             interval_seconds: original_delivery_interval(),
             backfill_since: None,
+            late_after_seconds: original_delivery_late_after(),
+            human_name: None,
         }
     }
 }

@@ -75,6 +75,7 @@ impl Store {
         &self,
         human: i64,
         captured_since: &str,
+        late_before: Option<&str>,
         limit: usize,
     ) -> Result<Vec<OriginalDeliveryCandidate>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -89,6 +90,9 @@ impl Store {
              WHERE i.phase='retained_unsent' AND {paired}
                AND (s.channel LIKE 'telegram:%' OR s.channel='conversation')
                AND julianday(s.created_at)>=julianday(?1)
+               -- Originals retained past the late threshold go in a late packet.
+               AND (?5 IS NULL OR julianday(s.created_at)>julianday(?5))
+               AND json_type(i.doc,'$.late_context') IS NULL
                AND json_extract(i.doc,'$.native_turn') IS NULL
                -- A missing native transcript cannot be restored with its context;
                -- the human selects /new and the original is not moved silently.
@@ -102,7 +106,13 @@ impl Store {
             paired = super::routing::PAIRED_ORIGINAL,
         ))?;
         let rows = stmt.query_map(
-            params![captured_since, human, now_string(), limit as i64],
+            params![
+                captured_since,
+                human,
+                now_string(),
+                limit as i64,
+                late_before
+            ],
             |row| {
                 Ok(OriginalDeliveryCandidate {
                     id: row.get(0)?,
@@ -230,7 +240,7 @@ impl Store {
             ) || p["message_id"].is_i64()
                 || p["sent_parts"].as_i64().is_some_and(|n| n > 0)
         });
-        Ok(json!({
+        let mut status = json!({
             "instruction": id,
             "reception": {"retained": true, "captured_at": captured, "channel": channel},
             "incorporation": {"state": incorporation, "phase": phase, "local_turn": local,
@@ -238,7 +248,13 @@ impl Store {
             "publication": {"state": if published {"published"} else if accepted {"pending"} else {"not_started"},
                 "receipts": publications},
             "gateway_recovery": attempt_on(&conn, id)?,
-        }))
+        });
+        drop(conn);
+        // An original delivered in a late packet reports that receipt.
+        if let Some(late) = self.late_context_status(id)? {
+            status["late_context"] = late;
+        }
+        Ok(status)
     }
 }
 
@@ -362,7 +378,7 @@ mod tests {
             );
         }
 
-        let due = store.original_delivery_candidates(100, &before, 16)?;
+        let due = store.original_delivery_candidates(100, &before, None, 16)?;
         let ids: Vec<_> = due.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, [first.id.as_str(), second.id.as_str()]);
         assert!(
@@ -373,12 +389,12 @@ mod tests {
         let later = (Utc::now() + Duration::hours(1)).to_rfc3339();
         assert!(
             store
-                .original_delivery_candidates(100, &later, 16)?
+                .original_delivery_candidates(100, &later, None, 16)?
                 .is_empty()
         );
         assert!(
             store
-                .original_delivery_candidates(101, &before, 16)?
+                .original_delivery_candidates(101, &before, None, 16)?
                 .is_empty()
         );
 
@@ -386,7 +402,7 @@ mod tests {
         let receipt =
             store.original_delivery_attempt(&first.id, "waiting_for_receiver:retained_unsent")?;
         assert_eq!(receipt["attempts"], 1);
-        let due = store.original_delivery_candidates(100, &before, 16)?;
+        let due = store.original_delivery_candidates(100, &before, None, 16)?;
         assert_eq!(
             due.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             [second.id.as_str()]
@@ -404,7 +420,7 @@ mod tests {
                 (Utc::now() - Duration::seconds(1)).to_rfc3339()
             ],
         )?;
-        let due = store.original_delivery_candidates(100, &before, 16)?;
+        let due = store.original_delivery_candidates(100, &before, None, 16)?;
         assert_eq!(due[0].id, first.id);
         assert_eq!(due[0].attempts, 2);
 
@@ -416,7 +432,7 @@ mod tests {
         )?;
         assert!(
             store
-                .original_delivery_candidates(100, &before, 16)?
+                .original_delivery_candidates(100, &before, None, 16)?
                 .iter()
                 .all(|c| c.id != second.id)
         );

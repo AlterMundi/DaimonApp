@@ -79,6 +79,56 @@ paused is delivered as ordinary input and the goal stays paused.
 projects it again after the advertised wait. A lost response after a possible
 send stays `uncertain` and is never blindly repeated.
 
+## Late originals packet
+
+Nicolás decided (original b267b385, addition 44c28f4c) that an original which
+reaches its session too late is history, not a live instruction. Originals
+retained longer than `late_after_seconds` (default 30 minutes), and the
+backlog captured before automatic delivery began, are delivered to their
+session **once**, together, as one attributed packet. They are never submitted
+one by one afterwards.
+
+The packet header is written in the human's language
+(`[telegram] human_request_language`) and names the human
+(`[interaction.original_delivery] human_name`). It says that the messages did
+not arrive on time and may be completely out of date; that only what can still
+have a real effect on the present matters; that anything in conflict with what
+was changed or decided later, including later instructions in the same
+conversation, does not apply; and that stop or pause orders in it are history.
+It asks the session to (1) review which messages look like things genuinely
+lost on the way (requests, decisions, ideas still relevant), (2) incorporate
+them into its roadmap or project plan (the topic's roadmap or the relevant
+compaii-goals document) and (3) if anything is unclear, open the question with
+the human in the same conversation or send it to the Integradora (the general
+conversation); the session chooses. The messages follow in capture order with
+their original UTC capture time.
+
+- **Admission.** The packet is a Gateway-authored input on channel
+  `local-late-originals` with author kind `late_originals`, admitted through
+  the ordinary local-session path to a portable topic. Stop fences and
+  maintenance holds skip the topic; a busy session takes it at the next
+  boundary through the existing queue or steer rules. Its answer is a reply in
+  the same topic to the latest carried Telegram message.
+- **Receipts.** Each carried original keeps its phase (`retained_unsent`) and
+  gains `$.late_context` (packet, packet instruction, admission time, state
+  `delivered_as_late_context`). `input delivery ORIGINAL` shows it with the
+  packet's phase and whether the session incorporated it. Packets are recorded
+  in `late_original_packets`.
+- **Never live.** An original with a receipt is excluded from the live delivery
+  loop, from later packets and from owner recovery. A known-unsent packet is
+  requeued with the same 15 s to 10 min backoff; an uncertain packet is never
+  replayed.
+- **Backlog.** The owner runs it once on the local socket:
+  `--control CONFIG input late-originals preview [TOPIC]` lists what would be
+  delivered (read-only, time and first line per message);
+  `input late-originals deliver [TOPIC]` admits the packets and reports, per
+  topic, how many originals were delivered. Repeating it delivers nothing
+  again. Topics that are no longer enrolled or are not portable are reported
+  and left untouched.
+- **Size.** A packet stays within the portable packet limit; a very long
+  message is shortened inside the packet (the original stays retained) and a
+  very large backlog is split into consecutive packets.
+
 ## Limits
 
 - **No history backfill by default.** Automatic delivery covers originals
@@ -104,6 +154,10 @@ send stays `uncertain` and is never blindly repeated.
   - a voice original;
   - a busy receiver (no interruption);
   - a definite 429 on the reply.
+- `tests/late_originals_io.py` drives the real binary: a pre-activation
+  backlog delivered by the owner command as one packet (header contract,
+  capture order, receipts, idempotent), a live original retained past the
+  threshold delivered once as a late packet, and no replay after restart.
 
   In each case the reply arrives without a second human message, and the native
   submission happens exactly once.

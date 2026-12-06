@@ -47,6 +47,7 @@ mod matrix;
 mod merging;
 mod model_selection;
 pub(crate) use model_selection::valid_model_label;
+mod late_originals;
 #[cfg(unix)]
 mod native_account;
 mod native_recovery;

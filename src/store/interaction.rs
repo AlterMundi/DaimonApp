@@ -123,6 +123,7 @@ pub(super) fn admit_local_session_on(
                 | "local-session-result"
                 | "local-quota-recovery"
                 | "local-goal-continuation"
+                | super::late_originals::LATE_CHANNEL
         ) && source.update_id.is_none()
             && source.tribu_source.is_none()
             && source.transcription.is_none()
@@ -216,6 +217,7 @@ fn admit_selected_with_origin_on(
                     | "local-session-result"
                     | "local-quota-recovery"
                     | "local-goal-continuation"
+                    | super::late_originals::LATE_CHANNEL
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64
@@ -748,7 +750,8 @@ pub(super) fn recover_on(
          JOIN sessions t ON t.id=i.session_id JOIN users u ON u.tg_user_id=t.creator_user_id
          WHERE i.id=?1 AND s.human_id=?2 AND u.tg_user_id=?2 AND u.allowed=1
          AND (NOT ?3 OR t.busy=0 OR i.phase='retained_unsent')
-         AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued'))",
+         AND (i.phase='retained_unsent' OR (?3 AND i.phase='queued'))
+         AND json_type(i.doc,'$.late_context') IS NULL",
         params![id,human,owner_recovery],|r|Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let Some((doc, phase)) = row else {
