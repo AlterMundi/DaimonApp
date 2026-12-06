@@ -30,12 +30,14 @@ pub(super) async fn telegram_command(
         || args.starts_with("input recover-claude-console ")
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
+        || args.starts_with("input reconcile-claude-console-draft ")
         || args.starts_with("input reconcile-claude-aborted-collector ")
         || args.starts_with("input reconcile-claude-terminated-writer ")
         || args.starts_with("input delivery ")
         || args.starts_with("input late-originals ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
         || args.starts_with("input reconcile-claude-sdk-quota ")
+        || args.starts_with("input reconcile-claude-console-quota ")
         || args.starts_with("input reconcile-claude-console-goal ")
         || args.starts_with("input recover-claude-console-correction ")
         || args.starts_with("input recover-unreleased-claude-console ")
@@ -401,7 +403,13 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_unreleased_claude_console(app, human, &id).await;
+        return super::foreground::recover_unreleased_claude_console(app, human, &id, false).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console-draft ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_unreleased_claude_console(app, human, &id, true).await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console-correction ") {
@@ -490,6 +498,10 @@ pub(super) async fn command(
         .or_else(|| {
             args.strip_prefix("input reconcile-claude-sdk-quota ")
                 .map(|selected| (selected, "--sdk-quota-receipt"))
+        })
+        .or_else(|| {
+            args.strip_prefix("input reconcile-claude-console-quota ")
+                .map(|selected| (selected, "--console-quota-receipt"))
         })
     {
         let id = Uuid::parse_str(selected)?.to_string();

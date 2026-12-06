@@ -1121,8 +1121,12 @@ async function main() {
         home: profile.home, workspace: profile.cwd,
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
         resumed: !!first.resume, scope: first.resume?.scope,
+        sdk: true,
+        // SDK moves before a refusal need a verified retry on the usable origin
+        // if the offered move changes. Until then, only console turns opt in.
+        allowProactive: false,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
-        allowHandoff: !relocation,
+        allowHandoff: !relocation && !handoffAcknowledgement && !nativeGoalCommand,
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };
@@ -1239,11 +1243,12 @@ async function main() {
         hostTools, fullAccess, scopeController, sessionInstructions];
       const beforeContinuity = turnScope(...beforeInputs);
       const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
-      const prior = candidates.find(item => item?.sessionId === first.resume.sessionId
-        && [beforeContinuity, beforeActive].includes(item.scope));
+      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope].includes(first.resume.scope)
+        ? first.resume : undefined;
       const committed = prior && await subscriptionPool(profile, 'handoff', {
         home: profile.home, workspace: profile.cwd, native: prior.sessionId,
         origin: handoff.from.email, target: handoff.to.email,
+        reason: handoff.reason ?? 'quota', sdk_scope: prior.scope,
       }, stop.signal);
       if (!committed || committed.reason || committed.email !== account.email
           || committed.configurationDirectory !== account.configurationDirectory) {
@@ -1251,6 +1256,7 @@ async function main() {
           reason: committed?.reason ?? 'claude_pinned_subscription_scope_unavailable' } }, stop.signal);
         return;
       }
+      account = { ...account, previousScope: prior.scope };
       handedOff = { sessionId: prior.sessionId,
         scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
     }
@@ -1296,7 +1302,7 @@ async function main() {
       }, stop.signal);
       return;
     }
-    const scope = continuedAccount ? continuityScope : (retained?.scope ?? continuityScope);
+    const scope = handedOff?.scope ?? (continuedAccount ? continuityScope : (retained?.scope ?? continuityScope));
     const resume = retained !== undefined;
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
@@ -1304,7 +1310,7 @@ async function main() {
       if (subscriptionRequired && !current.subscriptionEmail) return false;
       if (current.accountPoolFile !== profile.accountPoolFile) return false;
       if (account) {
-        const latest = await subscriptionPool(current, 'select', poolSelection, stop.signal);
+        const latest = await subscriptionPool(current, 'select', { ...poolSelection, allowHandoff: false }, stop.signal);
         if (latest.email !== account.email || latest.configurationDirectory !== account.configurationDirectory
             || latest.binary !== account.binary || latest.previousScope !== account.previousScope) return false;
         current = withSubscription(current, latest);

@@ -101,6 +101,28 @@ class FakeSlots:
 
 
 class BrokerTest(unittest.TestCase):
+    def test_eligible_slot_moves_before_observed_quota_is_exhausted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native)
+            _, source, _ = slots.transcript(0, native)
+            private_write(source, b'{"turn":1}\n')
+            reset = int(time.time()) + 600
+            pooler.record_usage(slots.pool, native, [{
+                "window": "five_hour", "status": "allowed_warning", "utilization": .91, "resets_at": reset,
+            }])
+            scope = "a" * 64
+            offered = slots.select(native, resumed=True, scope=scope, sdk=True)["handoff"]
+            self.assertEqual(offered["reason"], "headroom")
+            self.assertEqual(slots.select(native, resumed=True, allowHandoff=False)["slot"], first["slot"])
+            moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                    origin=first["email"], target=offered["to"]["email"],
+                                    reason=offered["reason"], sdk_scope=scope, authenticate=slots.authenticate)
+            self.assertEqual(slots.select(native, resumed=True, sdk=True, scope=scope)["previousScope"], scope)
+            self.assertNotIn("previousScope", slots.select(native, resumed=True, sdk=True, scope="b" * 64))
+            self.assertEqual(moved["slot"], offered["to"]["slot"])
+
     def test_fresh_sessions_prefer_the_slot_with_most_window_headroom(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
@@ -238,6 +260,28 @@ class BrokerTest(unittest.TestCase):
             private_write(second, b"x\n")  # Diverged: never overwrite it.
             self.assertEqual(move(emails[0], emails[1]), {"reason": "claude_continuation_history_unverified"})
             self.assertEqual(slots.select(native, resumed=True)["slot"], "ai001")
+
+    def test_console_scope_survives_consecutive_moves_before_gateway_accepts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native)
+            _, source, _ = slots.transcript(0, native)
+            private_write(source, b'{"turn":1}\n')
+            scopes = ("a" * 64, "b" * 64)
+            def move(origin, target_index, console_scopes=None):
+                return pooler.hand_off(
+                    slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                    origin=origin["email"], target=slots.pool["accounts"][target_index]["email"],
+                    authenticate=slots.authenticate, console_scopes=console_scopes)
+            second = move(first, 1, scopes)
+            self.assertTrue(pooler.console_handoff_matches(slots.pool, native, *scopes, second))
+            third = move(second, 2, scopes)
+            self.assertTrue(pooler.console_handoff_matches(slots.pool, native, *scopes, third))
+            self.assertFalse(pooler.console_handoff_matches(slots.pool, native, *scopes, second))
+            self.assertFalse(pooler.console_handoff_matches(slots.pool, native, scopes[0], "c" * 64, third))
+            back = move(third, 1)
+            self.assertFalse(pooler.console_handoff_matches(slots.pool, native, *scopes, back))
 
     def test_handoff_without_history_or_to_an_unauthenticated_slot_keeps_the_pin(self):
         with tempfile.TemporaryDirectory() as directory:
