@@ -966,6 +966,11 @@ pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -
             Some(author) => super::gateway_goals::continuation_allowed_on(conn, input, &author)?,
             None => false,
         }
+    } else if source.channel == super::late_originals::LATE_CHANNEL {
+        match super::session_requests::author_on(conn, &input.input_id)? {
+            Some(author) => super::late_originals::late_packet_allowed_on(conn, input, &author)?,
+            None => false,
+        }
     } else if matches!(
         source.channel.as_str(),
         "local-session" | "local-session-result"

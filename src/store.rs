@@ -55,8 +55,10 @@ tokio::task_local! {
 }
 mod interaction;
 mod interactions;
+mod late_originals;
 mod live_context;
 mod live_tasks;
+pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow};
 mod original_delivery;
 pub use goal_controls::{GoalAction, GoalPlan};
 pub use goal_delegations::GoalDelegationUpdate;
@@ -436,6 +438,7 @@ impl Store {
         store.init_goal_delegations()?;
         store.init_goal_retries()?;
         store.init_gateway_goals()?;
+        store.init_late_originals()?;
         store.init_goal_controls()?;
         store.reconcile_goal_retries()?;
         store.init_goal_recovery()?;

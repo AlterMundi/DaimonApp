@@ -1558,6 +1558,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
             | "local-session-result"
             | "local-quota-recovery"
             | "local-goal-continuation"
+            | crate::store::LATE_CHANNEL
     ) && i
         .target_execution
         .as_ref()

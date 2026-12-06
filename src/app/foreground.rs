@@ -3300,7 +3300,13 @@ pub(super) async fn run_routed_portable(
         || author.as_ref().is_some_and(|a| {
             matches!(
                 a["kind"].as_str(),
-                Some("session_request" | "session_result" | "quota_recovery" | "goal_continuation")
+                Some(
+                    "session_request"
+                        | "session_result"
+                        | "quota_recovery"
+                        | "goal_continuation"
+                        | crate::store::LATE_AUTHOR
+                )
             )
         });
     let claude_topic = (engine == ForegroundEngine::Claude

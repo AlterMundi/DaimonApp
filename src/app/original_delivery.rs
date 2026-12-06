@@ -49,7 +49,13 @@ pub(super) async fn run(app: App) {
 /// One bounded pass. Each candidate keeps its own retry schedule.
 pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let store = &app.shared.store;
-    let candidates = store.original_delivery_candidates(human, cutoff, 16)?;
+    // Originals that waited past the late threshold go once, together, as a
+    // late packet of historical context; only fresher ones are requeued live.
+    if let Err(error) = super::late_originals::tick(app, human, cutoff).await {
+        tracing::warn!(%error, "Late originals pass incomplete; it retries");
+    }
+    let late_before = super::late_originals::late_before(app);
+    let candidates = store.original_delivery_candidates(human, cutoff, Some(&late_before), 16)?;
     let mut repaired = std::collections::HashSet::new();
     let mut delivered = 0;
     for candidate in candidates {
