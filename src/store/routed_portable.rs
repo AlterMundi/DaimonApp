@@ -4421,12 +4421,37 @@ impl Store {
                     }
                 }
 
-                if matches!(phase, Phase::Rejected | Phase::Uncertain)
+                let before_work = matches!(phase, Phase::Rejected | Phase::Uncertain)
                     && outcome["quotaResumeBound"] == true
                     && crate::interaction::SubscriptionLimit::refused_before_work(outcome)
                     && outcome["steerSubmitted"]
                         .as_array()
-                        .is_some_and(Vec::is_empty)
+                        .is_some_and(Vec::is_empty);
+                let accepted_terminal = phase == Phase::Uncertain
+                    && outcome["phase"] == "subscription_limited"
+                    && outcome["terminalObserved"] == true
+                    && current.native_input_accepted
+                    && current
+                        .target_execution
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness == Harness::Claude)
+                    && current.native_thread.as_deref() == outcome["sessionId"].as_str()
+                    && outcome["steerSubmitted"].is_array()
+                    && tx.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM json_each(?1) sent
+                         WHERE NOT EXISTS(SELECT 1 FROM interaction_instructions i
+                           WHERE i.id=sent.value AND i.session_id=?2 AND i.phase='accepted'
+                             AND json_extract(i.doc,'$.local_turn')=?3
+                             AND json_extract(i.doc,'$.native_thread')=?4))",
+                        params![
+                            outcome["steerSubmitted"].to_string(),
+                            current.target_session,
+                            local,
+                            current.native_thread
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                if (before_work || accepted_terminal)
                     && let Some(native) = current.native_thread.as_deref()
                 {
                     // This qualifies the binding for a different original.
@@ -4436,7 +4461,8 @@ impl Store {
                          SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?2,'turn',?3)) WHERE id=?1",
                         params![input.id, native, local],
                     )?;
-                    if let Some(profile) = outcome["gatewayQuotaRecoveryProfile"].as_str()
+                    if before_work
+                        && let Some(profile) = outcome["gatewayQuotaRecoveryProfile"].as_str()
                         && matches!(limit.window.as_deref(), Some("five_hour" | "seven_day"))
                         && limit
                             .resets_at

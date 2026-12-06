@@ -2485,6 +2485,22 @@ pub(super) async fn recover_claude_console(
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
         );
     }
+    if receipt_flag == "--console-quota-receipt" {
+        let scope = store.claude_sdk_abort_scope(&input, local, native)?;
+        resident::verify_claude_sdk_quota_terminal(resident, attempt, id, native, &scope)?;
+        store.reconcile_retired_claude(
+            &input,
+            local,
+            attempt,
+            native,
+            &scope,
+            "native_claude_quota_resume_observed",
+        )?;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
     let sdk_quota = receipt_flag == "--sdk-quota-receipt";
     let sdk_receipt = sdk_quota || receipt_flag == "--sdk-topic-receipt";
     let correction = receipt_flag == "--console-correction-receipt";

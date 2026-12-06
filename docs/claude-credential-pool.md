@@ -30,6 +30,11 @@ for example `ai003`.
   (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`).
   Ties go to the slot with fewer sessions active in the last five hours, then
   to rotation order. A window whose reset has passed counts as free.
+- **Before the limit.** At the next turn boundary, an active subscription
+  with at most 15% observed headroom can move if another verified slot has
+  at least 15 percentage points more. A busy console keeps using its usable
+  slot. The pool reads provider observations and never estimates a reset from
+  silence or unused capacity.
 - **Usage observations.** The SDK worker forwards each provider
   `rate_limit_event`: window, status, utilization and reset. A rejection
   with a known reset excludes the slot until that reset.
@@ -60,6 +65,13 @@ for example `ai003`.
   continue. An input with an uncertain effect is never replayed. No goal is
   paused, resumed or cleared by the pool, and the pool never issues a global
   Stop.
+- **Recovering a retired quota turn.** Gateway records a terminal quota
+  receipt for the selected Claude session when the original and every
+  submitted correction have native acceptance receipts. It can then admit a
+  different retained original without replaying the old turn. An operator
+  can reconcile an existing terminal broker journal through
+  `input reconcile-claude-sdk-quota INSTRUCTION` or
+  `input reconcile-claude-console-quota INSTRUCTION`.
 
 ## Pool file
 

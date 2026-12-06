@@ -1283,7 +1283,7 @@ def quota_waiting(console):
         return False
     return ("usage limit reached · limit resets" in footer
             and any(line.strip().startswith("continuing automatically at ")
-                    and line.strip().endswith(" · esc to cancel")
+                    and (" · esc to cancel" in line.lower())
                     for line in footer.splitlines()))
 
 
@@ -1308,7 +1308,7 @@ def release_quota_retry(console, native):
     if "continuing automatically" not in footer:
         return True
     if not any(line.strip().startswith("continuing automatically at ")
-               and line.strip().endswith(" · esc to cancel") for line in footer.splitlines()):
+               and " · esc to cancel" in line for line in footer.splitlines()):
         return False
     deadline = time.monotonic() + 2
     console.key("Escape")
@@ -1697,11 +1697,14 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             return {"reason": "console_writer_busy"}, scope, False
         footer = idle_quota_footer(console.screen())
         if (footer or console.working()) and not release_quota_retry(console, native):
+            if member["handoff"].get("reason") == "headroom":
+                return origin, scope, False
             return {"reason": "console_writer_busy"}, scope, False
         console.stop()
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
                                       native=native, origin=origin["email"], target=target["email"],
-                                      console_scopes=(scope, prior["scope"]))
+                                      console_scopes=(scope, prior["scope"]),
+                                      reason=member["handoff"].get("reason", "quota"))
         if "reason" in moved:
             return moved, scope, False
         return moved, account_scope(scope, moved), True

@@ -325,8 +325,20 @@ def account_result(account, binary, **extra):
             "binary": binary, "slot": account["slot"], **extra}
 
 
+def previous_sdk_scope(db, native, pin, requested):
+    if not requested:
+        return {}
+    matched = db.execute("""
+        SELECT 1 FROM console_handoffs h
+        WHERE h.native=? AND h.profile_scope='sdk/v1' AND h.previous_scope=?
+          AND h.email=? AND h.config IS ? AND h.binary=?
+          AND h.transition=(SELECT max(id) FROM transitions WHERE native=h.native)
+    """, (native, requested, *pin)).fetchone()
+    return {"previousScope": requested} if matched else {}
+
+
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
-                   authenticate=verified, allowHandoff=True):
+                   authenticate=verified, allowHandoff=True, sdk=False):
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
@@ -365,12 +377,22 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             email, config, binary = pin
             account = accounts.get(email)
             effective = {"email": email, "configurationDirectory": config}
+            scope_receipt = previous_sdk_scope(db, native, pin, scope) if sdk else {}
             if account and account.get("expiresAt", float("inf")) > now and email not in limits \
                     and authenticate(binary, effective, home, workspace):
                 # Persist legacy identity too. A later profile edit cannot move it.
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
+                current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
+                room = headroom(db, email, now)
+                if pool.get("failover") and allowHandoff and resumed and room <= .15:
+                    for target in ranked(db, pool, now, exclude={email})[0]:
+                        if headroom(db, target["email"], now) - room >= .15 and authenticate(
+                                pool["binary"], target, home, workspace):
+                            return {"reason": "claude_pool_headroom_handoff", "handoff": {
+                                "from": current, "to": account_result(target, pool["binary"]),
+                                "reason": "headroom"}}
                 touch(db, native, email, now)
-                return {**effective, "binary": binary, "slot": account["slot"]}
+                return current
             result = {"reason": "claude_pinned_subscription_unavailable"}
             if email in limits:
                 result["resetsAt"] = limits[email]
@@ -383,7 +405,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                     if authenticate(pool["binary"], target, home, workspace):
                         result["handoff"] = {
                             "from": {"email": email, "configurationDirectory": config, "binary": binary,
-                                     "slot": account["slot"] if account else None},
+                                     "slot": account["slot"] if account else None, **scope_receipt},
                             "to": account_result(target, pool["binary"]),
                         }
                         break
@@ -417,7 +439,7 @@ def console_handoff_matches(pool, native, profile_scope, previous_scope, account
 
 
 def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
-             console_scopes=None):
+             console_scopes=None, sdk_scope=None):
     """Commit an offered handoff: copy the history, then move the pin, atomically per host."""
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -447,7 +469,11 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
         transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
                                 (native, origin_slot, account["slot"],
-                                 reason if reason in {"quota", "expired", "auth"} else "quota", now)).lastrowid
+                                 reason if reason in {"quota", "expired", "auth", "headroom"} else "quota", now)).lastrowid
+        if sdk_scope is not None:
+            if not re.fullmatch(r"[0-9a-f]{64}", sdk_scope):
+                raise ValueError("Invalid SDK handoff scope")
+            console_scopes = ("sdk/v1", sdk_scope)
         if console_scopes is not None:
             profile_scope, previous_scope = console_scopes
             db.execute("INSERT OR REPLACE INTO console_handoffs VALUES(?,?,?,?,?,?,?)",
