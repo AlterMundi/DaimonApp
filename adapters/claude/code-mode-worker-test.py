@@ -2124,7 +2124,8 @@ class ConsolePoolFailover(unittest.TestCase):
                        "binary": "/fixture/claude", "slot": "ai002"}
         self.native = str(uuid4())
         self.events = []
-        self.console = SimpleNamespace(working=lambda: False, stop=lambda: self.events.append("stop"))
+        self.console = SimpleNamespace(working=lambda: False, screen=lambda: "",
+                                       stop=lambda: self.events.append("stop"))
 
     def offer(self, *_, **__):
         return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": 1,
@@ -2169,6 +2170,17 @@ class ConsolePoolFailover(unittest.TestCase):
         _, scope, moved = self.select(prior, proved_handoff=True)
         self.assertTrue(moved)
         self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+
+    def test_quota_history_does_not_prevent_handoff_after_countdown_is_cancelled(self):
+        self.console.working = lambda: True
+        screen = ("● Usage limit reached · continuing automatically · esc to cancel\n"
+                  "────────────────\n❯\n────────────────\n"
+                  "⚠ Usage limit reached · limit resets 2:50am")
+        self.console.screen = lambda: screen
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        self.assertTrue(self.select(prior)[2])
+        self.console.screen = lambda: screen + "\nContinuing automatically at 2:50am · Esc to cancel"
+        self.assertEqual(self.select(prior)[0]["reason"], "console_writer_busy")
 
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}

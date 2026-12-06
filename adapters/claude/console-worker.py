@@ -1287,6 +1287,19 @@ def quota_waiting(console):
                     for line in footer.splitlines()))
 
 
+def quota_retry_cancelled(screen):
+    # Conversation history can still contain "Esc to cancel" after the
+    # native countdown ends. Use the current empty composer and quota footer.
+    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
+    if len(sections) < 3:
+        return False
+    composer, footer = sections[-2:]
+    return bool(re.fullmatch(r"\s*❯\s*", composer)
+                and "usage limit reached · limit resets" in footer
+                and "continuing automatically" not in footer
+                and "esc to interrupt" not in screen.lower())
+
+
 def goal_reply_body(text, correction):
     marker = f"[Gateway reply {correction}]"
     if not text.startswith(marker + "\n"):
@@ -1656,7 +1669,7 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         if (prior.get("scope") not in (scope, account_scope(scope, origin))
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
-        if console.working():
+        if console.working() and not quota_retry_cancelled(console.screen()):
             return {"reason": "console_writer_busy"}, scope, False
         console.stop()
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
