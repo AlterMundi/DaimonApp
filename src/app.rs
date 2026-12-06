@@ -1014,12 +1014,12 @@ impl App {
             )
             .await;
         }
-        // A Claude-served general takes Telegram text through its Claude route;
-        // commands and attachments keep their existing handlers.
+        // A Claude-served general takes Telegram text through its Claude route,
+        // and /goal as Claude's native goal command (as routed Claude topics
+        // do); other commands and attachments keep their existing handlers.
         if direct_human_text
             && !forwarded
             && !message.has_own_attachment()
-            && !text.trim_start().starts_with('/')
             && general::claude(&self.shared, topic_key).is_some()
             && self
                 .shared
@@ -1028,9 +1028,46 @@ impl App {
                 .as_ref()
                 .is_some_and(|cfg| cfg.human_id == from.id)
         {
-            conversation_inputs::submit_general_telegram(self, from.id, update.update_id, text)
-                .await?;
-            return Ok(());
+            match general::telegram_goal(&self.shared, topic_key, text) {
+                Some(general::TelegramGoal::Forward(goal)) => {
+                    // The human's own /goal overrides any goal a session set.
+                    if let Some(argument) = goal.strip_prefix("/goal ") {
+                        session_goal::record_human(
+                            &self.shared,
+                            topic_key,
+                            session_goal::human_action(argument),
+                        );
+                    }
+                    conversation_inputs::submit_general_telegram(
+                        self,
+                        from.id,
+                        update.update_id,
+                        &goal,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Some(general::TelegramGoal::Unsupported) => {
+                    self.send_plain_status(
+                        message.chat.id,
+                        message.message_thread_id,
+                        general::TELEGRAM_GOAL_UNSUPPORTED,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                None if !text.trim_start().starts_with('/') => {
+                    conversation_inputs::submit_general_telegram(
+                        self,
+                        from.id,
+                        update.update_id,
+                        text,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                None => {}
+            }
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {
             return Ok(());

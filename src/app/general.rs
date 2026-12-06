@@ -24,6 +24,54 @@ pub(super) fn claude(
     shared.config.interaction.as_ref()?.general_claude(key)
 }
 
+/// A paired human's Telegram `/goal` in a Claude-served general.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TelegramGoal {
+    /// The exact native Claude goal command, taken as an ordinary original of
+    /// the general's Claude route (set, status or clear).
+    Forward(String),
+    /// A form the general's Claude route cannot carry yet (pause, resume or an
+    /// over-long condition). Nothing is submitted.
+    Unsupported,
+}
+
+/// Classify a Telegram `/goal` command for a Claude-served general, as a
+/// routed Claude topic does: the native command reaches Claude unchanged.
+/// `None` leaves the text to the existing handlers (a Codex general keeps its
+/// Codex goal RPC).
+pub(super) fn telegram_goal(
+    shared: &AppShared,
+    key: SessionKey,
+    text: &str,
+) -> Option<TelegramGoal> {
+    claude(shared, key)?;
+    let (command, args) =
+        crate::telegram::normalize_command(text, shared.bot_username().as_deref())?;
+    if command != "/goal" {
+        return None;
+    }
+    let native = if args.is_empty() {
+        "/goal".to_owned()
+    } else {
+        format!("/goal {args}")
+    };
+    // Routed topics turn pause and resume into Gateway-held receipts around a
+    // live clear; the general's route does not carry them, and Claude would
+    // read either word as a new goal condition.
+    let held = crate::interaction::ClaudeGoalClear::from_command(&native)
+        == Some(crate::interaction::ClaudeGoalClear::Pause)
+        || crate::interaction::claude_goal_resume(&native);
+    Some(
+        if held || !crate::interaction::native_claude_goal(&native) {
+            TelegramGoal::Unsupported
+        } else {
+            TelegramGoal::Forward(native)
+        },
+    )
+}
+
+pub(super) const TELEGRAM_GOAL_UNSUPPORTED: &str = "Pause and resume aren't available in this conversation yet, and a goal condition is limited to 4000 characters. Use /goal to see the goal, /goal <condition> to set it, or /goal clear to end it.";
+
 /// Bounded native readiness of the general for model-free schedulers: the
 /// same labels as Codex `bounded_idle_readiness`.
 pub(super) async fn idle_readiness(
