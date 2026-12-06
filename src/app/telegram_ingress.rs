@@ -333,11 +333,17 @@ impl GatewayIngress for TelegramGateway {
             .transpose()
     }
 
-    async fn accept(&mut self, update: Update) -> Result<Option<i64>> {
+    async fn accept(&mut self, mut update: Update) -> Result<Option<i64>> {
         anyhow::ensure!(
             (0..i64::MAX).contains(&update.update_id),
             "Invalid Telegram update ID"
         );
+        if route_topicless_to_general(&mut update, self.app.shared.config.interaction.as_ref()) {
+            tracing::info!(
+                update_id = update.update_id,
+                "Topicless Telegram message routed to the general conversation"
+            );
+        }
         let admission = self.app.shared.store.admit_telegram_update(&update)?;
         let next_offset = self.next_offset().await?;
         if admission != TelegramUpdateAdmission::Dispatch {
@@ -368,6 +374,97 @@ impl GatewayIngress for TelegramGateway {
         );
         enqueue(&self.app, key, Dispatch::Live(Box::new(update), capture))?;
         Ok(next_offset)
+    }
+}
+
+/// A message the paired human sends in a chat with topics but outside any
+/// topic ("All Messages", thread absent or 0) belongs to our general
+/// conversation. Assigning its configured topic before admission makes the
+/// journal, per-topic ordering, handlers and replies all use that thread.
+/// Other senders, other chats and callbacks keep their own placement.
+fn route_topicless_to_general(
+    update: &mut Update,
+    interaction: Option<&crate::interaction::InteractionConfig>,
+) -> bool {
+    let Some(profile) = interaction.filter(|profile| profile.topic_id > 0) else {
+        return false;
+    };
+    let Some(message) = update.message.as_mut() else {
+        return false;
+    };
+    if message.chat.id != profile.chat_id
+        || message.message_thread_id.unwrap_or(0) != 0
+        || message
+            .from
+            .as_ref()
+            .is_none_or(|from| from.is_bot || from.id != profile.human_id)
+    {
+        return false;
+    }
+    message.message_thread_id = Some(profile.topic_id);
+    true
+}
+
+#[cfg(test)]
+mod topicless_tests {
+    use super::route_topicless_to_general;
+    use crate::telegram::Update;
+    use serde_json::json;
+
+    fn profile(human: i64, chat: i64, topic: i64) -> crate::interaction::InteractionConfig {
+        serde_json::from_value(json!({"human_id":human,"chat_id":chat,"topic_id":topic})).unwrap()
+    }
+
+    fn update(chat: i64, from: i64, thread: Option<i64>) -> Update {
+        let mut message = json!({
+            "message_id": 9,
+            "from": {"id": from, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": chat, "type": "private"},
+            "text": "hola",
+        });
+        if let Some(thread) = thread {
+            message["message_thread_id"] = json!(thread);
+        }
+        serde_json::from_value(json!({"update_id": 1, "message": message})).unwrap()
+    }
+
+    fn thread(update: &Update) -> Option<i64> {
+        update.message.as_ref().unwrap().message_thread_id
+    }
+
+    #[test]
+    fn topicless_messages_from_the_paired_human_enter_the_general_conversation() {
+        let general = profile(7, 100, 77);
+        for original in [None, Some(0)] {
+            let mut input = update(100, 7, original);
+            assert!(route_topicless_to_general(&mut input, Some(&general)));
+            assert_eq!(thread(&input), Some(77));
+            assert_eq!(
+                crate::models::SessionKey::new(100, thread(&input)),
+                general.entry()
+            );
+        }
+    }
+
+    #[test]
+    fn topic_messages_other_chats_and_other_senders_keep_their_placement() {
+        let general = profile(7, 100, 77);
+        let mut work = update(100, 7, Some(55));
+        assert!(!route_topicless_to_general(&mut work, Some(&general)));
+        assert_eq!(thread(&work), Some(55));
+        let mut elsewhere = update(200, 7, None);
+        assert!(!route_topicless_to_general(&mut elsewhere, Some(&general)));
+        assert_eq!(thread(&elsewhere), None);
+        let mut stranger = update(100, 8, None);
+        assert!(!route_topicless_to_general(&mut stranger, Some(&general)));
+        assert_eq!(thread(&stranger), None);
+        let mut unconfigured = update(100, 7, None);
+        assert!(!route_topicless_to_general(&mut unconfigured, None));
+        assert!(!route_topicless_to_general(
+            &mut unconfigured,
+            Some(&profile(7, 100, 0))
+        ));
+        assert_eq!(thread(&unconfigured), None);
     }
 }
 
