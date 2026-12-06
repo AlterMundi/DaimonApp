@@ -1542,7 +1542,9 @@ async function main() {
         if (!await scopeStillActive()) return false;
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
-          ...(continuedAccount ? { previousSessionScope: account.previousScope } : {}),
+          // An unchanged scope is an ordinary resume; Gateway only accepts a
+          // transition receipt when the account move changed the scope.
+          ...(continuedAccount && account.previousScope !== scope ? { previousSessionScope: account.previousScope } : {}),
           inputAcceptance: true, workAcceptance: true,
           ...(handoffAcknowledgement ? { handoffAcknowledgement: true } : {}),
           ...(progressOffered ? { progressStream: true } : {}),
