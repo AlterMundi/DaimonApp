@@ -3856,6 +3856,8 @@ impl Store {
         attempt: Uuid,
         native: &str,
         accepted: &[Uuid],
+        uncertain: &[Uuid],
+        stop: Option<Uuid>,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3865,20 +3867,25 @@ impl Store {
                 && !super::maintenance_writer_held_on(&tx, input.target)?,
             "Topic is held or has no accepted corrections"
         );
-        for id in accepted {
+        for (id, phase) in accepted
+            .iter()
+            .map(|id| (id, Phase::Accepted))
+            .chain(uncertain.iter().map(|id| (id, Phase::Uncertain)))
+        {
             let correction =
                 super::interaction::instruction_on(&tx, &id.to_string(), input.human_id)?
                     .context("Missing retained correction")?;
             anyhow::ensure!(
                 correction.id != input.id
-                    && correction.phase == Phase::Accepted
+                    && correction.phase == phase
                     && correction.target_session == input.target_session
                     && correction.local_turn == Some(local)
                     && correction.native_thread.as_deref() == Some(native),
-                "An accepted correction changed"
+                "An interrupted correction changed"
             );
         }
-        let audit = json!({"attempt":attempt,"acceptedCorrections":accepted,"reply":"unconfirmed"});
+        let audit = json!({"attempt":attempt,"acceptedCorrections":accepted,
+            "uncertainCorrections":uncertain,"stop":stop,"reply":"unconfirmed"});
         let changed = tx.execute(
             "UPDATE interaction_instructions AS i SET phase='cancelled',
                 doc=json_set(doc,'$.phase','cancelled','$.native_interrupt_confirmed',json('true'),
@@ -3904,6 +3911,23 @@ impl Store {
             changed == 1,
             "Interrupted console attempt or selected topic changed"
         );
+        if let Some(stop) = stop {
+            let settled = tx.execute(
+                "UPDATE interaction_instructions
+                 SET phase='cancelled', doc=json_set(doc,'$.phase','cancelled',
+                    '$.console_interrupt_reconciliation',json(?4))
+                 WHERE id=?1 AND session_id=?2 AND phase IN ('queued','retained_unsent')
+                   AND json_extract(doc,'$.sequence')>?3
+                   AND COALESCE(json_extract(doc,'$.native_input_accepted'),0)=0",
+                params![
+                    stop.to_string(),
+                    input.target_session,
+                    input.sequence,
+                    audit.to_string()
+                ],
+            )?;
+            anyhow::ensure!(settled == 1, "The withdrawn stop order changed");
+        }
         tx.commit()?;
         Ok(())
     }

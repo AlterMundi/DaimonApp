@@ -2466,8 +2466,16 @@ pub(super) async fn recover_claude_console(
         );
     }
     if receipt_flag == "--console-interrupt-receipt" {
-        let accepted = resident::verify_interrupted_console(resident, attempt, id, native)?;
-        store.reconcile_interrupted_claude_console(&input, local, attempt, native, &accepted)?;
+        let steers = resident::verify_interrupted_console(resident, attempt, id, native)?;
+        store.reconcile_interrupted_claude_console(
+            &input,
+            local,
+            attempt,
+            native,
+            &steers.accepted,
+            &steers.uncertain,
+            steers.stop,
+        )?;
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"cancelled",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),

@@ -340,14 +340,21 @@ fn retired_console_frames(
     Ok((written, observed))
 }
 
-/// The older console adapter reported an uncertain reply even when it
-/// had observed an interrupt and every submitted correction was accepted.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct InterruptedConsoleSteers {
+    pub(super) accepted: Vec<uuid::Uuid>,
+    pub(super) uncertain: Vec<uuid::Uuid>,
+    pub(super) stop: Option<uuid::Uuid>,
+}
+
+/// A clean collector exit proves the interrupt boundary. It cannot settle a
+/// correction whose paste had no native acknowledgment.
 pub(super) fn verify_interrupted_console(
     config: &ResidentWorkerConfig,
     attempt: uuid::Uuid,
     root: &str,
     native: &str,
-) -> Result<Vec<uuid::Uuid>> {
+) -> Result<InterruptedConsoleSteers> {
     let (input, output) = retired_console_frames(config, attempt, root)?;
     interrupted_console_steers(&input, &output, native)
 }
@@ -356,7 +363,7 @@ fn interrupted_console_steers(
     input: &[Value],
     output: &[Value],
     native: &str,
-) -> Result<Vec<uuid::Uuid>> {
+) -> Result<InterruptedConsoleSteers> {
     let terminal = output.last().context("No terminal collector outcome")?;
     ensure!(
         input.len() >= 4
@@ -390,6 +397,7 @@ fn interrupted_console_steers(
         }
     }
     let mut accepted = Vec::new();
+    let mut stop = None;
     for frame in &output[1..output.len() - 1] {
         match frame["type"].as_str() {
             Some(
@@ -410,24 +418,61 @@ fn interrupted_console_steers(
                     accepted.push(id.as_str().context("Missing correction receipt ID")?);
                 }
             }
+            Some("steer_stop") => {
+                let (id, _) = super::steer_stop(frame).context("Invalid console stop order")?;
+                ensure!(stop.replace(id).is_none(), "Duplicate console stop order");
+            }
             _ => anyhow::bail!("Unexpected output during console interruption"),
         }
     }
+    let attempted = terminal["outcome"]["steerSubmitted"]
+        .as_array()
+        .context("Missing interrupted correction accounting")?
+        .iter()
+        .map(|id| id.as_str().context("Invalid interrupted correction ID"))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(stop) = stop {
+        ensure!(
+            submitted.contains(&stop) && !attempted.contains(&stop),
+            "Stop order was not withdrawn before the native paste"
+        );
+    }
     ensure!(
-        !submitted.is_empty()
-            && accepted == submitted
-            && terminal["outcome"]["steerSubmitted"] == json!(submitted),
-        "Console did not confirm all corrections before interruption"
+        !accepted.is_empty()
+            && submitted
+                .iter()
+                .copied()
+                .filter(|id| attempted.contains(id))
+                .eq(attempted.iter().copied())
+            && attempted
+                .iter()
+                .copied()
+                .filter(|id| accepted.contains(id))
+                .eq(accepted.iter().copied()),
+        "Console correction accounting differs from the interrupt journal"
     );
     let unique: std::collections::HashSet<_> = submitted.iter().collect();
     ensure!(
         unique.len() == submitted.len(),
         "Duplicate correction receipts"
     );
-    submitted
+    for id in &submitted {
+        uuid::Uuid::parse_str(id)?;
+    }
+    let uncertain = attempted
+        .iter()
+        .filter(|id| !accepted.contains(id))
+        .map(|id| uuid::Uuid::parse_str(id))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let accepted = accepted
         .into_iter()
-        .map(|id| Ok(uuid::Uuid::parse_str(id)?))
-        .collect()
+        .map(uuid::Uuid::parse_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(InterruptedConsoleSteers {
+        accepted,
+        uncertain,
+        stop: stop.map(uuid::Uuid::parse_str).transpose()?,
+    })
 }
 
 /// A targeted abort after the submission decision does not settle the
@@ -1706,12 +1751,38 @@ mod unreleased_console_tests {
         ];
         assert_eq!(
             interrupted_console_steers(&input, &output, native)?,
-            vec![correction]
+            InterruptedConsoleSteers {
+                accepted: vec![correction],
+                uncertain: vec![],
+                stop: None,
+            }
         );
         assert!(interrupted_console_steers(&input, &output, "other").is_err());
         let accepted = output.remove(3);
         assert!(interrupted_console_steers(&input, &output, native).is_err());
         output.insert(3, accepted);
+        let stop = uuid::Uuid::new_v4();
+        let pending = uuid::Uuid::new_v4();
+        input.insert(3, json!({"type":"steer","id":stop}));
+        input.insert(4, json!({"type":"steer","id":pending}));
+        output.insert(
+            3,
+            json!({"schema":"s","inputId":"i","sessionId":"x",
+            "type":"steer_stop","reason":"stop_phrase","id":stop}),
+        );
+        output.last_mut().unwrap()["outcome"]["steerSubmitted"] = json!([correction, pending]);
+        assert_eq!(
+            interrupted_console_steers(&input, &output, native)?,
+            InterruptedConsoleSteers {
+                accepted: vec![correction],
+                uncertain: vec![pending],
+                stop: Some(stop),
+            }
+        );
+        output.last_mut().unwrap()["outcome"]["steerSubmitted"] =
+            json!([correction, stop, pending]);
+        assert!(interrupted_console_steers(&input, &output, native).is_err());
+        output.last_mut().unwrap()["outcome"]["steerSubmitted"] = json!([correction, pending]);
         input.pop();
         assert!(interrupted_console_steers(&input, &output, native).is_err());
         Ok(())

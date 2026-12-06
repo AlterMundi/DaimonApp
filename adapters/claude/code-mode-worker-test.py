@@ -629,7 +629,9 @@ row(type="system", subtype="turn_duration")
                         frame = read(child)
                         frames.append(frame)
                         if frame["type"] == "steer_stop" and stop:
-                            # Gateway answers a stop order with the explicit interruption.
+                            # A correction already in flight can precede the interruption frame.
+                            send(child, dict(**coords, type="steer", id=str(uuid4()),
+                                             text="Keep for the next turn", priority="human", kind="text"))
                             send(child, dict(**coords, type="interrupt"))
                         if frame["type"] == "outcome":
                             break
@@ -1656,6 +1658,7 @@ waiting = scenario == "native-retry-timer"
 console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
                           owned_server=lambda: True,
                           running_session=lambda: native, screen=lambda: quota_footer if waiting else "", paste=paste,
+                          key=lambda _: None,
                           server_alive=lambda: True, working=lambda: waiting)
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
@@ -1783,6 +1786,14 @@ class ConsoleEntryProfile(unittest.TestCase):
 
 
 class ConsoleQuota(unittest.TestCase):
+    def test_steer_after_interrupt_is_left_unsent(self):
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            frames = self.run_quota_turn("before-work", root, native, interrupt=True)
+            self.assertEqual(frames[-1]["outcome"]["phase"], "interrupted")
+            self.assertEqual((Path(root) / "pasted.txt").read_text().splitlines()[-1], "Fixture original")
+            self.assertFalse(any(frame["type"] == "steer_accepted" for frame in frames))
+
     def test_native_retry_countdown_releases_collector_without_arming_a_replay(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
             native = str(uuid4())
@@ -1802,7 +1813,8 @@ class ConsoleQuota(unittest.TestCase):
                       shown.replace("❯", "●")):
             self.assertFalse(console.quota_waiting(type("Panel", (), {"screen": lambda _: panel})()))
 
-    def run_quota_turn(self, scenario, root, native, prior=None, start_extra=None, decide=True):
+    def run_quota_turn(self, scenario, root, native, prior=None, start_extra=None, decide=True,
+                       interrupt=False):
         coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
         child = subprocess.Popen(
             ["/usr/bin/python3", "-B", "-c", QUOTA_HARNESS, str(CONSOLE), root, native, scenario],
@@ -1817,7 +1829,13 @@ class ConsoleQuota(unittest.TestCase):
                 frames.append(first)
                 if first["type"] == "prepare_submission" and decide:
                     send(child, dict(**coords, type="submission_decision", committed=True,
-                                     observeAcceptance=True))
+                                     observeAcceptance=True, steering=interrupt,
+                                     targetedInterrupt=interrupt))
+                    if interrupt:
+                        frames.append(read(child))
+                        self.assertEqual(frames[-1]["type"], "steer_ready")
+                        send(child, dict(**coords, type="interrupt"))
+                        send(child, dict(**coords, type="steer", id=str(uuid4()), text="Must remain in Gateway"))
                     while frames[-1]["type"] != "outcome":
                         frames.append(read(child))
                 self.assertEqual(child.wait(timeout=4), 0)

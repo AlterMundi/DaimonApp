@@ -1947,6 +1947,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     throttled = None
     work_observed = False
     stop_seen_at = None
+    stop_requested = False
     interrupted = False
     interrupted_at = 0.0
     deadline = time.monotonic() + 6 * 3600
@@ -1966,9 +1967,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         while time.monotonic() < deadline:
             clear = None
             # Gateway frames: interrupt, steer, controller replies (via bridge).
-            ready = [] if inbox else select.select([sys.stdin] + ([listener] if listener else []), [], [], .5)[0]
-            if inbox or sys.stdin in ready:
-                message = inbox.pop(0) if inbox else cmw.frame(0)
+            buffered = cmw.buffered_frame()
+            ready = [] if inbox or buffered else select.select([sys.stdin] + ([listener] if listener else []), [], [], .5)[0]
+            if inbox or buffered or sys.stdin in ready:
+                message = inbox.pop(0) if inbox else cmw.frame(5)
                 if any(message.get(k) != v for k, v in coordinates.items()):
                     raise ValueError("Unexpected Gateway coordinates")
                 if message.get("type") == "interrupt" and interruptible:
@@ -1981,7 +1983,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             and set(message) == {*coordinates, "type", "operationId",
                                                   "nativeSessionId", "condition"}):
                         clear = message
-                elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
+                elif (message.get("type") == "steer" and steering and not (stop_requested or interrupted)
+                      and len(pending_steers) < STEER_LIMIT):
                     sid = message.get("id")
                     if (cmw.canonical_uuid(sid) and sid not in submitted_steers
                             and isinstance(message.get("text"), str)):
@@ -1991,9 +1994,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             message["text"], kind, reactive=mode == "reactive")
                         if mode != "off":
                             log_decision({"steerId": sid, "kind": kind, "outcome": verdict, "reason": reason})
-                        if verdict == "stop" and not interrupted:
+                        if verdict == "stop" and interruptible:
                             # The explicit interruption, decided by Gateway;
-                            # this message then starts the next turn.
+                            # keep intervening messages in Gateway until it arrives.
+                            stop_requested = True
                             cmw.send(coordinates, "steer_stop", id=sid, reason=reason)
                             continue
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
@@ -2125,7 +2129,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
                     if found and found.group(1).strip():
                         last_text = found.group(1).strip()
-            if decider is not None and not interrupted:
+            if decider is not None and not (stop_requested or interrupted):
                 decider.tick()
             if goal_condition and not goal_verified and time.monotonic() - pasted_at > 8 and idle_now(console):
                 print("Claude did not confirm the requested native goal; input will not be repeated.",
