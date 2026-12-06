@@ -30,6 +30,7 @@ import sys
 import tarfile
 import time
 import tomllib
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -38,6 +39,9 @@ TAG_RE = re.compile(r"^gateway-(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$")
 PLACEHOLDER = "@RELEASE@"
 RELEASE_TREES = ("adapters", "scripts", "dashboard", "deploy")
 EVIDENCE_SUFFIXES = (".json", ".log", ".md", ".txt", "source-head")
+# The admission pause spans the drain plus the selection; the Gateway bounds it too.
+PAUSE_SELECT_SECONDS = 300
+PAUSE_MAX_SECONDS = 1800
 
 # Exit codes (kept from the 2026-12-05 coordinator so existing readers keep working).
 EXIT_OK, EXIT_PRECONDITION = 0, 2
@@ -380,6 +384,15 @@ QUIET_CHECKS = {
 }
 
 
+def paused_count(journal):
+    """Originals the Gateway deferred under the rollout fence (count only)."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=4)) as db:
+            return db.execute("SELECT count(*) FROM bot_state WHERE key GLOB 'portable_rollout_deferred:*'").fetchone()[0]
+    except sqlite3.Error:
+        return None
+
+
 def console_sessions(root):
     root = Path(root)
     if not root.is_dir():
@@ -494,6 +507,10 @@ class Gateway:
         self.repo = cfg["repo"]
         self.branch = cfg.get("default_branch", "master")
         self.config_dir = Path(cfg.get("config_dir", str(CONFIG.parent / "gateway")))
+        # The rolling selector ships beside this tool in every release; a host
+        # override exists only for testing a selector before it is tagged.
+        # The key differs from the retired host 'selector' so an old entry is ignored.
+        self.selector = Path(cfg.get("selector_override") or HERE / "select.py")
 
     # -- live
     def live(self):
@@ -622,17 +639,46 @@ class Gateway:
     def preflight(self, release):
         run([release / "daimon-gateway", "--preflight", release / "gateway.toml"], timeout=30)
 
+    # -- admission pause: new turns wait (deferred, never rejected) while the roll drains
+    def admission_pause(self, binary, profile, seconds):
+        """Arm the Gateway rollout fence for the drain and the selection.
+
+        New work is deferred by the Gateway and admitted again by the successor
+        (or by the same Gateway when the fence is cancelled or expires). A binary
+        without the timed fence refuses the request; the deploy then drains
+        without a pause, as before."""
+        fence = str(uuid.uuid4())
+        seconds = int(max(60, min(PAUSE_MAX_SECONDS, seconds)))
+        result = run([binary, "--control", profile, "rollout", "begin", fence, str(seconds)],
+                     check=False, timeout=12)
+        try:
+            reply = json.loads(result.stdout or "{}")
+        except ValueError:
+            reply = {}
+        accepted = reply.get("result") if isinstance(reply, dict) else None
+        if result.returncode or reply.get("ok") is not True or not isinstance(accepted, dict) \
+                or accepted.get("armed") is not True or accepted.get("rollout") != fence:
+            log("admission pause unavailable on the serving Gateway; draining without it")
+            return None
+        log(f"admission paused for at most {seconds}s (fence {fence[:8]})")
+        return fence
+
+    def admission_resume(self, binary, profile, fence):
+        """Cancel our own fence on the same Gateway; deferred work is admitted again."""
+        result = run([binary, "--control", profile, "rollout", "cancel", fence], check=False, timeout=12)
+        log("admission resumed" if result.returncode == 0 else
+            "admission pause already ended (restart or expiry); the Gateway admits deferred work itself")
+
     # -- select through the supported selector
-    def select(self, release, sha):
+    def select(self, release, sha, fence=None):
         receipt = Path(release) / "rolling-selection-receipt.json"
         if receipt.exists():  # the selector refuses a dir that already has a receipt
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             archive = Path(release) / "receipts" if (Path(release) / "receipts").is_dir() else Path(release)
             os.replace(receipt, archive / f"{stamp}-rolling-selection-receipt.json")
-        selector = self.cfg["selector"]
-        result = run([sys.executable, "-B", selector, "--roll", Path(release) / "daimon-gateway",
-                      Path(release) / "gateway.toml", sha], env={"PYTHONPATH": str(release)},
-                     timeout=600, check=False, capture=False)
+        result = run([sys.executable, "-B", self.selector, "--roll", Path(release) / "daimon-gateway",
+                      Path(release) / "gateway.toml", sha, *(["--fence", fence] if fence else [])],
+                     env={"PYTHONPATH": str(release)}, timeout=600, check=False, capture=False)
         return result.returncode == 0
 
     def status(self):
@@ -679,7 +725,7 @@ class Gateway:
         rb_sha = sha256(rb_bin)
         self.preflight(release)
         run([rb_bin, "--preflight", rb_prof], timeout=30)
-        readiness = run([sys.executable, "-B", self.cfg["selector"], "--resident-readiness"],
+        readiness = run([sys.executable, "-B", self.selector, "--resident-readiness"],
                         env={"PYTHONPATH": str(release)}, timeout=60, check=False)
         log("resident readiness:", readiness.stdout.strip() or readiness.stderr.strip()[-300:])
         if dry_run:
@@ -688,20 +734,28 @@ class Gateway:
                     "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"])}
         receipts = release / "receipts"
         with component_lock(self.releases, self.name, f"deploy {tag}", self.cfg.get("legacy_locks", [])):
-            mode, busy = drain(lambda: quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]), drain_minutes)
-            log("drain:", mode, busy)
-            now = self.live()
-            if now["exe"] != live["exe"] or now["profile"] != live["profile"]:
-                raise Refused("serving binary changed while draining; nothing selected", EXIT_LIVE_CHANGED)
-            cut = [sys.executable, "-B", HERE / "cut_recovery.py"]
-            cut_env = {"DAIMON_DEPLOY_JOURNAL": self.cfg["journal_db"]}
-            run([*cut, "snapshot", receipts / "cut-snapshot.json"], env=cut_env, timeout=60)
-            entry = {"component": self.name, "tag": tag, "commit": meta["commit"], "sha256": meta["sha256"],
-                     "from": live["exe"], "drain": mode}
-            if not self.select(release, meta["sha256"]):
-                history(self.releases, {**entry, "outcome": "selection_failed"})
-                raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json",
-                              EXIT_SELECTION_FAILED)
+            fence = self.admission_pause(live["binary"], live["profile"], 60 * drain_minutes + PAUSE_SELECT_SECONDS)
+            selected = False
+            try:
+                mode, busy = drain(lambda: quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]), drain_minutes)
+                held = paused_count(self.cfg["journal_db"]) if fence else 0
+                log("drain:", mode, busy, f"; new work held by the pause: {held}")
+                now = self.live()
+                if now["exe"] != live["exe"] or now["profile"] != live["profile"]:
+                    raise Refused("serving binary changed while draining; nothing selected", EXIT_LIVE_CHANGED)
+                cut = [sys.executable, "-B", HERE / "cut_recovery.py"]
+                cut_env = {"DAIMON_DEPLOY_JOURNAL": self.cfg["journal_db"]}
+                run([*cut, "snapshot", receipts / "cut-snapshot.json"], env=cut_env, timeout=60)
+                entry = {"component": self.name, "tag": tag, "commit": meta["commit"], "sha256": meta["sha256"],
+                         "from": live["exe"], "drain": mode, "admission_pause": bool(fence), "held": held}
+                if not self.select(release, meta["sha256"], fence):
+                    history(self.releases, {**entry, "outcome": "selection_failed"})
+                    raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json",
+                                  EXIT_SELECTION_FAILED)
+                selected = True
+            finally:
+                if fence and not selected:
+                    self.admission_resume(live["binary"], live["profile"], fence)
             if proc_exe(main_pid(self.unit)) != os.path.realpath(release / "daimon-gateway"):
                 raise Refused("selector reported success but another binary serves", EXIT_SELECTION_FAILED)
             log("serving", tag, "; recovering cut work")

@@ -10,13 +10,21 @@ cargo_target = "/srv/build/daimonapp-release-target"        # one reused build o
 toolchain_bin = "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin"   # optional: pinned toolchain
 unit = "compaii-telegram.service"
 teledaimon_unit = "compaii-teledaimon.service"
-selector = "/srv/gateway-selector/select.py"         # the host's supported rolling selector (--roll)
-legacy_locks = ["/srv/gateway-selector/.gateway-roll.lock"]
 journal_db = "~/.local/state/compaii-telegram/telegram.sqlite3"
 consoles = "~/.local/state/dm-claude-console"
+# User units whose PIDs must not change during a roll (selector and watch).
 protected_units = ["compaii-teledaimon.service", "compaii-telegram-activity.service"]
 drain_minutes = 10
 watch_minutes = 10
+
+# Rolling selector (deploy/daimon-deploy/select.py, shipped in every release).
+selector_dropin = "zzzzzzzzzzzzz-daimon-deploy-gateway.conf"   # the one drop-in that names ExecStart
+protected_system_units = []                         # system units that must stay up, PIDs unchanged
+optional_system_units = []                          # may be inactive; PID unchanged
+activity_unit = "compaii-telegram-activity.service" # fresh connected readback after the restart
+adapter_identity = "~/.config/daimon-deploy/gateway/adapter-identity.json"   # {"bot_id", "credential_fingerprint"}
+alerts_binding = "~/.config/daimon-alerts/telecodex-grant.json"              # optional Alerts status probe
+# selector_override = "/path/to/select.py"         # testing only; default is the copy beside the tool
 
 [teledaimon]
 unit = "compaii-teledaimon.service"
