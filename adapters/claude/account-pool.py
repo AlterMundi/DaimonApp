@@ -500,8 +500,22 @@ def record_limit(pool, native, resets_at):
         """, (resets_at, native))
 
 
-def record_usage(pool, native, observations, now=None):
-    """Store provider-reported window usage for the slot bound to this session."""
+def slot_for_directory(pool, directory):
+    """The pool account whose credentials live in this configuration directory, or None."""
+    try:
+        wanted = os.path.realpath(directory)
+    except (TypeError, ValueError):
+        return None
+    return next((account for account in pool["accounts"] if account.get("configurationDirectory")
+                 and os.path.realpath(account["configurationDirectory"]) == wanted), None)
+
+
+def record_usage(pool, native, observations, now=None, directory=None):
+    """Store provider-reported window usage for the slot bound to this session.
+
+    A console names its own configuration directory: the slot it actually runs
+    on, which can differ from the pin while a move is being committed.
+    """
     now = int(time.time()) if now is None else now
     rows = []
     for item in observations if isinstance(observations, list) else []:
@@ -515,10 +529,18 @@ def record_usage(pool, native, observations, now=None):
         if resets is not None and (type(resets) is not int or resets <= 0):
             resets = None
         rows.append((item["window"], utilization, resets, item["status"]))
-    if not rows or str(UUID(native)) != native:
+    if not rows:
+        return
+    if directory:
+        account = slot_for_directory(pool, directory)
+        if account is None:
+            return
+        pin = (account["email"],)
+    elif not isinstance(native, str) or str(UUID(native)) != native:
         return
     with Transaction(pool) as db:
-        pin = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
+        if not directory:
+            pin = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
         if pin is None:
             return
         for window, utilization, resets, status in rows[-32:]:
@@ -528,6 +550,57 @@ def record_usage(pool, native, observations, now=None):
             if status == "rejected" and resets is not None and resets > now:
                 db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
+    return True
+
+
+def transcript_limit(row):
+    """(window or None, resetsAt) of a typed provider refusal in a Claude transcript row, or None.
+
+    Only the structured limit Claude records with its refusal counts; prompt or
+    reply text never does. A subagent's refusal limits the same account.
+    """
+    if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("error") != "rate_limit":
+        return None
+    info = row.get("quotaLimits")
+    if not isinstance(info, dict):
+        params = row.get("apiErrorParams")
+        info = params.get("rate_limit_info") if isinstance(params, dict) else None
+    if not isinstance(info, dict) or info.get("status") != "rejected":
+        return None
+    resets = info.get("resetsAt")
+    if type(resets) is not int or resets <= 0:
+        return None
+    window = info.get("rateLimitType")
+    return (window if window in WINDOWS else None), resets
+
+
+def record_transcript_limit(pool, row, *, directory=None, now=None):
+    """Record a typed refusal for its slot, also when no Gateway turn is collecting it."""
+    found = transcript_limit(row)
+    now = int(time.time()) if now is None else now
+    if found is None or found[1] <= now:
+        return False
+    window, resets = found
+    if directory:
+        account = slot_for_directory(pool, directory)
+        if account is None:
+            return False
+        email = account["email"]
+    with Transaction(pool) as db:
+        if not directory:
+            native = row.get("sessionId")
+            pin = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone() \
+                if isinstance(native, str) else None
+            if pin is None:
+                return False
+            email = pin[0]
+        db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
+                      DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, resets))
+        if window is not None:
+            db.execute("""INSERT INTO usage VALUES(?,?,1.0,?,'rejected',?) ON CONFLICT(email, window) DO UPDATE SET
+                          utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
+                          observed=excluded.observed""", (email, window, resets, now))
+    return True
 
 
 def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status, profile=None):

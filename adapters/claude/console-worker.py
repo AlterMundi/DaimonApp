@@ -42,8 +42,11 @@ STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
 STEER_LIMIT = 32
 QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
-QUOTA_TEXT = re.compile(
-    r"^You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)$")
+# The refusal names a clock time, and a weekly reset more than a day away
+# also names its date: "resets Dec 7, 1am (UTC)".
+QUOTA_RESET = r"resets (?:([A-Z][a-z]{2}) ([1-9]|[12][0-9]|3[01]), )?(1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)"
+QUOTA_TEXT = re.compile(r"^You've hit your (5-hour|weekly) limit · " + QUOTA_RESET + "$")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 # The same historical context the SDK worker gives a quota continuation.
 QUOTA_BOUNDARY_CONTEXT = ("Gateway resume context. An earlier input ended at a quota boundary. It remains "
                           "historical context. Follow the current input and do not repeat prior operations "
@@ -51,7 +54,37 @@ QUOTA_BOUNDARY_CONTEXT = ("Gateway resume context. An earlier input ended at a q
 AGENT_FILE = re.compile(r"agent-([0-9a-z]{6,64})\.jsonl")
 MAX_RESUMED_AGENTS = 8
 GOAL_CLEAR = {"clear", "stop", "off", "reset", "none", "cancel"}
-QUOTA_NOTICE = re.compile(r"You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)")
+QUOTA_NOTICE = re.compile(r"You've hit your (5-hour|weekly) limit · " + QUOTA_RESET)
+
+
+def quota_text_reset(match, observed):
+    """(window, reset or None) of a matched refusal text seen at `observed` (UTC seconds).
+
+    A clock time alone resolves to its next occurrence for the five-hour
+    window; a weekly reset needs its date unless the time is still ahead today.
+    """
+    period, month, day, hour, minute, meridiem = match.groups()
+    window = "seven_day" if period == "weekly" else "five_hour"
+    clock = timedelta(hours=int(hour) % 12 + (12 if meridiem == "pm" else 0), minutes=int(minute or 0))
+    seen = datetime.fromtimestamp(observed, timezone.utc)
+    if month is not None:
+        if month not in MONTHS:
+            return window, None
+        for year in (seen.year, seen.year + 1):
+            try:
+                reset = datetime(year, MONTHS.index(month) + 1, int(day), tzinfo=timezone.utc) + clock
+            except ValueError:
+                return window, None
+            if reset > seen:
+                return window, int(reset.timestamp())
+        return window, None
+    reset = datetime(seen.year, seen.month, seen.day, tzinfo=timezone.utc) + clock
+    if reset <= seen:
+        # A past clock time alone cannot establish the date of a weekly reset.
+        if window == "seven_day":
+            return window, None
+        reset += timedelta(days=1)
+    return window, int(reset.timestamp())
 USAGE_PHASES = ("completed", "interrupted", "uncertain", "subscription_limited")
 USAGE_FIELDS = (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
                 ("cacheReadInputTokens", "cache_read_input_tokens"),
@@ -854,19 +887,12 @@ def native_quota_limit(row, now=None):
     match = QUOTA_TEXT.match(text_of(row).strip())
     if not match:
         return limit
-    period, hour, minute, meridiem = match.groups()
-    window = "seven_day" if period == "weekly" else "five_hour"
+    # The refusal's clock time is relative to when it was recorded.
+    observed = now if now is not None else (_row_epoch(row) or time.time())
+    window, reset = quota_text_reset(match, observed)
     if limit.get("window", window) != window:
         return limit
-    now = time.time() if now is None else now
-    day = int(now // 86400) * 86400
-    reset = day + ((int(hour) % 12 + (12 if meridiem == "pm" else 0)) * 60 + int(minute or 0)) * 60
-    if reset <= now:
-        # A past clock time alone cannot establish the date of a weekly reset.
-        if window == "seven_day":
-            return {"window": window}
-        reset += 86400
-    return {"window": window, "resets_at": reset}
+    return {"window": window} if reset is None else {"window": window, "resets_at": reset}
 
 
 def _tail_rows(path, limit=16 * 1024 * 1024):
@@ -942,7 +968,7 @@ def quota_continuation_packet(packet, transcript):
 def retained_terminal_receipt(path, native, input_id, *, correction=False):
     """Read a finished original from the pinned console's native transcript."""
     marker = f"[Gateway original {input_id}]"
-    root = answer = summary = terminal = None
+    root = answer = summary = terminal = met = None
     parents = {}
     for row in retained_transcript_rows(path, native):
         if row.get("uuid") and row.get("parentUuid"):
@@ -960,9 +986,13 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
             if row.get("type") == "assistant":
                 message = row.get("message") or {}
                 answer = row if message.get("stop_reason") == "end_turn" and text_of(row).strip() else None
-                summary = None
+                summary = met = None
+            if (answer and summary is None and row.get("parentUuid") == answer.get("uuid")
+                    and completed_goal_status(row, None)):
+                met = row  # The answer met a native goal set earlier in the session.
             if answer and row.get("type") == "system":
-                if (row.get("subtype") == "stop_hook_summary" and row.get("parentUuid") == answer.get("uuid")
+                if (row.get("subtype") == "stop_hook_summary"
+                        and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid")} - {None}
                         and row.get("preventedContinuation") is False):
                     summary = row
                 elif (summary and row.get("subtype") == "turn_duration"
@@ -1005,13 +1035,16 @@ def trust_workspace(config, workspace):
     os.replace(temp, path)
 
 
-def hooks_settings(state):
+def hooks_settings(state, pool=None):
     hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
     # Claude Code hands its status line command the account windows; keep them for /status.
     status = [sys.executable, "-B", str(adapter_link(state) / "console-statusline.py"),
               str(state / "statusline.json")]
+    if pool:
+        # The same windows reach the pool's slot accounting, also between Gateway turns.
+        status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
     return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
@@ -1021,10 +1054,10 @@ def hooks_settings(state):
 
 
 
-def write_settings(state, plugins=None):
+def write_settings(state, plugins=None, pool=None):
     settings = state / "settings.json"
     selected = {"enabledPlugins": plugins} if plugins is not None else {}
-    settings.write_text(json.dumps({**selected, **hooks_settings(state)}))
+    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool)}))
     settings.chmod(0o600)
     return settings
 
@@ -1034,7 +1067,7 @@ def launch_command(profile, native, resume, state, start):
     # own settings enable beyond it is switched off, whichever slot serves.
     plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
                if profile.get("accountPoolFile") else None)
-    settings = write_settings(state, plugins)
+    settings = write_settings(state, plugins, profile.get("accountPoolFile"))
     options = system_prompt_options(start, profile["binary"])
     skills = profile.get("sharedSkillsDirectory")
     if skills:
@@ -1170,7 +1203,7 @@ def refresh_console_config(console, profile):
     effect when Claude next starts one. A failure here never refuses the turn.
     """
     try:
-        write_settings(console.state)
+        write_settings(console.state, pool=profile.get("accountPoolFile"))
         mcp_config(profile, console.state)
     except (OSError, ValueError) as error:
         print(f"Console MCP config refresh failed: {type(error).__name__}", file=sys.stderr, flush=True)
@@ -1185,14 +1218,16 @@ def ensure_forwarder(console, profile):
     windows = console.tmux("list-windows", "-t", "main", "-F", "#{window_name} #{pane_start_command}",
                            check=False, capture=True).stdout
     current = [line for line in windows.splitlines() if line.startswith("forwarder ")]
-    if current and script in current[0]:
+    pool = profile.get("accountPoolFile")
+    if current and script in current[0] and (not pool or pool in current[0]):
         return
     if current:
         console.tmux("kill-window", "-t", "main:forwarder", check=False)
     console.tmux("new-window", "-d", "-t", "main", "-n", "forwarder",
                  " ".join(shlex.quote(str(part)) for part in [
                      sys.executable, "-B", script, console.state, forward["chat"], forward["thread"],
-                     forward["gateway"], forward["config"]]))
+                     forward["gateway"], forward["config"],
+                     *([pool] if pool else [])]))
 
 
 def workspace_lease(workspace):
@@ -1274,11 +1309,76 @@ def permission_modal(screen):
                      r"(?:❯\s*)?2\. No[^\n]*\n\s*Esc to cancel", screen) is not None
 
 
+# Option labels Claude Code shows in its usage-limit menu. Their set and
+# wording vary by plan, account role and whether auto-resume is armed.
+QUOTA_MENU_LABELS = ("Stop and wait for limit to reset", "Wait here, then continue automatically",
+                     "Don’t continue automatically", "Don't continue automatically",
+                     "Ask your admin for more usage", "Switch to usage credits", "Add funds to continue",
+                     "Upgrade your plan")
+QUOTA_MENU_STOPS = ("Stop and wait for limit to reset", "Don’t continue automatically",
+                    "Don't continue automatically", "Stop")
+MENU_OPTION = re.compile(r"^\s*(❯)?\s*(\d{1,2})\.\s+(.*?)\s*$")
+DIALOG_FOOTER = "Enter to confirm · Esc to cancel"
+
+
+def menu_options(screen):
+    """The numbered options of the last menu on screen: [(number, label, selected)]."""
+    options = []
+    for line in screen.splitlines():
+        found = MENU_OPTION.match(line)
+        if found:
+            if options and int(found.group(2)) <= options[-1][0]:
+                options = []
+            options.append((int(found.group(2)), found.group(3), bool(found.group(1))))
+    return options
+
+
 def quota_menu(screen):
-    return ("What do you want to do?" in screen
-            and "Stop and wait for limit to reset" in screen
-            and "Wait here, then continue automatically" in screen
-            and "Enter to confirm · Esc to cancel" in screen)
+    """Claude's usage-limit menu, recognized by its structure, not one exact wording."""
+    if "What do you want to do?" not in screen or DIALOG_FOOTER not in screen:
+        return False
+    labels = [label for _, label, _ in menu_options(screen)]
+    return any(label.startswith(known) for label in labels for known in QUOTA_MENU_LABELS)
+
+
+def blocking_dialog(screen):
+    """Any numbered selection dialog that holds the composer (permission, quota, trust, ...)."""
+    if permission_modal(screen) or quota_menu(screen):
+        return True
+    tail = "\n".join(screen.splitlines()[-30:])
+    return (("Enter to confirm" in tail or "Esc to cancel" in tail) and len(menu_options(tail)) >= 2
+            and any(selected for _, _, selected in menu_options(tail)))
+
+
+def dismiss_quota_menu(console, timeout=3):
+    """Choose the menu's stop option, so no auto-resume stays armed, and see an empty composer."""
+    screen = console.screen()
+    if not quota_menu(screen):
+        return False
+    options = menu_options(screen)
+    current = next((index for index, (_, _, selected) in enumerate(options) if selected), None)
+    target = next((index for stop in QUOTA_MENU_STOPS for index, (_, label, _) in enumerate(options)
+                   if label == stop or label.startswith(stop + " ")), None)
+    if current is None or target is None:
+        return False
+    for _ in range(abs(target - current)):
+        console.key("Down" if target > current else "Up")
+    moved = menu_options(console.screen())
+    if len(moved) != len(options) or not moved[target][2]:
+        return False
+    console.key("Enter")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        screen = console.screen()
+        if not blocking_dialog(screen) and empty_composer(screen):
+            return True
+        time.sleep(.1)
+    return False
+
+
+def empty_composer(screen):
+    sections = re.split(r"(?m)^─{16,}\s*$", screen)
+    return len(sections) >= 3 and re.fullmatch(r"\s*❯\s*", sections[-2]) is not None
 
 
 def quota_waiting(console):
@@ -1525,20 +1625,14 @@ def subscription_limit(row, native):
     matched = QUOTA_NOTICE.fullmatch(text_of(row).strip())
     if matched is None:
         return {}
-    period, hour, minute, meridiem = matched.groups()
-    limit = {"window": "five_hour" if period == "5-hour" else "seven_day"}
+    limit = {"window": "five_hour" if matched.group(1) == "5-hour" else "seven_day"}
     try:
-        observed = datetime.fromisoformat(row.get("timestamp", ""))
+        observed = datetime.fromisoformat(row.get("timestamp", "").replace("Z", "+00:00"))
         if observed.utcoffset() is None:
             return limit
-        observed = observed.astimezone(timezone.utc)
-        reset = observed.replace(hour=int(hour) % 12 + (12 if meridiem == "pm" else 0),
-                                 minute=int(minute or 0), second=0, microsecond=0)
-        if reset <= observed:
-            if period == "weekly":
-                return limit
-            reset += timedelta(days=1)
-        limit["resets_at"] = int(reset.timestamp())
+        _, reset = quota_text_reset(matched, observed.timestamp())
+        if reset is not None:
+            limit["resets_at"] = reset
     except (ValueError, TypeError, OverflowError):
         pass
     return limit
@@ -1591,11 +1685,18 @@ def native_goal_set(row, native, condition):
 
 
 def completed_goal_status(row, condition):
+    """A met native goal recorded after the answer.
+
+    A goal turn requires its own condition. Any other turn can also end a goal
+    set earlier in the session (an ordinary reply or a correction meets it);
+    that met status then sits between the answer and its Stop receipt.
+    """
     status = row.get("attachment") or {}
-    return (condition is not None and row.get("type") == "attachment"
+    return (row.get("type") == "attachment"
             and status.get("type") == "goal_status"
             and status.get("met") is True and not status.get("sentinel")
-            and not status.get("failed") and status.get("condition") == condition)
+            and not status.get("failed") and isinstance(status.get("condition"), str)
+            and (condition is None or status.get("condition") == condition))
 
 
 
@@ -1702,6 +1803,10 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
         if console.running_session() not in (None, native):
             return {"reason": "console_writer_busy"}, scope, False
+        if quota_menu(console.screen()) and not dismiss_quota_menu(console):
+            if member["handoff"].get("reason") == "headroom":
+                return origin, scope, False
+            return {"reason": "console_quota_menu"}, scope, False
         footer = idle_quota_footer(console.screen())
         if (footer or console.working()) and not release_quota_retry(console, native):
             if member["handoff"].get("reason") == "headroom":
@@ -2005,9 +2110,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         outcome({"phase": "not_submitted", "reason": "console_start_failed"})
         return
     screen = console.screen()
-    if permission_modal(screen) or quota_menu(screen):
+    if blocking_dialog(screen):
+        # Nothing was written: a dialog owns the composer. Never uncertain.
         outcome({"phase": "not_submitted",
-                 "reason": "console_quota_menu" if quota_menu(screen) else "console_permission_waiting"})
+                 "reason": "console_quota_menu" if quota_menu(screen)
+                 else "console_permission_waiting" if permission_modal(screen) else "console_dialog_waiting"})
         return
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.
@@ -2338,7 +2445,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             now = time.monotonic()
             if throttled is not None and not interrupted:
                 limit, seen_at = throttled
-                if now - seen_at >= 2 and (idle_now(console) or quota_waiting(console)):
+                # The usage menu's own footer reads as working; it is the refusal's settled screen.
+                if now - seen_at >= 2 and (idle_now(console) or quota_waiting(console)
+                                           or quota_menu(console.screen())):
                     return outcome({"phase": "subscription_limited", "sessionId": native,
                                     "limit": limit, "workObserved": work_observed,
                                     "terminalObserved": True,

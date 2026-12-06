@@ -6,7 +6,12 @@ JSON on stdin. Only bounded numbers, the model id and the session id are kept
 in the console's private state file; each value carries the time it was seen,
 and a value missing from a later report keeps its earlier time. Prints nothing,
 so the terminal screen the worker reads is unchanged.
+
+With the account pool file as a second argument, each changed window is also
+recorded for the slot whose configuration directory this console runs in, so
+the pool's headroom choice sees the console's usage between Gateway turns.
 """
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -58,7 +63,42 @@ def merge(previous, event, now):
     return record
 
 
-def main(path):
+# Unchanged windows are written to the pool at most this often.
+POOL_REFRESH_SECONDS = 60
+WARNING_PERCENT = 75
+
+
+def pool_observations(record):
+    observations = []
+    for name, window in (record.get("limits") or {}).items():
+        used = window.get("usedPercent")
+        observations.append({"window": name, "utilization": round(used / 100, 4), "resetsAt": window["resetsAt"],
+                             "status": "allowed_warning" if used >= WARNING_PERCENT else "allowed"})
+    return observations
+
+
+def feed_pool(pool_path, previous, record, now):
+    """Record the console's windows for its own slot; never raises."""
+    observations = pool_observations(record)
+    fresh = {item["window"]: [item["utilization"], item["resetsAt"]] for item in observations}
+    fresh["directory"] = os.environ.get("CLAUDE_CONFIG_DIR")
+    if not observations or (fresh == previous.get("pooled")
+                            and now - previous.get("pooledAt", 0) < POOL_REFRESH_SECONDS):
+        record["pooled"], record["pooledAt"] = previous.get("pooled"), previous.get("pooledAt", 0)
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("claude_account_pool", Path(__file__).with_name("account-pool.py"))
+        pooler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pooler)
+        pool = pooler.load_pool(pool_path)
+        if pooler.record_usage(pool, record.get("sessionId"), observations, now=now,
+                               directory=os.environ.get("CLAUDE_CONFIG_DIR")):
+            record["pooled"], record["pooledAt"] = fresh, now
+    except Exception:  # noqa: BLE001 - the status line never fails the console
+        pass
+
+
+def main(path, pool_path=None):
     target = Path(path)
     try:
         event = json.loads(sys.stdin.read(256 * 1024) or "{}")
@@ -70,6 +110,8 @@ def main(path):
         except (OSError, ValueError):
             previous = {}
         record = merge(previous, event, int(time.time()))
+        if pool_path:
+            feed_pool(pool_path, previous, record, record["observedAt"])
         temporary = target.with_name(target.name + ".tmp")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as out:
@@ -80,4 +122,4 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)

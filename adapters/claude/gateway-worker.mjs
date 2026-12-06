@@ -1122,9 +1122,8 @@ async function main() {
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
         resumed: !!first.resume, scope: first.resume?.scope,
         sdk: true,
-        // SDK moves before a refusal need a verified retry on the usable origin
-        // if the offered move changes. Until then, only console turns opt in.
-        allowProactive: false,
+        // An early (headroom) move that cannot commit continues on the usable origin.
+        allowProactive: true,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
         allowHandoff: !relocation && !handoffAcknowledgement && !nativeGoalCommand,
         original: { email: profile.subscriptionEmail,
@@ -1167,13 +1166,15 @@ async function main() {
     const sharedSkills = skills.names.length
       ? await sharedSkillPlugin(profile.sharedSkillsDirectory, skills.names, scratch) : undefined;
     const hostTools = fullAccess ? [...(profile.hostTools ?? HOST_TOOLS)].sort() : [];
-    if (hostTools.includes('Bash')) {
+    const hostEnvironment = () => {
+      if (!hostTools.includes('Bash')) return;
       // The API-key path needs subprocess credential isolation. The paired
       // subscription environment contains no provider credential variables.
       // On Linux the scrub option also confines Bash in a user namespace.
       if (!profile.subscriptionEmail) env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
       if (profile.hostToolDirectory) env.PATH += `:${profile.hostToolDirectory}`;
-    }
+    };
+    hostEnvironment();
     let sharedDmkWriter;
     if (sharedDmk && hostTools.includes('Bash') && profile.hostToolDirectory) {
       const command = join(profile.hostToolDirectory, 'dmk');
@@ -1185,20 +1186,24 @@ async function main() {
     const scopeController = controllerSelected || handoffAcknowledgement;
     const forSkills = (revision, chat) => turnScope(profile, binding ?? '', revision,
       foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
-    const selectedSkillRevision = skillScopeRevision(profile, skills);
-    const continuityScope = forSkills(selectedSkillRevision);
-    const activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
-    const resumeScopes = new Set([continuityScope, activeScope]);
-    // Topics started before an owner selected the compatible layout may be
-    // indexed by its exact inventory digest. Keep the original scope for
-    // those sessions. All other scope coordinates are still recomputed.
-    if (compatibleSkillLayout(profile.skillContinuity, skills)) {
-      for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
-        if (!revision) continue;
-        resumeScopes.add(forSkills(revision));
-        if (messaging) resumeScopes.add(forSkills(revision, messaging));
+    let selectedSkillRevision, continuityScope, activeScope, resumeScopes;
+    const selectScopes = () => {
+      selectedSkillRevision = skillScopeRevision(profile, skills);
+      continuityScope = forSkills(selectedSkillRevision);
+      activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
+      resumeScopes = new Set([continuityScope, activeScope]);
+      // Topics started before an owner selected the compatible layout may be
+      // indexed by its exact inventory digest. Keep the original scope for
+      // those sessions. All other scope coordinates are still recomputed.
+      if (compatibleSkillLayout(profile.skillContinuity, skills)) {
+        for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
+          if (!revision) continue;
+          resumeScopes.add(forSkills(revision));
+          if (messaging) resumeScopes.add(forSkills(revision, messaging));
+        }
       }
-    }
+    };
+    selectScopes();
     // Messaging is an owner-selected capability for this turn. Keep the same
     // paired history when it is added, and retain already indexed chat scopes.
     let relocated;
@@ -1250,15 +1255,31 @@ async function main() {
         origin: handoff.from.email, target: handoff.to.email,
         reason: handoff.reason ?? 'quota', sdk_scope: prior.scope,
       }, stop.signal);
-      if (!committed || committed.reason || committed.email !== account.email
-          || committed.configurationDirectory !== account.configurationDirectory) {
+      const moved = committed && !committed.reason && committed.email === account.email
+        && committed.configurationDirectory === account.configurationDirectory;
+      if (moved) {
+        account = { ...account, previousScope: prior.scope };
+        handedOff = { sessionId: prior.sessionId,
+          scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
+      } else if (handoff.reason === 'headroom') {
+        // An early move offered before any refusal did not commit. The pinned
+        // origin is still usable: run this turn there, as if none was offered.
+        account = handoff.from;
+        profile = withSubscription(profile, account);
+        try {
+          env = await providerEnvironment(profile, stop.signal);
+        } catch {
+          await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+            outcome: { phase: 'not_submitted', reason: 'claude_subscription_auth_unverified' } }, stop.signal);
+          return;
+        }
+        hostEnvironment();
+        selectScopes();
+      } else {
         await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: { phase: 'not_submitted',
           reason: committed?.reason ?? 'claude_pinned_subscription_scope_unavailable' } }, stop.signal);
         return;
       }
-      account = { ...account, previousScope: prior.scope };
-      handedOff = { sessionId: prior.sessionId,
-        scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
     }
     // A missing pooled-account scope is refused below, after the restricted
     // legacy and account-transition scopes have been considered.
