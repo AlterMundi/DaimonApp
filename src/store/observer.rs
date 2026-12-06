@@ -211,6 +211,9 @@ mod tests {
                     being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
                     embodiment_id: format!("embodiment:{}", uuid::Uuid::new_v4()),
                 },
+                None,
+                Vec::new(),
+                None,
             )
             .unwrap();
         assert!(fresh && store.queue_portable_turn(&input).unwrap());

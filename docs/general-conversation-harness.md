@@ -68,9 +68,25 @@ and name the general's topic and workspace as above.
   (`claude-general:<uuid>`) at startup. Duties, mailbox admission and the
   controller use it as the entry's binding identity; it is never resumed as a
   Codex thread.
-- Telegram text originals (not commands or attachments) of a Claude-served
-  general take the same Claude route. Their id derives from the update, so a
-  repeated update is the same original.
+- Telegram text originals (not commands) of a Claude-served general take the
+  same Claude route. Their id derives from the update, so a repeated update is
+  the same original.
+- Voice and files take the same Claude route with the attachments contract of
+  routed Claude topics (`WorkerTurn` attachments from the retained original
+  file store):
+  - a Telegram voice clip is transcribed and committed by its own journal,
+    then admitted with its `TranscriptSource` proof; an app voice original is
+    captured on the Claude route and admitted once its transcript commits.
+    Claude receives the transcript under a `[Machine transcription of the
+    human's clip]` header (audio SHA-256, source); a spoken slash command is
+    ordinary speech, never a native goal command, and the echo reads
+    `Your voice transcript`;
+  - app `files` and a `visual` selection, and direct Telegram documents and
+    photos (caption as text), reach the worker as attachments. A repeated
+    Telegram update is recognized before its media is downloaded again.
+  - Reply and playback metadata, Avatar interruption and foreground voice
+    captures keep their existing paths. Telegram album members are separate
+    originals.
 - The mandatory echo of a completed Claude exchange is one pair: the
   attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
@@ -98,13 +114,15 @@ both binding identities, routed returns across a restart, switch back to Codex).
 
 ## Remaining gaps
 
-Steer of a running Claude turn, voice and files to the general, and Telegram
-`/goal` forwarding.
+Steer of a running Claude turn and Telegram `/goal` forwarding. Voice and
+files are fixture-qualified; their live receipt in the served general is not
+yet observed.
 
 After an `uncertain` delivery (a restart while the worker held the input) the
 general's native session cannot be continued automatically: the next delivery
 is refused before submission (`topic_native_session_unavailable`) and stays
 known unsent (fixture `claude_general_routed_returns_survive_a_restart_without_replay`). Nothing is replayed or forked; resolving it needs an
 explicit owner decision about that native session.
+
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

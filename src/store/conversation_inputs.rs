@@ -829,6 +829,7 @@ impl Store {
             capture_questions,
             Vec::new(),
             false,
+            None,
         )
     }
 
@@ -847,11 +848,26 @@ impl Store {
         capture_questions: Option<std::collections::BTreeMap<String, String>>,
         files: Vec<crate::files::FileReference>,
         paired_actor: bool,
+        portable: Option<&crate::interaction::MatrixDestination>,
     ) -> Result<(ConversationInput, bool)> {
         voice.validate()?;
         if voice.transcription.is_some() {
             bail!("Transcription is receiving-owned");
         }
+        // A Claude-served general prepares the paired clip as usual and then
+        // admits its transcript through the selected Claude route.
+        let route = match portable {
+            Some(body) => {
+                anyhow::ensure!(
+                    paired_actor && reply.is_none() && playback.is_none(),
+                    "The Claude route takes a paired voice original without reply or playback"
+                );
+                Some(SelectedRoute::Portable(portable::Selection::claude(
+                    body, binding,
+                )?))
+            }
+            None => paired_actor.then_some(SelectedRoute::PairedOriginal),
+        };
         self.capture_original_mode(
             human,
             entry,
@@ -867,7 +883,7 @@ impl Store {
             files,
             None,
             None,
-            paired_actor.then_some(SelectedRoute::PairedOriginal),
+            route,
         )
     }
 
@@ -1693,7 +1709,9 @@ impl Store {
                 } else {
                     "retained_unsent"
                 }
-            } else if voice.is_some() {
+            } else if voice.as_ref().is_some_and(|v| v.transcription.is_none()) {
+                // A voice original captured with its committed transcript
+                // (portable Telegram voice) is ready; it never prepares again.
                 "preparing"
             } else {
                 "retained"

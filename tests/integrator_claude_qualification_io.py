@@ -27,9 +27,9 @@ class Qualification(unittest.TestCase):
             self.assertLessEqual(seed['seed_bytes'], seed['bound'])
             self.assertTrue(seed['ok_with_observer_card'] and seed['placed_before_original'])
             for duty in ('entry_routing', 'fresh_binding_anchor', 'mailbox_intake', 'mandatory_echo',
-                         'heartbeat_attention', 'controller', 'returns_to_general'):
+                         'heartbeat_attention', 'controller', 'returns_to_general', 'voice_and_files'):
                 self.assertEqual(status[duty], ('implemented', False), duty)
-            for duty in ('goal_controls', 'steer_interrupt', 'voice_and_files'):
+            for duty in ('goal_controls', 'steer_interrupt'):
                 self.assertEqual(status[duty], ('gap', False), duty)
             self.assertEqual(status['observer_card_for_entry'], ('not_required', False))
             tests = {d['duty']: d['evidence']['tests'] for d in result['duties'] if d['duty'] in status
