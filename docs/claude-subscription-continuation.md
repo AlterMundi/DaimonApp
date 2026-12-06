@@ -86,7 +86,11 @@ synthetic assistant row with the `rate_limit` error and the provider's
 structured window and reset. The console worker reports it as
 `subscription_limited` instead of returning the refusal text as an answer.
 It is bound for resumption only when the refusal answers the Gateway original
-directly, with no model work and no submitted correction in between.
+directly, with no model work and no submitted correction in between. Claude's
+own armed countdown does not unbind it: the bound refusal lets Gateway's quota
+recovery move the session to an account with headroom before the reset (the
+worker cancels the countdown first), and a continuation that arrives while the
+countdown is armed or after it ran submits nothing.
 
 The living console also schedules its own continuation at the reset. When the
 Gateway continuation arrives, the worker first reads the native transcript.

@@ -2599,8 +2599,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                     "limit": limit, "workObserved": work_observed,
                                     "terminalObserved": True,
                                     # Only a refusal before any native work can resume the same input.
+                                    # Claude's own armed countdown is a settled refusal too: Gateway's
+                                    # continuation still refuses while it is armed or after it ran
+                                    # (console_native_active/continued_after_quota), and a failover
+                                    # releases it before moving the session to another account.
                                     "quotaResumeBound": (transcript.is_file() and not work_observed
-                                                         and not submitted_steers and idle_now(console)),
+                                                         and not submitted_steers
+                                                         and (idle_now(console) or quota_waiting(console))),
                                     "steerSubmitted": submitted_steers})
             if submitted_control is not None and now >= submitted_control[1]:
                 cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],

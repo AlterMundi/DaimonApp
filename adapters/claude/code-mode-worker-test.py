@@ -1973,14 +1973,33 @@ class ConsoleQuota(unittest.TestCase):
             self.assertEqual((Path(root) / "pasted.txt").read_text().splitlines()[-1], "Fixture original")
             self.assertFalse(any(frame["type"] == "steer_accepted" for frame in frames))
 
-    def test_native_retry_countdown_releases_collector_without_arming_a_replay(self):
+    def test_native_retry_countdown_releases_collector_and_stays_resumable(self):
+        # Game Mode, 2026-12-06: a refusal before work with Claude's countdown
+        # armed was reported unbound, so Gateway never offered the failover to
+        # an account with headroom and the session waited for the reset.
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
             native = str(uuid4())
             frames = self.run_quota_turn("native-retry-timer", root, native)
             self.assertEqual(frames[-1]["outcome"], dict(
                 phase="subscription_limited", sessionId=native,
                 limit={"window": "five_hour", "resets_at": 1796316000},
-                workObserved=False, terminalObserved=True, quotaResumeBound=False, steerSubmitted=[]))
+                workObserved=False, terminalObserved=True, quotaResumeBound=True, steerSubmitted=[]))
+
+    def test_armed_countdown_still_refuses_a_gateway_continuation(self):
+        # Bound does not mean replayed: while the countdown is armed the
+        # continuation is not submitted, so the native resume is never doubled.
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            transcript = Path(root) / "transcript.jsonl"
+            refusal = dict(sessionId=native, type="assistant", error="rate_limit",
+                           quotaLimits={"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"},
+                           message={"model": "<synthetic>", "content": []})
+            transcript.write_text(json.dumps(refusal) + "\n")
+            resume = {"resume": {"sessionId": native, "scope": "a" * 64, "quotaBoundary": True}}
+            frames = self.run_quota_turn("native-retry-timer", root, native, prior=True, start_extra=resume)
+            self.assertEqual(frames[-1]["outcome"], {"phase": "not_submitted",
+                                                     "reason": "console_native_active_after_quota"})
+            self.assertFalse((Path(root) / "pasted.txt").exists())
 
     def test_retry_footer_is_not_inferred_from_conversation_history(self):
         console = load_console()
