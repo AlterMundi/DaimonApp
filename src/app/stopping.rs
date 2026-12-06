@@ -1170,7 +1170,7 @@ pub(super) async fn start_control_socket(
                                     );
                                     let request =
                                         serde_json::from_value(v["telegram_ingress"].clone())
-                                            .context("Invalid Telegram ingress request")?;
+                                            .context(crate::tele_daimon::UNPARSED_INGRESS)?;
                                     gateway.lock().await.external(request).await
                                 }
                                 .await;
@@ -1178,6 +1178,32 @@ pub(super) async fn start_control_socket(
                                     Ok(value) => json!({"ok":true,"result":value}),
                                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                                 }
+                            }
+                            // The owner-socket binding of daimon.gateway-client/v1.
+                            // Its answer is the bare v1 receipt or typed refusal.
+                            Ok(v) if v.get("gateway_client").is_some() => {
+                                let reply = match telegram.as_ref() {
+                                    _ if v.as_object().is_none_or(|object| object.len() != 1) => {
+                                        crate::tele_daimon::GatewayClientReply::refusal(
+                                            "invalid_envelope",
+                                            None,
+                                        )
+                                    }
+                                    None => crate::tele_daimon::GatewayClientReply::refusal(
+                                        "unavailable",
+                                        None,
+                                    ),
+                                    Some(gateway) => {
+                                        gateway
+                                            .lock()
+                                            .await
+                                            .gateway_client(v["gateway_client"].clone())
+                                            .await
+                                    }
+                                };
+                                serde_json::to_value(reply).unwrap_or_else(
+                                    |_| json!({"ok":false,"error":"Invalid client API reply"}),
+                                )
                             }
                             Ok(v) if n <= 32768 && v.get("activity_telegram").is_some() => {
                                 let result = async {
