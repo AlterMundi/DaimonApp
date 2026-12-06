@@ -288,8 +288,14 @@ def plan(gw, topic, keep_codex=(), model='opus', effort='medium', pool_slot=None
         raise ValueError('unknown_topic')
     entry = inv[topic]
     refusals = []
-    if entry['classification'] != 'codex-default':
+    # A Codex-by-default topic moves to Claude; a topic already on the Claude
+    # SDK worker moves to a new Code Mode console session. Both carry the seed.
+    source = 'codex' if entry['classification'] == 'codex-default' else entry['harness']
+    claude_sdk = entry['classification'] == 'other-harness' and entry['harness'] == 'claude'
+    if entry['classification'] != 'codex-default' and not claude_sdk:
         refusals.append('not_codex_default:' + entry['classification'])
+    if claude_sdk and str(entry['session']) in gw.console_topics:
+        refusals.append('console_already_selected')
     if entry['busy'] or entry['open_turns']:
         refusals.append('topic_active')
     if entry['uncertain_inputs']:
@@ -318,7 +324,7 @@ def plan(gw, topic, keep_codex=(), model='opus', effort='medium', pool_slot=None
     result = {
         'schema': SCHEMA, 'migration_id': migration_id(gw, topic, session, thread, entry['last_turn']), 'created_at': now(),
         'config': gw.config_digest, 'topic': topic, 'session': session, 'title': entry['title'],
-        'from': {'harness': 'codex', 'native_thread': thread, 'model': entry['model']},
+        'from': {'harness': source, 'native_thread': thread, 'model': entry['model']},
         'to': {'harness': 'claude', 'model': model, 'effort': effort, 'code_mode': True,
                'workspace': cwd, 'pool_slot': pool_slot},
         'fence': fence, 'fence_digest': digest(fence),
@@ -338,9 +344,12 @@ def seed_text(gw, p):
     with gw.connect() as conn:
         card = observer_card(conn, p['session'], p['from']['native_thread']) if p['from']['native_thread'] else None
         exchanges, pending, truncated = delta(conn, p['session'], card['observed_at'] if card else None)
+    source = p['from'].get('harness', 'codex')
+    previous = ('The previous Codex native thread is archived read-only' if source == 'codex' else
+                'The previous Claude SDK-worker session is retained unchanged')
     lines = [SEED_POLICY, '',
-             f"Harness change for this topic: codex -> claude (Code Mode console). Migration {p['migration_id']}.",
-             'The previous Codex native thread is archived read-only; this Claude session is new.',
+             f"Harness change for this topic: {source} -> claude (Code Mode console). Migration {p['migration_id']}.",
+             previous + '; this Claude console session is new.',
              f"Workspace unchanged: {p['to']['workspace']}"]
     goal = p.get('goal')
     if goal:
@@ -450,9 +459,13 @@ def apply(gw, p, receipts, archive_root, staging, template=None, slots=None, exe
         profile = console_profile(template, p, slot)
         raw = json.dumps(profile, indent=2) + '\n'
         private_write(stage / 'console-profile.json', raw)
-        target = (f'\n[[interaction.targets]]\nname = "t{p["topic"]}"\ntopic_id = {p["topic"]}\nharness = "claude"\n')
-        private_write(stage / 'gateway-target.toml', target)
-        receipt.record('staged', profile_sha256=digest(raw.encode()), target_sha256=digest(target.encode()))
+        if p['from'].get('harness', 'codex') == 'claude':
+            # Gateway already routes this topic to Claude; only the console changes.
+            receipt.record('staged', profile_sha256=digest(raw.encode()), target_sha256=None)
+        else:
+            target = (f'\n[[interaction.targets]]\nname = "t{p["topic"]}"\ntopic_id = {p["topic"]}\nharness = "claude"\n')
+            private_write(stage / 'gateway-target.toml', target)
+            receipt.record('staged', profile_sha256=digest(raw.encode()), target_sha256=digest(target.encode()))
     return {'migration_id': p['migration_id'], 'phase': receipt.phase()}
 
 
@@ -519,8 +532,9 @@ def activate(gw, p, receipts, staging, console_dir, execute=False, owner=None):
     previous = dict(topics)
     topics[key] = str(profile_path)
     private_write(topics_path, json.dumps(topics, indent=2) + '\n')
+    claude_source = p['from'].get('harness', 'codex') == 'claude'
     receipt.record('activated', topics_key=key, previous_selection=previous.get(key),
-                   gateway_target_patch='pending_receiving_maintenance')
+                   gateway_target_patch='not_required' if claude_source else 'pending_receiving_maintenance')
     return {'migration_id': p['migration_id'], 'phase': 'activated'}
 
 

@@ -565,4 +565,71 @@ mod tests {
             "consumed"
         );
     }
+    #[test]
+    fn a_staged_seed_renews_the_native_session_that_existed_before_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap().id;
+        let at = |turn: i64, when: &str| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turns SET started_at=?2,native_thread_id='prior' WHERE id=?1",
+                    params![turn, when],
+                )
+                .unwrap();
+        };
+        // An SDK-worker turn completed before the move.
+        let before = turn(&store, session, "completed");
+        at(before, "2026-12-05T10:00:00.000000001+00:00");
+        let unfenced = turn(&store, session, "running");
+        at(unfenced, "2026-12-05T12:00:00+00:00");
+        let cutoff = |local| {
+            super::super::claude_renewal_cutoff_on(&store.conn.lock().unwrap(), local).unwrap()
+        };
+        assert_eq!(cutoff(unfenced), 0, "no seed, no renewal");
+
+        let text = "Observer summary.\n";
+        store
+            .stage_continuity_seed(key, 100, session, ID, &digest(text), text)
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE claude_continuity_seeds SET created_at='2026-12-05T11:00:00+00:00'",
+                [],
+            )
+            .unwrap();
+        // The first turn after the seed, and every later one, starts after the
+        // session that existed when it was staged.
+        assert_eq!(cutoff(unfenced), before);
+        let seed = store.pending_continuity_seed(key, session).unwrap().unwrap();
+        assert!(deliver(&store, &seed, unfenced));
+        set_status(&store, unfenced, "completed");
+        assert!(store.pending_continuity_seed(key, session).unwrap().is_none());
+        let later = turn(&store, session, "running");
+        at(later, "2026-12-05T13:00:00+00:00");
+        assert_eq!(cutoff(later), before, "the consumed seed keeps the fence");
+
+        // A withdrawn seed fences nothing.
+        let other_key = SessionKey::new(100, Some(8));
+        let other = store.ensure_session(other_key, 100, &defaults).unwrap().id;
+        let old = turn(&store, other, "completed");
+        let second = "018f0c7e-0000-7000-8000-00000000c0df";
+        store
+            .stage_continuity_seed(other_key, 100, other, second, &digest(text), text)
+            .unwrap();
+        store
+            .withdraw_continuity_seed(other_key, 100, other, second)
+            .unwrap();
+        let next = turn(&store, other, "running");
+        assert!(old < next);
+        assert_eq!(cutoff(next), 0);
+    }
 }

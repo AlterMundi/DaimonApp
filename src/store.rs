@@ -127,11 +127,23 @@ fn record_turn_started_on(
 }
 
 fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
+    // A staged migration continuity seed (pending or consumed) also renews
+    // the native session: a topic moved to a new Claude worker, for example
+    // from the SDK worker to a Code Mode console, starts a fresh native
+    // session that carries the seed instead of resuming one that existed
+    // when the seed was staged. A withdrawn seed fences nothing.
     Ok(conn
         .query_row(
-            "SELECT max(r.predecessor_turn) FROM turns t JOIN claude_native_renewals r
-         ON r.session_id=t.session_id AND r.generation=t.execution_generation
-         WHERE t.id=?1 AND t.execution_harness='claude'",
+            "SELECT max(cutoff) FROM (
+               SELECT max(r.predecessor_turn) AS cutoff FROM turns t JOIN claude_native_renewals r
+                 ON r.session_id=t.session_id AND r.generation=t.execution_generation
+                WHERE t.id=?1 AND t.execution_harness='claude'
+               UNION ALL
+               SELECT max(p.id) FROM turns t
+                 JOIN claude_continuity_seeds c ON c.session_id=t.session_id AND c.state IN ('pending','consumed')
+                 JOIN turns p ON p.session_id=t.session_id AND p.id<t.id
+                  AND julianday(p.started_at)<=julianday(c.created_at)
+                WHERE t.id=?1 AND t.execution_harness='claude')",
             [local],
             |row| row.get::<_, Option<i64>>(0),
         )?
