@@ -210,6 +210,7 @@ impl Store {
     /// Settle or release a task. Only its owner may settle it; the owner or the
     /// integrating entry may release it back to pending. The exact revision is
     /// required so a stale view never overwrites newer state.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn team_task_update(
         &self,
         human: i64,

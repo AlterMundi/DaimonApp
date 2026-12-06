@@ -101,7 +101,7 @@ pub(super) fn tool(
         }
         "team_task_create" => {
             let create: Create = serde_json::from_value(args)?;
-            if !parents.iter().any(|p| *p == create.parent_instruction) {
+            if !parents.contains(&create.parent_instruction) {
                 return Ok(
                     json!({"kind":"team_task_rejected","reason":"parent_instruction must be an accepted input of this execution"}),
                 );
