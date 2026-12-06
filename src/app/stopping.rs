@@ -28,6 +28,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input recover-legacy-forward ")
         || args.starts_with("input retain-codex-final ")
         || args.starts_with("input recover-claude-console ")
+        || args.starts_with("input recover-closed-claude-resident ")
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
         || args.starts_with("input reconcile-claude-console-draft ")
@@ -390,6 +391,18 @@ pub(super) async fn command(
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
         let (recovered, phase) = routing::recover_retained_telegram(app, human, &id).await?;
         return Ok(json!({"instruction": id, "recovered": recovered, "phase": phase}));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input recover-closed-claude-resident ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--closed-resident-outcome",
+        )
+        .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console ") {
