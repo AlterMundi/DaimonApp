@@ -415,7 +415,7 @@ window.VoiceInput = (() => {
       }
       if(pending!==frozen||frozen.binding!==getBinding()||active.signal.aborted)return;
       originalAttempt(frozen);
-      const value=await api('interaction/inputs',{binding:frozen.binding,id:frozen.id,text:d.text,files:[...(frozen.files||[]),d.audio,d.transcript],...(frozen.reply?{reply:frozen.reply}:{}),...(frozen.visual?{visual:frozen.visual}:{}),...(frozen.playback?{playback:frozen.playback}:{})});
+      const value=await api(window.GatewayClientV1.submit(),{binding:frozen.binding,id:frozen.id,text:d.text,files:[...(frozen.files||[]),d.audio,d.transcript],...(frozen.reply?{reply:frozen.reply}:{}),...(frozen.visual?{visual:frozen.visual}:{}),...(frozen.playback?{playback:frozen.playback}:{})});
       await confirmed(value,frozen);
     }
     async function upload(automatic=false) {
@@ -696,7 +696,7 @@ window.VoiceInput = (() => {
       const frozen=pending,owned=generation;clearStatusTimer();
       if(automatic){const used=statusAttempts.get(frozen.id)||0;if(used>=4)return;statusAttempts.set(frozen.id,used+1);while(statusAttempts.size>2)statusAttempts.delete(statusAttempts.keys().next().value);}
       checking=true;notice('Your recording is kept. Checking whether the message arrived…');controls();
-      try {await confirmed(await api(`interaction/inputs/${frozen.id}`),frozen);}
+      try {await confirmed(await api(window.GatewayClientV1.receipt(frozen.id)),frozen);}
       catch(e){if(pending===frozen){
         if(automatic && !frozen.avatarInterrupt && !frozen.retentionBlocked && e.status===404 && frozen.submissionRequested===true && (frozen.automaticRetries||0)<2
           && available && !document.hidden && window.navigator.onLine!==false && owned===generation){

@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Gateway client API v1 original operations over HTTP and the owner-local binding.
+
+A synthetic journal stands in for the receiving control socket; the real
+owner socket, SQLite journal and idempotency are qualified in
+tests/conversation_http_io.py. No model, native process or Telegram is used.
+"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from fastapi.testclient import TestClient
+import jsonschema
+from dashboard.app import create_app
+from dashboard.companion import Grants, permitted
+from dashboard.gateway_client import LocalClient as ReExported
+from dashboard.gateway_local import LocalClient
+from dashboard.home_publisher import Refusal
+from dashboard.provider import Provider, ProviderUnavailable
+
+SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
+BINDING = 'a' * 64
+ENTRY = [100, {'chat_id': 100, 'thread_id': 1}, 1, 'entry']
+ORIGINAL_OPERATIONS = {'original.list', 'original.submit', 'original.receipt', 'original.trace', 'original.updates'}
+
+
+def valid(definition, value):
+    jsonschema.validate(value, {**SCHEMA, '$ref': '#/$defs/' + definition})
+    return value
+
+
+class GatewayClientOriginals(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db = self.root / 'state.sqlite'
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE users(tg_user_id INTEGER,allowed INTEGER);
+                INSERT INTO users VALUES(100,1),(101,1);
+                CREATE TABLE sessions(id INTEGER,chat_id INTEGER,thread_id INTEGER,creator_user_id INTEGER,
+                    codex_thread_id TEXT,force_fresh_thread INTEGER,session_title TEXT,busy INTEGER,updated_at TEXT);
+                INSERT INTO sessions VALUES(1,100,1,100,'entry',0,'Entry',0,''),(2,100,7,100,'worker',0,'Worker',0,''),
+                    (3,100,8,101,'foreign',0,'Foreign',0,'');
+                CREATE TABLE turns(id INTEGER PRIMARY KEY,session_id INTEGER,from_user_id INTEGER,started_at TEXT,
+                    status TEXT,completed_at TEXT,native_thread_id TEXT);
+                CREATE TABLE interaction_native_messages(local_turn INTEGER,presentation_input TEXT,text TEXT,
+                    native_thread TEXT,native_turn TEXT,item_id TEXT,phase TEXT,observed_at TEXT);
+                CREATE TABLE conversation_inputs(id TEXT PRIMARY KEY,human_id INTEGER);
+                CREATE TABLE bot_state(key TEXT,value TEXT);''')
+        receiver = self.root / 'receiver.toml'
+        receiver.write_text(f'''db_path={json.dumps(str(self.db))}
+[codex]
+binary="MUST-NOT-START-A-NATIVE-PROCESS"
+[session_control]
+human_id=100
+socket_path={json.dumps(str(self.root / 'no-socket'))}
+''')
+        self.config = {'receiver_config': str(receiver), 'state_dir': str(self.root / 'dashboard'),
+                       'origin': 'https://example.test', 'bot_id': 123,
+                       'companion': {'enabled': True, 'grants_dir': str(self.root / 'grants')}}
+        self.provider = Provider(self.config)
+        self.journal, self.submissions = {}, []
+        self.journey = patch.object(self.provider, 'presentation', side_effect=self.presentation)
+        self.journey.start()
+        self.client = TestClient(create_app(self.config, self.provider, lambda raw, bot: int(raw)),
+                                 base_url=self.config['origin'])
+        login = self.client.post('/api/session', json={'init_data': '100'}, headers={'origin': self.config['origin']})
+        self.owner = {'authorization': 'Bearer ' + login.json()['session_token'], 'origin': self.config['origin']}
+        self.owner['x-dashboard-csrf'] = self.client.get('/api/interaction/inputs', headers=self.owner).json()['csrf']
+        self.local = LocalClient(self.provider)
+
+    def tearDown(self):
+        self.client.close()
+        self.journey.stop()
+        self.provider.close()
+        self.temp.cleanup()
+
+    def presentation(self, command):
+        """Synthetic owner journal: exact-ID idempotency, no replay."""
+        verb, _, argument = command.partition(' ')[2].partition(' ')
+        if verb == 'list':
+            items = sorted((dict(v) for v in self.journal.values()), key=lambda v: -v['sequence'])
+            return {'binding': BINDING, 'entry_binding': ENTRY, 'items': items, 'more': False,
+                    'cursor': items[-1]['sequence'] if items else 0, 'newest': len(self.journal)}
+        if verb == 'status':
+            if argument not in self.journal:
+                raise ProviderUnavailable('No retained original')
+            return dict(self.journal[argument])
+        if verb == 'trace':
+            return {'schema': 'telecodex.conversation-trace/v1', 'id': argument, 'entry_binding': ENTRY,
+                    'routes': [], 'read_only': True}
+        if verb in ('submit', 'submit-human'):
+            body = json.loads(argument)
+            if body['id'] in self.journal:
+                if self.journal[body['id']]['text'] != body['text']:
+                    raise ProviderUnavailable('Identity already holds another original')
+                return {**self.journal[body['id']], 'new_input': False}
+            self.submissions.append((verb, body))
+            receipt = {'id': body['id'], 'text': body['text'], 'phase': 'accepted', 'entry_binding': ENTRY,
+                       'local_turn': 5, 'sequence': len(self.journal) + 1}
+            self.journal[body['id']] = receipt
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute('INSERT INTO conversation_inputs VALUES(?,100)', (body['id'],))
+            return {**receipt, 'new_input': True}
+        return {'binding': BINDING, 'items': []}  # Device enrollment reads the owned entry.
+
+    def original(self, text='Synthetic original'):
+        return {'binding': BINDING, 'id': str(uuid.uuid4()), 'text': text}
+
+    def device(self, workspace=False):
+        grants = Grants(self.config, self.provider)
+        output = self.root / ('device-%d.json' % workspace)
+        enrolled = grants.enroll('Device', output, 3600)
+        if workspace:
+            grants.workspace(enrolled['grant_id'], True)
+        selected = json.loads(output.read_text())
+        return {'authorization': selected['authorization'], 'origin': self.config['origin'],
+                'x-dashboard-csrf': selected['csrf']}
+
+    def test_original_list_is_the_interaction_list(self):
+        for text in ('First', 'Second'):
+            self.assertEqual(self.client.post('/api/gateway/v1/originals', json=self.original(text),
+                                              headers=self.owner).status_code, 200)
+        for query in ('', '?before=0&direction=before', '?before=2&direction=before', '?before=0&direction=after'):
+            legacy = self.client.get('/api/interaction/inputs' + query, headers=self.owner)
+            current = self.client.get('/api/gateway/v1/originals' + query, headers=self.owner)
+            self.assertEqual((current.status_code, current.json()), (legacy.status_code, legacy.json()))
+        self.assertEqual(self.client.get('/api/gateway/v1/originals?direction=sideways', headers=self.owner).status_code, 400)
+        # The owner-local list is the same page without the browser's CSRF value.
+        self.assertEqual(self.local.list(), {k: v for k, v in legacy.json().items() if k != 'csrf'})
+        self.assertEqual([i['text'] for i in self.local.list()['items']], ['Second', 'First'])
+
+    def test_trace_and_updates_routes(self):
+        body = self.original()
+        self.client.post('/api/gateway/v1/originals', json=body, headers=self.owner)
+        trace = self.client.get('/api/gateway/v1/originals/' + body['id'] + '/trace', headers=self.owner)
+        self.assertEqual(trace.json(), self.client.get('/api/interaction/inputs/' + body['id'] + '/trace',
+                                                       headers=self.owner).json())
+        self.assertEqual(trace.json(), self.local.trace(body['id']))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO turns VALUES(5,1,100,'','running',NULL,'entry')")
+            rows = [(5, body['id'], 'Progress %d' % n, 'entry', 'nt', 'item-%d' % n, 'commentary', 't%d' % n)
+                    for n in range(9)]
+            rows += [(5, body['id'], 'Final', 'entry', 'nt', 'final', 'final_answer', 't9'),
+                     (5, body['id'], 'Hidden reasoning', 'entry', 'nt', 'r', 'reasoning', 't10'),
+                     (5, str(uuid.uuid4()), 'Another original', 'entry', 'nt', 'o', None, 't11'),
+                     (5, body['id'], 'Other thread', 'worker', 'nt', 'w', None, 't12')]
+            db.executemany('INSERT INTO interaction_native_messages VALUES(?,?,?,?,?,?,?,?)', rows)
+        response = self.client.get('/api/gateway/v1/originals/' + body['id'] + '/updates', headers=self.owner)
+        self.assertEqual(response.status_code, 200, response.text)
+        updates = valid('originalUpdates', response.json())
+        self.assertEqual(updates['turn'], {'status': 'running', 'completed_at': None})
+        # The newest eight associated items, oldest first; nothing from another original or thread.
+        self.assertEqual([i['text'] for i in updates['items']], ['Progress %d' % n for n in range(2, 9)] + ['Final'])
+        self.assertEqual(updates['items'][-1], {'source': 'native:10', 'text': 'Final', 'native_thread': 'entry',
+                                                'native_turn': 'nt', 'item': 'final', 'phase': 'final_answer',
+                                                'observed_at': 't9'})
+        self.assertEqual(updates, self.local.updates(body['id'], ENTRY, 5))
+        # A receipt naming another session or no local turn yields no items.
+        self.assertEqual(self.local.updates(body['id'], [100, {}, 2, 'worker'], 5)['items'], [])
+        self.assertEqual(self.local.updates(body['id'], ENTRY, None),
+                         {'schema': 'daimon.gateway-original-updates/v1', 'original': body['id'], 'turn': None, 'items': []})
+        with self.assertRaises(ValueError):
+            self.local.updates('not-an-original', ENTRY, 5)
+        missing = self.client.get('/api/gateway/v1/originals/' + str(uuid.uuid4()) + '/updates', headers=self.owner)
+        self.assertEqual(missing.status_code, 503)
+
+    def test_descriptor_and_authorization(self):
+        owner = valid('descriptor', self.client.get('/api/gateway/v1', headers=self.owner).json())
+        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events'} | ORIGINAL_OPERATIONS)
+        self.assertEqual(owner['operations']['original.updates'],
+                         {'method': 'GET', 'path': '/api/gateway/v1/originals/{original}/updates'})
+        device = self.device()
+        limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
+        self.assertEqual(limited['client'], {'kind': 'device'})
+        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS)
+        body = self.original()
+        self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=device).status_code, 200)
+        self.assertEqual(self.submissions[-1][0], 'submit')  # A device never gets private host access.
+        for path in ('', '/' + body['id'], '/' + body['id'] + '/trace', '/' + body['id'] + '/updates'):
+            self.assertEqual(self.client.get('/api/gateway/v1/originals' + path, headers=device).status_code, 200, path)
+            self.assertEqual(self.client.get('/api/gateway/v1/originals' + path).status_code, 401, path)
+        # A Telegram observation's trace keeps its existing device permission.
+        self.assertEqual(self.client.get('/api/gateway/v1/originals/telegram%3A12/trace', headers=device).status_code,
+                         self.client.get('/api/interaction/inputs/telegram%3A12/trace', headers=device).status_code)
+        self.assertEqual(self.client.get('/api/gateway/v1').status_code, 401)
+        self.assertEqual(self.client.get('/api/gateway/v2', headers=self.owner).status_code, 404)
+        self.assertEqual(self.client.get('/api/gateway/v2/originals', headers=self.owner).status_code, 404)
+        # Each v1 original route has exactly its interaction route's permission.
+        sample = '/' + str(uuid.uuid4())
+        for scope in ('interaction_only', 'monitor_readonly'):
+            for method, current, legacy in (('GET', '', ''), ('POST', '', ''), ('GET', sample, sample),
+                                            ('GET', sample + '/trace', sample + '/trace'),
+                                            ('GET', sample + '/updates', sample), ('POST', sample + '/updates', sample),
+                                            ('GET', '/telegram:12/trace', '/telegram:12/trace')):
+                self.assertEqual(permitted(method, '/api/gateway/v1/originals' + current, scope),
+                                 permitted(method, '/api/interaction/inputs' + legacy, scope), (scope, method, current))
+        self.assertFalse(permitted('POST', '/api/gateway/v1/originals', 'monitor_readonly'))
+
+    def test_local_client_submit_receipt_lookup(self):
+        self.assertIs(ReExported, LocalClient)
+        self.assertIn('original.updates', LocalClient.OPERATIONS)
+        body = self.original('Owner-local original')
+        self.assertIsNone(self.local.lookup(body['id']))
+        first = self.local.submit(body)
+        retry = self.local.submit(dict(body))
+        self.assertTrue(first['new_input'])
+        self.assertEqual({**retry, 'new_input': True}, first)
+        self.assertEqual(self.submissions, [('submit', body)])  # One original; the default is the ordinary writer.
+        owner_body = self.original('Owner session original')
+        self.local.submit(owner_body, private_host_access=True)
+        self.assertEqual(self.submissions[-1], ('submit-human', owner_body))
+        self.submissions.pop()
+        # The same original over HTTP is the same receipt and still one original.
+        over_http = self.client.post('/api/gateway/v1/originals', json=body, headers=self.owner).json()
+        self.assertEqual(over_http, retry)
+        self.assertEqual(len(self.submissions), 1)
+        receipt = self.client.get('/api/gateway/v1/originals/' + body['id'], headers=self.owner).json()
+        self.assertEqual(self.local.receipt(body['id']), receipt)
+        self.assertEqual(self.local.lookup(body['id']), receipt)
+        foreign = str(uuid.uuid4())
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('INSERT INTO conversation_inputs VALUES(?,101)', (foreign,))
+        with self.assertRaises(Refusal) as refused:
+            self.local.lookup(foreign)
+        self.assertEqual((refused.exception.status, refused.exception.reason), (409, 'original_foreign'))
+        with self.assertRaises(ValueError):
+            self.local.lookup('not-an-original')
+        with self.assertRaises(ProviderUnavailable):
+            self.local.submit({**body, 'text': 'Replacement'})
+        self.assertEqual(len(self.submissions), 1)
+
+    def test_web_adapter_routes_are_the_descriptor_routes(self):
+        import shutil
+        import subprocess
+        from dashboard.gateway_client import OPERATIONS
+        node = shutil.which('node')
+        if node is None:
+            self.skipTest('node is required for the web adapter')
+        script = ("const c=require(process.argv[1]);const id='0123abcd-0000-4000-8000-000000000000';"
+                  "console.log(JSON.stringify({routes:c.routes,frozen:Object.isFrozen(c)&&Object.isFrozen(c.routes),"
+                  "list:c.list(),page:c.list({before:3,direction:'after',draft:true}),submit:c.submit(),"
+                  "receipt:c.receipt(id),trace:c.trace(id),updates:c.updates(id),telegram:c.trace('telegram:7')}))")
+        value = json.loads(subprocess.run([node, '-e', script, str(ROOT / 'dashboard/web/gateway-client.js')],
+                                          capture_output=True, text=True, check=True, timeout=20).stdout)
+        self.assertTrue(value['frozen'])
+        self.assertEqual({name: [method, '/api/' + path] for name, (method, path) in value['routes'].items()},
+                         {name: [method, path] for name, (method, path, _) in OPERATIONS.items()})
+        ident = '0123abcd-0000-4000-8000-000000000000'
+        self.assertEqual([value[k] for k in ('list', 'page', 'submit', 'receipt', 'trace', 'updates', 'telegram')], [
+            'gateway/v1/originals', 'gateway/v1/originals?before=3&direction=after&draft=text', 'gateway/v1/originals',
+            'gateway/v1/originals/' + ident, 'gateway/v1/originals/' + ident + '/trace',
+            'gateway/v1/originals/' + ident + '/updates', 'gateway/v1/originals/telegram%3A7/trace'])
+
+    def test_local_topic_history_is_the_http_page(self):
+        page = {'revision': 'c' * 64, 'items': [{'id': 'm', 'text': 'Retained'}], 'before': 4, 'before_scan': False,
+                'after': 9, 'after_scan': True, 'has_earlier': True, 'more': False}
+        rows = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
+        with patch.object(self.provider, 'session_view', return_value=page) as view:
+            http = self.client.get('/api/gateway/v1/topics/' + rows[2] + '/history', headers=self.owner).json()
+            local = self.local.topic_history(rows[2])
+            self.assertEqual(valid('historyPage', local), http)
+            self.local.topic_history(rows[2], before=http['earlier'])
+            self.assertEqual(view.call_args.kwargs, {'revision': 'c' * 64, 'before': 4, 'scan': False})
+        with self.assertRaises(ValueError):
+            self.local.topic_history(rows[2], before='stale')
+
+
+if __name__ == '__main__':
+    unittest.main()

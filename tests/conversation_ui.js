@@ -59,6 +59,8 @@ function boot(readOnly=false,standalone=false,options={}) {
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
   const api = async (route, body) => {
     const url = new URL(route, "https://fixture.invalid/");
+    // Original list/submit/receipt/trace use Gateway client API v1 only.
+    assert(!/^\/interaction\/inputs(?:\/[^/]+(?:\/trace)?)?$/.test(url.pathname),'Legacy original route '+url.pathname);
     if(url.pathname==="/interaction/commands"){
       requests.push({commands:url.searchParams.get("source"),body});
       return options.commandCatalog;
@@ -113,7 +115,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       if (body) {nativePosts.push(JSON.parse(JSON.stringify(body)));throw new TypeError("Lost decision acknowledgement");}
       return {...nativeRequests.get(url.pathname.split("/").at(-1)),offset:0,next_offset:null};
     }
-    if (url.pathname === "/interaction/inputs" && body) {
+    if (url.pathname === "/gateway/v1/originals" && body) {
       if (offlinePost) {offlinePost=false;throw new TypeError("Offline before HTTP delivery");}
       const value = {...body,sequence:originals.size+1,phase:submitPhase,new_input:!originals.has(body.id)};
       originals.set(body.id,value);
@@ -135,12 +137,12 @@ function boot(readOnly=false,standalone=false,options={}) {
       originals.set(id,value);return value;
     }
     if(url.pathname==="/interaction/foreground")return {items:options.foreground||[],before:0,more:false};
-    if (url.pathname.startsWith("/interaction/inputs/")) {
+    if (url.pathname.startsWith("/gateway/v1/originals/")) {
       statusReads.push(url.pathname);
       if (heldStatus) {const held=heldStatus;heldStatus=undefined;held.started();await held.promise;if(held.fail)throw new TypeError("Delayed status failure");}
       return originals.get(url.pathname.split("/").at(-1));
     }
-    if (url.pathname === "/interaction/inputs") {
+    if (url.pathname === "/gateway/v1/originals") {
       const before=Number(url.searchParams.get("before")), direction=url.searchParams.get("direction");
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
@@ -210,6 +212,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     });},
   });
   vm.runInContext(fs.readFileSync("dashboard/web/requests.js", "utf8"), context);
+  vm.runInContext(fs.readFileSync("dashboard/web/gateway-client.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/microphone.js", "utf8"), context);
   if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
   if(options.continuous){

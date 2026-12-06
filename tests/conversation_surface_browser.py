@@ -63,7 +63,7 @@ try:
       const entry_binding=[100,{chat_id:100,thread_id:3},28,'native-fixture'];
       const api=async(route,body)=>{
         if(route==='interaction/draft')return draftRead(body);
-        if(route==='interaction/inputs'&&body){
+        if(route==='gateway/v1/originals'&&body){
           const {binding,...original}=body;
           const receipt={...original,entry_binding,phase:window.fixtureInitialPhase || (original.target==='claude'?'matrix_received':'accepted')};
           fixtureInputs.push(receipt);
@@ -71,7 +71,7 @@ try:
           if(window.fixtureLoseAck)throw Error('Controlled lost acknowledgement');
           return receipt;
         }
-        if(route.startsWith('interaction/inputs?'))return{binding:'b'.repeat(64),entry_binding,csrf:'fixture',more:false,
+        if(route.startsWith('gateway/v1/originals?'))return{binding:'b'.repeat(64),entry_binding,csrf:'fixture',more:false,
           items:fixtureInputs.map(({entry_binding,...receipt},index)=>({...receipt,sequence:index+1,native_binding_current:true})),
           ...(route.includes('draft=text')?{conversation_draft:{...await draftRead(),owner:'a'.repeat(64)}}:{})};
         if(route.includes('/trace/claude-reply?offset=')){
@@ -79,7 +79,7 @@ try:
           const offset=Number(offsetText),text=fixtureFullReply.slice(offset,offset+2048);
           return {id,source:'claude-reply',text,offset,next_offset:offset+text.length<fixtureFullReply.length?offset+text.length:null};
         }
-        if(route.startsWith('interaction/inputs/')){
+        if(route.startsWith('gateway/v1/originals/')){
           const receipt=fixtureInputs.find(input=>route.endsWith(input.id)) ?? (route.endsWith(window.fixtureStatusOnly?.id)?window.fixtureStatusOnly:undefined);
           if(!receipt)throw Error('No fixture receipt');
           if(window.fixtureHoldInputStatus){
