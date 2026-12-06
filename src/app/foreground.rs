@@ -3117,8 +3117,15 @@ pub(super) async fn recover_resident_turn(
     )?;
     // A visible handoff may have settled with a non-success state.
     let _ = super::topic_publications::recover_handoffs(app.shared.clone());
-    if worker_exited && store.mark_rollout_cut(&input.id, "resident_worker_exited")? {
-        app.shared.goal_recovery_wakeup.notify_one();
+    if worker_exited {
+        match store.mark_rollout_cut(&input.id, "resident_worker_exited") {
+            Ok(true) => app.shared.goal_recovery_wakeup.notify_one(),
+            Ok(false) => tracing::warn!(
+                instruction = input.id,
+                "Exited resident turn not marked as a rollout cut"
+            ),
+            Err(error) => tracing::warn!(%error, "Rollout cut receipt unavailable"),
+        }
     }
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
         tracing::warn!("Generated file recovery remains pending");
@@ -3421,7 +3428,20 @@ pub(super) async fn run_routed_portable(
         // active after the preceding invocation ended without a result.
         let goal_control = native_goal_command && crate::interaction::native_claude_goal_control(&input.text);
         let explicit_quota_scope = quota_pin.and_then(|quota| quota["pinned_native_scope"].as_str());
-        let mut resume = if let Some(scope) = explicit_quota_scope {
+        let rollout_pin = author
+            .as_ref()
+            .filter(|a| engine == ForegroundEngine::Claude && a["kind"] == "rollout_continuation");
+        let mut resume = if let Some(pin) = rollout_pin {
+            // The cut turn never completed, so the ordinary candidates omit its
+            // session. The continuation was admitted for exactly this session.
+            let scope = pin["native_scope"].as_str().context("Missing cut Claude scope")?;
+            anyhow::ensure!(crate::store::valid_claude_scope(scope), "Invalid cut Claude scope");
+            vec![crate::store::ClaudeContinuation {
+                session_id: pin["native_session"].as_str().context("Missing cut Claude session")?.to_owned(),
+                scope: scope.to_owned(),
+                quota_boundary: false,
+            }]
+        } else if let Some(scope) = explicit_quota_scope {
             let quota = quota_pin.context("Missing quota continuation")?;
             anyhow::ensure!(engine == ForegroundEngine::Claude && crate::store::valid_claude_scope(scope),
                 "Invalid pinned Claude scope");

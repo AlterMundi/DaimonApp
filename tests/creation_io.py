@@ -600,6 +600,8 @@ if '--observe-models' in sys.argv:
 if '--observe-runtime' in sys.argv:
     print('{}')
     sys.exit(0)
+# Handshake markers live beside this fixture; the managed workspace is isolated per topic.
+MARK = Path(__file__).resolve().parent
 first = json.loads(sys.stdin.readline())
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
 harness, completion = sys.argv[2:4]
@@ -621,7 +623,7 @@ if harness == 'claude':
     if first['text'] == 'Handoff for the fresh session.':
         assert resume is None
         completion = 'Fresh session received the handoff.'
-        (Path(first['workspace']) / 'fresh-native-session').write_text(session)
+        (MARK / 'fresh-native-session').write_text(session)
     elif owner_moved:
         completion = 'Owner-configured Claude ran the moved topic.'
     elif first['text'] == 'Manage your own goal.':
@@ -637,10 +639,10 @@ if harness == 'claude':
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
         completion = f'Fixture ran {expected_model} for {first["text"]}'
-    elif first['text'].startswith('[Gateway recovery'):
+    elif '[Gateway recovery, not written by the paired human]' in first['text']:
         # The one continuation of a cut turn resumes the same native session.
         assert resume and 'Exit without a resident outcome.' not in first['text'], first
-        (Path(first['workspace']) / 'rollout-continuation-resume').write_text(resume['sessionId'])
+        (MARK / 'rollout-continuation-resume').write_text(resume['sessionId'])
         completion = 'Recovered the cut turn once.'
     else:
         assert resume is None and 'historySeed' not in first
@@ -686,7 +688,7 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
     if harness == 'claude':
         assert first['progressStream'] and decision['progressStream']
         respond({'type':'native_progress','progress':{'kind':'tool','name':'FixturePrivateTool'}})
-        preview = Path(first['workspace']) / 'claude-tool-preview-observed'
+        preview = MARK / 'claude-tool-preview-observed'
         until = time.monotonic() + 12
         while not preview.is_file():
             assert time.monotonic() < until
@@ -695,28 +697,28 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
                  'text':'Claude is still working. <daimon-result>internal'}})
         cgroup = Path('/proc/self/cgroup')
         if cgroup.is_file():
-            (Path(first['workspace']) / 'native-cgroup').write_text(cgroup.read_text())
-        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+            (MARK / 'native-cgroup').write_text(cgroup.read_text())
+        (MARK / 'native-pid').write_text(str(os.getpid()))
     if 'Restart the portable fixture on the same worker.' in first['text']:
-        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
-        (Path(first['workspace']) / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
+        (MARK / 'native-pid').write_text(str(os.getpid()))
+        (MARK / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
     if callback_restart and 'Hold the controller reply before native write.' in first['text']:
         callback(1)
     if resident_steer:
         correction = json.loads(sys.stdin.readline())
         assert correction['type'] == 'steer' and correction['text'] == 'Correct the resident answer.'
-        (Path(first['workspace']) / 'resident-correction').write_text(correction['id'])
+        (MARK / 'resident-correction').write_text(correction['id'])
         if 'Acknowledge the correction before restart.' in first['text']:
             respond({'type':'steer_accepted','ids':[correction['id']]})
     if resident_steer and 'Accept a new correction after restart.' in first['text']:
         second_correction = json.loads(sys.stdin.readline())
         assert second_correction['type'] == 'steer' and second_correction['text'] == 'Correct the recovered answer.'
-        (Path(first['workspace']) / 'resident-later-correction').write_text(second_correction['id'])
+        (MARK / 'resident-later-correction').write_text(second_correction['id'])
         respond({'type':'native_progress','progress':{'kind':'draft',
                  'text':'Claude is still working. Resumed stream.'}})
     if interrupt_fixture:
         if 'Interrupt after restart.' in first['text']:
-            attachment = Path(first['workspace']) / 'resident-interrupt-attachment'
+            attachment = MARK / 'resident-interrupt-attachment'
             until = time.monotonic() + 14
             while not attachment.is_file():
                 assert time.monotonic() < until
@@ -726,8 +728,8 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
                      'text':'Claude is still working. Resumed stream.'}})
         assert decision['targetedInterrupt']
         assert json.loads(sys.stdin.readline()) == {**correlation, 'type':'interrupt'}
-        (Path(first['workspace']) / 'resident-native-interrupt').touch()
-    marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
+        (MARK / 'resident-native-interrupt').touch()
+    marker = MARK / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
@@ -759,13 +761,13 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         respond({'type':'steer_result','ids':[item['id'] for item in (correction, second_correction) if item],
                  'text':None})
 if harness == 'antigravity' and first['text'] == 'Hold the active turn for one correction.':
-    marker = Path(first['workspace']) / 'release-antigravity-correction-fixture'
+    marker = MARK / 'release-antigravity-correction-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
         time.sleep(0.03)
 if harness == 'antigravity' and 'Continue this topic from Conversation.' in first['text']:
-    release = Path(first['workspace']) / 'release-accepted-original-fixture'
+    release = MARK / 'release-accepted-original-fixture'
     until = time.monotonic() + 14
     while not release.is_file():
         assert time.monotonic() < until, 'The native final was never released'
@@ -1278,7 +1280,8 @@ timeout_seconds=5
             if resident_terminal:
                 import sqlite3
                 expected = 'cancelled' if resident_terminal == 'interrupted' else 'uncertain'
-                j.wait(lambda: j.instructions(77)[-1][1] == expected)
+                j.wait(lambda: any(row[1] == expected and json.loads(row[2]).get('local_turn') == local
+                                   for row in j.instructions(77)))
                 [(session_turn, terminal_status, cursor)] = j.row(
                     'SELECT id,status,resident_output_cursor FROM turns WHERE id=?', (local,),
                 )

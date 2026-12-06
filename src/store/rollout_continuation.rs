@@ -91,7 +91,8 @@ impl Store {
         Ok(conn.execute(
             "UPDATE interaction_instructions
              SET doc=json_set(doc,'$.rollout_cut',json_object('at',?2,'cause',?3))
-             WHERE id=?1 AND phase='uncertain' AND json_extract(doc,'$.rollout_cut') IS NULL
+             WHERE id=?1 AND phase IN ('submitting','uncertain')
+               AND json_extract(doc,'$.rollout_cut') IS NULL
                    AND json_extract(doc,'$.native_thread') IS NOT NULL",
             params![id, Utc::now().timestamp(), cause],
         )? == 1)
@@ -197,8 +198,17 @@ impl Store {
             tribu_source: None,
             transcription: None,
         };
+        // Claude resumes only sessions it can prove; pin the cut turn's scope.
+        let scope: Option<String> = tx
+            .query_row(
+                "SELECT execution_native_scope FROM turns WHERE id=?1 AND session_id=?2",
+                params![prior.local_turn, prior.target_session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         let author = json!({"kind":KIND,"authorized_human":cfg.human_id,
-            "original_instruction":prior.id,"native_session":native,
+            "original_instruction":prior.id,"native_session":native,"native_scope":scope,
             "cut_at":cut["at"],"cause":cut["cause"]});
         let (next, fresh) = super::interaction::admit_local_session_on(
             &tx,
