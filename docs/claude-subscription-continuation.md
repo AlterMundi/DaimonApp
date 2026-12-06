@@ -16,15 +16,20 @@ per-input status. The one-time continuation remains separate from this notice.
 
 The Gateway due-work driver can continue explicitly selected direct Claude
 work topics after an independently observed reset. Selection defaults to empty.
-Set `claude_quota_resume_topics` under `[interaction]` for the chosen existing
-topics. This uses the existing recovery driver and interval. Codex goal
+Set `claude_quota_resume_topics` under `[interaction]` to a list of chosen
+existing topics, or to `"all"` for every Claude-routed work topic of the
+profile. The integrating entry is never selected, even with `"all"`. This uses
+the existing recovery driver and interval. Codex goal
 recovery keeps its independent `goal_recovery.enabled` setting.
 The first route requires the adapter's exact no-work terminal receipt, a pinned
 session, and a supported five-hour or account-wide weekly window. Uncertain
 external work, attachments, commands, provider-specific windows and historical
 cuts without a captured profile do not enter automatic task recovery.
-The drive makes at most four model-free observations per cut, with five minutes
-between samples and a one-day expiry after reset. It observes at most one account
+The drive makes at most four model-free observations per cut after the reset,
+with five minutes between samples and a one-day expiry after reset. Before the
+reset, when the owner enabled pool failover, it reads the capacity of the slot a
+resume would move to every five minutes until the reset, and claims the
+continuation as soon as that slot verifies room. It observes at most one account
 per existing tick.
 It is owned by the exact enrolled Claude topic and the retained authorization
 for the interrupted work. It keeps the original instruction and execution
@@ -57,6 +62,21 @@ restart. There is no additional scheduler, provider account, goal engine or
 background poller. One authorized continuation per quota event defines the
 inference bound. Keep the operation until its ordinary interaction journal
 retention, with the source and attempt available to the existing status path.
+
+A turn that accepted its original, did native work and then ended on a quota
+terminal is not continued automatically: its effects are unconfirmed. It is
+still a safe resume point. The next original in that topic resumes the same
+native session at the quota boundary, where the account pool may move it to
+another slot with room. This holds for every Claude topic, selected or not.
+
+When the worker holds a human original before writing it, because no account
+has room for the pinned session (`claude_pinned_subscription_scope_unavailable`,
+`claude_pinned_subscription_unavailable`, `claude_subscription_pool_unavailable`)
+or the console is busy or waiting (`console_quota_menu`, `console_writer_busy`,
+`console_workspace_busy`, `console_permission_waiting`), Gateway keeps the
+reason with the retained original and tells the human once, in the configured
+`telegram.human_request_language`, that the message is saved and why it waits.
+Retries of the same original stay silent.
 
 ## Persistent console topics
 

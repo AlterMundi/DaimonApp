@@ -199,9 +199,7 @@ fn quota_arm_candidate_on(
         .context("Retained quota original not found")?;
     anyhow::ensure!(
         prior.phase == Phase::Rejected
-            && cfg
-                .claude_quota_resume_topics
-                .contains(&prior.target.thread_id)
+            && cfg.claude_quota_resume(prior.target.thread_id)
             && cfg
                 .portable_route(prior.target)
                 .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
@@ -406,7 +404,8 @@ impl Store {
     }
 
     /// A quota cut whose reset is still ahead, for a failover capacity probe.
-    /// Explicit owner arms keep their reset. Bounded by its own probe count.
+    /// Explicit owner arms keep their reset. The read-only probe repeats every
+    /// five minutes until the reset, so a slot that frees later is still used.
     pub(crate) fn due_claude_quota_failover(
         &self,
         key: SessionKey,
@@ -445,7 +444,7 @@ impl Store {
                AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
                    json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND coalesce(json_extract(i.doc,'$.quota_recovery.{counter}'),0)<4
+               AND (?6 OR coalesce(json_extract(i.doc,'$.quota_recovery.{counter}'),0)<4)
                AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-300
                AND (CASE WHEN ?6
                     THEN json_extract(i.doc,'$.quota_recovery.arm') IS NULL
@@ -556,7 +555,7 @@ impl Store {
             return Ok(None);
         };
         if prior.target != key
-            || !cfg.claude_quota_resume_topics.contains(&key.thread_id)
+            || !cfg.claude_quota_resume(key.thread_id)
             || newer_quota_original_on(&tx, id)?
             || !current_on(&tx, &prior, &self.instance_id)?
         {
@@ -4493,7 +4492,15 @@ impl Store {
                     | "muse_native_session_unconfirmed"
                     | "gateway_submission_not_recorded"
                     | "topic_native_session_unavailable"
-                    | "claude_resume_session_missing"),
+                    | "claude_resume_session_missing"
+                    // Held for capacity or a busy console; shown to the human.
+                    | "claude_pinned_subscription_scope_unavailable"
+                    | "claude_pinned_subscription_unavailable"
+                    | "claude_subscription_pool_unavailable"
+                    | "console_quota_menu"
+                    | "console_writer_busy"
+                    | "console_permission_waiting"
+                    | "console_workspace_busy"),
                 ) => Some(reason),
                 _ if outcome.is_null() => Some("adapter_preparation_failed"),
                 _ => None,
@@ -4784,6 +4791,181 @@ mod tests {
     }
 
     #[test]
+    fn quota_terminal_after_accepted_work_resumes_the_same_session_in_any_claude_topic() {
+        // A turn accepted its original, did native work and then ended on a
+        // provider quota terminal. With "all" selected the topic need not be
+        // listed: the next original resumes the same native session at the
+        // quota boundary, which lets the worker continue on another slot.
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,"claude_quota_resume_topics":"all",
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"},
+                       {"topic_id":9,"name":"Notes","harness":"codex"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.claude_quota_resume(7));
+        assert!(
+            !cfg.claude_quota_resume(1),
+            "the integrating entry is never selected"
+        );
+        assert!(
+            !cfg.claude_quota_resume(9),
+            "only Claude-routed topics are selected"
+        );
+        assert_eq!(cfg.claude_quota_resume_candidates(), vec![7]);
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "0a767c53-7740-4b98-8bab-f00b473602bb";
+        let scope = "a".repeat(64);
+        let admit = |update: i64, text: &str| {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update + 1),
+                },
+                text: text.into(),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update + 1,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                [update],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+            drop(conn);
+            let (input, _) = store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Claude, &worker.transport.source, false),
+                    None,
+                )
+                .unwrap();
+            let request = TurnRequest {
+                session_key: key,
+                from_user_id: 100,
+                prompt: text.into(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            let (local, _) = store
+                .begin_routed_portable(&input, &request)
+                .unwrap()
+                .unwrap();
+            (input, local)
+        };
+        let (input, local) = admit(41, "Keep building the itinerary.");
+        assert!(
+            store
+                .expose_routed_portable(
+                    &input,
+                    local,
+                    &owner,
+                    &json!({"native_session_id":native,"native_session_scope":scope}),
+                    false,
+                    Default::default()
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_routed_input_acceptance(&input, local, native, None, None)
+                .unwrap()
+        );
+        let reset = Utc::now().timestamp() + 3600;
+        store
+            .finish_routed_portable(
+                &input,
+                local,
+                &json!({"phase":"subscription_limited","sessionId":native,
+                    "limit":{"window":"five_hour","resets_at":reset},
+                    "terminalObserved":true,"workObserved":true,"quotaResumeBound":false,
+                    "steerSubmitted":[]}),
+                None,
+                None,
+            )
+            .unwrap();
+        let (phase, observed): (String, Option<String>) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT phase,json_extract(doc,'$.native_claude_quota_resume_observed.native')
+                 FROM interaction_instructions WHERE id=?1",
+                [&input.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (phase.as_str(), observed.as_deref()),
+            ("uncertain", Some(native))
+        );
+        let (held, next) = admit(45, "Are you there?");
+        let offered = store
+            .routed_claude_continuations(next, &owner, false)
+            .unwrap();
+        assert_eq!(offered.len(), 1, "{offered:?}");
+        assert_eq!(offered[0].session_id, native);
+        assert_eq!(offered[0].scope, scope);
+        assert!(offered[0].quota_boundary);
+        // A worker that holds this original for a busy console keeps it
+        // retained with the reason the human notice is chosen from.
+        store
+            .finish_routed_portable(
+                &held,
+                next,
+                &json!({"phase":"not_submitted","reason":"console_writer_busy"}),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .retained_portable_preparation_failure(&held.id, 100)
+                .unwrap()
+                .as_deref(),
+            Some("console_writer_busy")
+        );
+    }
+
+    #[test]
     fn verified_claude_quota_claim_starts_one_attributed_continuation() {
         check_claude_quota_claim(false, false);
     }
@@ -4807,7 +4989,8 @@ mod tests {
         let session = store.ensure_session(key, 100, &defaults).unwrap();
         let being = format!("dm:being:v1:{}", "A".repeat(43));
         let cfg: InteractionConfig = serde_json::from_value(json!({
-            "human_id":100,"chat_id":100,"topic_id":1,"claude_quota_resume_topics":[7],
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "claude_quota_resume_topics":if failover { json!("all") } else { json!([7]) },
             "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
             "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
                 "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
@@ -5004,7 +5187,7 @@ mod tests {
         );
         if failover {
             // Before the reset, only the failover probe sees the cut, once per
-            // five minutes and at most four times, with the pinned session.
+            // five minutes, with the pinned session.
             assert!(
                 store
                     .due_claude_quota_failover(key, 100, "another-profile")
@@ -5024,6 +5207,23 @@ mod tests {
                     .due_claude_quota_failover(key, 100, "selected-profile")
                     .unwrap()
                     .is_none()
+            );
+            // A later probe still runs after many earlier ones found no room.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,
+                     '$.quota_recovery.failover_probes',40,'$.quota_recovery.last_probe',?2) WHERE id=?1",
+                    params![input.id, Utc::now().timestamp() - 301],
+                )
+                .unwrap();
+            assert!(
+                store
+                    .due_claude_quota_failover(key, 100, "selected-profile")
+                    .unwrap()
+                    .is_some()
             );
             // The ordinary reset claim still refuses a future reset.
             assert!(

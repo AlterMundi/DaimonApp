@@ -10,7 +10,7 @@ pub(super) async fn run(app: App) {
         .config
         .interaction
         .as_ref()
-        .is_some_and(|cfg| !cfg.claude_quota_resume_topics.is_empty());
+        .is_some_and(|cfg| cfg.claude_quota_resume_enabled());
     let session_holds = app
         .shared
         .config
@@ -320,15 +320,15 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
     let Some(base) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    if base.claude_quota_resume_topics.is_empty() {
+    if !base.claude_quota_resume_enabled() {
         return Ok(());
     }
     let cfg = app.shared.store.interaction_profile(base)?;
-    for topic in &cfg.claude_quota_resume_topics {
+    for topic in cfg.claude_quota_resume_candidates() {
         if app.shared.shutdown.is_cancelled() {
             break;
         }
-        let key = SessionKey::new(cfg.chat_id, Some(*topic));
+        let key = SessionKey::new(cfg.chat_id, Some(topic));
         if app
             .shared
             .routing_runs

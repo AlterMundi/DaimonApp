@@ -10,6 +10,38 @@ pub(crate) mod session_hold;
 /// Keep one entry plus local destinations within the existing 128-session reader.
 pub const MAX_LOCAL_TARGETS: usize = 127;
 
+/// Topics whose verified Claude quota cut Gateway continues by itself.
+/// The configuration accepts the string "all" (every Claude-routed work
+/// topic) or a list of topic IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeQuotaResumeTopics {
+    pub all: bool,
+    pub topics: Vec<i64>,
+}
+
+impl<'de> Deserialize<'de> for ClaudeQuotaResumeTopics {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Selection {
+            Word(String),
+            List(Vec<i64>),
+        }
+        match Selection::deserialize(deserializer)? {
+            Selection::Word(word) if word == "all" => Ok(Self {
+                all: true,
+                topics: Vec::new(),
+            }),
+            Selection::Word(_) => Err(serde::de::Error::custom(
+                "claude_quota_resume_topics is \"all\" or a list of topic IDs",
+            )),
+            Selection::List(topics) => Ok(Self { all: false, topics }),
+        }
+    }
+}
+
 /// A paired human original is the signal: Gateway retains it, restores its
 /// receiver and delivers it without the human resending anything. See
 /// docs/human-original-delivery.md.
@@ -157,9 +189,11 @@ pub struct InteractionConfig {
     pub matrix_targets: Vec<MatrixTarget>,
     pub matrix_transport: Option<MatrixTransportConfig>,
     pub claude_foreground: Option<ForegroundConfig>,
-    /// Direct owned topics eligible for one continuation from a verified no-work quota cut.
+    /// Direct owned topics eligible for one continuation from a verified
+    /// no-work quota cut: a list of topic IDs, or "all" for every
+    /// Claude-routed work topic. The integrating entry is never included.
     #[serde(default)]
-    pub claude_quota_resume_topics: Vec<i64>,
+    pub claude_quota_resume_topics: ClaudeQuotaResumeTopics,
     /// Gateway's own delivery of retained paired human originals.
     #[serde(default)]
     pub original_delivery: OriginalDeliveryConfig,
@@ -676,8 +710,10 @@ impl InteractionConfig {
             bail!("Invalid interaction owner, entry, target count or active worker limit");
         }
         anyhow::ensure!(
-            self.claude_quota_resume_topics.len() <= 8
-                && self.claude_quota_resume_topics.iter().all(|id| {
+            self.claude_quota_resume_topics.topics.len() <= 8
+                && (!self.claude_quota_resume_topics.all
+                    || self.claude_quota_resume_topics.topics.is_empty())
+                && self.claude_quota_resume_topics.topics.iter().all(|id| {
                     *id > 0
                         && *id != self.topic_id
                         && self
@@ -959,6 +995,35 @@ impl InteractionConfig {
         }
         self.foreground(engine)
             .filter(|worker| engine != ForegroundEngine::Muse && !worker.agy_cli)
+    }
+
+    /// Whether Gateway may continue a verified Claude quota cut in this topic.
+    pub(crate) fn claude_quota_resume(&self, topic: i64) -> bool {
+        let selected = &self.claude_quota_resume_topics;
+        topic > 0
+            && topic != self.topic_id
+            && (selected.all || selected.topics.contains(&topic))
+            && self
+                .portable_route(SessionKey::new(self.chat_id, Some(topic)))
+                .is_some_and(|(engine, _)| engine == ForegroundEngine::Claude)
+    }
+
+    pub(crate) fn claude_quota_resume_enabled(&self) -> bool {
+        self.claude_quota_resume_topics.all || !self.claude_quota_resume_topics.topics.is_empty()
+    }
+
+    /// The topics a quota recovery tick visits, in configuration order.
+    pub(crate) fn claude_quota_resume_candidates(&self) -> Vec<i64> {
+        let selected = &self.claude_quota_resume_topics;
+        if selected.all {
+            self.targets
+                .iter()
+                .map(|target| target.topic_id)
+                .filter(|topic| self.claude_quota_resume(*topic))
+                .collect()
+        } else {
+            selected.topics.clone()
+        }
     }
 
     pub(crate) fn portable_route(
@@ -1582,6 +1647,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_quota_resume_topics_accept_all_or_a_list() {
+        let parse =
+            |value: serde_json::Value| serde_json::from_value::<ClaudeQuotaResumeTopics>(value);
+        assert_eq!(
+            parse(serde_json::json!("all")).unwrap(),
+            ClaudeQuotaResumeTopics {
+                all: true,
+                topics: vec![]
+            }
+        );
+        assert_eq!(
+            parse(serde_json::json!([7, 8])).unwrap(),
+            ClaudeQuotaResumeTopics {
+                all: false,
+                topics: vec![7, 8]
+            }
+        );
+        assert!(parse(serde_json::json!("some")).is_err());
+        assert!(parse(serde_json::json!(7)).is_err());
+    }
+
+    #[test]
     fn arbiter_topics_are_configured_per_topic_and_validated() {
         let config = |arbiters: serde_json::Value| {
             serde_json::from_value::<InteractionConfig>(serde_json::json!({
@@ -1721,7 +1808,7 @@ mod tests {
             matrix_targets: vec![],
             matrix_transport: None,
             claude_foreground: None,
-            claude_quota_resume_topics: vec![],
+            claude_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             provider_fallback: Default::default(),
