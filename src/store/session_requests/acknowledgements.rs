@@ -78,6 +78,7 @@ pub(crate) fn submit_on(
 
 /// A valid final answer remains separate from authority to start the work.
 /// Publication is a separate boundary. A stored legacy question keeps its original reply semantics.
+#[cfg(test)]
 pub(crate) fn answer_on(
     conn: &Connection,
     instruction: &str,
@@ -172,6 +173,7 @@ pub(crate) fn work_pin_on(
         .optional()?)
 }
 
+#[cfg(test)]
 pub(crate) fn finish_attempt_on(
     conn: &Connection,
     instruction: &str,

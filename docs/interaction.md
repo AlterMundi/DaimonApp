@@ -1989,14 +1989,13 @@ include that reason before the notice is sent.
 A request from one owned topic to another enters the target's running turn as
 an attributed steer instead of waiting for that turn to end. This applies to
 Codex turns and to Claude workers that negotiated native steering, for both
-local requests and their canonical results, when the target topic does not
-require a preliminary acknowledgement. Its packet keeps the requesting
+local requests and their canonical results. Its packet keeps the requesting
 session, parent instruction and local request ID. Each request keeps its own
 result: a declared answer covers only the request IDs it names, and a Claude
 live answer is tied to the one accepted request ID and native reply receipt.
 A Claude request incorporated into the turn's final answer is answered by that
-final result. Attachments, holds, Qwen and MiniMax turns, and work that
-requires its own acknowledgement keep their existing admission paths.
+final result. Attachments, holds, and Qwen and MiniMax turns keep their existing admission
+paths.
 
 Attributed steers have lower priority than the paired human. Within one
 running turn, a session-authored input is submitted only after every earlier
@@ -2141,23 +2140,19 @@ signals into the same receipts and enforces its own packet limits. An adapter
 without early incorporation evidence can publish after a canonical result
 settles if it supports selected reports. The current portable adapter
 qualification for selected reports is Claude.
-For topics selected in `handoff_acknowledgement_topics`, Gateway starts with
-an ordinary turn in the receiving native session. The prompt asks for a brief
-understanding of the handoff and intended approach, with any material concerns.
-It asks the model to read context as needed and leave changes for the work
-turn. The harness uses the topic's ordinary permissions. Gateway publishes the
-final acknowledgement as an ordinary message in the receiving topic and also
-in the caller's topic when the handoff selected visible reporting.
+A routed handoff starts work in the receiving topic's first turn. Gateway no
+longer runs a preliminary acknowledgement turn before the work. The packet
+keeps the handoff's attribution: the requesting conversation, the authorized
+human and the request record. The handoff request, running and result
+receipts are unchanged. `handoff_acknowledgement_topics` is retired; Gateway
+still accepts it in an existing profile and ignores it.
 
-After publication, Gateway automatically admits the original once in the same
-native session. Questions in the text do not require human confirmation. The
-work prompt asks the session to investigate, use existing authorized
-coordination channels when needed, and advance independent parts. If an
-essential prerequisite is still missing, the worker reports the specific
-impediment. The work pin verifies the exact native session and topic
-generation. An unconfirmed acknowledgement does not release the original.
+An acknowledgement that an earlier release already published keeps its record
+and history. Its retained original still runs once, with the handoff work
+framing, in the same native session. Gateway does not create new
+acknowledgements and does not replay an uncertain one.
 
-`tests/handoff_acknowledgement_io.py` exercises both surfaces with simulated
+`tests/handoff_direct_work_io.py` exercises both surfaces with simulated
 native peers. Run `python3 -B tests/gateway_native_handoff_io.py GATEWAY_BINARY
 CODEX_BINARY` for the native App Server journey with a loopback provider and
 Telegram disabled. Use `--sandbox danger-full-access` for that owner policy.

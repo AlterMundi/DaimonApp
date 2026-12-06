@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a visible handoff acknowledgement and automatic native continuation."""
+"""Exercise an attributed handoff that works in the receiving topic's first turn."""
 import json
 from pathlib import Path
 import sys
@@ -9,7 +9,7 @@ from conversation_routing_io import CanonicalRouting
 
 BEING = "dm:being:v1:" + "A" * 43
 BODY = "embodiment:fixture"
-MESSAGE = "I can review the project. Which checkout is current?"
+FINISHED = "Synthetic work finished."
 WORKER = r"""
 import json
 import pathlib
@@ -18,8 +18,11 @@ import uuid
 
 packet = json.loads(sys.stdin.readline())
 ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
-ack = packet["text"].startswith("[Gateway: handoff acknowledgement]")
+text = packet["text"]
+# The first and only turn is the work itself, with the handoff's attribution.
+assert not text.startswith("[Gateway: handoff"), text[:120]
 assert "handoffAcknowledgement" not in packet
+assert "Review the fixture project." in text and '"kind":"session_request"' in text, text[:400]
 goose = packet["schema"].startswith("daimon-gateway.goose")
 muse = packet["schema"].startswith("daimon-gateway.muse")
 agy = "resumeNativeSessionId" in packet and not (goose or muse)
@@ -41,71 +44,45 @@ else:
     native_fields = {"sessionScope": "a"*64}
 prepared = dict(ids, type="prepare_submission", nativeSessionId=native,
                 workspace=packet["workspace"], **native_fields)
-if not ack:
-    prepared["inputAcceptance"] = True
-    assert previous
-    assert packet["text"].startswith("[Gateway: handoff work]")
-    assert "consult the requesting session" in packet["text"]
-    assert "paired_human_clarification" not in packet["text"]
+prepared["inputAcceptance"] = True
 print(json.dumps(prepared), flush=True)
 decision = json.loads(sys.stdin.readline())
 assert decision["committed"] and "handoffAcknowledgement" not in decision
 with pathlib.Path(sys.argv[1]).open("a") as output:
-    output.write(json.dumps({"ack":ack,"input":packet["inputId"],"native":native,
-                             "text":packet["text"]}) + "\n")
-if ack:
-    outcome = dict(phase="completed", sessionId=native, text="I can review the project. Which checkout is current?\n"
-                        '<daimon-result>{"requests":[],"covered":[]}</daimon-result>')
-else:
-    if decision.get("observeAcceptance"):
-        print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
-    requests = json.loads(next(line.split(": ",1)[1] for line in packet["text"].splitlines()
-                       if line.startswith("Addressed requests: ")))
-    claim = {"requests": requests, "completed": requests, "covered": [packet["inputId"]]}
-    outcome = dict(phase="completed", sessionId=native,
-                   text="Synthetic work finished.\n<daimon-result>" + json.dumps(claim) + "</daimon-result>")
+    output.write(json.dumps({"input":packet["inputId"],"native":native,"text":text}) + "\n")
+if decision.get("observeAcceptance"):
+    print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
+requests = json.loads(next(line.split(": ",1)[1] for line in text.splitlines()
+                   if line.startswith("Addressed requests: ")))
+claim = {"requests": requests, "completed": requests, "covered": [packet["inputId"]]}
+outcome = dict(phase="completed", sessionId=native,
+               text="Synthetic work finished.\n<daimon-result>" + json.dumps(claim) + "</daimon-result>")
 if muse:
     outcome["commandId"] = native_fields["commandId"]
 print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
 """
 
 
-class CodexAcknowledgementJourney(CanonicalRouting):
+class CodexDirectWorkJourney(CanonicalRouting):
     def handle_extra_rpc(self, message, send):
-        method, params, ident = message.get("method"), message.get("params", {}), message.get("id")
+        method, params = message.get("method"), message.get("params", {})
         if method == "turn/start":
             text = "\n".join(item.get("text", "") for item in params["input"])
-            if text.startswith("[Gateway: handoff acknowledgement]"):
-                assert "Review the fixture project." in text
-                assert params.get("outputSchema") is None
-                self.ack_native = params["threadId"]
-                self.ack_turn = "codex-handoff-ack-fixture"
-                send({"id": ident, "result": {"turn": {"id": self.ack_turn}}})
-                self.broadcast(self.ack_native, "turn/started", {"turn": {"id": self.ack_turn}})
-                with self.exposures.open("a") as stream:
-                    stream.write(json.dumps({"ack": True, "input": self.ack_turn, "native": self.ack_native}) + "\n")
-                self.broadcast(self.ack_native, "item/completed", {"turnId": self.ack_turn, "item": {
-                    "type": "agentMessage", "id": "ack-visible", "phase": "final_answer", "text": MESSAGE,
-                }})
-                self.broadcast(self.ack_native, "turn/completed", {"turn": {
-                    "id": self.ack_turn, "status": "completed",
-                }})
-                return True
-            if text.startswith("[Gateway: handoff work]"):
-                assert params["threadId"] == self.ack_native
-                assert "Review the fixture project." in text and "consult the requesting session" in text
-                message["params"]["input"][0]["text"] = text.split("\n\n", 1)[1]
+            if "Review the fixture project." in text:
+                assert not text.startswith("[Gateway: handoff"), text[:120]
+                assert '"kind":"session_request"' in text, text[:400]
                 instruction = next(line.removeprefix("Current instruction: ")
                                    for line in text.splitlines() if line.startswith("Current instruction: "))
                 assert super().handle_extra_rpc(message, send)
                 with self.exposures.open("a") as stream:
-                    stream.write(json.dumps({"ack": False, "input": instruction, "native": self.ack_native}) + "\n")
-                self.answer_worker(7, "Synthetic work finished.")
+                    stream.write(json.dumps({"input": instruction, "native": params["threadId"]}) + "\n")
+                self.answer_worker(7, FINISHED)
                 return True
         return super().handle_extra_rpc(message, send)
 
+
 def run(binary, *, telegram, harness="claude"):
-    journey = CodexAcknowledgementJourney(binary) if harness == "codex" else CanonicalRouting(binary)
+    journey = CodexDirectWorkJourney(binary) if harness == "codex" else CanonicalRouting(binary)
     try:
         journey.start()
         for topic in (1, 7, 8):
@@ -121,6 +98,7 @@ def run(binary, *, telegram, harness="claude"):
                         repr(json.dumps({"schema": "dm.runtime.status/v1", "integrity": "ok",
                              "being_ref": BEING, "manifest_hash": "a" * 64,
                              "local_origin": {"embodiment_id": BODY, "incarnation_id": "fixture"}})) + ")\n")
+        # The retired setting still loads and no longer adds a preliminary turn.
         config = journey.config.read_text().replace(
             "[interaction]\n",
             "[interaction]\nhandoff_acknowledgement_topics=[7]\n"
@@ -176,18 +154,18 @@ timeout_seconds=5
 
         parent, = [item for item in call("route-ack-parent", "coordination_inputs", {})["inputs"]
                    if item["eligible_coordination_parent"]]
-        admission = call("route-ack-admit", "session_request", {
-            "parent_instruction": parent["instruction"], "request_id": "clarification-fixture",
-            "selector": "Alpha", "text": "Review the fixture project.", "report_to_topic": True,
-        })
+        request = {
+            "parent_instruction": parent["instruction"], "request_id": "direct-work-fixture",
+            "selector": "Alpha", "text": "Review the fixture project.",
+        }
+        if harness != "muse":
+            request["report_to_topic"] = True
+        admission = call("route-ack-admit", "session_request", request)
         assert admission.get("new_admission"), admission
         instruction = admission["instruction"]["id"]
-        if telegram:
-            journey.wait(lambda: journey.has(MESSAGE, 7) and journey.has(MESSAGE, 8))
-        journey.wait(lambda: log.is_file() and len(log.read_text().splitlines()) == 2)
-        prepare, work = map(json.loads, log.read_text().splitlines())
-        assert prepare["ack"] and not work["ack"] and prepare["native"] == work["native"]
-        assert prepare["input"] != work["input"] == instruction
+        journey.wait(lambda: log.is_file() and len(log.read_text().splitlines()) == 1)
+        work, = map(json.loads, log.read_text().splitlines())
+        assert work["input"] == instruction, work
         journey.wait(lambda: journey.row("SELECT phase FROM interaction_instructions WHERE id=?",
                                         (instruction,)) == [("accepted",)])
         journey.wait(lambda: journey.row(
@@ -198,18 +176,17 @@ timeout_seconds=5
             (instruction,),) == [(1,)])
         assert journey.row("SELECT count(*) FROM interaction_handoff_clarifications WHERE instruction=?",
                            (instruction,)) == [(0,)]
-        assert len(log.read_text().splitlines()) == 2
-        publications = journey.row("SELECT body FROM topic_publications WHERE kind='handoff_acknowledgement' "
-                                  "AND source=(SELECT id FROM interaction_session_requests WHERE target_instruction=?)",
-                                  (instruction,))
-        assert len(publications) == 2
-        assert all(MESSAGE in body and "<daimon-result>" not in body for body, in publications), publications
+        assert len(log.read_text().splitlines()) == 1
+        assert journey.row("SELECT caller_topic FROM interaction_session_requests WHERE target_instruction=?",
+                           (instruction,)) == [(8,)]
+        assert journey.row("SELECT count(*) FROM interaction_handoff_acknowledgements") == [(0,)]
+        assert journey.row("SELECT count(*) FROM topic_publications WHERE kind='handoff_acknowledgement'") == [(0,)]
         journey.stop()
         journey.start()
         journey.wait_control_socket(journey.socket)
-        assert len(log.read_text().splitlines()) == 2
+        assert len(log.read_text().splitlines()) == 1
         print(f"PASS {harness.capitalize()} on {('Telegram' if telegram else 'DaimonApp without Telegram')}: "
-              "question text did not gate work; original ran once on the same native session.")
+              "the attributed handoff worked in its first turn and ran once.")
     finally:
         journey.close()
 

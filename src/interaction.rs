@@ -93,9 +93,10 @@ pub struct InteractionConfig {
     /// Gateway's own delivery of retained paired human originals.
     #[serde(default)]
     pub original_delivery: OriginalDeliveryConfig,
-    /// Owned topics that require a read-only acknowledgement before handoff work.
-    #[serde(default)]
-    pub handoff_acknowledgement_topics: Vec<i64>,
+    /// Retired. Accepted so existing profiles still load, and ignored: every
+    /// handoff starts its work in the receiving topic's first turn.
+    #[serde(default, rename = "handoff_acknowledgement_topics")]
+    pub _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -903,25 +904,10 @@ impl InteractionConfig {
         Some((engine, config))
     }
 
-    pub(crate) fn requires_handoff_acknowledgement(&self, key: SessionKey) -> bool {
-        key.chat_id == self.chat_id && self.handoff_acknowledgement_topics.contains(&key.thread_id)
-    }
-
-    pub(crate) fn supports_handoff_acknowledgement(&self, key: SessionKey) -> bool {
-        if key.chat_id != self.chat_id {
-            return false;
-        }
-        self.portable_route(key).map_or_else(
-            || cfg!(unix) && self.codex_visible_handoff(key),
-            |(engine, worker)| worker.supports_attributed_handoffs(engine),
-        )
-    }
-
     pub(crate) fn supports_visible_handoff(&self, key: SessionKey) -> bool {
         self.codex_visible_handoff(key)
             || self.portable_route(key).is_some_and(|(engine, config)| {
-                (engine != ForegroundEngine::Muse || self.requires_handoff_acknowledgement(key))
-                    && config.supports_attributed_handoffs(engine)
+                engine != ForegroundEngine::Muse && config.supports_attributed_handoffs(engine)
             })
     }
 
@@ -1630,7 +1616,7 @@ mod tests {
             claude_foreground: None,
             claude_quota_resume_topics: vec![],
             original_delivery: Default::default(),
-            handoff_acknowledgement_topics: vec![],
+            _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,
@@ -1827,6 +1813,15 @@ mod native_host_restrictions_tests {
         let mut unknown = selected;
         unknown["processLimits"]["writableStorage"]["allocate"] = true.into();
         assert!(serde_json::from_value::<NativeHostRestrictions>(unknown).is_err());
+    }
+
+    #[test]
+    fn retired_handoff_acknowledgement_topics_still_load() {
+        let config: InteractionConfig = toml::from_str(
+            "human_id = 100\nchat_id = 100\ntopic_id = 1\nhandoff_acknowledgement_topics = [7]\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
     }
 
     #[test]

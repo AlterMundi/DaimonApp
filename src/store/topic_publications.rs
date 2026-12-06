@@ -182,6 +182,7 @@ const HANDOFF_ACK_SCOPE: &str = r#"(p.kind='handoff_acknowledgement'
         AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
           WHERE w.parent_instruction=call.parent_instruction)))"#;
 
+#[cfg(test)]
 pub(super) fn handoff_acknowledgement_on(
     conn: &Connection,
     input: &crate::interaction::Instruction,

@@ -3436,49 +3436,9 @@ impl Store {
         Ok(changed == 1)
     }
 
-    #[cfg(unix)]
-    pub(crate) fn expose_codex_handoff_acknowledgement(
-        &self,
-        input: &Instruction,
-        local: i64,
-        native: &str,
-    ) -> Result<()> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
-            .context("Handoff instruction disappeared")?;
-        anyhow::ensure!(
-            current.phase == Phase::Queued
-                && current.local_turn == Some(local)
-                && current
-                    .target_execution
-                    .as_ref()
-                    .is_some_and(|binding| binding.harness == Harness::Codex)
-                && handoff_current_on(&tx, &current, &self.instance_id)?,
-            "Codex acknowledgement admission changed"
-        );
-        anyhow::ensure!(tx.execute(
-            "UPDATE turns SET execution_native_scope='codex' WHERE id=?1 AND native_thread_id=?2
-             AND execution_harness='codex' AND status='running'
-             AND EXISTS (SELECT 1 FROM sessions s JOIN conversation_entry_generations g ON g.session_id=s.id
-                WHERE s.id=turns.session_id AND s.codex_thread_id=?2 AND s.force_fresh_thread=0
-                  AND g.generation=turns.execution_generation)",
-            params![local,native],
-        )? == 1, "Codex acknowledgement binding changed");
-        anyhow::ensure!(
-            super::session_requests::acknowledgements::submit_on(
-                &tx,
-                &current.id,
-                local,
-                &self.instance_id,
-                native,
-            )?,
-            "Codex acknowledgement preparation changed"
-        );
-        tx.commit()?;
-        Ok(())
-    }
-
+    /// Builds the record an earlier release left for a preliminary
+    /// acknowledgement. Gateway no longer starts one.
+    #[cfg(test)]
     pub(crate) fn finish_routed_handoff_acknowledgement(
         &self,
         input: &Instruction,

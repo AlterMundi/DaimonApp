@@ -99,9 +99,7 @@ async fn recover_acknowledged_handoffs(app: &App) {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return;
     };
-    if cfg.handoff_acknowledgement_topics.is_empty() {
-        return;
-    }
+    // Admits only an acknowledgement retained by an earlier release.
     match routing::acknowledged_handoffs(&app.shared, cfg.chat_id, cfg.human_id) {
         Ok(inputs) => {
             for input in inputs {

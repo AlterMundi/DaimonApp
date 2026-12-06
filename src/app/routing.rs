@@ -1756,16 +1756,6 @@ pub(super) fn handoff_acknowledgement_author(author: &serde_json::Value) -> bool
     author["kind"] == "session_request" && author["claude_goal"] != true
 }
 
-fn requires_fresh_acknowledgement(shared: &AppShared, i: &Instruction) -> bool {
-    shared.config.interaction.as_ref().is_some_and(|config| {
-        config.requires_handoff_acknowledgement(i.target)
-            && match shared.store.interaction_author(&i.id, i.human_id) {
-                Ok(author) => author.as_ref().is_some_and(handoff_acknowledgement_author),
-                Err(_) => true,
-            }
-    })
-}
-
 pub(super) fn handoff_wait_reason(shared: &AppShared, i: &Instruction) -> Option<&'static str> {
     if i.phase != P::Queued {
         return None;
@@ -1788,24 +1778,18 @@ pub(super) fn handoff_wait_reason(shared: &AppShared, i: &Instruction) -> Option
                 }),
             )
         });
-    waiting.then(|| {
-        if held {
-            "waiting for earlier input to reach the active turn"
-        } else if requires_fresh_acknowledgement(shared, i) {
-            "waiting for the active turn to finish before acknowledgement"
-        } else {
-            "waiting for the active turn to finish because live delivery is unavailable"
-        }
+    waiting.then_some(if held {
+        "waiting for earlier input to reach the active turn"
+    } else {
+        "waiting for the active turn to finish because live delivery is unavailable"
     })
 }
 
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
-    let needs_acknowledgement = requires_fresh_acknowledgement(shared, i);
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
         if let Some(run) = runs.get_mut(&i.target) {
             if let Some(active) = &run.active
-                && !needs_acknowledgement
                 && active.harness
                     == i.target_execution
                         .as_ref()
@@ -1862,18 +1846,6 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
-    if cfg.requires_handoff_acknowledgement(i.target)
-        && !cfg.supports_handoff_acknowledgement(i.target)
-        && shared
-            .store
-            .interaction_author(&i.id, i.human_id)?
-            .as_ref()
-            .is_some_and(handoff_acknowledgement_author)
-    {
-        tracing::warn!(instruction = %i.id, "Read-only acknowledgement unavailable; handoff remains retained");
-        finished(shared, i.target, &i.id, i.human_id);
-        return Ok(false);
-    }
     let configured = cfg
         .portable_route(i.target)
         .map(|(engine, route)| (engine.harness(), &route.transport.source));
@@ -2243,8 +2215,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     // Inputs that need separate context preparation use the existing run queue.
     // A released hold owns a separate turn and result, even if its destination
     // is still closing the turn that satisfied the start condition.
-    if requires_fresh_acknowledgement(&app.shared, &i)
-        || needs_human_turn
+    if needs_human_turn
         || (direct_portable_topic(&i) && source.transcription.is_some() && !voice_steer)
         || needs_fresh_worker_turn
         || (source.channel == "local-session"
@@ -2691,20 +2662,6 @@ pub(super) fn finish_execution(
                 }
             }
         }
-    }
-    if app
-        .shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|config| {
-            config.chat_id == key.chat_id
-                && config
-                    .handoff_acknowledgement_topics
-                    .contains(&key.thread_id)
-        })
-    {
-        app.shared.handoff_ready.notify_one();
     }
     if let Some(error) = error
         && !reported_root

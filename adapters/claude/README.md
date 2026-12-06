@@ -366,17 +366,6 @@ paired subscription uses the full native Claude Code tool preset unless
 `hostTools` explicitly selects a subset. The separate API-key worker keeps its
 existing subprocess credential protections and restricted catalog.
 
-The preliminary acknowledgement for a cross-topic handoff has its own
-read-only tool catalog. It does not change the topic's configured permissions.
-The acknowledgement currently qualifies only through the SDK worker with
-explicit test topics in `interaction.handoff_acknowledgement_topics`. Keep this
-list empty on serving profiles until both conversation surfaces and the receiving
-worker are qualified. Gateway writes the preliminary answer to the receiving conversation journal and
-copies it to the origin when requested. DaimonApp can read the committed message
-with Telegram disabled. A Telegram-origin request on an enabled bot waits for
-the selected Telegram receipts. Unconfirmed sends remain in the journal for
-inspection.
-
 Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
 returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
@@ -971,11 +960,10 @@ notifications, goal check-ins) has no controller; a call then answers that no
 turn holds the controller and that nothing was sent, rather than an
 unconfirmed outcome.
 
-### Handoff acknowledgement
+### Handoffs
 
-Selected topics use the ordinary worker protocol for the acknowledgement and
-work. A Code Mode topic uses its selected interactive console for both turns.
-Gateway supplies the acknowledgement prompt, publishes its final text, then
-admits the work once with the same native session and scope. A question in the
-acknowledgement does not hold work for human input. See the
-[Gateway interaction contract](../../docs/interaction.md).
+A routed handoff starts work in the receiving topic's first turn, through the
+ordinary worker protocol, with its attribution in the packet. Gateway no longer
+requests a preliminary acknowledgement turn. The workers still accept the
+`handoffAcknowledgement` flag for compatibility; Gateway does not send it. See
+the [Gateway interaction contract](../../docs/interaction.md).

@@ -140,8 +140,7 @@ workspace is still working, the turn waits instead of being refused:
   (`not_submitted`).
 
 With the opt-out, consoles in the same checkout work concurrently.
-A read-only handoff acknowledgement takes no lease. Topics that need concurrent
-work should use separate checkouts.
+Topics that need concurrent work should use separate checkouts.
 
 ## Not covered yet
 

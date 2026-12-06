@@ -3228,20 +3228,10 @@ pub(super) async fn run_routed_portable(
         );
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
+    // A handoff starts its work in the first turn. Only an acknowledgement
+    // retained by an earlier release still pins its work to that native session.
     let acknowledgement_work_pin =
         store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
-    let handoff_acknowledgement = acknowledgement_work_pin.is_none()
-        && cfg.requires_handoff_acknowledgement(input.target)
-        && author
-            .as_ref()
-            .is_some_and(super::routing::handoff_acknowledgement_author);
-    let acknowledgement_id = handoff_acknowledgement.then(|| {
-        uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_OID,
-            format!("handoff-acknowledgement:{}", input.id).as_bytes(),
-        )
-        .to_string()
-    });
     #[cfg(target_os = "linux")]
     if engine == ForegroundEngine::Claude
         && author.is_none()
@@ -3252,12 +3242,7 @@ pub(super) async fn run_routed_portable(
     {
         repair_claude_writer_boundary(app, resident, input.target_session, input.human_id).await;
     }
-    let begun = if handoff_acknowledgement {
-        store.begin_routed_portable_mode(input, request, true)?
-    } else {
-        store.begin_routed_portable(input, request)?
-    };
-    let Some((local, routed_host_access)) = begun else {
+    let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
         return Ok(());
     };
     let human_authored = author.is_none();
@@ -3312,7 +3297,6 @@ pub(super) async fn run_routed_portable(
     let output_workspace = (claude_topic.is_some()
         && routed_host_access
         && paired_work
-        && !handoff_acknowledgement
         && !crate::interaction::native_claude_goal(&input.text))
     .then(|| super::turns::prepare_topic_turn_workspace(&session, local))
     .and_then(|result| match result {
@@ -3335,8 +3319,7 @@ pub(super) async fn run_routed_portable(
             },
         );
     let attributed_steer_root = supports_attributed_steering(engine, author.as_ref());
-    let mut steering = (!handoff_acknowledgement
-        && routed_host_access
+    let mut steering = (routed_host_access
         && (attributed_steer_root
             || (engine == ForegroundEngine::Claude
                 && (human_authored || quota_context.is_some()))
@@ -3614,7 +3597,6 @@ pub(super) async fn run_routed_portable(
             let continuity = if engine == ForegroundEngine::Claude
                 && routed_host_access
                 && paired_work
-                && !handoff_acknowledgement
                 && !native_goal_command
                 && !input.text.trim_start().starts_with('/')
             {
@@ -3626,18 +3608,14 @@ pub(super) async fn run_routed_portable(
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
             let packet = hold_prompt.as_deref().unwrap_or(&request.prompt);
-            let staged_packet = if handoff_acknowledgement {
-                Some(super::handoff_acknowledgement::acknowledgement_prompt(packet))
-            } else if acknowledgement_work_pin.is_some() {
-                Some(super::handoff_acknowledgement::work_prompt(packet))
-            } else {
-                None
-            };
+            let staged_packet = acknowledgement_work_pin
+                .is_some()
+                .then(|| super::handoff_acknowledgement::work_prompt(packet));
             let result = execute_worker(
                 &config.worker_command,
                 engine,
                 WorkerTurn {
-                    id: acknowledgement_id.as_deref().unwrap_or(&input.id),
+                    id: &input.id,
                     session: &attempt,
                     resume: &resume,
                     acp_topic: acp_workspace.map(|workspace| AcpTopicTurn {
@@ -3680,14 +3658,14 @@ pub(super) async fn run_routed_portable(
                     shutdown: &app.shared.shutdown,
                     controller,
                     steering: steering.as_mut(),
-                    resident: config.resident_worker.as_ref().filter(|_| !handoff_acknowledgement),
+                    resident: config.resident_worker.as_ref(),
                     progress: (engine == ForegroundEngine::Claude
                         && direct_original && routed_host_access
                         && input.target.chat_id > 0
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: (!handoff_acknowledgement && (engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
+                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
                         && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
@@ -3728,7 +3706,6 @@ pub(super) async fn run_routed_portable(
                         return Ok(false);
                     }
                     let evidence = crate::store::RoutedStartupEvidence {
-                        handoff_acknowledgement,
                         claude_goal_resume: goal_resume.as_ref(),
                         output_anchor: output_anchor.as_ref(),
                         history: history_seed.as_ref(),
@@ -3736,6 +3713,7 @@ pub(super) async fn run_routed_portable(
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
                         continuity: continuity.as_ref(),
+                        ..Default::default()
                     };
                     exposed = match store.expose_routed_portable(input, local, &body, &prepared, routed_host_access, evidence) {
                         Ok(exposed) => exposed,
@@ -3800,28 +3778,6 @@ pub(super) async fn run_routed_portable(
         {
             obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
         }
-    }
-    if handoff_acknowledgement {
-        let wait_for_telegram = app.shared.config.telegram.enabled
-            && author
-                .as_ref()
-                .and_then(|value| value["human_parent"]["channel"].as_str())
-                .is_some_and(|channel| channel.starts_with("telegram:"));
-        if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
-            let publication = outcome["sessionId"]
-                .as_str()
-                .zip(outcome["text"].as_str())
-                .and_then(|(native, text)| {
-                    super::handoff_acknowledgement::completed_acknowledgement(native, text)
-                });
-            if let Some(publication) = publication {
-                outcome["text"] = publication["text"].clone();
-            } else {
-                outcome["phase"] = json!("uncertain");
-            }
-        }
-        store.finish_routed_handoff_acknowledgement(input, local, &outcome, wait_for_telegram)?;
-        return super::topic_publications::recover_handoffs(app.shared.clone());
     }
     let mut artifact_job = None;
     if let Some(workspace) = &output_workspace {
