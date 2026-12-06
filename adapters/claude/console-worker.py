@@ -1605,6 +1605,34 @@ def account_scope(scope, account):
     return hashlib.sha256(json.dumps(bound).encode()).hexdigest()
 
 
+def matches_previous_handoff(pool, profile, scope, native, pinned, previous_scope):
+    """A pool move can commit before Gateway receives the successor's scope."""
+    accounts = {row["slot"]: row for row in account_pool.named(pool)["accounts"]}
+    with account_pool.closing(account_pool.database(pool)) as db:
+        transition = db.execute(
+            "SELECT origin,target FROM transitions WHERE native=? ORDER BY id DESC LIMIT 1", (native,)
+        ).fetchone()
+    if transition is None or transition[1] != pinned["slot"]:
+        return False
+    origin = accounts.get(transition[0])
+    if origin is None or previous_scope != account_scope(scope, {**origin, "binary": pinned["binary"]}):
+        return False
+    try:
+        _, source, _ = account_pool.transcript_paths(
+            account_pool.config_root(origin["configurationDirectory"], profile["home"]),
+            profile["workspace"], native)
+        _, target, _ = account_pool.transcript_paths(
+            account_pool.config_root(pinned["configurationDirectory"], profile["home"]),
+            profile["workspace"], native)
+        if (source.resolve(strict=True) != source or target.resolve(strict=True) != target
+                or not account_pool.owned_regular(source) or not account_pool.owned_regular(target)):
+            return False
+        size = source.stat().st_size
+        return target.stat().st_size >= size and account_pool.digest(source) == account_pool.digest(target, size)
+    except OSError:
+        return False
+
+
 def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True):
     """Select this turn's subscription slot; return (member, scope, moved).
 
@@ -1625,7 +1653,8 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
     if "reason" in member and "handoff" in member and prior and allow_handoff:
         origin, target = member["handoff"]["from"], member["handoff"]["to"]
         # A pre-pool session kept the profile scope; a pooled one is bound to its slot.
-        if prior.get("scope") not in (scope, account_scope(scope, origin)):
+        if (prior.get("scope") not in (scope, account_scope(scope, origin))
+                and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
         if console.working():
             return {"reason": "console_writer_busy"}, scope, False
@@ -1637,6 +1666,10 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         return moved, account_scope(scope, moved), True
     if "reason" in member:
         return member, scope, False
+    if (prior and allow_handoff and member.get("previousScope") is None
+            and prior.get("scope") not in (scope, account_scope(scope, member))
+            and matches_previous_handoff(pool, profile, scope, native, member, prior.get("scope"))):
+        member = {**member, "previousScope": prior["scope"]}
     if not prior or member.get("previousScope") is not None:
         scope = account_scope(scope, member)
     return member, scope, member.get("previousScope") is not None

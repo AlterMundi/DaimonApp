@@ -2137,7 +2137,9 @@ class ConsolePoolFailover(unittest.TestCase):
     def select(self, prior, **patches):
         pool = self.module.account_pool
         with patch.object(pool, "select_account", patches.get("select", self.offer)), \
-                patch.object(pool, "hand_off", patches.get("hand_off", self.hand_off)):
+                patch.object(pool, "hand_off", patches.get("hand_off", self.hand_off)), \
+                patch.object(self.module, "matches_previous_handoff",
+                             return_value=patches.get("proved_handoff", False)):
             return self.module.pooled_account({}, self.profile, "base-scope", prior, self.native, self.console,
                                               allow_handoff=patches.get("allow", True))
 
@@ -2160,6 +2162,20 @@ class ConsolePoolFailover(unittest.TestCase):
         member, _, moved = self.select(prior)
         self.assertFalse(moved)
         self.assertEqual(member["reason"], "claude_pinned_subscription_scope_unavailable")
+        self.assertEqual(self.events, [])
+
+    def test_retained_scope_from_proved_handoff_can_move_again(self):
+        prior = {"sessionId": self.native, "scope": "retained-origin"}
+        _, scope, moved = self.select(prior, proved_handoff=True)
+        self.assertTrue(moved)
+        self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+
+    def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
+        prior = {"sessionId": self.native, "scope": "retained-origin"}
+        member, scope, moved = self.select(prior, select=lambda *_, **__: self.target, proved_handoff=True)
+        self.assertEqual(member["previousScope"], prior["scope"])
+        self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+        self.assertTrue(moved)
         self.assertEqual(self.events, [])
 
     def test_busy_console_and_failed_copy_do_not_move(self):
