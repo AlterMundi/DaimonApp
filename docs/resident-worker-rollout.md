@@ -156,6 +156,44 @@ a fresh connected reading after replacement. A legacy rollback has until its
 first periodic pass to attach. The owner `attach-active` command remains
 available for explicitly scoped recovery.
 
+## Continue a turn that a replacement cut
+
+Busy is not a reason to hold a rollout. When a replacement does cut a portable
+turn, Gateway continues it once, without resending the original.
+
+A turn counts as cut when its original was submitted to an established native
+session and the collecting writer was replaced before a native outcome: the
+successor finds the predecessor's submission at startup (a worker that did not
+survive with a resident binding), or it finds the resident worker exited
+without a terminal frame. The original stays `uncertain` and keeps its receipts.
+The `rollout_cut` receipt on the original records the time and cause.
+
+The shared recovery loop then admits exactly one attributed continuation
+(channel `local-rollout-continuation`, author kind `rollout_continuation`)
+into the same topic, once the topic is idle. It resumes the same native
+session, which already holds the original and the work done before the cut.
+Its text says that it comes from Gateway recovery, not from the paired human,
+that the original is not being resent, and that effects in flight at the cut
+are uncertain and must be checked before anything is repeated. If the session
+does not hold the original, it says so instead of guessing. The claim is
+recorded on the original (`rollout_cut.claim`), so a lost dispatch
+acknowledgement never creates a second continuation. A newer paired human
+original in the same topic supersedes it (`claim = superseded`); Stop fences and
+maintenance holds defer it. For Claude, the existing terminated-writer proof
+releases a resume fence first. Codex keeps its own route: the App Server
+retains the physical turn and the successor reattaches to it.
+
+While a rollout fence is armed, the original-delivery loop leaves originals the
+fence deferred to the rollout requeue, so the fence keeps new work out of the
+replacement window.
+
+Qualify with `python3 -B tests/rollout_cut_io.py PATH_TO_GATEWAY HARNESS PATH_TO_CLI`
+for Qwen, MiniMax, Muse and Antigravity. It kills the resident worker while
+Gateway is stopped, then requires one continuation on the same native session,
+one published answer, no canonical result on the cut turn and an uncertain
+original. The Claude resident fixture covers the same path with
+`RESIDENT_WORKER_TEST_SYSTEMD=1 RESIDENT_WORKER_TEST_RESTART=1 RESIDENT_WORKER_TEST_TERMINAL=exited python3 -B tests/creation_io.py PATH_TO_GATEWAY`.
+
 ## Keep owner ingress present during selection
 
 The owner service can inherit one systemd descriptor named `daimon-owner`.

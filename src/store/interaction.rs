@@ -124,6 +124,7 @@ pub(super) fn admit_local_session_on(
                 | "local-quota-recovery"
                 | "local-goal-continuation"
                 | super::late_originals::LATE_CHANNEL
+                | "local-rollout-continuation"
         ) && source.update_id.is_none()
             && source.tribu_source.is_none()
             && source.transcription.is_none()
@@ -218,6 +219,7 @@ fn admit_selected_with_origin_on(
                     | "local-quota-recovery"
                     | "local-goal-continuation"
                     | super::late_originals::LATE_CHANNEL
+                    | "local-rollout-continuation"
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64
@@ -1061,6 +1063,11 @@ impl Store {
         if recover_resident {
             super::portable_rollout::preserve_restart_queue_on(&tx, &self.instance_id)?;
         }
+        super::rollout_continuation::mark_restart_cuts_on(
+            &tx,
+            &self.instance_id,
+            recover_resident,
+        )?;
         tx.execute(
             "UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE instance_id!=?1 AND phase IN ('queued','submitting','steering')
                AND (NOT ?2 OR NOT EXISTS(SELECT 1 FROM turns t

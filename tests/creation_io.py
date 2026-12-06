@@ -637,6 +637,11 @@ if harness == 'claude':
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
         completion = f'Fixture ran {expected_model} for {first["text"]}'
+    elif first['text'].startswith('[Gateway recovery'):
+        # The one continuation of a cut turn resumes the same native session.
+        assert resume and 'Exit without a resident outcome.' not in first['text'], first
+        (Path(first['workspace']) / 'rollout-continuation-resume').write_text(resume['sessionId'])
+        completion = 'Recovered the cut turn once.'
     else:
         assert resume is None and 'historySeed' not in first
 elif harness != 'qwen':
@@ -1275,11 +1280,11 @@ timeout_seconds=5
                 expected = 'cancelled' if resident_terminal == 'interrupted' else 'uncertain'
                 j.wait(lambda: j.instructions(77)[-1][1] == expected)
                 [(session_turn, terminal_status, cursor)] = j.row(
-                    'SELECT id,status,resident_output_cursor FROM turns WHERE session_id=?',
-                    (binding['conversation_id'],),
+                    'SELECT id,status,resident_output_cursor FROM turns WHERE id=?', (local,),
                 )
                 assert session_turn == local and terminal_status != 'running'
-                document = json.loads(j.instructions(77)[-1][2])
+                [document] = [json.loads(row[2]) for row in j.instructions(77)
+                              if json.loads(row[2]).get('local_turn') == local]
                 if resident_terminal == 'subscription_limited':
                     assert document['subscription_limit']['window'] == 'five_hour'
                     assert isinstance(document['subscription_limit']['resets_at'], int)
@@ -1306,6 +1311,24 @@ timeout_seconds=5
                         if resident_terminal == 'interrupted' else []
                     ), written
                 print(f'PASS Gateway settled resident {resident_terminal} on the original turn')
+                if resident_terminal == 'exited':
+                    continuation = ("SELECT i.id,i.phase,json_extract(i.doc,'$.native_thread') "
+                                    "FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id "
+                                    "WHERE s.channel='local-rollout-continuation'")
+                    j.wait(lambda: j.has('Recovered the cut turn once.', 77), seconds=30)
+                    [(next_id, next_phase, next_thread)] = j.row(continuation)
+                    assert next_phase == 'accepted' and next_thread == native_thread
+                    assert j.row("SELECT phase,json_extract(doc,'$.rollout_cut.claim'),"
+                                 "json_extract(doc,'$.rollout_cut.cause') FROM interaction_instructions "
+                                 "WHERE json_extract(doc,'$.local_turn')=?", (local,)) == [
+                        ('uncertain', next_id, 'resident_worker_exited')]
+                    assert j.row('SELECT count(*) FROM interaction_results WHERE local_turn=?', (local,)) == [(0,)]
+                    assert sum(source.get('message_thread_id') == 77 and
+                               'Recovered the cut turn once.' in source.get('text', '')
+                               for source, _ in j.messages) == 1
+                    __import__('time').sleep(2)
+                    assert len(j.row(continuation)) == 1
+                    print('PASS one attributed continuation resumed the cut native session; the original was not resent')
                 return
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",

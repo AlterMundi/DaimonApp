@@ -2720,6 +2720,8 @@ pub(super) async fn recover_resident_turn(
     } else {
         None
     };
+    // The successor found the worker gone without a native outcome: a cut.
+    let mut worker_exited = false;
     let mut unsettled_goal_clears = goal_clear_ids
         .iter()
         .cloned()
@@ -2820,6 +2822,7 @@ pub(super) async fn recover_resident_turn(
                 // The independent worker exited and no native terminal frame
                 // exists. Retain the attempt as uncertain without inferring that
                 // work or corrections did not reach the provider.
+                worker_exited = true;
                 break json!({"phase":"uncertain", "sessionId": native});
             }
         };
@@ -3114,6 +3117,9 @@ pub(super) async fn recover_resident_turn(
     )?;
     // A visible handoff may have settled with a non-success state.
     let _ = super::topic_publications::recover_handoffs(app.shared.clone());
+    if worker_exited && store.mark_rollout_cut(&input.id, "resident_worker_exited")? {
+        app.shared.goal_recovery_wakeup.notify_one();
+    }
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {
         tracing::warn!("Generated file recovery remains pending");
     }
@@ -3299,6 +3305,7 @@ pub(super) async fn run_routed_portable(
                         | "quota_recovery"
                         | "goal_continuation"
                         | crate::store::LATE_AUTHOR
+                        | "rollout_continuation"
                 )
             )
         });

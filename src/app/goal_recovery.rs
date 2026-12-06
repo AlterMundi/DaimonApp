@@ -58,6 +58,9 @@ pub(super) async fn run(app: App) {
         if super::goals::dispatch_gateway_goals(&app).await.is_err() {
             tracing::warn!("Gateway goal continuations remain pending");
         }
+        if super::rollout_continuation::run_due(&app).await.is_err() {
+            tracing::warn!("Rollout continuations remain pending; no original replayed");
+        }
         if claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }
