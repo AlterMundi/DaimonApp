@@ -11,6 +11,7 @@ import fcntl
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+import base64
 import json
 import os
 import re
@@ -39,7 +40,7 @@ account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
-STEER_LIMIT = 8
+STEER_LIMIT = 32
 QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 QUOTA_TEXT = re.compile(
     r"^You've hit your (5-hour|weekly) limit · resets (1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)$")
@@ -722,7 +723,50 @@ class SteerDecider:
 
 def steer_decision_log(state):
     """Diagnostics only: bounded local JSONL beside the console state, never user-visible."""
-    path = state / "steer-decisions.jsonl"
+    return bounded_log(state, "steer-decisions.jsonl")
+
+
+def turn_wait_log(state):
+    """Diagnostics only: when a committed turn waited (workspace lease, provider quota)."""
+    return bounded_log(state, "turn-waits.jsonl")
+
+
+def console_notice(profile, source, text):
+    """Best-effort visible notice in the console's topic through Gateway's owner control.
+
+    `source` deduplicates the notice. The notice never carries diagnostics.
+    """
+    forward = profile.get("forward")
+    if not isinstance(forward, dict) or not all(
+            isinstance(forward.get(key), str) and forward[key] for key in ("chat", "thread", "gateway", "config")):
+        return False
+    try:
+        result = subprocess.run([forward["gateway"], "--control", forward["config"], "topics", "console-output",
+                                 forward["chat"], forward["thread"], source,
+                                 base64.b64encode(text.encode()).decode()], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+LEASE_NOTICE = ("Recibido. Lo empiezo apenas termine otra conversación que está trabajando "
+                "en la misma carpeta.")
+# A lease that frees within this time needs no notice.
+LEASE_NOTICE_SECONDS = 10
+
+
+def quota_notice(limit):
+    reset = limit.get("resets_at") if isinstance(limit, dict) else None
+    when = ""
+    if isinstance(reset, (int, float)):
+        when = " hasta las " + datetime.fromtimestamp(reset, timezone.utc).strftime("%H:%M") + " (UTC)"
+    return (f"Esta cuenta llegó a su límite de uso{when}. Tu mensaje quedó recibido: "
+            "sigo con otra cuenta o cuando se libere el límite.")
+
+
+def bounded_log(state, name):
+    """A bounded local JSONL beside the console state, never user-visible."""
+    path = state / name
 
     def write(entry):
         try:
@@ -1869,8 +1913,18 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         return
     if PENDING_WORKSPACE_LEASE is not None:
         # Committed but not yet written to the console: wait for the shared
-        # workspace instead of refusing the original.
-        await_workspace(*PENDING_WORKSPACE_LEASE)
+        # workspace instead of refusing the original. A longer wait is shown
+        # to the human and recorded with its holder for diagnosis.
+        lease_console, lease_workspace = PENDING_WORKSPACE_LEASE
+        if await_workspace(lease_console, lease_workspace, LEASE_NOTICE_SECONDS) is None:
+            waits = turn_wait_log(console.state)
+            began = time.monotonic()
+            waits({"event": "lease_wait_start", "inputId": start.get("inputId"),
+                   "holder": sibling_working(lease_console, lease_workspace)})
+            noticed = console_notice(profile, f"lease-wait-{start.get('inputId')}", LEASE_NOTICE)
+            await_workspace(lease_console, lease_workspace)
+            waits({"event": "lease_wait_end", "inputId": start.get("inputId"), "noticed": noticed,
+                   "waitedSeconds": round(time.monotonic() - began + LEASE_NOTICE_SECONDS, 1)})
     steering = steering_offered and decision.get("steering") is True
     live_replies = bool(goal_condition and steering and decision.get("liveCorrectionReplies") is True)
     live_goal_clear = bool(goal_condition and steering and decision.get("liveGoalClear") is True)
@@ -1932,6 +1986,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     final_summary_id = None
     transcript_finished_at = None
     throttled = None
+    quota_noticed = False
     work_observed = False
     stop_seen_at = None
     interrupted = False
@@ -2066,6 +2121,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     limit = subscription_limit(row, native)
                     if limit is not None:
                         throttled = (limit, time.monotonic())
+                        if not quota_noticed:
+                            quota_noticed = True
+                            noticed = console_notice(profile, f"quota-{start.get('inputId')}", quota_notice(limit))
+                            turn_wait_log(console.state)({"event": "quota_limited", "inputId": start.get("inputId"),
+                                                          "resetsAt": limit.get("resets_at"), "noticed": noticed})
                         continue
                     body = text_of(row).strip()
                     if row.get("sessionId") == native and not row.get("error"):

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Correlate an isolated PTY fixture with the Gateway worker wire protocol."""
+import base64
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib.util
@@ -8,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -1511,6 +1514,34 @@ worker.main(sys.argv[3])
                     "body": {}, "workspaceLease": "yes"}))
                 profile.chmod(0o600)
                 console.load_profile(str(profile))
+
+    def test_waiting_turns_show_a_plain_notice_and_record_diagnostics(self):
+        console = self._modules()
+        with TemporaryDirectory(prefix="claude-console-notice-") as root:
+            base = Path(root)
+            calls = base / "calls"
+            gateway = base / "gateway"
+            gateway.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(calls)) + "\n")
+            gateway.chmod(0o700)
+            profile = {"forward": {"chat": "100", "thread": "7", "gateway": str(gateway), "config": "-"}}
+            self.assertTrue(console.console_notice(profile, "lease-wait-x", console.LEASE_NOTICE))
+            argv = calls.read_text().splitlines()
+            self.assertEqual(argv[:7], ["--control", "-", "topics", "console-output", "100", "7", "lease-wait-x"])
+            self.assertEqual(base64.b64decode(argv[7]).decode(), console.LEASE_NOTICE)
+            # Without a forward target nothing is published and nothing fails.
+            self.assertFalse(console.console_notice({}, "x", "text"))
+            self.assertFalse(console.console_notice({"forward": {**profile["forward"], "gateway": str(base / "missing")}},
+                                                    "x", "text"))
+            reset = int(datetime(2026, 1, 2, 0, 50, tzinfo=timezone.utc).timestamp())
+            self.assertIn("hasta las 00:50 (UTC)", console.quota_notice({"resets_at": reset}))
+            self.assertNotIn("hasta", console.quota_notice({}))
+            for text in (console.LEASE_NOTICE, console.quota_notice({"resets_at": reset})):
+                self.assertNotRegex(text, r"lease|quota|inputId|[0-9a-f]{8}-")
+            waits = console.turn_wait_log(base)
+            waits({"event": "lease_wait_start", "inputId": "i", "holder": "63"})
+            entry = json.loads((base / "turn-waits.jsonl").read_text())
+            self.assertEqual((entry["event"], entry["holder"]), ("lease_wait_start", "63"))
+            self.assertIsInstance(entry["at"], float)
 
     def test_console_defaults_to_code_mode_and_the_workspace_lease(self):
         console = self._modules()
