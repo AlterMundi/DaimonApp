@@ -2430,5 +2430,90 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                         child.kill()
 
 
+class ConsoleDeadline(unittest.TestCase):
+    def test_goal_turn_closes_at_the_deadline_with_confirmed_corrections_and_leaves_late_ones_unsent(self):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+worker.TURN_DEADLINE_SECONDS = 4
+worker.DEADLINE_STEER_CUTOFF_SECONDS = 2
+worker.DEADLINE_GRACE_SECONDS = 30
+state = Path(sys.argv[2])
+native = sys.argv[3]
+transcript = state / "transcript.jsonl"
+pasted = state / "pasted.txt"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+ids = {}
+
+def append(rows):
+    with transcript.open("a") as out:
+        out.write("".join(json.dumps(dict(sessionId=native, isSidechain=False, **row)) + "\n" for row in rows))
+
+def paste(packet):
+    with pasted.open("a") as out:
+        out.write(packet.split("\n", 1)[0] + "\n")
+    if "root" not in ids:
+        ids["root"], ids["tool"] = str(uuid4()), str(uuid4())
+        append([dict(type="user", uuid=ids["root"], message={"content": packet}),
+                dict(type="assistant", uuid=ids["tool"], parentUuid=ids["root"], requestId="req_1",
+                     message={"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]})])
+        return True
+    # A long native goal keeps working: the correction is absorbed at the next
+    # iteration and the goal continues after its Stop receipt.
+    queued, status, summary = [str(uuid4()) for _ in range(3)]
+    append([dict(type="attachment", uuid=queued, parentUuid=ids["tool"],
+                 attachment={"type": "queued_command", "prompt": packet}),
+            dict(type="attachment", uuid=status, parentUuid=queued,
+                 attachment={"type": "goal_status", "met": False, "condition": "A long synthetic goal."}),
+            dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=status,
+                 preventedContinuation=False)])
+    return True
+
+console = SimpleNamespace(state=state, owned_server=lambda: True,
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True, working=lambda: True)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
+                console, False, None)
+"""
+        with TemporaryDirectory(prefix="claude-console-deadline-") as root:
+            native, early, late = str(uuid4()), str(uuid4()), str(uuid4())
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    self.assertEqual(read(child)["type"], "prepare_submission")
+                    send(child, dict(**coords, type="submission_decision", committed=True,
+                                     observeAcceptance=True, steering=True))
+                    self.assertEqual(read(child)["type"], "steer_ready")
+                    self.assertEqual(read(child)["type"], "input_accepted")
+                    send(child, dict(**coords, type="steer", id=early, text="Synthetic early correction"))
+                    self.assertEqual(read(child), dict(**coords, type="steer_accepted", ids=[early]))
+                    time.sleep(2.2)
+                    send(child, dict(**coords, type="steer", id=late, text="Synthetic late correction"))
+                    result = read(child)["outcome"]
+                    self.assertEqual(result, dict(phase="uncertain", sessionId=native,
+                                                  reason="console_turn_deadline", steerSubmitted=[early]))
+                    self.assertEqual(child.wait(timeout=4), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                lines = (Path(root) / "pasted.txt").read_text().splitlines()
+                self.assertEqual(lines[-1], f"[Gateway original {early}]")
+                self.assertNotIn(f"[Gateway original {late}]", lines)
+
+
 if __name__ == "__main__":
     unittest.main()

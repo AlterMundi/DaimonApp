@@ -29,10 +29,18 @@ for example `ai003`.
   headroom: one minus the highest utilization among its observed windows
   (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`).
   Ties go to the slot with fewer sessions active in the last five hours, then
-  to rotation order. A window whose reset has passed counts as free.
+  to rotation order. A window whose reset has passed counts as free. Fresh
+  sessions and moves rank by headroom minus what the slot's observed burn
+  would use before a turn boundary (20 minutes), so load spreads away from a
+  slot that is being spent fast.
 - **Before the console limit.** At the next turn boundary, an active subscription
-  with at most 15% observed headroom can move if another verified slot has
-  at least 15 percentage points more. A busy console keeps using its usable
+  can move early if another verified slot has at least 15 percentage points
+  more headroom. Its threshold is the larger of 15% and the projected use
+  until the following boundary: the slot's burn per minute from two
+  consecutive observations at least a minute apart (within the last hour,
+  same reset), times 20 minutes, plus 10% per subagent of the session that
+  wrote in the last ten minutes (at most 90%). A session does not move early
+  again within 15 minutes of its last early move. A busy console keeps using its usable
   slot. The pool reads provider observations and never estimates a reset from
   silence or unused capacity. Both workers opt in. When an SDK turn's early
   move cannot commit (the copy diverged, the offer changed), the turn runs on
