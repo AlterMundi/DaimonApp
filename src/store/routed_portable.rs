@@ -949,6 +949,30 @@ fn telegram_original_epoch_on(
 }
 
 pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+    Ok(source_admitted_on(conn, input, writer)?
+        && receiving_binding_current_on(conn, input, writer)?)
+}
+
+/// Current admission for an original the rollout fence deferred. A portable
+/// original keeps its receiving-binding check; a Codex original (or one with
+/// no selected execution) has no receiving body, so its writer binding decides.
+pub(super) fn deferred_original_current_on(
+    conn: &Connection,
+    input: &Instruction,
+    writer: &str,
+) -> Result<bool> {
+    if input
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness.is_portable())
+    {
+        return current_on(conn, input, writer);
+    }
+    Ok(source_admitted_on(conn, input, writer)? && writer_binding_current_on(conn, input, writer)?)
+}
+
+/// Source and channel admission shared by every routed original.
+fn source_admitted_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
     let source = super::routing::source_on(conn, &input.id, input.human_id)?;
     let allowed = if source.channel == "conversation" {
         source.tribu_source.is_none()
@@ -994,10 +1018,7 @@ pub(super) fn current_on(conn: &Connection, input: &Instruction, writer: &str) -
             .as_ref()
             .is_some_and(|epoch| Some(epoch) == input.admission_epoch.as_ref())
     };
-    if !allowed {
-        return Ok(false);
-    }
-    receiving_binding_current_on(conn, input, writer)
+    Ok(allowed)
 }
 
 pub(super) fn handoff_current_on(

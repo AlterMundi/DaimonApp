@@ -1,5 +1,18 @@
 //! Temporary admission fence for replacing a Gateway collector. Native workers
 //! and the SQLite writer keep operating while the fence is armed.
+//!
+//! Admission pause: while the fence is armed for the current writer, routed
+//! dispatch holds every new turn for every harness, Codex included. The input
+//! stays retained (`retained_unsent` plus a deferral marker) and nothing is
+//! rejected or reported as failed. Input that steers into an already active
+//! turn of the same harness is not held, because it starts no new turn; portable
+//! originals are additionally held at native preparation. Held originals are
+//! requeued with their original admission generation on cancel, after the
+//! window expires (by the periodic known-unsent recovery), or by the successor
+//! writer at startup, since the fence binds only the writer that armed it. Only
+//! inputs without a local turn or native identity are requeued; an uncertain
+//! input is never replayed. `rollout begin UUID [SECONDS]` arms the window
+//! (default 180 s, bounded to 30..=1800 s).
 use super::Store;
 use crate::interaction::{Instruction, TransportPhase};
 use anyhow::{Result, bail};
@@ -12,6 +25,7 @@ use uuid::Uuid;
 const FENCE: &str = "portable_rollout";
 const DEFERRED: &str = "portable_rollout_deferred:";
 const WINDOW_SECONDS: i64 = 180;
+const WINDOW_BOUNDS: std::ops::RangeInclusive<i64> = 30..=1800;
 
 #[derive(Deserialize, Serialize)]
 struct Rollout {
@@ -108,7 +122,23 @@ pub(super) fn preserve_restart_queue_on(conn: &Connection, writer: &str) -> Resu
 }
 
 impl Store {
-    pub(crate) fn portable_rollout_control(&self, verb: &str, id: Uuid) -> Result<Value> {
+    pub(crate) fn portable_rollout_control(
+        &self,
+        verb: &str,
+        id: Uuid,
+        window: Option<i64>,
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            window.is_none() || verb == "begin",
+            "Only rollout begin accepts a window"
+        );
+        let window = window.unwrap_or(WINDOW_SECONDS);
+        anyhow::ensure!(
+            WINDOW_BOUNDS.contains(&window),
+            "Rollout window must be {}..={} seconds",
+            WINDOW_BOUNDS.start(),
+            WINDOW_BOUNDS.end()
+        );
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_writer_on(&tx, &self.instance_id)?;
@@ -122,7 +152,7 @@ impl Store {
                     let fence = Rollout {
                         id,
                         writer: self.instance_id.clone(),
-                        expires_at: Utc::now().timestamp() + WINDOW_SECONDS,
+                        expires_at: Utc::now().timestamp() + window,
                     };
                     tx.execute(
                         "INSERT INTO bot_state(key,value) VALUES(?1,?2)
@@ -141,7 +171,7 @@ impl Store {
                 tx.execute("DELETE FROM bot_state WHERE key=?1", [FENCE])?;
                 None
             }
-            _ => bail!("Use rollout begin|status|cancel UUID"),
+            _ => bail!("Use rollout begin UUID [SECONDS] | status UUID | cancel UUID"),
         };
         let preparing: i64 = tx.query_row(
             "SELECT count(*) FROM turns WHERE status='running'
@@ -158,6 +188,23 @@ impl Store {
             "preparing": preparing,
             "expires_at": fence.as_ref().map(|value| value.expires_at),
         }))
+    }
+
+    /// Hold a queued input that would start a new turn while this writer's
+    /// rollout fence is armed. Returns false when no fence is armed.
+    pub(crate) fn rollout_defer_admission(&self, input: &Instruction) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(current) = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+        else {
+            return Ok(false);
+        };
+        if current.phase != TransportPhase::Queued || current.local_turn.is_some() {
+            return Ok(false);
+        }
+        let deferred = defer_on(&tx, &self.instance_id, &current)?;
+        tx.commit()?;
+        Ok(deferred)
     }
 
     pub(crate) fn requeue_rollout_originals(
@@ -188,7 +235,11 @@ impl Store {
                  JOIN interaction_sources s ON s.id=i.input_id
                  WHERE s.human_id=?2 AND i.phase='retained_unsent'
                    AND json_extract(i.doc,'$.local_turn') IS NULL
-                   AND json_extract(i.doc,'$.native_thread') IS NULL
+                   -- Codex admission records its bound thread; only a transport
+                   -- receipt (local turn, native turn, acceptance) marks an attempt.
+                   AND (json_extract(i.doc,'$.native_thread') IS NULL
+                        OR json_extract(i.doc,'$.native_thread')
+                           =json_extract(i.doc,'$.target_execution.native_session'))
                    AND json_extract(i.doc,'$.native_turn') IS NULL
                    AND json_extract(i.doc,'$.native_muse_command_id') IS NULL
                    AND NOT coalesce(json_extract(i.doc,'$.native_input_accepted'), 0)
@@ -220,13 +271,27 @@ impl Store {
                     continue;
                 }
             }
-            if !super::routed_portable::current_on(&tx, &input, &self.instance_id)? {
+            if !super::routed_portable::deferred_original_current_on(
+                &tx,
+                &input,
+                &self.instance_id,
+            )? {
                 // Keep the source retained for ordinary scoped recovery if
                 // the current admission conditions no longer allow it.
                 claimed_on(&tx, &id)?;
                 continue;
             }
             input.phase = TransportPhase::Queued;
+            if input
+                .target_execution
+                .as_ref()
+                .is_none_or(|binding| !binding.harness.is_portable())
+            {
+                // Portable originals release their marker at native preparation.
+                // A Codex original is released here; a later armed window marks
+                // it again when dispatch holds it.
+                claimed_on(&tx, &id)?;
+            }
             tx.execute(
                 "UPDATE interaction_instructions SET phase='queued',doc=?2,instance_id=?3
                  WHERE id=?1 AND phase='retained_unsent'",
@@ -242,6 +307,274 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interaction::{RequestRelation, ReturnRoute, SourceInput};
+    use crate::models::SessionKey;
+
+    fn open(path: &std::path::Path) -> Store {
+        Store::open(path, &[100], &super::super::tests::defaults()).unwrap()
+    }
+
+    fn expires_at(value: &Value) -> i64 {
+        value["expires_at"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn begin_accepts_a_bounded_window_and_keeps_the_default() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let now = Utc::now().timestamp();
+        let default = Uuid::now_v7();
+        let armed = store
+            .portable_rollout_control("begin", default, None)
+            .unwrap();
+        assert_eq!(armed["armed"], true);
+        assert!((expires_at(&armed) - now - WINDOW_SECONDS).abs() <= 2);
+        // Repeating begin keeps the armed window; another rollout is refused.
+        assert!(
+            store
+                .portable_rollout_control("begin", Uuid::now_v7(), None)
+                .is_err()
+        );
+        store
+            .portable_rollout_control("cancel", default, None)
+            .unwrap();
+        for refused in [0, 29, 1801, -5] {
+            assert!(
+                store
+                    .portable_rollout_control("begin", Uuid::now_v7(), Some(refused))
+                    .is_err(),
+                "{refused}"
+            );
+        }
+        let selected = Uuid::now_v7();
+        assert!(
+            store
+                .portable_rollout_control("status", selected, Some(600))
+                .is_err()
+        );
+        let now = Utc::now().timestamp();
+        let armed = store
+            .portable_rollout_control("begin", selected, Some(600))
+            .unwrap();
+        assert!((expires_at(&armed) - now - 600).abs() <= 2);
+        let status = store
+            .portable_rollout_control("status", selected, None)
+            .unwrap();
+        assert_eq!(status["armed"], true);
+        assert_eq!(expires_at(&status), expires_at(&armed));
+        for edge in [30, 1800] {
+            store
+                .portable_rollout_control("cancel", selected, None)
+                .ok();
+            let id = Uuid::now_v7();
+            assert!(
+                store
+                    .portable_rollout_control("begin", id, Some(edge))
+                    .is_ok()
+            );
+            store.portable_rollout_control("cancel", id, None).unwrap();
+        }
+    }
+
+    /// A Codex Telegram original in its own topic, after Telegram dispatch
+    /// finished (`handled`), as routing dispatch sees it.
+    fn codex_original(store: &Store, update: i64) -> Instruction {
+        let key = SessionKey::new(100, Some(7));
+        store
+            .ensure_session(key, 100, &super::super::tests::defaults())
+            .unwrap();
+        store.set_session_codex_thread(key, "native-7").unwrap();
+        let session = store.get_session(key).unwrap().unwrap();
+        let text = "Continue the plan.";
+        let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+            "date":0,"message_id":update,"message_thread_id":7,
+            "from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "chat":{"id":100,"type":"supergroup"},"text":text}});
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                [update],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(?1,?2,'handled',?3,?4)",
+                params![
+                    update,
+                    raw.to_string(),
+                    store.instance_id,
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        }
+        let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription: None,
+            channel: "telegram:123".into(),
+            event_id: update.to_string(),
+            update_id: Some(update),
+            human_id: 100,
+            target_sessions: vec![session.id],
+            origin: ReturnRoute {
+                chat_id: 100,
+                thread_id: 7,
+                message_id: Some(update),
+            },
+            text: text.into(),
+        };
+        let (input, fresh) = store
+            .interaction_admit(&source, key, RequestRelation::New)
+            .unwrap();
+        assert!(fresh);
+        assert!(
+            input
+                .target_execution
+                .as_ref()
+                .is_none_or(|binding| binding.harness == crate::execution::Harness::Codex)
+        );
+        store
+            .interaction_bind_epoch(&input.id, 100, "initial")
+            .unwrap();
+        store
+            .interaction_instruction(&input.id, 100)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn held(store: &Store, input: &Instruction) -> (TransportPhase, bool, i64) {
+        let current = store
+            .interaction_instruction(&input.id, 100)
+            .unwrap()
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let marked = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+                [format!("{DEFERRED}{}", input.id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let turns = conn
+            .query_row("SELECT count(*) FROM turns", [], |row| row.get(0))
+            .unwrap();
+        (current.phase, marked, turns)
+    }
+
+    #[test]
+    fn armed_window_holds_a_codex_original_until_cancel_requeues_it_once() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let input = codex_original(&store, 61);
+        // Without a fence, admission is not held.
+        assert!(!store.rollout_defer_admission(&input).unwrap());
+        let rollout = Uuid::now_v7();
+        store
+            .portable_rollout_control("begin", rollout, Some(120))
+            .unwrap();
+        assert!(store.rollout_defer_admission(&input).unwrap());
+        assert_eq!(
+            held(&store, &input),
+            (TransportPhase::RetainedUnsent, true, 0)
+        );
+        // The armed window keeps it held.
+        assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+        assert_eq!(held(&store, &input).0, TransportPhase::RetainedUnsent);
+        store
+            .portable_rollout_control("cancel", rollout, None)
+            .unwrap();
+        let resumed = store.requeue_rollout_originals(100, 16).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].id, input.id);
+        assert_eq!(resumed[0].phase, TransportPhase::Queued);
+        assert_eq!(resumed[0].admission_epoch.as_deref(), Some("initial"));
+        assert_eq!(held(&store, &input), (TransportPhase::Queued, false, 0));
+        assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired_window_requeues_a_held_codex_original_without_restart() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let input = codex_original(&store, 62);
+        store
+            .portable_rollout_control("begin", Uuid::now_v7(), None)
+            .unwrap();
+        assert!(store.rollout_defer_admission(&input).unwrap());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE bot_state SET value=json_set(value,'$.expires_at',?2) WHERE key=?1",
+                params![FENCE, Utc::now().timestamp() - 1],
+            )
+            .unwrap();
+        let resumed = store.requeue_rollout_originals(100, 16).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].id, input.id);
+        assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn successor_writer_requeues_a_held_codex_original_once() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let input = codex_original(&store, 63);
+        store
+            .portable_rollout_control("begin", Uuid::now_v7(), Some(1800))
+            .unwrap();
+        assert!(store.rollout_defer_admission(&input).unwrap());
+        let predecessor = store.instance_id.clone();
+        drop(store);
+        // Startup runs init_interaction(true) under a new writer identity.
+        let store = open(file.path());
+        assert_ne!(store.instance_id, predecessor);
+        assert_eq!(
+            held(&store, &input),
+            (TransportPhase::RetainedUnsent, true, 0)
+        );
+        let resumed = store.requeue_rollout_originals(100, 16).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].id, input.id);
+        assert_eq!(resumed[0].admission_epoch.as_deref(), Some("initial"));
+        assert_eq!(held(&store, &input), (TransportPhase::Queued, false, 0));
+        assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_held_original_with_a_local_turn_is_never_requeued() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let input = codex_original(&store, 64);
+        let rollout = Uuid::now_v7();
+        store
+            .portable_rollout_control("begin", rollout, None)
+            .unwrap();
+        assert!(store.rollout_defer_admission(&input).unwrap());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.local_turn',9) WHERE id=?1",
+                [&input.id],
+            )
+            .unwrap();
+        store
+            .portable_rollout_control("cancel", rollout, None)
+            .unwrap();
+        assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+        assert_eq!(held(&store, &input).0, TransportPhase::RetainedUnsent);
+    }
 
     #[test]
     fn restart_preserves_only_existing_portable_queue_admissions() -> Result<()> {

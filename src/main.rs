@@ -285,6 +285,10 @@ mod control_cli_tests {
             Some("rollout cancel operation-id")
         );
         assert_eq!(
+            owner_control_command(&args(&["rollout", "begin", "operation-id", "600"])).as_deref(),
+            Some("rollout begin operation-id 600")
+        );
+        assert_eq!(
             owner_control_command(&args(&["arbiter", "usage", "20"])).as_deref(),
             Some("arbiter usage 20")
         );

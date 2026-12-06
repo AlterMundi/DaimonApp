@@ -72,6 +72,18 @@ pub(super) async fn telegram_command(
     command(app, human, args, nonce).await
 }
 
+/// Parse `begin UUID [SECONDS]`, `status UUID` or `cancel UUID`.
+fn rollout_args(selected: &str) -> Result<(&str, Uuid, Option<i64>)> {
+    const USAGE: &str = "Use rollout begin UUID [SECONDS] | status UUID | cancel UUID";
+    let parts = selected.split_whitespace().collect::<Vec<_>>();
+    let (verb, id, window) = match parts.as_slice() {
+        [verb, id] => (*verb, *id, None),
+        ["begin", id, seconds] => ("begin", *id, Some(seconds.parse::<i64>().context(USAGE)?)),
+        _ => bail!(USAGE),
+    };
+    Ok((verb, Uuid::parse_str(id)?, window))
+}
+
 pub(super) async fn command(
     app: &App,
     human: i64,
@@ -81,13 +93,11 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("rollout ") {
         let cfg = routing::profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
-        let (verb, id) = selected
-            .split_once(' ')
-            .context("Use rollout begin|status|cancel UUID")?;
+        let (verb, id, window) = rollout_args(selected)?;
         let result = app
             .shared
             .store
-            .portable_rollout_control(verb, Uuid::parse_str(id)?)?;
+            .portable_rollout_control(verb, id, window)?;
         if verb == "cancel" {
             super::backend::recover_rollout_originals(app).await;
         }
@@ -1243,4 +1253,35 @@ pub(super) async fn start_control_socket(app: App) -> Result<()> {
         bail!("Owner-local session control requires Unix");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rollout_args_tests {
+    use super::rollout_args;
+
+    #[test]
+    fn rollout_begin_accepts_an_optional_window() {
+        let id = "0190a5f2-8a4b-7c3d-9e1f-2a3b4c5d6e7f";
+        let plain = format!("begin {id}");
+        let (verb, parsed, window) = rollout_args(&plain).unwrap();
+        assert_eq!(
+            (verb, parsed.to_string().as_str(), window),
+            ("begin", id, None)
+        );
+        let windowed = format!("begin {id} 600");
+        let (verb, _, window) = rollout_args(&windowed).unwrap();
+        assert_eq!((verb, window), ("begin", Some(600)));
+        assert_eq!(rollout_args(&format!("status {id}")).unwrap().2, None);
+        assert_eq!(rollout_args(&format!("cancel {id}")).unwrap().0, "cancel");
+        for refused in [
+            format!("status {id} 600"),
+            format!("cancel {id} 600"),
+            format!("begin {id} soon"),
+            format!("begin {id} 60 extra"),
+            "begin".to_owned(),
+            "begin not-a-uuid".to_owned(),
+        ] {
+            assert!(rollout_args(&refused).is_err(), "{refused}");
+        }
+    }
 }

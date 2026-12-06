@@ -1838,23 +1838,42 @@ pub(super) fn handoff_wait_reason(shared: &AppShared, i: &Instruction) -> Option
     })
 }
 
+/// The active same-harness turn this input would steer into, if any. Steering
+/// joins an existing turn; anything else starts or waits for a new turn.
+fn steer_target<'a>(run: Option<&'a Run>, i: &Instruction) -> Option<&'a ActiveTurnSteerHandle> {
+    let selected = i.target_execution.as_ref().map(|binding| binding.harness);
+    run.and_then(|run| run.active.as_ref())
+        .filter(|active| steers_into(Some(active.harness), selected))
+}
+
+/// An input without a selected execution belongs to the Codex harness.
+fn steers_into(
+    active: Option<crate::execution::Harness>,
+    selected: Option<crate::execution::Harness>,
+) -> bool {
+    active.is_some() && active == Some(selected.unwrap_or(crate::execution::Harness::Codex))
+}
+
+/// Hold new work while this writer's rollout fence is armed. The input stays
+/// retained for requeue; steering into an active turn is never held.
+fn rollout_paused(shared: &AppShared, i: &Instruction) -> Result<bool> {
+    let runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    if steer_target(runs.get(&i.target), i).is_some() {
+        return Ok(false);
+    }
+    shared.store.rollout_defer_admission(i)
+}
+
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
-        if let Some(run) = runs.get_mut(&i.target) {
-            if let Some(active) = &run.active
-                && active.harness
-                    == i.target_execution
-                        .as_ref()
-                        .map_or(crate::execution::Harness::Codex, |binding| binding.harness)
-            {
-                Some(Some(active.clone()))
-            } else {
-                if !run.pending.contains(&i.id) {
-                    run.pending.push(i.id.clone());
-                }
-                None
+        if let Some(active) = steer_target(runs.get(&i.target), i) {
+            Some(Some(active.clone()))
+        } else if let Some(run) = runs.get_mut(&i.target) {
+            if !run.pending.contains(&i.id) {
+                run.pending.push(i.id.clone());
             }
+            None
         } else {
             runs.insert(
                 i.target,
@@ -2003,6 +2022,10 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     app.shared.store.interaction_bind_epoch(id, human, &epoch)?;
     i.admission_epoch = Some(epoch);
     if !dispatch_allowed(&app.shared, &i)? {
+        return Ok(());
+    }
+    if rollout_paused(&app.shared, &i)? {
+        tracing::info!(instruction = %i.id, "New turn held by the Gateway rollout window");
         return Ok(());
     }
     let report_wait = !direct_portable_topic(&i)
@@ -3239,6 +3262,82 @@ mod steer_gate_tests {
             steer_gate: Default::default(),
             steer_modes: Default::default(),
         }
+    }
+
+    #[test]
+    fn rollout_window_holds_new_turns_but_not_steers_into_an_active_turn() {
+        use crate::execution::Harness;
+        assert!(steers_into(Some(Harness::Codex), None));
+        assert!(steers_into(Some(Harness::Claude), Some(Harness::Claude)));
+        assert!(!steers_into(Some(Harness::Claude), None));
+        assert!(!steers_into(None, None));
+        let (app, _db) = super::super::tests::sample_app();
+        let store = &app.shared.store;
+        let target = SessionKey::new(100, Some(9));
+        store
+            .ensure_session(target, 100, &super::super::tests::sample_defaults())
+            .unwrap();
+        store.set_session_codex_thread(target, "native-9").unwrap();
+        let session = store.get_session(target).unwrap().unwrap();
+        let source = crate::interaction::SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription: None,
+            channel: "telegram:test-bot".into(),
+            event_id: "91".into(),
+            update_id: Some(91),
+            human_id: 100,
+            target_sessions: vec![session.id],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: 100,
+                thread_id: 9,
+                message_id: Some(91),
+            },
+            text: "Keep going".into(),
+        };
+        let (input, _) = store
+            .interaction_admit(&source, target, RequestRelation::New)
+            .unwrap();
+        store
+            .portable_rollout_control("begin", uuid::Uuid::now_v7(), Some(60))
+            .unwrap();
+        // A Codex input steering into the active Codex turn starts no new turn.
+        let mut codex = handle(21);
+        codex.harness = Harness::Codex;
+        app.shared.routing_runs.lock().unwrap().insert(
+            target,
+            Run {
+                root: "active-root".into(),
+                pending: vec![],
+                active: Some(codex),
+                native_turn: None,
+            },
+        );
+        assert!(!rollout_paused(&app.shared, &input).unwrap());
+        let phase = |id: &str| {
+            store
+                .interaction_instruction(id, 100)
+                .unwrap()
+                .unwrap()
+                .phase
+        };
+        assert_eq!(phase(&input.id), P::Queued);
+        // A different harness would wait for a new turn, so it is held.
+        app.shared
+            .routing_runs
+            .lock()
+            .unwrap()
+            .get_mut(&target)
+            .unwrap()
+            .active = Some(handle(22));
+        assert!(rollout_paused(&app.shared, &input).unwrap());
+        assert_eq!(phase(&input.id), P::RetainedUnsent);
+        assert!(
+            app.shared.routing_runs.lock().unwrap()[&target]
+                .pending
+                .is_empty()
+        );
     }
 
     #[test]
