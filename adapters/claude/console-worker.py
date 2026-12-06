@@ -1459,6 +1459,22 @@ def quota_waiting(console):
                     for line in footer.splitlines()))
 
 
+def live_working(screen):
+    """Whether the console is working now, read only from its live region.
+
+    Conversation history keeps old notices such as "Usage limit reached ·
+    continuing automatically at … · esc to cancel" after the countdown was
+    cancelled. Only the footer below the composer and the spinner lines just
+    above it are live; notice lines ("●") are history.
+    """
+    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
+    if len(sections) < 3:
+        return any(marker in screen.lower() for marker in WORKING_MARKERS)
+    above = [line.strip() for line in sections[-3].splitlines() if line.strip()][-6:]
+    live = [line for line in above if not line.startswith("●")] + [sections[-1]]
+    return any(marker in part for part in live for marker in WORKING_MARKERS)
+
+
 def idle_quota_footer(screen):
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     if len(sections) < 3:
@@ -2198,7 +2214,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             if native_continued_after_quota(transcript, native):
                 outcome({"phase": "not_submitted", "reason": "console_native_continued_after_quota"})
                 return
-            if console.working():
+            if quota_waiting(console) or live_working(console.screen()):
                 outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
                 return
             packet = quota_continuation_packet(packet, transcript)

@@ -2121,6 +2121,22 @@ class ConsoleQuota(unittest.TestCase):
                 transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 self.assertIs(console.native_continued_after_quota(transcript, native), expected, rows)
 
+    def test_cancelled_countdown_in_history_is_not_live_work(self):
+        # Game Mode, 2026-12-06: the cancelled countdown stayed in the scrollback
+        # and refused every continuation as console_native_active_after_quota.
+        console = load_console()
+        rule = "─" * 40
+        history = ("● Usage limit reached · continuing automatically at 7:20am · esc to cancel\n\n"
+                   "● Goal paused · usage limit reached · continues automatically when it resets\n\n"
+                   "✻ Sautéed for 1h 29m 40s · done 7:18 AM\n\n"
+                   "● Automatic continue cancelled · /rate-limit-options to re-arm\n")
+        idle = f"{history}{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on\n"
+        self.assertFalse(console.live_working(idle))
+        spinner = f"{history}✻ Thinking… (esc to interrupt · 12s)\n  ⎿  Tip: something\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"
+        self.assertTrue(console.live_working(spinner))
+        footer = f"{history}{rule}\n❯ \n{rule}\n  esc to interrupt\n"
+        self.assertTrue(console.live_working(footer))
+
     def test_continuation_carries_the_quota_context_when_still_paused(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
             native = str(uuid4())
