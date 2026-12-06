@@ -164,7 +164,7 @@ def component_lock(releases, component, action, extra_locks=()):
                 raise Refused(f"{path} is held (operator record: {holder})", EXIT_LOCKED)
             handles.append(handle)
         record = {"component": component, "action": action, "pid": os.getpid(),
-                  "operator": os.environ.get("DAIMON_DEPLOY_OPERATOR") or os.environ.get("USER", "unknown"),
+                  "operator": operator_name(),
                   "cgroup": Path("/proc/self/cgroup").read_text().strip().split("::")[-1],
                   "started_at": now_iso()}
         write_json(releases / "operator.json", record)
@@ -172,6 +172,35 @@ def component_lock(releases, component, action, extra_locks=()):
     finally:
         for handle in reversed(handles):
             handle.close()
+
+
+def operator_name():
+    import pwd
+    return (os.environ.get("DAIMON_DEPLOY_OPERATOR") or os.environ.get("USER")
+            or pwd.getpwuid(os.getuid()).pw_name)
+
+
+def git_blob_sha(path):
+    data = Path(path).read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tree_drift(release, tracked):
+    """Files of the release trees that differ from the tag ('tracked': path -> blob sha).
+
+    A release is never edited; a hot-applied adapter shows up here until a new
+    tag carries it. Returns {"changed": [...], "added": [...], "missing": [...]}."""
+    release = Path(release)
+    present = {}
+    for tree in RELEASE_TREES:
+        root = release / tree
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
+                    present[str(path.relative_to(release))] = git_blob_sha(path)
+    return {"changed": sorted(p for p in present if p in tracked and present[p] != tracked[p]),
+            "added": sorted(p for p in present if p not in tracked),
+            "missing": sorted(p for p in tracked if p not in present and "__pycache__" not in p)}
 
 
 def read_json(path, default=None):
@@ -576,8 +605,16 @@ class Gateway:
         live = self.live()
         managed = live["exe"].startswith(str(self.releases) + "/")
         meta = read_json(Path(live["exe"]).parent / "release.json") if managed else None
+        drift = None
+        if meta and meta.get("commit"):
+            listing = git(self.repo, "ls-tree", "-r", meta["commit"], "--", *RELEASE_TREES, check=False).stdout
+            tracked = {line.split("\t", 1)[1]: line.split()[2] for line in listing.splitlines()
+                       if line.split()[1] == "blob"}
+            drift = tree_drift(Path(live["exe"]).parent, tracked)
         return {"unit": self.unit, "pid": live["pid"], "exe": live["exe"], "profile": live["profile"],
                 "serving_sha256": sha256(live["exe"]), "managed": managed,
+                "binary_matches_release": bool(meta) and sha256(live["exe"]) == meta.get("sha256"),
+                "drift_from_tag": drift,
                 "tag": meta and meta.get("tag"), "commit": meta and meta.get("commit"),
                 "current": str(link_target(self.releases, "current") or ""),
                 "previous": str(link_target(self.releases, "previous") or ""),
@@ -854,7 +891,7 @@ def launch(argv, unit_name):
     inner = [a for a in argv if a != "--launch"]
     command = ["systemd-run", "--user", f"--unit={unit_name}", "--collect", "--property=Type=exec",
                "--property=TimeoutStartSec=infinity",
-               f"--setenv=DAIMON_DEPLOY_OPERATOR={os.environ.get('DAIMON_DEPLOY_OPERATOR', os.environ.get('USER', 'unknown'))}",
+               f"--setenv=DAIMON_DEPLOY_OPERATOR={operator_name()}",
                f"--setenv=DAIMON_DEPLOY_CONFIG={CONFIG}", sys.executable, "-B", str(Path(__file__).resolve()), *inner]
     run(command, env=user_env(), timeout=30)
     return {"launched": unit_name, "follow": f"journalctl --user -u {unit_name} -f"}
