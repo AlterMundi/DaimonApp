@@ -430,6 +430,97 @@ pub(crate) fn notice_text(
         )
 }
 
+/// The plain notice for a topic that waits for its own provider's quota
+/// reset, in the paired human's language, with the reset in UTC.
+pub(crate) fn quota_wait_text(
+    language: crate::config::HumanRequestLanguage,
+    harness: Harness,
+    resets_at: Option<i64>,
+    resumes: bool,
+) -> String {
+    let lexicon: serde_json::Value =
+        serde_json::from_str(LEXICON).expect("the alert lexicon is valid JSON");
+    let section = &lexicon["provider_quota_wait"];
+    let tag = match language {
+        crate::config::HumanRequestLanguage::Es => "es",
+        crate::config::HumanRequestLanguage::En => "en",
+    };
+    let words = if section[tag].is_object() {
+        &section[tag]
+    } else {
+        &section["en"]
+    };
+    let reset = resets_at.and_then(|reset| chrono::DateTime::from_timestamp(reset, 0));
+    let template = match reset {
+        Some(reset) if reset.date_naive() != Utc::now().date_naive() => words["until_day"].as_str(),
+        Some(_) => words["until"].as_str(),
+        None => words["unknown"].as_str(),
+    }
+    .unwrap_or_default();
+    let follow = if resumes && reset.is_some() {
+        words["resume"].as_str()
+    } else {
+        words["saved"].as_str()
+    }
+    .unwrap_or_default();
+    format!(
+        "{} {}",
+        template
+            .replace("{provider}", display_name(harness))
+            .replace(
+                "{time}",
+                &reset
+                    .map(|t| t.format("%H:%M").to_string())
+                    .unwrap_or_default(),
+            )
+            .replace(
+                "{date}",
+                &reset
+                    .map(|t| t.format("%d/%m").to_string())
+                    .unwrap_or_default(),
+            ),
+        follow
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn quota_wait_text_names_the_reset_in_the_human_language() {
+    use crate::config::HumanRequestLanguage::{En, Es};
+    let reset = (Utc::now() + chrono::Duration::days(2)).timestamp();
+    let when = chrono::DateTime::from_timestamp(reset, 0).unwrap();
+    let es = quota_wait_text(Es, Harness::Muse, Some(reset), true);
+    assert_eq!(
+        es,
+        format!(
+            "Muse agotó su cuota de suscripción. Vuelve a estar disponible el {} a las {} UTC. Tu mensaje quedó guardado y lo retomo automáticamente en ese momento; no hace falta que lo reenvíes.",
+            when.format("%d/%m"),
+            when.format("%H:%M")
+        )
+    );
+    let en = quota_wait_text(En, Harness::Muse, Some(reset), false);
+    assert!(en.starts_with("Muse has used up its subscription quota. It is available again on "));
+    assert!(en.ends_with("Your message is saved; write again once it is available to continue."));
+    let unknown = quota_wait_text(En, Harness::Muse, None, true);
+    assert_eq!(
+        unknown,
+        "Muse has used up its subscription quota and did not say when it resets. Your message is saved; write again once it is available to continue."
+    );
+    // Every language in the lexicon carries the same keys as English.
+    let lexicon: serde_json::Value = serde_json::from_str(LEXICON).unwrap();
+    let section = lexicon["provider_quota_wait"].as_object().unwrap();
+    let keys = |tag: &str| {
+        let mut keys: Vec<_> = section[tag].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    for (tag, value) in section {
+        if value.is_object() {
+            assert_eq!(keys(tag), keys("en"), "{tag}");
+        }
+    }
+}
+
 fn notify(
     shared: &Arc<AppShared>,
     fallback: &ProviderFallback,

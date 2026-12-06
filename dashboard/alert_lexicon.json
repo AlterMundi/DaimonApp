@@ -118,5 +118,22 @@
       "until_day": "Las cuentas de {provider} están agotadas hasta el {date} a las {time}; sigo en {fallback}.",
       "unknown": "Las cuentas de {provider} están agotadas por ahora; sigo en {fallback}."
     }
+  },
+  "provider_quota_wait": {
+    "_comment": "Plain notice sent once per topic and quota window when a topic's own provider refuses for its subscription quota and the topic waits for that provider instead of falling back. Read by src/app/provider_fallback.rs; {provider} is the harness, {time} and {date} its reset in UTC. resume follows when Gateway will continue the saved message by itself after the reset; saved otherwise. Add a language with the same keys.",
+    "en": {
+      "until": "{provider} has used up its subscription quota. It is available again at {time} UTC.",
+      "until_day": "{provider} has used up its subscription quota. It is available again on {date} at {time} UTC.",
+      "unknown": "{provider} has used up its subscription quota and did not say when it resets.",
+      "resume": "Your message is saved and I will continue it automatically then; there is no need to resend it.",
+      "saved": "Your message is saved; write again once it is available to continue."
+    },
+    "es": {
+      "until": "{provider} agotó su cuota de suscripción. Vuelve a estar disponible a las {time} UTC.",
+      "until_day": "{provider} agotó su cuota de suscripción. Vuelve a estar disponible el {date} a las {time} UTC.",
+      "unknown": "{provider} agotó su cuota de suscripción y no indicó cuándo se renueva.",
+      "resume": "Tu mensaje quedó guardado y lo retomo automáticamente en ese momento; no hace falta que lo reenvíes.",
+      "saved": "Tu mensaje quedó guardado; escribime de nuevo cuando vuelva a estar disponible para seguir."
+    }
   }
 }

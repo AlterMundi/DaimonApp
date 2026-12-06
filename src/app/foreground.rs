@@ -22,6 +22,8 @@ pub(super) struct AcpTopicTurn<'a> {
     workspace: &'a str,
     native_session_id: Option<&'a str>,
     store_id: Option<&'a str>,
+    /// Muse: the owner's context threshold and the seed for a fresh session.
+    lean_resume: Option<&'a Value>,
 }
 
 pub(in crate::app) struct WorkerTurn<'a, 's> {
@@ -800,6 +802,12 @@ pub(in crate::app) async fn execute_worker(
             if let Some(store_id) = topic.store_id {
                 start["storeId"] = json!(store_id);
             }
+            if let Some(lean) = topic.lean_resume
+                && engine == ForegroundEngine::Muse
+                && topic.native_session_id.is_some()
+            {
+                start["leanResume"] = lean.clone();
+            }
         }
         if let Some(profile) = selected_profile {
             anyhow::ensure!(
@@ -955,14 +963,34 @@ pub(in crate::app) async fn execute_worker(
                 }
             }
             if let Some(topic) = &acp_topic {
+                // A Muse lean start replaces the offered session with a fresh
+                // one only within the exact threshold and seed Gateway offered.
+                let lean = match (frame.get("leanResume"), topic.lean_resume) {
+                    (None, _) => None,
+                    (Some(receipt), Some(offer)) => Some(
+                        lean_resume_receipt(
+                            engine,
+                            offer,
+                            receipt,
+                            topic.native_session_id,
+                            selected,
+                        )
+                        .context("Muse lean resume receipt does not match the offer")?,
+                    ),
+                    (Some(_), None) => anyhow::bail!("Unoffered lean resume"),
+                };
                 anyhow::ensure!(
-                    topic
-                        .native_session_id
-                        .is_none_or(|expected| expected == selected)
+                    (lean.is_some()
+                        || topic
+                            .native_session_id
+                            .is_none_or(|expected| expected == selected))
                         && frame["workspace"].as_str() == Some(topic.workspace)
                         && frame["storeId"].as_str() == topic.store_id,
                     "ACP preparation changed the selected session, workspace or store"
                 );
+                if let Some(lean) = lean {
+                    prepared["lean_resume"] = lean;
+                }
                 anyhow::ensure!(
                     agy.is_none()
                         || frame["standingIdentitySha256"].as_str() == portable_identity.as_deref(),
@@ -1800,6 +1828,67 @@ fn claude_completed_reply_prefers_the_bounded_complete_text() {
     assert_eq!(unrelated, old);
 }
 
+/// The journal receipt of a Muse lean start: the worker replaced the offered
+/// native session with a fresh one because the offered session's last model
+/// step carried at least the offered threshold, using the offered seed.
+fn lean_resume_receipt(
+    engine: ForegroundEngine,
+    offer: &Value,
+    receipt: &Value,
+    offered: Option<&str>,
+    selected: &str,
+) -> Option<Value> {
+    let threshold = offer["thresholdTokens"].as_u64()?;
+    let tokens = receipt["contextTokens"].as_u64()?;
+    let previous = receipt["previousNativeSessionId"].as_str()?;
+    (engine == ForegroundEngine::Muse
+        && receipt.as_object().is_some_and(|fields| fields.len() == 4)
+        && offered == Some(previous)
+        && previous != selected
+        && receipt["thresholdTokens"].as_u64() == Some(threshold)
+        && tokens >= threshold
+        && receipt["seedSha256"].as_str().is_some()
+        && receipt["seedSha256"] == offer["seed"]["sha256"])
+        .then(|| {
+            json!({"previous_native_session":previous,"context_tokens":tokens,
+                "threshold_tokens":threshold,"seed_sha256":receipt["seedSha256"]})
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn lean_resume_receipt_matches_only_the_offer() {
+    let old = "018f0000-0000-7000-8000-00000000a001";
+    let new = "018f0000-0000-7000-8000-00000000b002";
+    let offer = json!({"thresholdTokens":120000,"seed":{"sha256":"a".repeat(64),"text":"x"}});
+    let receipt = json!({"previousNativeSessionId":old,"contextTokens":200044,
+        "thresholdTokens":120000,"seedSha256":"a".repeat(64)});
+    let accepted =
+        lean_resume_receipt(ForegroundEngine::Muse, &offer, &receipt, Some(old), new).unwrap();
+    assert_eq!(accepted["previous_native_session"], old);
+    assert_eq!(accepted["context_tokens"], 200044);
+    for (changed, offered, selected) in [
+        (json!({"contextTokens":1000}), Some(old), new),
+        (json!({"seedSha256":"b".repeat(64)}), Some(old), new),
+        (json!({"thresholdTokens":1024}), Some(old), new),
+        (json!({}), Some(new), new),
+        (json!({}), Some(old), old),
+        (json!({"extra":true}), Some(old), new),
+    ] {
+        let mut tampered = receipt.clone();
+        for (key, value) in changed.as_object().unwrap() {
+            tampered[key] = value.clone();
+        }
+        assert!(
+            lean_resume_receipt(ForegroundEngine::Muse, &offer, &tampered, offered, selected)
+                .is_none()
+        );
+    }
+    assert!(
+        lean_resume_receipt(ForegroundEngine::Qwen, &offer, &receipt, Some(old), new).is_none()
+    );
+}
+
 /// A Muse reply counts only when the worker read the selected identity back
 /// from Muse's durable record of the run's system prompt append.
 fn muse_identity_read_back(
@@ -1899,7 +1988,14 @@ fn submitted_worker_outcome_matches(
                                 .unwrap_or_default()
                                 .is_empty()
                             && (outcome["workObserved"].is_null()
-                                || outcome["workObserved"] == true)
+                                || outcome["workObserved"] == true
+                                // A refusal before work must be bound for
+                                // resumption with no submitted correction.
+                                || (outcome["workObserved"] == false
+                                    && outcome["quotaResumeBound"] == true
+                                    && outcome["steerSubmitted"]
+                                        .as_array()
+                                        .is_some_and(Vec::is_empty)))
                     }
                     _ => false,
                 }
@@ -3316,7 +3412,18 @@ pub(super) async fn run_routed_portable(
         && !input.text.trim_start().starts_with('/')
         && input.text.len() <= 8000)
         .then(|| super::execution_status::claude_quota_profile(&config.worker_command))
-        .flatten();
+        .flatten()
+        .or_else(|| {
+            (engine == ForegroundEngine::Muse
+                && direct_original
+                && cfg.muse_quota_resume(input.target.thread_id)
+                && !transcribed_original
+                && request.attachments.is_empty()
+                && !input.text.trim_start().starts_with('/')
+                && input.text.len() <= 8000)
+                .then(|| super::execution_status::muse_quota_profile(&config.worker_command))
+                .flatten()
+        });
     let handoff_quota_profile = (engine == ForegroundEngine::Claude
         && author
             .as_ref()
@@ -3508,7 +3615,15 @@ pub(super) async fn run_routed_portable(
                 "The recovered Telegram original no longer has its selected Claude session"
             );
         }
-        if let Some(quota)=quota_pin {
+        // The continuation is pinned to the exact worker profile it was
+        // claimed for: Claude's subscription profile, or Muse's command and
+        // profile fingerprint.
+        let quota_profile_matches = |profile: Option<&str>| match engine {
+            ForegroundEngine::Muse => profile.is_some()
+                && super::execution_status::muse_quota_profile(&config.worker_command).as_deref() == profile,
+            _ => super::execution_status::claude_quota_profile_matches(&config.worker_command, profile),
+        };
+        if let Some(quota)=quota_pin && engine != ForegroundEngine::Muse {
             let pinned=quota["pinned_native_session"].as_str();
             anyhow::ensure!(
                 (quota_context.is_none() || (cfg.claude_quota_resume(input.target.thread_id)
@@ -3531,6 +3646,15 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
+        if let Some(quota) = quota_pin && engine == ForegroundEngine::Muse {
+            anyhow::ensure!(
+                quota_context.is_some()
+                    && cfg.muse_quota_resume(input.target.thread_id)
+                    && quota_profile_matches(quota["profile"].as_str())
+                    && acp_resume.is_some()
+                    && acp_resume.as_deref() == quota["pinned_native_session"].as_str(),
+                "Muse quota continuation no longer matches the selected native session or worker profile");
+        }
         if acp_workspace.is_some()
             && let Some((pinned, _)) = &acknowledgement_work_pin
             && acp_resume.as_deref() != Some(pinned)
@@ -3677,6 +3801,36 @@ pub(super) async fn run_routed_portable(
                 None
             };
             let continuity_start = continuity.as_ref().map(crate::store::ContinuitySeed::start_value);
+            // A Muse topic whose retained session grew past the owner's
+            // threshold may start a fresh native session seeded with the
+            // topic checkpoint. The worker measures and decides; Gateway
+            // fixes the threshold and the exact seed here.
+            let lean_resume = match (engine, acp_resume.as_deref(), config.lean_resume_tokens) {
+                (ForegroundEngine::Muse, Some(_), Some(threshold))
+                    if acknowledgement_work_pin.is_none()
+                        && !native_goal_command
+                        && !input.text.trim_start().starts_with('/') =>
+                {
+                    let startup = store.project_startup(input.target, cfg.entry(), input.human_id);
+                    let checkpoint = if startup.is_selected() {
+                        startup.context()
+                    } else {
+                        store
+                            .topic_folder_claim(input.target, input.human_id)?
+                            .and_then(|(folder, claim)| {
+                                super::creation::topic_project_checkpoint(&folder, &claim)
+                            })
+                    };
+                    let (text, sha256) = store.lean_resume_seed(
+                        input.target,
+                        session.id,
+                        input.human_id,
+                        checkpoint.as_deref(),
+                    )?;
+                    Some(json!({"thresholdTokens":threshold,"seed":{"sha256":sha256,"text":text}}))
+                }
+                _ => None,
+            };
             // CREATE_ONLY adapters require a distinct coordinate for each attempt.
             let attempt = uuid::Uuid::new_v4().to_string();
             let packet = hold_prompt.as_deref().unwrap_or(&request.prompt);
@@ -3694,6 +3848,7 @@ pub(super) async fn run_routed_portable(
                         workspace,
                         native_session_id: acp_resume.as_deref(),
                         store_id: goose_store,
+                        lean_resume: lean_resume.as_ref(),
                     }),
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
@@ -3745,9 +3900,13 @@ pub(super) async fn run_routed_portable(
                     }),
                 },
                 |prepared| {
-                    if predecessor.as_deref().is_some_and(|native| {
-                        prepared["native_session_id"].as_str() != Some(native)
-                    }) {
+                    // A verified Muse lean start continues from the offered
+                    // session, which it leaves as history.
+                    let continued = prepared["lean_resume"]["previous_native_session"]
+                        .as_str()
+                        .filter(|_| engine == ForegroundEngine::Muse)
+                        .or(prepared["native_session_id"].as_str());
+                    if predecessor.as_deref().is_some_and(|native| continued != Some(native)) {
                         session_changed = true;
                         return Ok(false);
                     }
@@ -3756,9 +3915,9 @@ pub(super) async fn run_routed_portable(
                             prepared["native_session_id"].as_str() != Some(pinned.as_str())
                         })
                         || quota_pin.is_some_and(|quota| {
-                            prepared["native_session_id"].as_str()!=quota["pinned_native_session"].as_str()
+                            continued!=quota["pinned_native_session"].as_str()
                             || explicit_quota_scope.is_some_and(|scope| prepared["native_session_scope"].as_str() != Some(scope))
-                            || !super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
+                            || !quota_profile_matches(quota["profile"].as_str())
                         })
                         || (goal_control && !resume.is_empty() && !resume.iter().any(|prior| {
                             prepared["native_session_id"].as_str() == Some(prior.session_id.as_str())
@@ -3843,10 +4002,16 @@ pub(super) async fn run_routed_portable(
         }
 
         if let Some(profile) = quota_profile
-            && super::execution_status::claude_quota_profile_matches(
-                &config.worker_command,
-                Some(profile.as_str()),
-            )
+            && match engine {
+                ForegroundEngine::Muse => {
+                    super::execution_status::muse_quota_profile(&config.worker_command).as_deref()
+                        == Some(profile.as_str())
+                }
+                _ => super::execution_status::claude_quota_profile_matches(
+                    &config.worker_command,
+                    Some(profile.as_str()),
+                ),
+            }
         {
             obj.insert("gatewayQuotaRecoveryProfile".into(), json!(profile));
         }
@@ -4027,7 +4192,7 @@ fn notice_routed_outcome(
         } else if human_authored && instruction.native_tool_declined {
             super::routing::notice_native_tool_declined(app.shared.clone(), &instruction, local);
         } else if human_authored
-            && let Some(limit) = instruction.subscription_limit
+            && let Some(limit) = instruction.subscription_limit.clone()
             && (!direct_original
                 || !store.claude_quota_notice_retained(
                     input.target_session,
@@ -4035,16 +4200,31 @@ fn notice_routed_outcome(
                     &limit,
                 )?)
         {
-            let notice = if input
+            if input
                 .target_execution
                 .as_ref()
                 .is_some_and(|selected| selected.harness == Harness::Muse)
             {
-                limit.message_for("Muse Code")
+                // Continued by itself only after a bound refusal before work
+                // in a topic the owner selected for Muse quota recovery.
+                let resumes = instruction.phase == crate::interaction::TransportPhase::Rejected
+                    && store.quota_continuation_bound(&instruction.id)?
+                    && app
+                        .shared
+                        .config
+                        .interaction
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.muse_quota_resume(input.target.thread_id));
+                super::routing::notice_provider_quota(
+                    app.shared.clone(),
+                    &instruction,
+                    Harness::Muse,
+                    &limit,
+                    resumes,
+                );
             } else {
-                limit.message()
-            };
-            super::routing::notice(app.shared.clone(), input.origin.clone(), notice);
+                super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
+            }
         }
     }
     Ok(())

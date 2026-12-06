@@ -78,6 +78,20 @@ reason with the retained original and tells the human once, in the configured
 `telegram.human_request_language`, that the message is saved and why it waits.
 Retries of the same original stay silent.
 
+## Muse topics
+
+Muse uses the same receipts with its own worker evidence. A Meta
+`Subscription quota exhausted` 429 whose durable run shows no model step, no
+tool effect and no item besides the user message is a bound refusal before
+work: the original is rejected, not uncertain, and the human hears once per
+topic and window, in their language, when Muse is available again. Select
+topics with `muse_quota_resume_topics` (a list or `"all"`, never the
+integrating entry). After the reset, the recovery tick observes the pinned
+Muse profile's subscription and claims one `quota_recovery` turn that quotes
+every refused original of that window as history. A refusal after work stays
+uncertain and is not continued automatically. See
+[the Muse adapter](../adapters/muse/README.md#subscription-quota).
+
 ## Persistent console topics
 
 A topic selected for the persistent interactive console reports the same

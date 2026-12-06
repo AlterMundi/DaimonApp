@@ -982,6 +982,31 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Store a value only when the key is absent; true for the one writer that stored it.
+    pub(crate) fn claim_bot_state(&self, key: &str, value: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO bot_state(key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )? == 1)
+    }
+
+    /// Whether a refused original is bound for one automatic quota continuation.
+    pub(crate) fn quota_continuation_bound(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT json_type(doc,'$.quota_recovery.profile')='text'
+                    AND json_type(doc,'$.subscription_limit.resets_at')='integer'
+                 FROM interaction_instructions WHERE id=?1",
+                [id],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(false))
+    }
+
     pub fn save_bot_state(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(

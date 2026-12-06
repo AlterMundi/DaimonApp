@@ -248,6 +248,19 @@ pub(super) fn claude_quota_profile(command: &[String]) -> Option<String> {
     Some(current)
 }
 
+/// The exact Muse worker command and profile a quota continuation is pinned to.
+pub(super) fn muse_quota_profile(command: &[String]) -> Option<String> {
+    let index = command
+        .windows(2)
+        .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())?;
+    let bytes = profile_bytes(&command[index + 1])?;
+    let key = fingerprint(command, &bytes);
+    Some(format!(
+        "muse:{:x}",
+        sha2::digest::Output::<Sha256>::from(key)
+    ))
+}
+
 pub(super) fn claude_quota_profile_matches(command: &[String], expected: Option<&str>) -> bool {
     expected.is_some_and(|expected| {
         claude_quota_profiles(command)
