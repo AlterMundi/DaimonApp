@@ -609,10 +609,18 @@ mod tests {
         // The first turn after the seed, and every later one, starts after the
         // session that existed when it was staged.
         assert_eq!(cutoff(unfenced), before);
-        let seed = store.pending_continuity_seed(key, session).unwrap().unwrap();
+        let seed = store
+            .pending_continuity_seed(key, session)
+            .unwrap()
+            .unwrap();
         assert!(deliver(&store, &seed, unfenced));
         set_status(&store, unfenced, "completed");
-        assert!(store.pending_continuity_seed(key, session).unwrap().is_none());
+        assert!(
+            store
+                .pending_continuity_seed(key, session)
+                .unwrap()
+                .is_none()
+        );
         let later = turn(&store, session, "running");
         at(later, "2026-12-05T13:00:00+00:00");
         assert_eq!(cutoff(later), before, "the consumed seed keeps the fence");
