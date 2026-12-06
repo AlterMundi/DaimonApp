@@ -1185,7 +1185,16 @@ pub(super) async fn admit_tribu(app: &App, record: Value) -> Result<Value> {
         crate::interaction::TribuSource { record },
         p.max_pending,
     )?;
-    if fresh && input.phase == "retained" {
+    // A Claude-served general takes a Tribu original as one attributed
+    // delivery; a Codex general keeps the original route unchanged.
+    if input.phase == "retained"
+        && super::routing::profile(&app.shared)
+            .is_ok_and(|cfg| cfg.general_claude(input.entry).is_some())
+    {
+        if let Err(error) = super::general::deliver_tribu(app, &input).await {
+            tracing::warn!(%error, "Tribu original retained for the general delivery recovery");
+        }
+    } else if fresh && input.phase == "retained" {
         if let Err(error) = deliver(app, input.clone(), None).await {
             app.shared
                 .store
@@ -1627,6 +1636,7 @@ fn enqueue(
             conversation_input: Some(input.id.clone()),
             workflow_return: None,
             tribu_admission: None,
+            general_tribu: None,
             goal: None,
             nexus: None,
             merge: None,

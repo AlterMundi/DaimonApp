@@ -5,6 +5,7 @@
 use super::tests::cold_interaction_config;
 use super::*;
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::path::{Path, PathBuf};
 
 const HUMAN: i64 = 100;
@@ -405,10 +406,9 @@ async fn claude_general_heartbeat_takes_mailbox_offers_once_on_a_retained_codex_
 /// attributed next-turn inputs. A restart while one is being sent and another
 /// is queued leaves the first uncertain (never replayed) and the second
 /// retained unsent, which the bounded recovery then delivers once.
-#[cfg(unix)]
-#[tokio::test]
-async fn claude_general_routed_returns_survive_a_restart_without_replay() {
-    let fixture = Fixture::new(false, true);
+/// The restart scenario: returns the restarted app and the sources of the
+/// uncertain and the retained-unsent return.
+async fn routed_restart(fixture: &Fixture) -> (App, String, String) {
     let entry = fixture.entry;
     let target = SessionKey::new(entry.chat_id, Some(5));
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();
@@ -467,21 +467,7 @@ async fn claude_general_routed_returns_survive_a_restart_without_replay() {
     app.shared.store.release_instance_lock().unwrap();
     flag(&fixture.path("hang"), false);
     let restarted = App::bootstrap(fixture.config.clone()).await.unwrap();
-    let phases = |app: &App| {
-        let mut rows: Vec<(String, u64, String)> = deliveries(app, entry)
-            .iter()
-            .map(|d| {
-                (
-                    d["source"].as_str().unwrap().to_owned(),
-                    d["attempt"].as_u64().unwrap(),
-                    d["phase"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect();
-        rows.sort();
-        rows
-    };
-    let after_restart = phases(&restarted);
+    let after_restart = phases(&restarted, entry);
     let phase_of = |phase: &str| {
         after_restart
             .iter()
@@ -494,6 +480,42 @@ async fn claude_general_routed_returns_survive_a_restart_without_replay() {
     let uncertain = phase_of("uncertain").remove(0);
     let unsent = phase_of("retained_unsent").remove(0);
 
+    (restarted, uncertain, unsent)
+}
+
+fn phases(app: &App, entry: SessionKey) -> Vec<(String, u64, String)> {
+    let mut rows: Vec<(String, u64, String)> = deliveries(app, entry)
+        .iter()
+        .map(|d| {
+            (
+                d["source"].as_str().unwrap().to_owned(),
+                d["attempt"].as_u64().unwrap(),
+                d["phase"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn sent(starts: &[Value], source: &str) -> usize {
+    starts
+        .iter()
+        .filter(|s| {
+            s["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("return {source},"))
+        })
+        .count()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_routed_returns_survive_a_restart_without_replay() {
+    let fixture = Fixture::new(false, true);
+    let entry = fixture.entry;
+    let (restarted, uncertain, unsent) = routed_restart(&fixture).await;
     // Bounded recovery: the unsent one is delivered once, the uncertain one never.
     // Bounded recovery never sends either one again. The uncertain delivery
     // may have reached the native session, so the general's next turn cannot
@@ -506,19 +528,8 @@ async fn claude_general_routed_returns_survive_a_restart_without_replay() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let starts = fixture.starts();
     assert_eq!(starts.len(), 2, "{starts:#?}");
-    let sent = |source: &str| {
-        starts
-            .iter()
-            .filter(|s| {
-                s["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&format!("return {source},"))
-            })
-            .count()
-    };
-    assert_eq!(sent(&uncertain), 1);
-    assert_eq!(sent(&unsent), 0);
+    assert_eq!(sent(&starts, &uncertain), 1);
+    assert_eq!(sent(&starts, &unsent), 0);
     assert!(starts.iter().all(|s| {
         s["humanOriginal"] == false
             && s["text"]
@@ -526,13 +537,245 @@ async fn claude_general_routed_returns_survive_a_restart_without_replay() {
                 .unwrap()
                 .starts_with("[Gateway internal return · conversation_attention]")
     }));
-    let settled = phases(&restarted);
+    let settled = phases(&restarted, entry);
     for (source, _, phase) in &settled {
         if source == &uncertain {
             assert_eq!(phase, "uncertain", "{settled:?}");
         } else if source == &unsent {
             assert_eq!(phase, "retained_unsent", "{settled:?}");
         }
+    }
+}
+
+/// The owner settles the uncertain delivery with the evidence observed: it is
+/// never sent again, and later deliveries continue the same native session.
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_settles_an_uncertain_delivery_and_the_general_continues() {
+    let fixture = Fixture::new(false, true);
+    let entry = fixture.entry;
+    let (restarted, uncertain, unsent) = routed_restart(&fixture).await;
+    let receipt = |source: &str| {
+        deliveries(&restarted, entry)
+            .into_iter()
+            .find(|d| d["source"] == source)
+            .unwrap()
+    };
+    let uncertain_id = receipt(&uncertain)["id"].as_str().unwrap().to_owned();
+    let native = receipt(&uncertain)["native_session"].clone();
+    // Owner socket only, bounded evidence, only an uncertain delivery.
+    let settle = |args: String| {
+        let app = restarted.clone();
+        async move { stopping::command(&app, HUMAN, &args, None).await }
+    };
+    assert!(
+        stopping::telegram_command(
+            &restarted,
+            HUMAN,
+            &format!("general settle-uncertain {uncertain_id} Seen in the console"),
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        settle(format!("general settle-uncertain {uncertain_id}  "))
+            .await
+            .is_err()
+    );
+    let delivered_id = deliveries(&restarted, entry)
+        .into_iter()
+        .find(|d| d["phase"] == "delivered")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        settle(format!("general settle-uncertain {delivered_id} evidence"))
+            .await
+            .is_err()
+    );
+    let settled = settle(format!(
+        "general settle-uncertain {uncertain_id} The console shows the input was answered"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(settled["phase"], "settled");
+    assert_eq!(settled["settlement"]["replayed"], false);
+    assert_eq!(settled["settlement"]["native_session"], native);
+    assert!(
+        settle(format!("general settle-uncertain {uncertain_id} again"))
+            .await
+            .is_err()
+    );
+
+    // The known-unsent return now continues the same native session, once.
+    let mut recovered = None;
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        workflows::recover_unsent(&restarted).await.unwrap();
+        recovered = deliveries(&restarted, entry)
+            .into_iter()
+            .find(|d| d["source"] == unsent.as_str() && d["phase"] == "delivered");
+        if recovered.is_some() {
+            break;
+        }
+    }
+    let recovered = recovered.expect("the unsent return is delivered after settlement");
+    assert_eq!(recovered["native_session"], native);
+    workflows::recover_unsent(&restarted).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 3, "{starts:#?}");
+    assert_eq!(sent(&starts, &uncertain), 1);
+    assert_eq!(sent(&starts, &unsent), 1);
+    assert_eq!(starts[2]["resume"]["sessionId"], native);
+    assert_eq!(receipt(&uncertain)["phase"], "settled");
+    assert_eq!(
+        receipt(&uncertain)["settlement"]["evidence"],
+        "The console shows the input was answered"
+    );
+}
+
+/// A fixture Tribu configuration selecting the general conversation.
+fn with_tribu(fixture: &mut Fixture) {
+    let entry = fixture.entry;
+    fixture.config.tribu = Some(
+        serde_json::from_value(json!({
+            "mode":"interaction","socket_path":fixture.path("tribu.sock"),
+            "owner_client_file":fixture.path("tribu-owner.json"),"being_ref":"fixture-being",
+            "body_label":"fixture.claude@fixture","embodiment_id":"fixture-body",
+            "human_id":HUMAN,"chat_id":entry.chat_id,"topic_id":entry.thread_id,"activated_after":1
+        }))
+        .unwrap(),
+    );
+}
+
+fn tribu_record(text: &str) -> Value {
+    json!({"schema":"dm.tribu-human-request/v1","human":{"telegram_id":HUMAN},
+        "attestation":{"kind":"authenticated-telegram-ingress"},
+        "id":format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
+        "revision":"c".repeat(64),"being_ref":"fixture-being","text":text})
+}
+
+/// A Tribu original of a Claude-served general is one attributed delivery
+/// (not a human original, no host access) of the general's native session,
+/// exactly once across repeats and restarts, echoed once, and never handed
+/// to the entry's retained Codex thread.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_takes_a_tribu_original_once_as_attributed_input() {
+    let mut fixture = Fixture::new(false, false);
+    with_tribu(&mut fixture);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let record = tribu_record("@daimon please summarize the plan");
+    let first = conversation_inputs::admit_tribu(&app, record.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["duplicate"], false);
+    let input = first["id"].as_str().unwrap().to_owned();
+    let delivered = wait_for("the Tribu delivery", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "delivered")
+    })
+    .await;
+    assert_eq!(delivered["kind"], "tribu");
+    assert_eq!(delivered["source"], input.as_str());
+    let again = conversation_inputs::admit_tribu(&app, record.clone())
+        .await
+        .unwrap();
+    assert_eq!(again["duplicate"], true);
+    let current = app
+        .shared
+        .store
+        .conversation_input_read(HUMAN, entry, &input)
+        .unwrap();
+    assert_eq!(current.phase, "general_delivery");
+
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 1, "{starts:#?}");
+    let start = &starts[0];
+    assert_eq!(start["humanOriginal"], false);
+    assert_ne!(start["routedHostAccess"], true);
+    let text = start["text"].as_str().unwrap();
+    assert!(text.starts_with("[Gateway Tribu original"), "{text}");
+    assert!(text.contains("@daimon please summarize the plan"));
+    assert!(text.contains(record["id"].as_str().unwrap()));
+    // The Claude session, not the retained Codex thread.
+    let native = delivered["native_session"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(native).is_ok());
+    assert_eq!(
+        app.shared
+            .store
+            .get_session(entry)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("retained-codex-thread")
+    );
+    let echoed = wait_for("the Tribu echo pair", || {
+        let items = echoes(&app);
+        items
+            .iter()
+            .any(|(kind, _)| kind == "portable_general_exchange")
+            .then_some(items)
+    })
+    .await;
+    let originals: Vec<_> = echoed
+        .iter()
+        .filter(|(kind, _)| kind == "portable_general_original")
+        .collect();
+    assert_eq!(originals.len(), 1, "{echoed:?}");
+    assert!(
+        originals[0].1.starts_with("Tribu · public request"),
+        "{echoed:?}"
+    );
+
+    // A restart and recovery never send it again.
+    app.shared.store.release_instance_lock().unwrap();
+    let restarted = App::bootstrap(fixture.config.clone()).await.unwrap();
+    workflows::recover_unsent(&restarted).await.unwrap();
+    let repeated = conversation_inputs::admit_tribu(&restarted, record)
+        .await
+        .unwrap();
+    assert_eq!(repeated["duplicate"], true);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(fixture.starts().len(), 1);
+    assert_eq!(deliveries(&restarted, entry).len(), 1);
+}
+
+/// A Codex general keeps its Tribu route: no general delivery, no Claude start.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_general_keeps_tribu_originals_on_the_codex_route() {
+    let mut fixture = Fixture::new(false, false);
+    with_tribu(&mut fixture);
+    fixture.config.interaction.as_mut().unwrap().general_harness = None;
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let admitted =
+        conversation_inputs::admit_tribu(&app, tribu_record("@daimon codex route")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(deliveries(&app, entry).is_empty(), "{admitted:?}");
+    assert!(fixture.starts().is_empty());
+    if let Ok(admitted) = admitted {
+        let input = app
+            .shared
+            .store
+            .conversation_input_read(HUMAN, entry, admitted["id"].as_str().unwrap())
+            .unwrap();
+        assert_ne!(input.phase, "general_delivery");
     }
 }
 

@@ -282,6 +282,9 @@ struct QueuedTurn {
     conversation_input: Option<String>,
     workflow_return: Option<String>,
     tribu_admission: Option<String>,
+    /// A Tribu original carried to a Claude-served general by its delivery
+    /// journal (the conversation input id); see general::deliver_tribu.
+    general_tribu: Option<String>,
     goal: Option<crate::codex::GoalActivation>,
     nexus: Option<String>,
     merge: Option<String>,
@@ -3311,6 +3314,7 @@ impl App {
                 conversation_input: None,
                 workflow_return: None,
                 tribu_admission: admission.map(|a| a.id),
+                general_tribu: None,
                 goal,
                 nexus,
                 merge: None,

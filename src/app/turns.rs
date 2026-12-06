@@ -36,6 +36,21 @@ pub(super) async fn process_turn(
             )
         })
         .transpose()?;
+    // A Tribu original handed to the general delivery journal is carried only
+    // by a Claude-served general; it never falls through to a Codex turn.
+    if let Some(input) = queued.general_tribu.as_deref() {
+        anyhow::ensure!(
+            super::general::claude(&app.shared, queued.request.session_key).is_some(),
+            "A Tribu original of the Claude general is not resent to another harness"
+        );
+        return super::foreground::run_general_delivery(
+            &app,
+            &queued.request,
+            super::foreground::GeneralSource::Tribu { input },
+            cancel_slot,
+        )
+        .await;
+    }
     if let Some(input) = conversation
         .as_ref()
         .filter(|input| input.portable.is_some())
@@ -57,8 +72,10 @@ pub(super) async fn process_turn(
         return super::foreground::run_general_delivery(
             &app,
             &queued.request,
-            id,
-            &queued.admission_epoch,
+            super::foreground::GeneralSource::Return {
+                id,
+                epoch: &queued.admission_epoch,
+            },
             cancel_slot,
         )
         .await;

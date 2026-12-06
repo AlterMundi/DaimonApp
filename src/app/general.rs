@@ -84,12 +84,35 @@ pub(super) async fn deliver_claude(
         crate::execution::Harness::Claude,
         &body,
     )?;
-    // A delivery that is queued, being sent or settled is never queued again.
+    enqueue(
+        app,
+        &record,
+        selected.entry,
+        selected.human,
+        None,
+        Some(selected.id),
+        selected.epoch,
+    )
+    .await
+}
+
+/// Queue one retained delivery on the general's worker. A delivery that is
+/// queued, being sent or settled is never queued again.
+async fn enqueue(
+    app: &App,
+    record: &crate::store::GeneralDeliveryRecord,
+    entry: SessionKey,
+    human: i64,
+    general_tribu: Option<String>,
+    workflow_return: Option<String>,
+    epoch: String,
+) -> Result<()> {
+    let store = &app.shared.store;
     anyhow::ensure!(
         store.general_delivery_queue(&record.id)?,
         "General delivery is not known unsent"
     );
-    let worker = match app.worker_for(selected.entry).await {
+    let worker = match app.worker_for(entry).await {
         Ok(worker) => worker,
         Err(error) => {
             store.general_delivery_unsent(&record.id)?;
@@ -100,8 +123,8 @@ pub(super) async fn deliver_claude(
         .sender
         .send(QueuedTurn {
             request: TurnRequest {
-                session_key: selected.entry,
-                from_user_id: selected.human,
+                session_key: entry,
+                from_user_id: human,
                 prompt: record.body.clone(),
                 runtime_instructions: None,
                 attachments: vec![],
@@ -111,14 +134,15 @@ pub(super) async fn deliver_claude(
             chat_kind: "conversation".into(),
             update_id: None,
             conversation_input: None,
-            workflow_return: Some(selected.id),
+            workflow_return,
             tribu_admission: None,
+            general_tribu,
             goal: None,
             nexus: None,
             merge: None,
             stop_resume: None,
             interaction: None,
-            admission_epoch: selected.epoch,
+            admission_epoch: epoch,
         })
         .is_err()
     {
@@ -126,4 +150,81 @@ pub(super) async fn deliver_claude(
         anyhow::bail!("General conversation worker unavailable");
     }
     Ok(())
+}
+
+/// A Tribu original of a Claude-served general: one attributed delivery of
+/// its public request (never a human original, without host access), keyed by
+/// its conversation input and carried by the same journal as returns.
+pub(super) async fn deliver_tribu(
+    app: &App,
+    input: &crate::store::ConversationInput,
+) -> Result<()> {
+    let source = input
+        .tribu_source
+        .as_ref()
+        .context("Tribu source missing")?;
+    let body = super::foreground::tribu_packet(&input.id, &source.record)?;
+    let store = &app.shared.store;
+    let (record, _) = store.general_tribu_capture(input.human, input.entry, &input.id, &body)?;
+    if record.phase != "retained" {
+        return Ok(());
+    }
+    let epoch = store.stop_admission_epoch(input.entry)?;
+    enqueue(
+        app,
+        &record,
+        input.entry,
+        input.human,
+        Some(input.id.clone()),
+        None,
+        epoch,
+    )
+    .await
+}
+
+/// Queue again the general's known-unsent Tribu deliveries (bounded; never
+/// past an unsettled uncertain delivery). Nothing that may have been sent is
+/// touched.
+pub(super) async fn recover_tribu(app: &App) -> Result<()> {
+    let Some(cfg) = app.shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    if claude(&app.shared, cfg.entry()).is_none() || app.shared.shutdown.is_cancelled() {
+        return Ok(());
+    }
+    let store = &app.shared.store;
+    for id in store.general_tribu_recoverable(cfg.human_id, cfg.entry())? {
+        let Some(record) = store.general_delivery(&id)? else {
+            continue;
+        };
+        let epoch = store.stop_admission_epoch(cfg.entry())?;
+        if enqueue(
+            app,
+            &record,
+            cfg.entry(),
+            cfg.human_id,
+            Some(record.source.clone()),
+            None,
+            epoch,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("A known-unsent Tribu delivery remains pending");
+        }
+    }
+    Ok(())
+}
+
+/// Owner control: settle an uncertain delivery with the evidence observed.
+/// `general settle-uncertain DELIVERY_ID EVIDENCE`. Nothing is resent.
+pub(super) fn settle(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "General conversation owner mismatch");
+    let (id, evidence) = args
+        .split_once(' ')
+        .context("Expected general settle-uncertain DELIVERY_ID EVIDENCE")?;
+    app.shared
+        .store
+        .general_delivery_settle(human, cfg.entry(), id, evidence)
 }

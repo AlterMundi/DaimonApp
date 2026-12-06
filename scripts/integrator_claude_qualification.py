@@ -60,7 +60,8 @@ GATEWAY_DUTIES = {
         'tests': ['claude_served_general_takes_originals_and_attributed_returns_in_one_session',
                   'one_attributed_delivery_per_attempt_reaches_the_general_session_once',
                   'a_restart_keeps_unsent_deliveries_and_never_replays_a_sent_one',
-                  'claude_general_routed_returns_survive_a_restart_without_replay'],
+                  'claude_general_routed_returns_survive_a_restart_without_replay',
+                  'owner_settles_an_uncertain_delivery_and_the_general_continues'],
         'paths': ['src/app/workflows.rs deliver', 'src/app/general.rs deliver_claude',
                   'src/app/foreground/general_delivery.rs run_general_delivery']},
     'heartbeat_attention': {
@@ -80,6 +81,15 @@ GATEWAY_DUTIES = {
         'tests': ['claude_general_heartbeat_takes_mailbox_offers_once_on_a_fresh_anchor',
                   'claude_general_heartbeat_takes_mailbox_offers_once_on_a_retained_codex_thread'],
         'paths': ['src/store/matrix/inbox.rs mailbox_admit', 'src/app/heartbeat.rs tick']},
+    'tribu_originals': {
+        'status': 'implemented',
+        'detail': 'A Tribu original of a Claude-served general is one attributed delivery (not a human original, '
+                  'no host access) of the general session, once, echoed once, never to the retained Codex thread; '
+                  'a Codex general keeps its route.',
+        'tests': ['claude_general_takes_a_tribu_original_once_as_attributed_input',
+                  'codex_general_keeps_tribu_originals_on_the_codex_route'],
+        'paths': ['src/app/conversation_inputs.rs admit_tribu', 'src/app/general.rs deliver_tribu',
+                  'src/store/general_deliveries.rs general_tribu_capture']},
     'mandatory_echo': {
         'status': 'implemented',
         'detail': 'Completed Claude exchanges and duty deliveries are echoed once with their attribution.',
@@ -359,7 +369,7 @@ def full_name(name):
     """Exact libtest path of a fixture."""
     if name.startswith(('one_attributed', 'a_restart')):
         return 'store::general_deliveries::tests::' + name
-    if name.startswith(('claude_general_', 'switching_the_general_')):
+    if name.startswith(('claude_general_', 'switching_the_general_', 'owner_settles_', 'codex_general_')):
         return 'app::general_fixtures_tests::' + name
     return 'app::tests::' + name
 

@@ -443,6 +443,9 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
     if app.shared.shutdown.is_cancelled() {
         return Ok(());
     }
+    if super::general::recover_tribu(app).await.is_err() {
+        tracing::warn!("Known-unsent Tribu delivery recovery remains pending");
+    }
     // Foreground voice owns its existing known-unsent returns independently
     // of routed/workflow attention. Their flags still select only their own
     // journals below; this neither discovers new sources nor retries unknowns.
@@ -594,6 +597,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
                 conversation_input: None,
                 workflow_return: Some(selected.id),
                 tribu_admission: None,
+                general_tribu: None,
                 goal: None,
                 nexus: None,
                 merge: None,

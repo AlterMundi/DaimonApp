@@ -7,7 +7,7 @@
 //! native session. See docs/general-conversation-harness.md.
 use super::*;
 use crate::{execution::Harness, store::ClaudeContinuation, store::valid_claude_scope};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Bound for one attributed delivery, the same as a portable original.
 pub(crate) const MAX_GENERAL_DELIVERY_BYTES: usize = 16 * 1024;
@@ -149,7 +149,9 @@ pub(in crate::store) fn general_delivery_controller_on(
 }
 
 /// The latest Claude continuation of the general: either a human original or
-/// a delivery turn. Only a completed turn of the same body is resumed.
+/// a delivery turn. Only a completed turn of the same body is resumed, or an
+/// uncertain delivery the owner explicitly settled (its input is never sent
+/// again; the general continues the same native session after it).
 pub(in crate::store) fn general_continuation_on(
     conn: &Connection,
     session: i64,
@@ -158,10 +160,11 @@ pub(in crate::store) fn general_continuation_on(
     body: &Value,
 ) -> Result<Option<ClaudeContinuation>> {
     let cutoff = crate::store::claude_renewal_cutoff_on(conn, local)?;
-    type Prior = (String, Option<String>, Option<String>, Option<String>);
+    type Prior = (String, Option<String>, Option<String>, Option<String>, bool);
     let prior: Option<Prior> = conn
         .query_row(
-            "SELECT t.status,t.native_thread_id,t.execution_native_scope,t.execution_body FROM turns t
+            "SELECT t.status,t.native_thread_id,t.execution_native_scope,t.execution_body,
+               EXISTS(SELECT 1 FROM general_deliveries s WHERE s.local_turn=t.id AND s.phase='settled') FROM turns t
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
              WHERE t.session_id=?2 AND t.id<current.id AND t.id>?4 AND t.from_user_id=?3
                AND t.execution_harness='claude'
@@ -171,13 +174,13 @@ pub(in crate::store) fn general_continuation_on(
                    AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')))
              ORDER BY t.id DESC LIMIT 1",
             params![local, session, human, cutoff],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((status, Some(session_id), Some(scope), Some(identity))) = prior else {
+    let Some((status, Some(session_id), Some(scope), Some(identity), settled)) = prior else {
         return Ok(None);
     };
-    Ok((status == "completed"
+    Ok(((status == "completed" || settled)
         && valid_claude_scope(&scope)
         && serde_json::from_str::<Value>(&identity)? == *body)
         .then_some(ClaudeContinuation {
@@ -205,6 +208,40 @@ pub(in crate::store) fn newer_delivery_turn_on(
 
 /// Prefix of the binding anchor given to a fresh Claude-served general.
 pub(crate) const GENERAL_ANCHOR_PREFIX: &str = "claude-general:";
+
+/// The kind of a Tribu original carried to a Claude-served general.
+pub(crate) const TRIBU_KIND: &str = "tribu";
+
+#[allow(clippy::too_many_arguments)]
+fn capture_on(
+    tx: &Connection,
+    instance: &str,
+    human: i64,
+    entry: SessionKey,
+    kind: &str,
+    source: &str,
+    attempt: u8,
+    harness: Harness,
+    body: &str,
+) -> Result<(GeneralDeliveryRecord, bool)> {
+    let id = general_delivery_id(kind, source, attempt);
+    let (session, _) = crate::store::presentation::entry_on(tx, human, entry)?;
+    let generation = generation_on(tx, session)?;
+    let now = now_string();
+    let fresh = tx.execute(
+            "INSERT OR IGNORE INTO general_deliveries(id,input_id,human_id,session_id,generation,kind,source,attempt,
+               harness,body,phase,instance_id,created_at,updated_at)
+             VALUES(?1,?12,?2,?3,?4,?5,?6,?7,?8,?9,'retained',?10,?11,?11)",
+            params![id, human, session, generation, kind, source, attempt, harness.name(), body,
+                instance, now, Uuid::new_v4().to_string()],
+        )? == 1;
+    let record = read_on(tx, &id)?.context("Delivery receipt missing")?;
+    anyhow::ensure!(
+        record.human == human && record.session == session && record.body == body,
+        "A delivery identity was reused with different content"
+    );
+    Ok((record, fresh))
+}
 
 impl Store {
     /// Give the entry session a stable binding identity if it has none. Never
@@ -241,6 +278,15 @@ impl Store {
                UNIQUE(kind,source,attempt));
              CREATE INDEX IF NOT EXISTS general_deliveries_turn ON general_deliveries(local_turn);",
         )?;
+        // Automatic requeues of a known-unsent delivery, and the owner's
+        // settlement evidence of an uncertain one.
+        super::add_column_if_missing(
+            &conn,
+            "general_deliveries",
+            "requeues",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        super::add_column_if_missing(&conn, "general_deliveries", "settlement", "TEXT")?;
         // A previous writer's queue never ran: it is known unsent. A delivery it
         // may have sent is uncertain and is never replayed.
         let now = now_string();
@@ -296,24 +342,19 @@ impl Store {
                 && body.len() <= MAX_GENERAL_DELIVERY_BYTES,
             "Invalid general delivery"
         );
-        let id = general_delivery_id(kind, source, attempt);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (session, _) = crate::store::presentation::entry_on(&tx, human, entry)?;
-        let generation = generation_on(&tx, session)?;
-        let now = now_string();
-        let fresh = tx.execute(
-            "INSERT OR IGNORE INTO general_deliveries(id,input_id,human_id,session_id,generation,kind,source,attempt,
-               harness,body,phase,instance_id,created_at,updated_at)
-             VALUES(?1,?12,?2,?3,?4,?5,?6,?7,?8,?9,'retained',?10,?11,?11)",
-            params![id, human, session, generation, kind, source, attempt, harness.name(), body,
-                self.instance_id, now, Uuid::new_v4().to_string()],
-        )? == 1;
-        let record = read_on(&tx, &id)?.context("Delivery receipt missing")?;
-        anyhow::ensure!(
-            record.human == human && record.session == session && record.body == body,
-            "A delivery identity was reused with different content"
-        );
+        let (record, fresh) = capture_on(
+            &tx,
+            &self.instance_id,
+            human,
+            entry,
+            kind,
+            source,
+            attempt,
+            harness,
+            body,
+        )?;
         tx.commit()?;
         Ok((record, fresh))
     }
@@ -334,7 +375,8 @@ impl Store {
         // Known unsent: this writer adopts it; an earlier unexposed turn is
         // already settled and is not reused.
         tx.execute(
-            "UPDATE general_deliveries SET phase='queued',instance_id=?2,local_turn=NULL,updated_at=?3
+            "UPDATE general_deliveries SET phase='queued',instance_id=?2,local_turn=NULL,updated_at=?3,
+               requeues=requeues+(phase='retained_unsent')
              WHERE id=?1 AND phase IN ('retained','retained_unsent')",
             params![id, self.instance_id, now_string()],
         )?;
@@ -480,6 +522,20 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             // The echo names the duty, never presents its packet as speech.
+            // A Tribu original is echoed as the attributed public request.
+            let (author, text) = if record.kind == TRIBU_KIND {
+                let text: String = tx.query_row(
+                    "SELECT json_extract(doc,'$.text') FROM conversation_inputs WHERE id=?1",
+                    [&record.source],
+                    |r| r.get(0),
+                )?;
+                ("Tribu · public request".to_owned(), text)
+            } else {
+                (
+                    format!("Gateway · {}", record.kind),
+                    format!("Return {} (attempt {})", record.source, record.attempt),
+                )
+            };
             super::topic_publications::portable_general_exchange_on(
                 &tx,
                 record.human,
@@ -487,8 +543,8 @@ impl Store {
                 record.session,
                 local,
                 &record.id,
-                &format!("Gateway · {}", record.kind),
-                &format!("Return {} (attempt {})", record.source, record.attempt),
+                &author,
+                &text,
             )?;
         }
         tx.commit()?;
@@ -506,6 +562,127 @@ impl Store {
         Ok(())
     }
 
+    /// A Tribu original of a Claude-served general becomes one attributed
+    /// delivery, keyed by its conversation input. The input is handed to the
+    /// delivery journal in the same commit, so no original route (and no
+    /// Codex thread) can take it as well.
+    pub(crate) fn general_tribu_capture(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        input: &str,
+        body: &str,
+    ) -> Result<(GeneralDeliveryRecord, bool)> {
+        anyhow::ensure!(
+            !body.trim().is_empty() && body.len() <= MAX_GENERAL_DELIVERY_BYTES,
+            "Invalid general delivery"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (session, _) = crate::store::presentation::entry_on(&tx, human, entry)?;
+        let phase: String = tx
+            .query_row(
+                "SELECT phase FROM conversation_inputs WHERE id=?1 AND human_id=?2 AND session_id=?3
+                   AND json_type(doc,'$.tribu_source')='object' AND retired=0",
+                params![input, human, session],
+                |r| r.get(0),
+            )
+            .context("Tribu original unavailable")?;
+        anyhow::ensure!(
+            matches!(phase.as_str(), "retained" | "general_delivery"),
+            "Tribu original already took another route"
+        );
+        let delivered = capture_on(
+            &tx,
+            &self.instance_id,
+            human,
+            entry,
+            TRIBU_KIND,
+            input,
+            1,
+            Harness::Claude,
+            body,
+        )?;
+        tx.execute(
+            "UPDATE conversation_inputs SET phase='general_delivery' WHERE id=?1 AND phase='retained'",
+            [input],
+        )?;
+        tx.commit()?;
+        Ok(delivered)
+    }
+
+    /// Known-unsent Tribu deliveries a recovery may queue again: bounded, and
+    /// never while an uncertain delivery of the general awaits settlement
+    /// (its native session cannot be continued until then).
+    pub(crate) fn general_tribu_recoverable(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = crate::store::presentation::entry_on(&conn, human, entry)?;
+        let mut statement = conn.prepare(
+            "SELECT id FROM general_deliveries d WHERE human_id=?1 AND session_id=?2 AND kind=?3
+               AND phase='retained_unsent' AND requeues<3
+               AND NOT EXISTS(SELECT 1 FROM general_deliveries u WHERE u.session_id=d.session_id AND u.phase='uncertain')
+             ORDER BY rowid LIMIT 4",
+        )?;
+        let ids = statement
+            .query_map(params![human, session, TRIBU_KIND], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
+    /// Owner settlement of an uncertain delivery, with the evidence the owner
+    /// observed. Its input is never sent again; later deliveries and
+    /// originals may continue the same native session after it.
+    pub(crate) fn general_delivery_settle(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        id: &str,
+        evidence: &str,
+    ) -> Result<Value> {
+        let evidence = evidence.trim();
+        anyhow::ensure!(
+            !evidence.is_empty()
+                && evidence.len() <= 2000
+                && !evidence.chars().any(char::is_control),
+            "Settlement needs bounded evidence text"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (session, _) = crate::store::presentation::entry_on(&tx, human, entry)?;
+        let record = read_on(&tx, id)?.context("General delivery not found")?;
+        anyhow::ensure!(
+            record.human == human && record.session == session,
+            "General delivery belongs to another conversation"
+        );
+        anyhow::ensure!(
+            record.phase == "uncertain",
+            "Only an uncertain general delivery can be settled"
+        );
+        let native: Option<String> = tx
+            .query_row(
+                "SELECT native_thread_id FROM turns WHERE id=?1",
+                [record
+                    .local_turn
+                    .context("Uncertain delivery has no local turn")?],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let native = native.context("Uncertain delivery has no native session")?;
+        let settlement = json!({"evidence": evidence, "settled_at": now_string(),
+            "native_session": native, "replayed": false});
+        tx.execute(
+            "UPDATE general_deliveries SET phase='settled',settlement=?2,updated_at=?3 WHERE id=?1 AND phase='uncertain'",
+            params![id, settlement.to_string(), now_string()],
+        )?;
+        tx.commit()?;
+        Ok(json!({"id": id, "phase": "settled", "settlement": settlement}))
+    }
+
     /// Owner diagnostics: the retained deliveries of the general, newest first.
     pub(crate) fn general_deliveries(
         &self,
@@ -516,7 +693,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, _) = crate::store::presentation::entry_on(&conn, human, entry)?;
         let mut statement = conn.prepare(
-            "SELECT id,kind,source,attempt,harness,phase,local_turn,native_session,created_at,updated_at
+            "SELECT id,kind,source,attempt,harness,phase,local_turn,native_session,created_at,updated_at,settlement
              FROM general_deliveries WHERE human_id=?1 AND session_id=?2 ORDER BY rowid DESC LIMIT ?3",
         )?;
         let rows = statement
@@ -528,6 +705,8 @@ impl Store {
                     "local_turn": r.get::<_, Option<i64>>(6)?,
                     "native_session": r.get::<_, Option<String>>(7)?,
                     "created_at": r.get::<_, String>(8)?, "updated_at": r.get::<_, String>(9)?,
+                    "settlement": r.get::<_, Option<String>>(10)?
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
