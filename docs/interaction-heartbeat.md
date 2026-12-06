@@ -843,3 +843,50 @@ body. Exact receiving roots and allowed tool routes, RSS/external/stored-state
 limits, startup, provider exposure, real accounting authority and full-profile
 adoption remain separate unfinished work. No profile, resource amount or lane
 is selected by this source update.
+
+## Carrying the heartbeat to a new general entry
+
+The producer and its state are stored per entry session. When `[interaction]
+topic_id` changes (a general-conversation cut-over), the new entry starts with no
+producer, so the heartbeat stops; `configure-producer` would reset counters,
+continuous mode, resources and review. The owner carries it instead:
+
+```
+telecodex --control CONFIG heartbeat carry-entry FROM_SESSION GENERATION
+```
+
+`FROM_SESSION` is the previous entry's session id and `GENERATION` its current
+global heartbeat generation. `heartbeat status` on the new entry lists them under
+`previous_entry_producers` with the exact command, and both `--preflight` and the
+startup log say "run `heartbeat carry-entry`" while the previous entry holds a
+producer and the current one has none.
+
+In one transaction the carry:
+
+- refuses when the current entry already has its own producer or resource
+  account, when the generation differs, or when the previous producer holds a
+  pending or uncertain return or an unresolved execution. Reserved returns stay on
+  their own session and are never moved or replayed; resolve them first;
+- moves the producer, resource account, review contract, lane controls, window
+  renewal and production recovery receipts to the new session and rebinds entry,
+  session, native, binding and admission epoch to the new entry's current values;
+- keeps checks, `seen`, `workflow_after` and progress cursors, continuous mode,
+  resource accounting and the review contract and counters, and carries the
+  Matrix inbox cursor so the same originals are not read again;
+- validates the operating purpose against the new entry. A purpose original that
+  belongs to the previous session is cleared and reported (`purpose.state:
+  cleared`); a review purpose that does not validate keeps its contract and shows
+  `purpose_retired` until a new purpose is selected;
+- gives the carried control the next generation (keeping paused/running state),
+  and pauses the previous entry's control, so nothing stamped with an earlier
+  generation can be admitted on either entry;
+- leaves the previous record in place, stopped with `carried_to`, with its return
+  history. The new record shows the audit in `producer.carried_from` (old and new
+  session, generation, control generation, time, purpose outcome).
+
+A repeat after success reports `already_carried`. Rollback carries back the same
+way: restore the config, restart, then `heartbeat carry-entry NEW_SESSION
+GENERATION` from the previous entry; it reuses that entry's retained history.
+The carry is independent of the general harness (Codex or Claude). Not carried:
+Matrix requests and inbox rows retained under the previous session, and the
+mailbox observation cursor; they stay with that session.

@@ -41,7 +41,7 @@ pub(in crate::store) struct Activation {
     pub lane: HeartbeatLane,
     pub generation: u64,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LaneControl {
     pub paused: bool,

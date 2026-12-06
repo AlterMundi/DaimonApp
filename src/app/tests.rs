@@ -4864,6 +4864,223 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     assert_eq!(status["deliveries"][0]["phase"], "delivered");
 }
 
+/// After the general conversation moves to a new topic (a Claude-served
+/// general whose session keeps a retained Codex thread as its binding), the
+/// owner carries the heartbeat from the previous entry and the new entry's
+/// next check reaches the Claude general as one attributed delivery.
+#[cfg(unix)]
+#[tokio::test]
+async fn carried_heartbeat_reaches_the_claude_general_after_a_topic_cut_over() {
+    use crate::store::{HeartbeatCommand as H, HeartbeatLane};
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("general.sqlite");
+    let log = root.path().join("starts.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, r#"
+import json, sys
+log = sys.argv[1]
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(log, "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack == dict(ids, type="submission_decision", committed=True)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                      text="Reviewed heartbeat"))), flush=True)
+"#).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    let store = &app.shared.store;
+    store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    // The previous general entry, still holding the producer.
+    let previous = SessionKey::new(100, Some(55));
+    app.ensure_session(previous, 100).unwrap();
+    store
+        .set_session_codex_thread(previous, "previous-codex-thread")
+        .unwrap();
+    let source = crate::store::HeartbeatInboxSource {
+        source: crate::store::MatrixAuthor {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: "embodiment:source".into(),
+        },
+        channel_id: "tribe".into(),
+    };
+    let expiry = Utc::now().timestamp_millis() + 3_600_000;
+    store.heartbeat_control(100, previous, H::Pause).unwrap();
+    store
+        .heartbeat_control(
+            100,
+            previous,
+            H::ConfigureResources {
+                generation: 1,
+                contract: crate::store::HeartbeatResources {
+                    contract_id: uuid::Uuid::now_v7().to_string(),
+                    max_provider_attempts: 4096,
+                    provider_attempts_per_execution: 3,
+                    max_request_bytes: 1024 * 1024,
+                    execution_seconds: 90,
+                    expires_at_unix_ms: expiry,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .heartbeat_control(
+            100,
+            previous,
+            H::ConfigureProducer {
+                generation: 1,
+                contract: serde_json::from_value(json!({"interval_seconds":30,"max_checks":6,
+                    "expires_at_unix_ms":expiry,"matrix_replies":false,"matrix_inbox":source,
+                    "workflows":false}))
+                .unwrap(),
+            },
+        )
+        .unwrap();
+    store
+        .heartbeat_control(
+            100,
+            previous,
+            H::ResumeLane {
+                lane: HeartbeatLane::Messaging,
+                generation: 0,
+            },
+        )
+        .unwrap();
+    store
+        .heartbeat_control(100, previous, H::Resume { generation: 1 })
+        .unwrap();
+    let previous_id = store.get_session(previous).unwrap().unwrap().id;
+    let entry_id = store.get_session(entry).unwrap().unwrap().id;
+
+    // The new entry has none; status tells the owner what to run.
+    let status = stopping::command(&app, 100, "heartbeat status", None)
+        .await
+        .unwrap();
+    assert_eq!(status["producer"]["state"], "not_configured");
+    assert_eq!(
+        status["previous_entry_producers"][0]["action"],
+        format!("heartbeat carry-entry {previous_id} 2")
+    );
+    let carried = stopping::command(
+        &app,
+        100,
+        &format!("heartbeat carry-entry {previous_id} 2"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(carried["carry"]["state"], "carried");
+    assert_eq!(carried["producer"]["state"], "configured");
+    assert_eq!(carried["admission_paused"], false);
+    let repeat = stopping::command(
+        &app,
+        100,
+        &format!("heartbeat carry-entry {previous_id} 2"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeat["carry"]["state"], "already_carried");
+
+    // The new entry's check offers a fresh original; it reaches the Claude
+    // general once, through the same delivery sink as every other return.
+    let check = store.heartbeat_begin_check(100, entry).unwrap().unwrap();
+    assert!(check.matrix_inbox.is_some());
+    let selected = store
+        .matrix_inbox_selection(100, entry, source.source.clone(), &source.channel_id)
+        .unwrap();
+    let page = serde_json::from_value(json!({"schema":"daimon.matrix-inbox-page/v1",
+        "source":selected.owner,"channel_id":selected.channel,"after":selected.after,"next_cursor":1,
+        "items":[{"inbox_sequence":1,"message_id":uuid::Uuid::now_v7().to_string(),"message_hash":"b".repeat(64),
+            "author":{"being_ref":format!("dm:being:v1:{}","B".repeat(43)),"embodiment_id":"embodiment:peer"},
+            "thread_id":uuid::Uuid::now_v7().to_string(),"destination":null,"response_context":null,
+            "coordination":null,"text":"Fresh peer source","state":"available"}],
+        "page_full":false,"meaning":"Authenticated synthetic source; no model or execution grant"}))
+    .unwrap();
+    let dispatch = store
+        .heartbeat_finish_check(&check, Some(Ok((selected, page))))
+        .unwrap()
+        .unwrap();
+    assert_eq!(dispatch.entry, entry);
+    assert_eq!(dispatch.native, "retained-codex-thread");
+    assert!(
+        dispatch
+            .id
+            .starts_with(&format!("heartbeat:100:{entry_id}:"))
+    );
+    let delivery =
+        crate::store::general_delivery_id(dispatch.name, &dispatch.id, dispatch.attempts);
+    workflows::deliver(&app, dispatch).await.unwrap();
+    let mut record = None;
+    for _ in 0..200 {
+        record = store.general_delivery(&delivery).unwrap();
+        if record.as_ref().is_some_and(|r| r.phase == "delivered") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let record = record.unwrap();
+    assert_eq!(
+        record.phase,
+        "delivered",
+        "{:?} {}",
+        (record.local_turn, std::fs::read_to_string(&log).ok()),
+        stopping::command(&app, 100, "heartbeat status", None)
+            .await
+            .unwrap()
+    );
+    let starts: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["humanOriginal"], false);
+    assert_eq!(starts[0]["topicId"], entry_id.to_string());
+    assert!(
+        starts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("daimon.heartbeat-batch/v1")
+    );
+}
+
 /// A fresh Claude-served general (no Codex thread) gets a stable binding
 /// anchor at startup, takes Telegram text through its Claude route once per
 /// update, and echoes its own exchanges and duty deliveries with attribution.

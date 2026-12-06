@@ -353,6 +353,41 @@ impl From<&CodexConfig> for SessionDefaults {
 
 impl Store {
     /// Check the selected Reports reader without bootstrapping a journal writer.
+    /// Read-only preflight: a heartbeat producer left on a previous general
+    /// entry while the configured entry has none (after a topic_id cut-over).
+    pub(crate) fn preflight_heartbeat_carry(
+        config: &crate::config::Config,
+    ) -> Result<Option<String>> {
+        let Some(interaction) = &config.interaction else {
+            return Ok(None);
+        };
+        if !config.db_path.try_exists()? {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &config.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .context("Could not open the receiving journal read-only")?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let session: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3",
+                params![
+                    interaction.chat_id,
+                    interaction.topic_id,
+                    interaction.human_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(heartbeat::carry_hint_message(&heartbeat::carry_hint_on(
+            &conn,
+            interaction.human_id,
+            session,
+        )?))
+    }
+
     pub(crate) fn preflight_receiving(config: &crate::config::Config) -> Result<bool> {
         let Some(interaction) = &config.interaction else {
             return Ok(false);

@@ -165,6 +165,12 @@ pub(in crate::store) struct Parent {
     observation_renewal: Option<Value>,
     pub seen: BTreeMap<String, String>,
     pub native_returns: Vec<WorkflowReturn>,
+    /// Audit of an explicit owner carry from a previous integrating entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) carried_from: Option<Value>,
+    /// Set on the previous entry's record once its producer was carried away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::store) carried_to: Option<Value>,
 }
 
 const OFFER_ENVELOPE_BYTES: usize = 16384;
@@ -530,6 +536,8 @@ pub(in crate::store) fn configure_on(
             observation_renewal: None,
             seen: BTreeMap::new(),
             native_returns: vec![],
+            carried_from: None,
+            carried_to: None,
         },
     )
 }
@@ -604,7 +612,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"carried_from":p.carried_from,"carried_to":p.carried_to,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -638,16 +646,17 @@ fn unsubmitted_on(conn: &Connection, r: &WorkflowReturn) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.physical') IS NULL AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id],|row|row.get::<_,bool>(0))?)
 }
 fn pending(p: &Parent) -> bool {
-    p.native_returns.iter().any(|r| {
-        r.reported_revision.is_none()
-            && !matches!(
-                r.phase.as_str(),
-                "retired_unsent"
-                    | "attention_failed"
-                    | "attention_interrupted"
-                    | "accepted_terminal_unreviewed"
-            )
-    })
+    p.native_returns.iter().any(pending_return)
+}
+pub(super) fn pending_return(r: &WorkflowReturn) -> bool {
+    r.reported_revision.is_none()
+        && !matches!(
+            r.phase.as_str(),
+            "retired_unsent"
+                | "attention_failed"
+                | "attention_interrupted"
+                | "accepted_terminal_unreviewed"
+        )
 }
 
 /// A proved terminal physical execution is not proof of semantic review.

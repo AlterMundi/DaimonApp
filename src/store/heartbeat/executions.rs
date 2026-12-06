@@ -72,6 +72,14 @@ pub(in crate::store) fn recover_departed_collection_on(
 
 pub(super) fn selected(conn: &Connection, human: i64, entry: SessionKey) -> Result<Vec<Value>> {
     let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
+    selected_in(conn, human, session, entry)
+}
+fn selected_in(
+    conn: &Connection,
+    human: i64,
+    session: i64,
+    entry: SessionKey,
+) -> Result<Vec<Value>> {
     let mut q=conn.prepare("SELECT b.value FROM bot_state b JOIN turns t ON b.key='heartbeat_execution:'||t.id WHERE t.from_user_id=?2 AND ((t.session_id=?1 AND json_extract(b.value,'$.owner') IS NULL) OR (json_extract(b.value,'$.owner.entry.chat_id')=?3 AND json_extract(b.value,'$.owner.entry.thread_id')=?4)) ORDER BY t.id DESC LIMIT 18")?;
     q.query_map(
         params![session, human, entry.chat_id, entry.thread_id],
@@ -81,6 +89,17 @@ pub(super) fn selected(conn: &Connection, human: i64, entry: SessionKey) -> Resu
     .collect()
 }
 
+/// The same check for a session that may no longer be the configured entry.
+pub(super) fn unresolved_in(
+    conn: &Connection,
+    human: i64,
+    session: i64,
+    entry: SessionKey,
+) -> Result<bool> {
+    Ok(selected_in(conn, human, session, entry)?
+        .iter()
+        .any(|r| matches!(r["phase"].as_str(), Some("owned" | "stopping"))))
+}
 pub(super) fn unresolved_on(conn: &Connection, human: i64, entry: SessionKey) -> Result<bool> {
     Ok(selected(conn, human, entry)?
         .iter()

@@ -2,6 +2,7 @@
 use super::*;
 pub(in crate::store) mod lanes;
 pub use lanes::HeartbeatLane;
+mod carry;
 mod delegation;
 mod executions;
 pub(in crate::store) use delegation::{
@@ -15,6 +16,7 @@ mod reports;
 pub use reports::HeartbeatReportSource;
 mod resources;
 pub(in crate::store) mod review;
+pub(super) use carry::{hint_message as carry_hint_message, hint_on as carry_hint_on};
 pub(super) use executions::{claim_on as execution_claim_on, recover_departed_collection_on};
 pub use resources::HeartbeatResources;
 #[cfg(test)]
@@ -500,6 +502,13 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        // A cut-over entry without its own producer names the previous one.
+        let previous_entry =
+            if producer["state"] == "not_configured" || !producer["carried_to"].is_null() {
+                carry::hint_on(&conn, human, Some(session)).unwrap_or_default()
+            } else {
+                vec![]
+            };
         let renewal = renewal
             .as_deref()
             .map(serde_json::from_str::<Value>)
@@ -508,7 +517,7 @@ impl Store {
         Ok(
             json!({"schema":"telecodex.heartbeat-control/v1","admission_paused":control.paused,"generation":control.generation,"changed_at":control.changed_at,"lanes":lanes::status(&control),
             "controls":{"schema":"telecodex.heartbeat-controls/v1","conditional_global":true,"conditional_lane":true,"actions":["set_paused","set_lane_paused"],"configuration_activates":false},
-            "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false}),
+            "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"previous_entry_producers":previous_entry,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false}),
         )
     }
 }

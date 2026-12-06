@@ -213,6 +213,39 @@ fn key(s: &Selection) -> String {
         ]))
     )
 }
+/// Carry a producer's inbox frontier to a new integrating entry, so a carried
+/// heartbeat never reads (and offers) the same originals again. Returns the
+/// carried cursor, if the previous entry had one.
+pub(in crate::store) fn carry_cursor_on(
+    conn: &Connection,
+    human: i64,
+    from: (i64, &str, &str),
+    to: (i64, &str, &str),
+    source: &crate::store::HeartbeatInboxSource,
+) -> Result<Option<u64>> {
+    let selection = |(session, binding, epoch): (i64, &str, &str)| Selection {
+        human,
+        entry: SessionKey::new(0, None),
+        session,
+        binding: binding.into(),
+        epoch: epoch.into(),
+        native: String::new(),
+        owner: source.source.clone(),
+        channel: source.channel_id.clone(),
+        after: 0,
+    };
+    let (from, to) = (selection(from), selection(to));
+    let previous = cursor(conn, &from)?;
+    if previous == 0 {
+        return Ok(None);
+    }
+    let carried = previous.max(cursor(conn, &to)?);
+    conn.execute(
+        "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key(&to), carried.to_string()],
+    )?;
+    Ok(Some(carried))
+}
 fn author(value: &MatrixAuthor) -> Result<()> {
     MatrixDestination::Body {
         being_ref: value.being_ref.clone(),

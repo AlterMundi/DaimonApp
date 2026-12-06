@@ -456,6 +456,11 @@ impl App {
             if profile.general_claude(profile.entry()).is_some() {
                 store.general_binding_anchor(profile.entry())?;
             }
+            // After a topic_id cut-over the heartbeat stays on the previous
+            // entry until the owner carries it explicitly; say so at startup.
+            if let Ok(Some(hint)) = store.heartbeat_carry_hint(profile.human_id, profile.entry()) {
+                tracing::warn!("{hint}");
+            }
         }
         store.save_bot_state(
             "goal_recovery_backend",
