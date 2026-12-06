@@ -46,6 +46,7 @@ mod io;
 mod matrix;
 mod merging;
 mod model_selection;
+mod rollout_continuation;
 pub(crate) use model_selection::valid_model_label;
 mod late_originals;
 #[cfg(unix)]

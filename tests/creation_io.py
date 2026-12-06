@@ -600,6 +600,8 @@ if '--observe-models' in sys.argv:
 if '--observe-runtime' in sys.argv:
     print('{}')
     sys.exit(0)
+# Handshake markers live beside this fixture; the managed workspace is isolated per topic.
+MARK = Path(__file__).resolve().parent
 first = json.loads(sys.stdin.readline())
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
 harness, completion = sys.argv[2:4]
@@ -621,7 +623,7 @@ if harness == 'claude':
     if first['text'] == 'Handoff for the fresh session.':
         assert resume is None
         completion = 'Fresh session received the handoff.'
-        (Path(first['workspace']) / 'fresh-native-session').write_text(session)
+        (MARK / 'fresh-native-session').write_text(session)
     elif owner_moved:
         completion = 'Owner-configured Claude ran the moved topic.'
     elif first['text'] == 'Manage your own goal.':
@@ -637,6 +639,11 @@ if harness == 'claude':
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
         completion = f'Fixture ran {expected_model} for {first["text"]}'
+    elif '[Gateway recovery, not written by the paired human]' in first['text']:
+        # The one continuation of a cut turn resumes the same native session.
+        assert resume and 'Exit without a resident outcome.' not in first['text'], first
+        (MARK / 'rollout-continuation-resume').write_text(resume['sessionId'])
+        completion = 'Recovered the cut turn once.'
     else:
         assert resume is None and 'historySeed' not in first
 elif harness != 'qwen':
@@ -681,7 +688,7 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
     if harness == 'claude':
         assert first['progressStream'] and decision['progressStream']
         respond({'type':'native_progress','progress':{'kind':'tool','name':'FixturePrivateTool'}})
-        preview = Path(first['workspace']) / 'claude-tool-preview-observed'
+        preview = MARK / 'claude-tool-preview-observed'
         until = time.monotonic() + 12
         while not preview.is_file():
             assert time.monotonic() < until
@@ -690,28 +697,28 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
                  'text':'Claude is still working. <daimon-result>internal'}})
         cgroup = Path('/proc/self/cgroup')
         if cgroup.is_file():
-            (Path(first['workspace']) / 'native-cgroup').write_text(cgroup.read_text())
-        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
+            (MARK / 'native-cgroup').write_text(cgroup.read_text())
+        (MARK / 'native-pid').write_text(str(os.getpid()))
     if 'Restart the portable fixture on the same worker.' in first['text']:
-        (Path(first['workspace']) / 'native-pid').write_text(str(os.getpid()))
-        (Path(first['workspace']) / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
+        (MARK / 'native-pid').write_text(str(os.getpid()))
+        (MARK / 'native-cgroup').write_text(Path('/proc/self/cgroup').read_text())
     if callback_restart and 'Hold the controller reply before native write.' in first['text']:
         callback(1)
     if resident_steer:
         correction = json.loads(sys.stdin.readline())
         assert correction['type'] == 'steer' and correction['text'] == 'Correct the resident answer.'
-        (Path(first['workspace']) / 'resident-correction').write_text(correction['id'])
+        (MARK / 'resident-correction').write_text(correction['id'])
         if 'Acknowledge the correction before restart.' in first['text']:
             respond({'type':'steer_accepted','ids':[correction['id']]})
     if resident_steer and 'Accept a new correction after restart.' in first['text']:
         second_correction = json.loads(sys.stdin.readline())
         assert second_correction['type'] == 'steer' and second_correction['text'] == 'Correct the recovered answer.'
-        (Path(first['workspace']) / 'resident-later-correction').write_text(second_correction['id'])
+        (MARK / 'resident-later-correction').write_text(second_correction['id'])
         respond({'type':'native_progress','progress':{'kind':'draft',
                  'text':'Claude is still working. Resumed stream.'}})
     if interrupt_fixture:
         if 'Interrupt after restart.' in first['text']:
-            attachment = Path(first['workspace']) / 'resident-interrupt-attachment'
+            attachment = MARK / 'resident-interrupt-attachment'
             until = time.monotonic() + 14
             while not attachment.is_file():
                 assert time.monotonic() < until
@@ -721,8 +728,8 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
                      'text':'Claude is still working. Resumed stream.'}})
         assert decision['targetedInterrupt']
         assert json.loads(sys.stdin.readline()) == {**correlation, 'type':'interrupt'}
-        (Path(first['workspace']) / 'resident-native-interrupt').touch()
-    marker = Path(first['workspace']) / 'release-telegram-ingress-fixture'
+        (MARK / 'resident-native-interrupt').touch()
+    marker = MARK / 'release-telegram-ingress-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
@@ -754,13 +761,13 @@ if 'Hold the final for Telegram ingress projection.' in first['text']:
         respond({'type':'steer_result','ids':[item['id'] for item in (correction, second_correction) if item],
                  'text':None})
 if harness == 'antigravity' and first['text'] == 'Hold the active turn for one correction.':
-    marker = Path(first['workspace']) / 'release-antigravity-correction-fixture'
+    marker = MARK / 'release-antigravity-correction-fixture'
     until = time.monotonic() + 14
     while not marker.is_file():
         assert time.monotonic() < until, 'The native final was never released'
         time.sleep(0.03)
 if harness == 'antigravity' and 'Continue this topic from Conversation.' in first['text']:
-    release = Path(first['workspace']) / 'release-accepted-original-fixture'
+    release = MARK / 'release-accepted-original-fixture'
     until = time.monotonic() + 14
     while not release.is_file():
         assert time.monotonic() < until, 'The native final was never released'
@@ -1108,7 +1115,7 @@ timeout_seconds=5
                     "JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') WHERE s.update_id=?"
                 )
                 assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
-                assert not (working_directory / 'fresh-native-session').exists()
+                assert not (j.root / 'fresh-native-session').exists()
                 ready, _, _ = select([j.process.stdout, j.process.stderr], [], [], 1)
                 assert ready, 'Missing operator diagnostic'
                 logs = b''.join(os.read(stream.fileno(), 16384) for stream in ready).decode(errors='replace')
@@ -1116,7 +1123,7 @@ timeout_seconds=5
 
                 j.admit('/new', topic=77)
                 j.wait(lambda: j.has('The next message will start a fresh session', 77))
-                assert not (working_directory / 'fresh-native-session').exists()
+                assert not (j.root / 'fresh-native-session').exists()
                 j.admit('Handoff for the fresh session.', topic=77)
                 j.wait(lambda: j.has('Fresh session received the handoff.', 77))
                 [(new_native, new_generation)] = j.row(
@@ -1124,7 +1131,7 @@ timeout_seconds=5
                     "WHERE session_id=? AND status='completed' AND native_thread_id<>?",
                     (binding['conversation_id'], old_native),
                 )
-                assert new_native and new_native == (working_directory / 'fresh-native-session').read_text()
+                assert new_native and new_native == (j.root / 'fresh-native-session').read_text()
                 assert new_generation != old_generation
                 assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
                 print('PASS missing Claude session retains the original, explains /new, logs the reason, and starts fresh only on the later handoff')
@@ -1273,13 +1280,14 @@ timeout_seconds=5
             if resident_terminal:
                 import sqlite3
                 expected = 'cancelled' if resident_terminal == 'interrupted' else 'uncertain'
-                j.wait(lambda: j.instructions(77)[-1][1] == expected)
+                j.wait(lambda: any(row[1] == expected and json.loads(row[2]).get('local_turn') == local
+                                   for row in j.instructions(77)))
                 [(session_turn, terminal_status, cursor)] = j.row(
-                    'SELECT id,status,resident_output_cursor FROM turns WHERE session_id=?',
-                    (binding['conversation_id'],),
+                    'SELECT id,status,resident_output_cursor FROM turns WHERE id=?', (local,),
                 )
                 assert session_turn == local and terminal_status != 'running'
-                document = json.loads(j.instructions(77)[-1][2])
+                [document] = [json.loads(row[2]) for row in j.instructions(77)
+                              if json.loads(row[2]).get('local_turn') == local]
                 if resident_terminal == 'subscription_limited':
                     assert document['subscription_limit']['window'] == 'five_hour'
                     assert isinstance(document['subscription_limit']['resets_at'], int)
@@ -1306,6 +1314,24 @@ timeout_seconds=5
                         if resident_terminal == 'interrupted' else []
                     ), written
                 print(f'PASS Gateway settled resident {resident_terminal} on the original turn')
+                if resident_terminal == 'exited':
+                    continuation = ("SELECT i.id,i.phase,json_extract(i.doc,'$.native_thread') "
+                                    "FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id "
+                                    "WHERE s.channel='local-rollout-continuation'")
+                    j.wait(lambda: j.has('Recovered the cut turn once.', 77), seconds=30)
+                    [(next_id, next_phase, next_thread)] = j.row(continuation)
+                    assert next_phase == 'accepted' and next_thread == native_thread
+                    assert j.row("SELECT phase,json_extract(doc,'$.rollout_cut.claim'),"
+                                 "json_extract(doc,'$.rollout_cut.cause') FROM interaction_instructions "
+                                 "WHERE json_extract(doc,'$.local_turn')=?", (local,)) == [
+                        ('uncertain', next_id, 'resident_worker_exited')]
+                    assert j.row('SELECT count(*) FROM interaction_results WHERE local_turn=?', (local,)) == [(0,)]
+                    assert sum(source.get('message_thread_id') == 77 and
+                               'Recovered the cut turn once.' in source.get('text', '')
+                               for source, _ in j.messages) == 1
+                    __import__('time').sleep(2)
+                    assert len(j.row(continuation)) == 1
+                    print('PASS one attributed continuation resumed the cut native session; the original was not resent')
                 return
             j.wait(lambda: j.has(completion, 77))
             assert j.row("SELECT status,execution_harness FROM turns WHERE session_id=?",

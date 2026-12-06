@@ -189,6 +189,10 @@ pub(super) fn result_on(
         Some(author) if author["kind"] == super::late_originals::LATE_AUTHOR => {
             super::late_originals::late_packet_allowed_on(tx, &root, &author)?
         }
+        // A rollout continuation answers the cut original in its own topic.
+        Some(author) if author["kind"] == "rollout_continuation" => {
+            super::rollout_continuation::continuation_allowed_on(tx, &root, &author)?
+        }
         _ => false,
     };
     let (body, claim) = worker_result(text);

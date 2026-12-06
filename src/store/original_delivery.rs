@@ -101,6 +101,12 @@ impl Store {
                AND json_type(i.doc,'$.native_muse_command_id') IS NULL
                AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
+               -- An armed rollout fence deferred this original; the successor's
+               -- rollout requeue delivers it. Requeueing now would admit new work
+               -- into the Gateway replacement window the fence protects.
+               AND NOT (EXISTS(SELECT 1 FROM bot_state d WHERE d.key='portable_rollout_deferred:'||i.id)
+                    AND EXISTS(SELECT 1 FROM bot_state f WHERE f.key='portable_rollout'
+                        AND json_extract(f.value,'$.expires_at')>CAST(strftime('%s','now') AS INTEGER)))
              ORDER BY i.session_id,i.sequence LIMIT ?4",
             sources = super::routing::PAIRED_ORIGINAL_SOURCES,
             paired = super::routing::PAIRED_ORIGINAL,
