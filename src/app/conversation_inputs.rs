@@ -1024,14 +1024,8 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 &request.text,
                 &receiver.transport.source,
             )?;
-            if fresh && input.phase == "retained" && store.queue_portable_turn(&input)? {
-                let scheduled = app
-                    .worker_for(input.entry)
-                    .await
-                    .and_then(|worker| enqueue(app, &input, worker.sender));
-                if scheduled.is_err() {
-                    store.conversation_input_finish(human, &input.id)?;
-                }
+            if fresh && input.phase == "retained" && !steer_general(app, &input)? {
+                queue_portable(app, &input).await?;
             }
             return response(
                 app,
@@ -1142,6 +1136,95 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
 /// A Telegram text original in a Claude-served general takes the same Claude
 /// route as an app original. Its identity derives from the retained update,
 /// so a repeated update is the same original and never a second turn.
+/// Queue a retained portable original as its own next turn.
+async fn queue_portable(app: &App, input: &ConversationInput) -> Result<()> {
+    let store = &app.shared.store;
+    if store.queue_portable_turn(input)? {
+        let scheduled = app
+            .worker_for(input.entry)
+            .await
+            .and_then(|worker| enqueue(app, input, worker.sender));
+        if scheduled.is_err() {
+            store.conversation_input_finish(input.human, &input.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Offer a fresh portable original of a Claude-served general to its running
+/// turn, as Codex steers its general. False keeps the queued behavior: no
+/// running turn offered steering, or an earlier original still waits. A
+/// steer the worker proves unsent returns to the queue; one that may have
+/// reached the native session stays unconfirmed and is never resent.
+fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
+    if super::general::claude(&app.shared, input.entry).is_none() || !input.paired_actor {
+        return Ok(false);
+    }
+    let Some(active) = app
+        .shared
+        .general_steer
+        .lock()
+        .expect("general steer mutex poisoned")
+        .clone()
+    else {
+        return Ok(false);
+    };
+    let local = active.turn_id;
+    if !app.shared.store.portable_steer_begin(input, local)? {
+        return Ok(false);
+    }
+    let (send, receive) = oneshot::channel();
+    let shared = app.shared.clone();
+    let (id, human) = (input.id.clone(), input.human);
+    let packet = CodexSteerRequest {
+        tool_output: None,
+        observation: None,
+        images: vec![],
+        admission_check: Some(crate::codex::SteerInputAdmission::Sync(Arc::new(
+            move || shared.store.portable_steer_validate(human, &id, local),
+        ))),
+        client_message_id: Some(format!(
+            "{}{}",
+            super::foreground::GENERAL_HUMAN_STEER,
+            input.id
+        )),
+        text: input.text.clone(),
+        goal: None,
+        response: send,
+    };
+    if active.sender.send(packet).is_err() {
+        // The turn ended before the request reached it.
+        return Ok(!app.shared.store.portable_steer_known_unsent(input, local)?);
+    }
+    let (app, input) = (app.clone(), input.clone());
+    tokio::spawn(async move {
+        // The native receipt is recorded by the turn itself; a correction may
+        // wait for a tool boundary, so there is no local deadline.
+        let result: Result<()> = async {
+            match receive.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired)) => {
+                    let _ingress = app.shared.conversation_ingress.lock().await;
+                    if app
+                        .shared
+                        .store
+                        .portable_steer_known_unsent(&input, local)?
+                    {
+                        queue_portable(&app, &input).await?;
+                    }
+                    Ok(())
+                }
+                _ => app.shared.store.portable_steer_unconfirmed(&input, local),
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "General steer outcome retained without automatic replay");
+        }
+    });
+    Ok(true)
+}
+
 pub(super) async fn submit_general_telegram(
     app: &App,
     human: i64,

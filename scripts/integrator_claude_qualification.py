@@ -97,10 +97,19 @@ GATEWAY_DUTIES = {
         'tests': [],
         'paths': ['src/app/goals.rs command / portable_goal_unavailable']},
     'steer_interrupt': {
-        'status': 'gap',
-        'detail': 'run_portable_turn passes steering: None; follow-ups queue as next turns.',
-        'tests': [],
-        'paths': ['src/app/foreground.rs run_portable_turn', 'src/app/conversation_inputs.rs submit (steer)']},
+        'status': 'implemented',
+        'detail': 'When the worker negotiates steering, a paired human plain-text original (app or Telegram) and '
+                  'attributed non-heartbeat returns enter the running general turn through the steer admission '
+                  'and receipt journal (human priority kept); otherwise they queue as next turns. Heartbeat '
+                  'waits for idle. Proven-unsent steers requeue; uncertain ones are never resent.',
+        'tests': ['claude_general_takes_a_human_message_into_its_running_turn',
+                  'claude_general_takes_an_attributed_return_into_its_running_turn',
+                  'claude_general_queues_follow_ups_when_the_worker_offers_no_steering',
+                  'codex_general_keeps_its_own_steer_path_when_claude_is_configured'],
+        'paths': ['src/app/foreground.rs WorkerSteering::general / run_portable_turn',
+                  'src/app/foreground/general_delivery.rs run_general_delivery',
+                  'src/app/conversation_inputs.rs steer_general', 'src/app/general.rs steer_delivery',
+                  'src/store/general_deliveries.rs settle_general_steers_on']},
     'voice_and_files': {
         'status': 'gap',
         'detail': 'Voice and attachments to the general still select Codex; the Claude route takes text.',
@@ -355,10 +364,16 @@ def qualify(root, rust_results=None):
             'ready': not failures and all(r['status'] in ('ok', 'not_required') for r in results)}
 
 
+# Steering fixtures live with the other general-route fixtures in app::tests.
+STEER_FIXTURES = frozenset(GATEWAY_DUTIES['steer_interrupt']['tests'])
+
+
 def full_name(name):
     """Exact libtest path of a fixture."""
     if name.startswith(('one_attributed', 'a_restart')):
         return 'store::general_deliveries::tests::' + name
+    if name in STEER_FIXTURES:
+        return 'app::tests::' + name
     if name.startswith(('claude_general_', 'switching_the_general_')):
         return 'app::general_fixtures_tests::' + name
     return 'app::tests::' + name

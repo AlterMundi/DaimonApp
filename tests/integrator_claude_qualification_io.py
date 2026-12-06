@@ -27,15 +27,15 @@ class Qualification(unittest.TestCase):
             self.assertLessEqual(seed['seed_bytes'], seed['bound'])
             self.assertTrue(seed['ok_with_observer_card'] and seed['placed_before_original'])
             for duty in ('entry_routing', 'fresh_binding_anchor', 'mailbox_intake', 'mandatory_echo',
-                         'heartbeat_attention', 'controller', 'returns_to_general'):
+                         'heartbeat_attention', 'controller', 'returns_to_general', 'steer_interrupt'):
                 self.assertEqual(status[duty], ('implemented', False), duty)
-            for duty in ('goal_controls', 'steer_interrupt', 'voice_and_files'):
+            for duty in ('goal_controls', 'voice_and_files'):
                 self.assertEqual(status[duty], ('gap', False), duty)
             self.assertEqual(status['observer_card_for_entry'], ('not_required', False))
             tests = {d['duty']: d['evidence']['tests'] for d in result['duties'] if d['duty'] in status
                      and isinstance(d['evidence'], dict) and 'tests' in d['evidence']}
             self.assertTrue(all(tests[d] for d in ('entry_routing', 'returns_to_general', 'mandatory_echo',
-                                                   'heartbeat_attention', 'mailbox_intake')))
+                                                   'heartbeat_attention', 'mailbox_intake', 'steer_interrupt')))
             self.assertIn('switching_the_general_back_to_codex_keeps_heartbeat_on_codex',
                           tests['heartbeat_attention'])
             self.assertFalse(result['ready'])
