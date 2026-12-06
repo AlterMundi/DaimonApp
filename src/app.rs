@@ -2597,7 +2597,30 @@ impl App {
         user_id: i64,
         template: &crate::models::SessionRecord,
     ) -> Result<()> {
+        if let Some(root) = self.managed_topic_workspace_root(key.chat_id, user_id)? {
+            let title = template.session_title.as_deref().unwrap_or("Topic");
+            let folder = self.allocate_topic_workspace(&root, title, key, user_id)?;
+            let mut isolated = template.clone();
+            isolated.cwd = folder.clone();
+            return self.initialize_topic_session_with_folder(
+                key,
+                user_id,
+                &isolated,
+                Some(&folder),
+                None,
+            );
+        }
         self.initialize_topic_session_with_folder(key, user_id, template, None, None)
+    }
+
+    fn managed_topic_workspace_root(&self, chat: i64, human: i64) -> Result<Option<PathBuf>> {
+        self.shared
+            .config
+            .interaction
+            .as_ref()
+            .filter(|profile| profile.chat_id == chat && profile.human_id == human)
+            .map(creation::managed_workspace_root)
+            .transpose()
     }
 
     fn initialize_topic_session_with_folder(
@@ -2632,6 +2655,12 @@ impl App {
             if destination.cwd != self.shared.session_defaults.cwd && destination.cwd != folder {
                 inherited.cwd = destination.cwd.clone();
             }
+            let cwd = Self::validate_independent_topic_workspace(&inherited.cwd)?;
+            anyhow::ensure!(
+                cwd.starts_with(folder),
+                "Destination directory must be inside its topic workspace"
+            );
+            inherited.cwd = cwd;
             self.shared.store.apply_new_topic_folder_template(
                 key,
                 &inherited,
@@ -2700,6 +2729,7 @@ impl App {
         {
             anyhow::bail!("Enable Telegram topics before using /fork");
         }
+        self.managed_topic_workspace_root(target, user.tg_user_id)?;
         let operation = uuid::Uuid::now_v7().to_string();
         self.shared.store.audit(Some(user.tg_user_id), "fork_requested",
             serde_json::json!({"operation":operation,"parent":parent,"source_chat":message.chat.id,"source_topic":message.message_thread_id,"title":title}))?;
@@ -2981,13 +3011,7 @@ impl App {
         let topic_name = title
             .map(str::to_string)
             .unwrap_or_else(|| format!("Telecodex {}", Utc::now().format("%Y-%m-%d %H:%M:%S")));
-        let workspace_profile = self.shared.config.interaction.as_ref().filter(|profile| {
-            profile.human_id == user.tg_user_id && profile.chat_id == target_chat_id
-        });
-        let workspace_root = workspace_profile
-            .and_then(|profile| profile.topic_workspace_root.as_deref())
-            .map(Self::validate_independent_topic_workspace)
-            .transpose()?;
+        let workspace_root = self.managed_topic_workspace_root(target_chat_id, user.tg_user_id)?;
         if workspace_root.is_some() && update.is_none() {
             self.send_plain_status(
                 message.chat.id,
@@ -3027,10 +3051,10 @@ impl App {
             }
             return Ok(());
         }
-        let workspace = workspace_profile
-            .and_then(|profile| profile.independent_topic_workspace.as_deref())
-            .map(Self::validate_independent_topic_workspace)
-            .transpose()?;
+        anyhow::ensure!(
+            workspace_root.is_none(),
+            "Managed topic creation requires a retained direct Telegram command"
+        );
         let topic = self
             .create_catalogued_topic(target_chat_id, &topic_name)
             .await
@@ -3040,9 +3064,6 @@ impl App {
         template.session_title = Some(topic.name.clone());
         template.codex_thread_id = None;
         template.force_fresh_thread = true;
-        if let Some(workspace) = workspace {
-            self.apply_independent_topic_workspace(&mut template, workspace);
-        }
         self.initialize_topic_session(session_key, user.tg_user_id, &template)?;
         self.send_status(
             target_chat_id,

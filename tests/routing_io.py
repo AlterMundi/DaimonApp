@@ -51,9 +51,15 @@ class Routing(Goals):
             self.wait(lambda: self.has('Initial goal turn delivered.', topic))
             self.idle()
         self.stop()
+        # Managed creation requires an isolated permanent workspace root (13918ed7).
+        root_line = ''
+        if getattr(self, 'managed_workspace_root', False):
+            folders = self.root / 'managed-conversation-folders'
+            folders.mkdir(mode=0o700, exist_ok=True)
+            root_line = 'topic_workspace_root=' + json.dumps(str(folders)) + '\n'
         with self.config.open('a') as f:
             f.write(f'''\n[interaction]
-human_id=100
+{root_line}human_id=100
 chat_id=100
 topic_id=1
 telegram_ingress={str(telegram_ingress).lower()}

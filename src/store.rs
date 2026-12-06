@@ -1205,6 +1205,10 @@ impl Store {
         expected_cwd: &Path,
         creation: Option<&str>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            template.cwd.starts_with(folder),
+            "Destination directory must be inside its topic workspace"
+        );
         self.apply_template(
             key,
             template,

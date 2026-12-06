@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["codex","antigravity","claude","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
+    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["codex","claude"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +37,33 @@ pub(super) fn rejection(error: &anyhow::Error) -> Option<Value> {
         "kind":"creation_rejected","code":e.0,"stage":"before_intent",
         "message":e.1,"effect":"This call made no creation intent or topic mutation. Inspect creation_status for this original before correcting arguments; a prior or concurrent call may still exist."
     }))
+}
+
+pub(super) fn managed_workspace_root(
+    cfg: &crate::interaction::InteractionConfig,
+) -> Result<PathBuf> {
+    let root = cfg
+        .topic_workspace_root
+        .as_deref()
+        .ok_or(PreflightRejection(
+            "topic_workspace_root_required",
+            "Configure a permanent workspace root before creating a conversation.",
+        ))?;
+    App::validate_independent_topic_workspace(root)
+}
+
+fn require_isolated_empty_profile(harness: crate::execution::Harness) -> Result<()> {
+    anyhow::ensure!(
+        matches!(
+            harness,
+            crate::execution::Harness::Claude | crate::execution::Harness::Codex
+        ),
+        PreflightRejection(
+            "fixed_topic_workspace_unavailable",
+            "This worker requires a fixed directory. It cannot create a conversation with a separate workspace.",
+        )
+    );
+    Ok(())
 }
 
 pub(super) fn empty_workspace(
@@ -385,6 +412,7 @@ async fn create_selected(
         context["owner_direct_channel"] = json!(channel);
     }
     if let Some(selection) = &args.empty_profile {
+        require_isolated_empty_profile(selection.harness)?;
         context["empty_profile"] = serde_json::to_value(selection)?;
         if selection.harness == crate::execution::Harness::Codex {
             validate_empty_codex(shared, &cfg, selection).await?;
@@ -397,18 +425,11 @@ async fn create_selected(
             .store
             .interaction_find_creation_for_input(key, human, args.input_ref.clone())?
     {
-        for field in ["independent_workspace", "topic_workspace_root"] {
-            if let Some(workspace) = retained["intent"]["context"].get(field) {
-                context[field] = workspace.clone();
-            }
+        if let Some(root) = retained["intent"]["context"].get("topic_workspace_root") {
+            context["topic_workspace_root"] = root.clone();
         }
-    } else if let Some(root) = &cfg.topic_workspace_root {
-        context["topic_workspace_root"] = json!(App::validate_independent_topic_workspace(root)?);
-    } else if args.empty_profile.is_none()
-        && let Some(workspace) = &cfg.independent_topic_workspace
-    {
-        let path = App::validate_independent_topic_workspace(workspace)?;
-        context["independent_workspace"] = json!(path);
+    } else {
+        context["topic_workspace_root"] = json!(managed_workspace_root(&cfg)?);
     }
     if interview {
         context = bound_interview_context(context)?;
@@ -499,6 +520,9 @@ async fn execute_claimed(
     };
     let empty: Option<EmptyTopicProfile> =
         serde_json::from_value(intent["context"]["empty_profile"].clone())?;
+    if let Some(selected) = &empty {
+        require_isolated_empty_profile(selected.harness)?;
+    }
     let empty_cwd = empty
         .as_ref()
         .filter(|selection| selection.harness.is_portable())
@@ -511,15 +535,11 @@ async fn execute_claimed(
             Ok::<_, anyhow::Error>(cwd)
         })
         .transpose()?;
-    let root = retained_workspace("topic_workspace_root")?;
-    let workspace = retained_workspace("independent_workspace")?;
+    let root = retained_workspace("topic_workspace_root")?
+        .context("Creation requires a retained topic workspace root")?;
     let empty_codex = empty
         .as_ref()
         .is_some_and(|selection| selection.harness == crate::execution::Harness::Codex);
-    anyhow::ensure!(
-        !empty_codex || root.is_some(),
-        "Empty Codex topic requires a retained permanent workspace root"
-    );
     let topic = if operation["phase"] == "prepared" && !shared.config.telegram.enabled {
         let reserved = super::routing::profile(shared)?
             .targets
@@ -560,13 +580,8 @@ async fn execute_claimed(
     template.force_fresh_thread = true;
     template.session_title = Some(name.into());
     let target = SessionKey::new(key.chat_id, Some(topic));
-    let folder = root
-        .as_deref()
-        .map(|root| app.allocate_topic_workspace(root, name, target, human))
-        .transpose()?;
-    if let Some(workspace) = folder.clone().or(workspace) {
-        app.apply_independent_topic_workspace(&mut template, workspace);
-    }
+    let folder = app.allocate_topic_workspace(&root, name, target, human)?;
+    app.apply_independent_topic_workspace(&mut template, folder.clone());
     if let Some(profile) = empty.as_ref().filter(|_| empty_codex) {
         // This is a new, owner-selected template. It inherits no source model profile.
         template.key = target;
@@ -581,16 +596,9 @@ async fn execute_claimed(
         template.service_tier = None;
         template.collaboration_mode = None;
     }
-    if let Some(cwd) = empty_cwd {
-        // Claude accepts an owner-selected workspace per turn. Keep the
-        // directory of a newly allocated topic from its first native write.
-        if empty
-            .as_ref()
-            .is_none_or(|selection| selection.harness != crate::execution::Harness::Claude)
-            || folder.is_none()
-        {
-            app.apply_independent_topic_workspace(&mut template, cwd);
-        }
+    if empty_cwd.is_some() {
+        // The worker profile establishes authority and model defaults. The
+        // fresh native session starts in the destination's own directory.
         template.session_prompt = None;
     }
     if intent["context"]["purpose"] == "interview" {
@@ -599,7 +607,7 @@ async fn execute_claimed(
             template.session_prompt.as_deref().unwrap_or_default()
         ));
     }
-    app.initialize_topic_session_with_folder(target, human, &template, folder.as_deref(), None)?;
+    app.initialize_topic_session_with_folder(target, human, &template, Some(&folder), None)?;
     if let Some(empty) = empty {
         let binding = shared
             .store
@@ -1197,6 +1205,29 @@ pub(super) fn workspace_for_topic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_creation_cannot_select_a_shared_fallback_or_fixed_worker() {
+        use crate::execution::Harness;
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 1,
+            "independent_topic_workspace": root.path()
+        }))
+        .unwrap();
+        assert!(managed_workspace_root(&cfg).is_err());
+        cfg.topic_workspace_root = Some(root.path().to_owned());
+        assert_eq!(
+            managed_workspace_root(&cfg).unwrap(),
+            root.path().canonicalize().unwrap()
+        );
+        for harness in [Harness::Antigravity, Harness::Qwen, Harness::MiniMax] {
+            assert!(require_isolated_empty_profile(harness).is_err());
+        }
+        for harness in [Harness::Claude, Harness::Codex] {
+            assert!(require_isolated_empty_profile(harness).is_ok());
+        }
+    }
 
     #[cfg(unix)]
     #[test]
