@@ -1028,45 +1028,18 @@ impl App {
                 .as_ref()
                 .is_some_and(|cfg| cfg.human_id == from.id)
         {
-            match general::telegram_goal(&self.shared, topic_key, text) {
-                Some(general::TelegramGoal::Forward(goal)) => {
-                    // The human's own /goal overrides any goal a session set.
-                    if let Some(argument) = goal.strip_prefix("/goal ") {
-                        session_goal::record_human(
-                            &self.shared,
-                            topic_key,
-                            session_goal::human_action(argument),
-                        );
-                    }
-                    conversation_inputs::submit_general_telegram(
-                        self,
-                        from.id,
-                        update.update_id,
-                        &goal,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                Some(general::TelegramGoal::Unsupported) => {
-                    self.send_plain_status(
-                        message.chat.id,
-                        message.message_thread_id,
-                        general::TELEGRAM_GOAL_UNSUPPORTED,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                None if !text.trim_start().starts_with('/') => {
-                    conversation_inputs::submit_general_telegram(
-                        self,
-                        from.id,
-                        update.update_id,
-                        text,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                None => {}
+            // Boxed: keeps this large update future's own frame unchanged.
+            if Box::pin(general::take_telegram(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                update.update_id,
+                text,
+            ))
+            .await?
+            {
+                return Ok(());
             }
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {

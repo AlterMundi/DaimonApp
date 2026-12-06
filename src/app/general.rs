@@ -70,6 +70,45 @@ pub(super) fn telegram_goal(
     )
 }
 
+/// Take a paired human's direct Telegram text in a Claude-served general:
+/// ordinary text and `/goal` go to its Claude route. `false` leaves the
+/// message to the existing handlers.
+pub(super) async fn take_telegram(
+    app: &App,
+    message: &crate::telegram::Message,
+    human: i64,
+    key: SessionKey,
+    update: i64,
+    text: &str,
+) -> Result<bool> {
+    match telegram_goal(&app.shared, key, text) {
+        Some(TelegramGoal::Forward(goal)) => {
+            // The human's own /goal overrides any goal a session set.
+            if let Some(argument) = goal.strip_prefix("/goal ") {
+                super::session_goal::record_human(
+                    &app.shared,
+                    key,
+                    super::session_goal::human_action(argument),
+                );
+            }
+            super::conversation_inputs::submit_general_telegram(app, human, update, &goal).await?;
+        }
+        Some(TelegramGoal::Unsupported) => {
+            app.send_plain_status(
+                message.chat.id,
+                message.message_thread_id,
+                TELEGRAM_GOAL_UNSUPPORTED,
+            )
+            .await?;
+        }
+        None if !text.trim_start().starts_with('/') => {
+            super::conversation_inputs::submit_general_telegram(app, human, update, text).await?;
+        }
+        None => return Ok(false),
+    }
+    Ok(true)
+}
+
 pub(super) const TELEGRAM_GOAL_UNSUPPORTED: &str = "Pause and resume aren't available in this conversation yet, and a goal condition is limited to 4000 characters. Use /goal to see the goal, /goal <condition> to set it, or /goal clear to end it.";
 
 /// Bounded native readiness of the general for model-free schedulers: the
