@@ -156,6 +156,13 @@ Telegram original. Gateway requires a terminal, matching broker journal with
 no second input and no native acceptance receipt. It keeps that failed attempt
 and uses the ordinary same-session recovery writer to submit the original once.
 
+If a Claude permission prompt blocks the composer, the adapter leaves the
+original queued before release. For an older worker that already tried to
+write a draft, `input reconcile-claude-console-draft INSTRUCTION` requires
+the exact retired broker journal to show that the worker stopped before
+pressing Enter, with no native acceptance or additional writes. Reconcile
+the affected originals before recovering them in their original order.
+
 When a retired Claude console command closed while its only correction was
 still being incorporated, the local owner can use
 `input recover-claude-console-correction INSTRUCTION`. The broker must

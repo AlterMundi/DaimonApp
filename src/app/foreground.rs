@@ -2265,6 +2265,7 @@ pub(super) async fn recover_unreleased_claude_console(
     app: &super::App,
     human: i64,
     id: &str,
+    draft_only: bool,
 ) -> Result<Value> {
     let store = &app.shared.store;
     let cfg = super::routing::profile(&app.shared)?;
@@ -2289,16 +2290,19 @@ pub(super) async fn recover_unreleased_claude_console(
         "Console topic or body binding changed"
     );
     let (attempt, _) = store.claude_console_recovery_binding(&input, local)?;
-    resident::verify_unreleased_console_original(
-        worker
-            .resident_worker
-            .as_ref()
-            .context("Resident console is unavailable")?,
-        attempt,
-        id,
-        native,
-    )?;
-    store.reconcile_unreleased_claude_console(&input, local, attempt)?;
+    let config = worker
+        .resident_worker
+        .as_ref()
+        .context("Resident console is unavailable")?;
+    if draft_only {
+        resident::verify_console_draft_not_submitted(config, attempt, id, native)?;
+    } else {
+        resident::verify_unreleased_console_original(config, attempt, id, native)?;
+    }
+    store.reconcile_unreleased_claude_console(&input, local, attempt, draft_only)?;
+    if draft_only {
+        return Ok(json!({"instruction":id,"phase":"retained_unsent","previous_attempt":attempt}));
+    }
     let (recovered, phase) = super::routing::recover_retained_telegram(app, human, id).await?;
     Ok(json!({"recovered":recovered,"phase":phase,"previous_attempt":attempt}))
 }

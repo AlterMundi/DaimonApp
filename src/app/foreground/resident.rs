@@ -171,6 +171,38 @@ pub(super) fn verify_late_command_correction(
 }
 
 /// The resident console never writes an original before a committed decision.
+pub(super) fn verify_console_draft_not_submitted(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    original: &str,
+    native: &str,
+) -> Result<()> {
+    let (input, output) = retired_console_frames(config, attempt, original)?;
+    let ([start, decision], [prepared, result]) = (input.as_slice(), output.as_slice()) else {
+        anyhow::bail!("Console draft attempt includes other activity");
+    };
+    ensure!(
+        start["type"] == "start"
+            && start["humanOriginal"] == true
+            && start["nativeGoalCommand"] != true
+            && start["resume"]["sessionId"] == native
+            && start["resume"]["scope"].is_string()
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && result["type"] == "outcome"
+            && result["outcome"]
+                == json!({
+                    "phase":"uncertain","sessionId":native,
+                    "reason":"console_draft_unconfirmed","steerSubmitted":[]
+                }),
+        "Console receipt does not prove the draft was held before Enter"
+    );
+    Ok(())
+}
+
+/// The resident console never writes an original before a committed decision.
 pub(super) fn verify_unreleased_console_original(
     config: &ResidentWorkerConfig,
     attempt: uuid::Uuid,
