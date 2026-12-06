@@ -98,6 +98,7 @@ pub(crate) use routed_portable::{ConsoleTerminalReceipt, ConsoleUnansweredReceip
 pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
+mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
 mod workflows;
@@ -436,6 +437,7 @@ impl Store {
         store.init_interaction_creation()?;
         store.init_routing()?;
         store.init_session_requests()?;
+        store.init_team_board()?;
         store.init_workflows()?;
         store.init_workflow_returns()?;
         store.init_delivery_audiences()?;

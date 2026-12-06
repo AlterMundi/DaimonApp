@@ -83,6 +83,7 @@ mod session_requests;
 mod steer_modes;
 mod stopping;
 mod support;
+mod team_board;
 mod telegram_ingress;
 mod topic_publications;
 mod tribu;

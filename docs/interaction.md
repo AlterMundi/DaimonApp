@@ -2304,6 +2304,24 @@ an ID or turning the correction into a new task. Existing native conversations
 can discover this operation through the stable controller's `capabilities` call.
 
 
+## Team board
+
+Work sessions of one paired human share a durable team board through the same
+`interaction_controller` envelope on every harness (Codex dynamic tool, Claude
+and ACP MCP). It provides the claim semantics of Claude Code agent teams without a
+harness flag: `team_tasks`, `team_task`, `team_task_create`, `team_task_claim`,
+`team_task_update`, and for the integrating entry `team_task_release`.
+
+Creation names an accepted input of the calling execution as
+`parent_instruction`, so each task traces to a human request; it starts no work.
+Ids increase per board and are never reused. A claim is atomic and refuses
+`blocked`, `already_claimed`, `already_resolved`, `agent_busy` (opt-in) and
+`task_not_found`. Only the owner settles a task, with the exact revision and a
+bounded result; the owner or the integrating entry may release it to pending, and
+`team_task_release` returns every open task of a stopped or redirected session.
+At most 64 tasks are open per board. Board state is session-authored coordination
+evidence, never a human instruction, an approval or proof of completed work.
+
 ## Switching between web and direct conversations
 
 Conversation gives the active native turn first opportunity to steer. An
