@@ -308,6 +308,26 @@ class Console:
                 time.sleep(.07)
         self.key("Enter")
 
+    def launched_system_options(self):
+        """Live readback of the running Claude process's system prompt
+        options, read from its argv: the pane's shell runs it through
+        `env -i`, which execs Claude. None when the process is unreadable."""
+        result = self.tmux("display-message", "-p", "-t", "main", "#{pane_pid}", check=False, capture=True)
+        shell = result.stdout.strip()
+        if result.returncode != 0 or not shell.isdecimal():
+            return None
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                if _proc_stat(int(entry))[0] != int(shell):
+                    continue
+                argv = [part.decode() for part in Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")[:-1]]
+            except (OSError, ValueError, IndexError, UnicodeDecodeError):
+                continue
+            return system_options_in(argv)
+        return None
+
     def running_session(self):
         try:
             return self.session_file().read_text().strip() if self.server_alive() else None
@@ -1123,6 +1143,34 @@ def system_prompt_options(start, binary):
                 *(["--append-system-prompt", instructions] if instructions else [])]
     parts = [part for part in (identity, instructions) if part]
     return ["--append-system-prompt", "\n\n".join(parts)] if parts else []
+
+
+SYSTEM_PROMPT_FLAGS = ("--system-prompt", "--append-system-prompt")
+
+
+def system_options_in(argv):
+    """The system prompt flags and their values in a Claude command line."""
+    found, index = {}, 0
+    while index < len(argv) - 1:
+        if argv[index] in SYSTEM_PROMPT_FLAGS:
+            found[argv[index]] = argv[index + 1]
+            index += 2
+        else:
+            index += 1
+    return found
+
+
+def standing_identity_stale(launched, start, binary):
+    """Whether a running console was started without the standing identity at
+    the rank this turn selects. Claude reads its system prompt only at start
+    and a console outlives Gateway rollouts and identity revisions, so the
+    worker reads the running process back instead of trusting its launch."""
+    identity = start.get("standingIdentity")
+    if launched is None or not isinstance(identity, str) or not identity.strip():
+        return False
+    if start.get("standingIdentityFirst") is True:
+        return launched.get("--system-prompt") != cmw.identity_first_prompt(identity, binary)
+    return "--system-prompt" in launched or not launched.get("--append-system-prompt", "").startswith(identity)
 
 
 def adapter_link(state):
@@ -2116,11 +2164,18 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     packet = command if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
+    # An idle resident console started with another standing identity (an
+    # earlier revision or rank) restarts on the same transcript.
+    readback = getattr(console, "launched_system_options", None)
+    identity_stale = (readback is not None and bool(profile.get("binary")) and console.server_alive()
+                      and not console.working()
+                      and standing_identity_stale(readback(), start, profile["binary"]))
+
     resumed = start.get("resume") if isinstance(start.get("resume"), dict) else {}
     quota_resume = resumed.get("quotaBoundary") is True and resumed.get("sessionId") == native and not command_turn
 
     try:
-        if ((start.get("ownerAccountContinuation") is True and start.get("accountRestart", True)) or restart
+        if ((start.get("ownerAccountContinuation") is True and start.get("accountRestart", True)) or restart or identity_stale
                 or console_workspace(console) not in (None, workspace) or console.running_session() != native or not console.owned_server()):
             trust_workspace(config, workspace)
             launch = launch_command(profile, native, transcript.exists(), console.state, start)

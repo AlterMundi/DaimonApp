@@ -1832,6 +1832,131 @@ class ConsoleEntryProfile(unittest.TestCase):
                 load(strictMcpConfig="yes")
 
 
+class ConsoleStandingIdentityReadback(unittest.TestCase):
+    """A resident console outlives identity revisions; the worker reads the
+    running Claude process back and restarts an idle stale one."""
+
+    def test_stale_identity_is_read_from_the_running_command_line(self):
+        console = load_console()
+        binary = "/nonexistent/claude"
+        first = dict(standingIdentity="Current identity.\n", standingIdentityFirst=True)
+        appended = dict(standingIdentity="Current identity.\n")
+        launched = console.system_options_in(
+            ["claude", "--resume", "x", *console.system_prompt_options(dict(first, sessionInstructions="Topic."), binary),
+             "--effort", "high"])
+        self.assertEqual(set(launched), {"--system-prompt", "--append-system-prompt"})
+        self.assertFalse(console.standing_identity_stale(launched, first, binary))
+        # Session instructions may vary by turn kind; only the identity decides.
+        self.assertFalse(console.standing_identity_stale(launched, dict(first, sessionInstructions="Other."), binary))
+        old_first = console.system_options_in(console.system_prompt_options(
+            dict(first, standingIdentity="Previous identity.\n"), binary))
+        self.assertTrue(console.standing_identity_stale(old_first, first, binary))
+        # Started at the append rank before identity first was selected.
+        old_rank = console.system_options_in(console.system_prompt_options(appended, binary))
+        self.assertTrue(console.standing_identity_stale(old_rank, first, binary))
+        self.assertFalse(console.standing_identity_stale(old_rank, appended, binary))
+        self.assertTrue(console.standing_identity_stale(launched, appended, binary))
+        self.assertTrue(console.standing_identity_stale({}, first, binary))
+        # Unreadable process or no identity selected: never restart for it.
+        self.assertFalse(console.standing_identity_stale(None, first, binary))
+        self.assertFalse(console.standing_identity_stale(old_first, {}, binary))
+
+    def run_resident(self, launched_identity, working=False):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, config, workspace = map(Path, sys.argv[2:5])
+native, launched_identity, working = sys.argv[5], sys.argv[6], sys.argv[7] == "1"
+binary = "/nonexistent/claude"
+worker.cmw.account_verified = lambda *_: True
+worker.trust_workspace = lambda *_: None
+events = []
+worker.launch_command = lambda profile, native, resume, *_: events.append(["launch", native, resume]) or ["claude"]
+(state / "workspace").write_text(str(workspace))
+transcript = worker.cmw.workspace_transcript(config, str(workspace), native)
+
+def paste(packet):
+    root, answer, summary = [str(uuid4()) for _ in range(3)]
+    rows = [
+        dict(type="user", uuid=root, message={"content": packet}),
+        dict(type="assistant", uuid=answer, parentUuid=root,
+             message={"content": "Native answer", "stop_reason": "end_turn"}),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
+             preventedContinuation=False),
+        dict(type="system", subtype="turn_duration", parentUuid=summary),
+    ]
+    with transcript.open("a") as out:
+        out.write("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+
+def readback():
+    events.append(["readback"])
+    return worker.system_options_in(worker.system_prompt_options(
+        dict(standingIdentity=launched_identity, standingIdentityFirst=True), binary))
+console = SimpleNamespace(state=state, owned_server=lambda: True,
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True, working=lambda: working,
+                          stop=lambda: events.append(["stop"]),
+                          start=lambda command, workspace, env: events.append(["start", workspace]),
+                          ready=lambda **_: True, launched_system_options=readback,
+                          session_file=lambda: state / "native-session")
+start_frame = worker.cmw.frame(3)
+coordinates = {key: start_frame[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope", str(config), {}, start_frame,
+                coordinates, outcome, console, False, None)
+(state / "events.json").write_text(json.dumps(events))
+"""
+        with TemporaryDirectory(prefix="claude-console-identity-") as root:
+            base = Path(root)
+            state, config, workspace = base / "state", base / "config", base / "workspace"
+            for path in (state, config, workspace):
+                path.mkdir()
+            native = str(uuid4())
+            project = config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(workspace))
+            project.mkdir(parents=True)
+            (project / (native + ".jsonl")).write_text(json.dumps({"sessionId": native, "type": "user"}) + "\n")
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            child = subprocess.Popen(
+                ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(workspace),
+                 native, launched_identity, "1" if working else "0"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()),
+                                     text="Fixture original", humanOriginal=True, workspace=str(workspace),
+                                     standingIdentity="Current identity.\n", standingIdentityFirst=True,
+                                     resume={"sessionId": native, "scope": "a" * 64}))
+                    prepared = read(child)
+                    self.assertEqual(prepared["nativeSessionId"], native)
+                    send(child, dict(**coords, type="submission_decision", committed=True))
+                    self.assertEqual(read(child)["outcome"],
+                                     dict(phase="completed", sessionId=native, text="Native answer", steerSubmitted=[]))
+                    self.assertEqual(child.wait(timeout=4), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            return native, str(workspace), json.loads((state / "events.json").read_text())
+
+    def test_idle_console_with_a_previous_identity_restarts_on_the_same_transcript(self):
+        native, workspace, events = self.run_resident("Previous identity.\n")
+        self.assertEqual(events, [["readback"], ["launch", native, True], ["start", workspace]])
+
+    def test_console_with_the_selected_identity_is_reused(self):
+        _, _, events = self.run_resident("Current identity.\n")
+        self.assertEqual(events, [["readback"]])
+
+    def test_busy_console_is_not_restarted_for_its_identity(self):
+        _, _, events = self.run_resident("Previous identity.\n", working=True)
+        self.assertEqual(events, [])
+
+
 class ConsoleQuota(unittest.TestCase):
     def test_detects_live_permission_modal_without_matching_plain_chat(self):
         console = load_console()

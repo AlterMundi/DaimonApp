@@ -232,6 +232,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     const completed = await run({});
     assert.equal(completed.phase, 'completed', completed.reason);
     assert.equal(completed.standingIdentitySha256, createHash('sha256').update(identity).digest('hex'));
+    // Muse keeps the settings text without its trailing newline (observed on
+    // muse 1.4.26, 2026-12-06): still the selected identity, digest of the
+    // bytes Gateway selected.
+    const trimmed = await run({ MUSE_TEST_RECORDED: identity.trim() });
+    assert.equal(trimmed.phase, 'completed', trimmed.reason);
+    assert.equal(trimmed.standingIdentitySha256, completed.standingIdentitySha256);
     const changed = await run({ MUSE_TEST_RECORDED: 'Another identity.' });
     assert.equal(changed.phase, 'uncertain');
     assert.equal(changed.reason, 'muse_identity_readback_unconfirmed');
@@ -250,7 +256,7 @@ test('real Muse records the standing identity as its system prompt append', {
   const cwd = join(home, 'workspace');
   try {
     await mkdir(cwd);
-    const identity = 'Fixture standing identity ' + randomUUID() + '.';
+    const identity = 'Fixture standing identity ' + randomUUID() + '.\n';
     const outcome = await runMuseTurn({ binary, cwd, provider: 'echo', env: { HOME: home, PATH: '/usr/bin:/bin' },
       commandId: museCommandId(), text: 'Synthetic original', systemPromptAppend: identity,
       beforeSubmit: async () => true });
@@ -259,7 +265,8 @@ test('real Muse records the standing identity as its system prompt append', {
     assert.equal(outcome.phase, 'uncertain');
     assert.equal(outcome.reason, 'muse_native_result_unconfirmed');
     const { stdout } = await exec('find', [home, '-path', '*' + outcome.sessionId + '/session.jsonl']);
-    assert.equal(await readSystemPromptAppend(stdout.trim(), outcome.nativeTurn), identity);
+    // Muse stores the settings text trimmed; the worker accepts exactly that.
+    assert.equal(await readSystemPromptAppend(stdout.trim(), outcome.nativeTurn), identity.trim());
   } finally {
     await rm(home, { recursive: true, force: true });
   }

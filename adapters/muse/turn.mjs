@@ -267,10 +267,12 @@ export async function runMuseTurn({
       // started with the exact standing identity at the system rank.
       reason = 'muse_identity_readback_unconfirmed';
       const loaded = await readSystemPromptAppend(opened.session.path, nativeTurn).catch(() => undefined);
-      if (loaded !== systemPromptAppend) {
+      // Muse records the settings text without its surrounding whitespace;
+      // the standing identity file ends with a newline.
+      if (loaded === undefined || (loaded !== systemPromptAppend && loaded !== systemPromptAppend.trim())) {
         return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn };
       }
-      identity = { standingIdentitySha256: createHash('sha256').update(loaded).digest('hex') };
+      identity = { standingIdentitySha256: createHash('sha256').update(systemPromptAppend).digest('hex') };
       reason = 'muse_native_result_unconfirmed';
     }
     const quota = subscriptionLimit(terminal);
