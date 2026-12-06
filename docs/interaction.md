@@ -1197,6 +1197,11 @@ ordinary console. The SDK validates an older restricted turn against its exact
 account, body, workspace and instructions even when the topic and worker
 directories are already the same.
 
+When the Claude console records a provider quota refusal and its current footer
+shows a scheduled retry, Gateway settles the collector as quota-limited. The
+countdown's Escape shortcut does not indicate active inference. Gateway does not
+arm a second submission while Claude owns the scheduled retry.
+
 If a resident collector exits after a human original and without a result,
 Gateway checks once for an exact finished native answer before releasing the
 topic. A matching terminal chain can recover the reply in place, including when

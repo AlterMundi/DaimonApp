@@ -1647,10 +1647,16 @@ def paste(packet):
     with transcript.open("a") as out:
         out.write("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
 
+quota_footer = '''❯
+────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 12:50am · clau.de/wrap-up
+    Continuing automatically at 12:50am · Esc to cancel
+'''
+waiting = scenario == "native-retry-timer"
 console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdout="active"),
                           owned_server=lambda: True,
-                          running_session=lambda: native, screen=lambda: "", paste=paste,
-                          server_alive=lambda: True, working=lambda: False)
+                          running_session=lambda: native, screen=lambda: quota_footer if waiting else "", paste=paste,
+                          server_alive=lambda: True, working=lambda: waiting)
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
@@ -1777,6 +1783,25 @@ class ConsoleEntryProfile(unittest.TestCase):
 
 
 class ConsoleQuota(unittest.TestCase):
+    def test_native_retry_countdown_releases_collector_without_arming_a_replay(self):
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            frames = self.run_quota_turn("native-retry-timer", root, native)
+            self.assertEqual(frames[-1]["outcome"], dict(
+                phase="subscription_limited", sessionId=native,
+                limit={"window": "five_hour", "resets_at": 1796316000},
+                workObserved=False, terminalObserved=True, quotaResumeBound=False, steerSubmitted=[]))
+
+    def test_retry_footer_is_not_inferred_from_conversation_history(self):
+        console = load_console()
+        shown = ("❯\n────────────────\n  ⚠ Usage limit reached · limit resets 12:50am\n"
+                 "    Continuing automatically at 12:50am · Esc to cancel")
+        self.assertTrue(console.quota_waiting(type("Panel", (), {"screen": lambda _: shown})()))
+        for panel in (shown + "\n✻ Working · Esc to interrupt",
+                      shown + "\n❯\n────────────────\n  ready",
+                      shown.replace("❯", "●")):
+            self.assertFalse(console.quota_waiting(type("Panel", (), {"screen": lambda _: panel})()))
+
     def run_quota_turn(self, scenario, root, native, prior=None, start_extra=None, decide=True):
         coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
         child = subprocess.Popen(
