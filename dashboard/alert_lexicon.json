@@ -105,5 +105,18 @@
       "card_pointer": "Te dejé una tarjeta en tu Questbook con lo que hace falta.",
       "card_pointer_other": "Le dejé una tarjeta en su Questbook a la persona responsable; no hace falta que hagas nada."
     }
+  },
+  "provider_fallback": {
+    "_comment": "Plain notice sent once when a topic answers through another harness because its provider is exhausted. Read by src/app/provider_fallback.rs; {provider} is the exhausted harness, {fallback} the one answering now, {time} and {date} the provider's reset in the host's local time.",
+    "en": {
+      "until": "{provider} accounts are out of quota until {time}; I'm continuing in {fallback}.",
+      "until_day": "{provider} accounts are out of quota until {date} at {time}; I'm continuing in {fallback}.",
+      "unknown": "{provider} is out of quota for now; I'm continuing in {fallback}."
+    },
+    "es": {
+      "until": "Las cuentas de {provider} están agotadas hasta las {time}; sigo en {fallback}.",
+      "until_day": "Las cuentas de {provider} están agotadas hasta el {date} a las {time}; sigo en {fallback}.",
+      "unknown": "Las cuentas de {provider} están agotadas por ahora; sigo en {fallback}."
+    }
   }
 }

@@ -252,6 +252,7 @@ mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
+pub(crate) mod provider_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::ContinuitySeed;
 pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
@@ -459,6 +460,7 @@ impl Store {
         store.init_project_checkpoints()?;
         store.init_workspace_migrations()?;
         store.init_continuity_seeds()?;
+        store.init_provider_fallbacks()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
         // A restarted process cannot continue a previous command's activity lease.

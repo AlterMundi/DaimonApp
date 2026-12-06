@@ -16,6 +16,9 @@ pub(super) async fn run(app: App) {
     let Some(cfg) = app.shared.config.interaction.clone() else {
         return;
     };
+    if super::provider_fallback::sync(&app.shared).is_err() {
+        tracing::warn!("Active provider fallbacks could not be loaded");
+    }
     let settings = cfg.original_delivery.clone();
     if !settings.enabled {
         return;
@@ -49,6 +52,9 @@ pub(super) async fn run(app: App) {
 /// One bounded pass. Each candidate keeps its own retry schedule.
 pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let store = &app.shared.store;
+    if let Err(error) = super::provider_fallback::returns(app).await {
+        tracing::warn!(%error, "Provider fallback returns wait for the next pass");
+    }
     // Originals that waited past the late threshold go once, together, as a
     // late packet of historical context; only fresher ones are requeued live.
     if let Err(error) = super::late_originals::tick(app, human, cutoff).await {
@@ -62,6 +68,20 @@ pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         if !routing::enrolled(&app.shared, candidate.target) {
             store.original_delivery_attempt(&candidate.id, "target_not_enrolled")?;
             continue;
+        }
+        // An exhausted provider: answer through the other harness now.
+        match super::provider_fallback::route_candidate(app, human, &candidate.id, candidate.target)
+            .await
+        {
+            Ok(Some((moved, outcome))) => {
+                delivered += usize::from(moved);
+                store.original_delivery_attempt(&candidate.id, &outcome)?;
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, instruction = candidate.id, "Provider fallback unavailable for this pass");
+            }
         }
         #[cfg(target_os = "linux")]
         if candidate.claude

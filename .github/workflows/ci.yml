@@ -370,6 +370,7 @@ jobs:
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --external
       - run: python3 -B tests/original_delivery_io.py target/release/telecodex
       - run: python3 -B tests/late_originals_io.py target/release/telecodex
+      - run: python3 -B tests/provider_fallback_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
       - run: python3 -B tests/artifact_projection_io.py target/release/telecodex --external
       - name: Qualify isolated interaction journeys
