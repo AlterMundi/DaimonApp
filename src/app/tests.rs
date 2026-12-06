@@ -272,7 +272,7 @@ fn artifact_snapshot_rejects_replaced_output_directory() {
     assert!(!cfg.directory.exists());
 }
 
-fn sample_defaults() -> SessionDefaults {
+pub(super) fn sample_defaults() -> SessionDefaults {
     SessionDefaults {
         cwd: sample_workspace(),
         model: Some("gpt-5.4".to_string()),

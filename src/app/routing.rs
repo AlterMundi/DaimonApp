@@ -720,6 +720,57 @@ pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
     )
 }
 
+/// A plain notice for a human original that the Claude worker held before
+/// writing it: no account had room, or the console was busy or waiting.
+pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'static str> {
+    let (es, en) = match reason {
+        "claude_pinned_subscription_scope_unavailable"
+        | "claude_pinned_subscription_unavailable"
+        | "claude_subscription_pool_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Ahora no hay una cuenta de Claude con capacidad para esta conversación; lo entrego apenas haya una. No hace falta que lo reenvíes.",
+            "Your message is saved. No Claude account has room for this conversation right now; it will be delivered as soon as one does. There is no need to resend it.",
+        ),
+        "console_quota_menu" => (
+            "Recibí tu mensaje y quedó guardado. La consola de Claude está detenida en el aviso de límite de uso; lo entrego apenas se libere. No hace falta que lo reenvíes.",
+            "Your message is saved. The Claude console is stopped at its usage-limit prompt; it will be delivered as soon as that clears. There is no need to resend it.",
+        ),
+        "console_writer_busy" | "console_workspace_busy" => (
+            "Recibí tu mensaje y quedó guardado. La consola de esta conversación todavía está ocupada con otro trabajo; lo entrego apenas termine. No hace falta que lo reenvíes.",
+            "Your message is saved. This conversation's console is still busy with other work; it will be delivered as soon as that finishes. There is no need to resend it.",
+        ),
+        "console_permission_waiting" => (
+            "Recibí tu mensaje y quedó guardado. La consola de Claude espera una confirmación de permiso; lo entrego apenas se resuelva. No hace falta que lo reenvíes.",
+            "Your message is saved. The Claude console is waiting for a permission confirmation; it will be delivered as soon as that is resolved. There is no need to resend it.",
+        ),
+        _ => return None,
+    };
+    Some(if spanish { es } else { en })
+}
+
+/// Tell the human once per held original why it waits. Retries of the same
+/// original stay silent; a failed notice never affects the input.
+pub(super) fn notice_held_original(shared: Arc<AppShared>, input: &Instruction, reason: &str) {
+    let spanish = matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    );
+    let Some(text) = held_original_notice(reason, spanish) else {
+        return;
+    };
+    if !claim_held_original_notice(&shared.store, &input.id) {
+        return;
+    }
+    notice(shared, input.origin.clone(), text.into());
+}
+
+fn claim_held_original_notice(store: &crate::store::Store, id: &str) -> bool {
+    let key = format!("held_original_notice:{id}");
+    match store.bot_state_value(&key) {
+        Ok(None) => store.save_bot_state(&key, "\"noticed\"").is_ok(),
+        _ => false,
+    }
+}
+
 pub(super) fn notice_native_session_unavailable(
     shared: Arc<AppShared>,
     input: &Instruction,
@@ -3091,6 +3142,43 @@ pub(super) fn declaration(shared: Arc<AppShared>, root: &str, human: i64, regist
             "A human-action declaration could not be registered. The declaration remains retained with its worker turn for inspection; no completed human action is claimed.".into()
         };
         notice(shared, i.origin, text);
+    }
+}
+
+#[cfg(test)]
+mod held_original_notice_tests {
+    use super::*;
+
+    #[test]
+    fn every_held_reason_has_one_notice_per_original_in_the_human_language() {
+        for reason in [
+            "claude_pinned_subscription_scope_unavailable",
+            "claude_pinned_subscription_unavailable",
+            "claude_subscription_pool_unavailable",
+            "console_quota_menu",
+            "console_writer_busy",
+            "console_workspace_busy",
+            "console_permission_waiting",
+        ] {
+            let es = held_original_notice(reason, true).unwrap();
+            let en = held_original_notice(reason, false).unwrap();
+            assert!(es.starts_with("Recibí tu mensaje"), "{reason}");
+            assert!(en.starts_with("Your message is saved"), "{reason}");
+            for text in [es, en] {
+                assert!(!text.contains(reason), "no internal reason in {text}");
+            }
+        }
+        assert!(held_original_notice("topic_native_session_unavailable", true).is_none());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store =
+            crate::store::Store::open(file.path(), &[100], &super::super::tests::sample_defaults())
+                .unwrap();
+        assert!(claim_held_original_notice(&store, "held"));
+        assert!(
+            !claim_held_original_notice(&store, "held"),
+            "a retry stays silent"
+        );
+        assert!(claim_held_original_notice(&store, "another"));
     }
 }
 

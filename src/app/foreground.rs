@@ -3298,9 +3298,7 @@ pub(super) async fn run_routed_portable(
     let transcribed_original = original_source.transcription.is_some();
     let quota_profile = (engine == ForegroundEngine::Claude
         && direct_original
-        && cfg
-            .claude_quota_resume_topics
-            .contains(&input.target.thread_id)
+        && cfg.claude_quota_resume(input.target.thread_id)
         && !transcribed_original
         && request.attachments.is_empty()
         && selected_profile.is_none()
@@ -3502,7 +3500,7 @@ pub(super) async fn run_routed_portable(
         if let Some(quota)=quota_pin {
             let pinned=quota["pinned_native_session"].as_str();
             anyhow::ensure!(
-                (quota_context.is_none() || (cfg.claude_quota_resume_topics.contains(&input.target.thread_id)
+                (quota_context.is_none() || (cfg.claude_quota_resume(input.target.thread_id)
                     && selected_profile.is_none()))
                     && super::execution_status::claude_quota_profile_matches(&config.worker_command, quota["profile"].as_str())
                     && resume.first().is_some_and(|row| Some(row.session_id.as_str())==pinned),
@@ -3988,6 +3986,13 @@ fn notice_routed_outcome(
                 local,
                 reason,
             );
+        } else if human_authored
+            && instruction.local_turn == Some(local)
+            && let Some(reason) = store
+                .retained_portable_preparation_failure(&input.id, input.human_id)?
+                .filter(|reason| super::routing::held_original_notice(reason, false).is_some())
+        {
+            super::routing::notice_held_original(app.shared.clone(), &instruction, &reason);
         } else if human_authored
             && instruction.context_unavailable
             && instruction.phase == crate::interaction::TransportPhase::RetainedUnsent
