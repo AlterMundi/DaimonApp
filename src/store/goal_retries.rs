@@ -188,7 +188,7 @@ pub(super) fn pending_on(
       OR EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND retired=0
           AND phase IN ('retained','retained_unsent','preparing','preparation_unconfirmed','queued','sending','steering','uncertain','awaiting_target'))
       OR EXISTS(SELECT 1 FROM incoming_updates i
-          WHERE status IN ('received','processing','queued','steering','uncertain','undetermined')
+          WHERE status IN ('received','processing','queued','steering','uncertain','undetermined','rollout_held')
           AND json_extract(payload_json,'$.message.chat.id')=?3
           AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?4
           AND NOT (i.status='undetermined' AND EXISTS(
