@@ -1294,6 +1294,64 @@ async fn topic_dispatch_releases_a_retained_original_once_in_the_committed_works
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollout_window_holds_a_plain_topic_message_until_the_window_ends() {
+    use crate::tele_daimon::GatewayIngress;
+    use crate::telegram::Update;
+    use serde_json::json;
+
+    let (app, db) = sample_app();
+    let topic = SessionKey::new(100, Some(14));
+    app.ensure_session(topic, 100).unwrap();
+    let store = &app.shared.store;
+    let rollout = uuid::Uuid::now_v7();
+    store
+        .portable_rollout_control("begin", rollout, Some(60))
+        .unwrap();
+    let plain: Update = serde_json::from_value(json!({"update_id": 51, "direct_human_text": true,
+        "message": {"message_id": 51, "message_thread_id": 14,
+            "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": 100, "type": "supergroup"}, "text": "Start the next step"}}))
+    .unwrap();
+    let mut gateway = telegram_ingress::TelegramGateway::new(app.clone());
+    gateway.accept(plain).await.unwrap();
+    let db = rusqlite::Connection::open(db.path()).unwrap();
+    let phase = || {
+        db.query_row(
+            "SELECT status FROM incoming_updates WHERE update_id=51",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while phase() != "rollout_held" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(store.get_session(topic).unwrap().is_some_and(|s| !s.busy));
+    // A wake while the window is armed keeps it held.
+    telegram_ingress::release_rollout_held_topics(&app).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phase(), "rollout_held");
+    // After cancel the topic dispatcher claims it back into ordinary processing.
+    store
+        .portable_rollout_control("cancel", rollout, None)
+        .unwrap();
+    telegram_ingress::release_rollout_held_topics(&app).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while phase() == "rollout_held" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(store.claim_rollout_held_update(topic).unwrap().is_none());
+    assert!(store.rollout_held_update_topics().unwrap().is_empty());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn topic_workspace_migration_prepares_idempotently_and_keeps_the_native_session() {

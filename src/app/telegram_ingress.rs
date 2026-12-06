@@ -163,7 +163,29 @@ fn release_ready_topics(app: &App) -> Result<()> {
     for key in app.shared.store.ready_creation_update_topics()? {
         release_created_topic(app, key)?;
     }
+    release_rollout_held_topics(app)
+}
+
+/// Wake every topic with Telegram updates held by a rollout window that is no
+/// longer armed for this writer. Each topic dispatcher claims them in order.
+pub(super) fn release_rollout_held_topics(app: &App) -> Result<()> {
+    for key in app.shared.store.rollout_held_update_topics()? {
+        enqueue(app, key, Dispatch::Release)?;
+    }
     Ok(())
+}
+
+/// A plain human message that would start or join ordinary work. Commands,
+/// callbacks and album members are never held.
+fn rollout_holdable(update: &Update) -> bool {
+    update.message.as_ref().is_some_and(|message| {
+        message.media_group_id.is_none()
+            && message.from.as_ref().is_some_and(|from| !from.is_bot)
+            && message
+                .text
+                .as_deref()
+                .is_none_or(|text| !text.trim_start().starts_with('/'))
+    })
 }
 
 async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()> {
@@ -196,11 +218,26 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
                 run_journaled_update(app, *update).await;
                 return Ok(());
             }
+            if rollout_holdable(&update)
+                && app
+                    .shared
+                    .store
+                    .rollout_hold_update(update.update_id, key)?
+            {
+                tracing::info!(
+                    update_id = update.update_id,
+                    "Telegram message held by the Gateway rollout window"
+                );
+                return Ok(());
+            }
             Some(update)
         }
         Dispatch::Release => None,
     };
     while let Some(held) = app.shared.store.claim_creation_update(key)? {
+        run_journaled_update(app, held).await;
+    }
+    while let Some(held) = app.shared.store.claim_rollout_held_update(key)? {
         run_journaled_update(app, held).await;
     }
     if let Some(update) = update {

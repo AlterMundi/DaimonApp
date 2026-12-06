@@ -191,7 +191,7 @@ impl Store {
         if actual.as_deref() != expected {
             return Ok(false);
         }
-        let queued:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE status IN ('received','processing','queued','steering') AND json_extract(payload_json,'$.message.chat.id')=?1 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?2)",params![key.chat_id,key.thread_id],|r|r.get(0))?;
+        let queued:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE status IN ('received','processing','queued','steering','rollout_held') AND json_extract(payload_json,'$.message.chat.id')=?1 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?2)",params![key.chat_id,key.thread_id],|r|r.get(0))?;
         if queued {
             return Ok(false);
         }

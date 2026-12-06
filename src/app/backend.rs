@@ -72,6 +72,11 @@ impl Maintenance for App {
 }
 
 pub(super) async fn recover_rollout_originals(app: &App) {
+    if app.shared.config.telegram.enabled
+        && super::telegram_ingress::release_rollout_held_topics(app).is_err()
+    {
+        tracing::warn!("Held Telegram updates remain retained for the next recovery");
+    }
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return;
     };

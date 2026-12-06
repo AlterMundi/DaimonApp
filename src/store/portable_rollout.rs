@@ -13,6 +13,17 @@
 //! inputs without a local turn or native identity are requeued; an uncertain
 //! input is never replayed. `rollout begin UUID [SECONDS]` arms the window
 //! (default 180 s, bounded to 30..=1800 s).
+//!
+//! Classic Telegram messages that would start a new turn (a plain human
+//! message, not a command or an album, in a topic with no running turn) are
+//! held too: their journal row moves from `processing` to `rollout_held`
+//! before any handler runs. Later messages of a topic with held updates are
+//! held behind them, so order is kept. A restart leaves `rollout_held` as it
+//! is. Once no window is armed for the current writer (cancel, expiry, or a
+//! successor writer), the topic dispatcher claims them oldest first back to
+//! `processing` and runs them as ordinary updates; one whose admission
+//! generation was retired, or whose author is no longer allowed, becomes
+//! `undetermined` for an explicit retry instead of being replayed.
 use super::Store;
 use crate::interaction::{Instruction, TransportPhase};
 use anyhow::{Result, bail};
@@ -24,6 +35,8 @@ use uuid::Uuid;
 
 const FENCE: &str = "portable_rollout";
 const DEFERRED: &str = "portable_rollout_deferred:";
+/// Classic Telegram updates held by an armed window keep this journal status.
+const HELD_UPDATE: &str = "rollout_held";
 const WINDOW_SECONDS: i64 = 180;
 const WINDOW_BOUNDS: std::ops::RangeInclusive<i64> = 30..=1800;
 
@@ -207,6 +220,130 @@ impl Store {
         Ok(deferred)
     }
 
+    /// Hold a classic Telegram update that would start a new turn while this
+    /// writer's window is armed. The caller has already moved the update to
+    /// `processing`; a running turn in the topic lets it through (it steers or
+    /// queues as usual) unless earlier updates of the topic are already held.
+    pub(crate) fn rollout_hold_update(
+        &self,
+        update_id: i64,
+        key: crate::models::SessionKey,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if fence_on(&tx, &self.instance_id)?.is_none() {
+            return Ok(false);
+        }
+        let (earlier, running): (bool, bool) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE status=?3 AND update_id<?4
+                 AND json_extract(payload_json,'$.message.chat.id')=?1
+                 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?2),
+             EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running')",
+            params![key.chat_id, key.thread_id, HELD_UPDATE, update_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if running && !earlier {
+            return Ok(false);
+        }
+        let held = tx.execute(
+            "UPDATE incoming_updates SET status=?2,updated_at=?3
+             WHERE update_id=?1 AND instance_id=?4 AND status='processing' AND turn_id IS NULL",
+            params![
+                update_id,
+                HELD_UPDATE,
+                super::now_string(),
+                self.instance_id
+            ],
+        )? == 1;
+        tx.commit()?;
+        Ok(held)
+    }
+
+    /// Topics with held classic updates, once no window is armed for this writer.
+    pub(crate) fn rollout_held_update_topics(&self) -> Result<Vec<crate::models::SessionKey>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if fence_on(&conn, &self.instance_id)?.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT json_extract(payload_json,'$.message.chat.id'),
+                    COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)
+             FROM incoming_updates WHERE status=?1",
+        )?;
+        let rows = statement.query_map([HELD_UPDATE], |row| {
+            Ok(crate::models::SessionKey {
+                chat_id: row.get(0)?,
+                thread_id: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Claim the oldest held classic update of a topic once no window is armed
+    /// for this writer. An update whose admission generation was retired or
+    /// whose author is no longer allowed becomes `undetermined` (kept for an
+    /// explicit human retry, never replayed). A Stop fence or a held native
+    /// writer keeps it held.
+    pub(crate) fn claim_rollout_held_update(
+        &self,
+        key: crate::models::SessionKey,
+    ) -> Result<Option<crate::telegram::Update>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if fence_on(&tx, &self.instance_id)?.is_some() {
+            return Ok(None);
+        }
+        loop {
+            let row: Option<(i64, String, Option<String>, bool)> = tx
+                .query_row(
+                    "SELECT i.update_id,i.payload_json,i.media_group_id,
+                        COALESCE(e.value=COALESCE(current.value,'initial') AND u.allowed=1,0)
+                     FROM incoming_updates i
+                     LEFT JOIN sessions s ON s.chat_id=?1 AND s.thread_id=?2
+                     LEFT JOIN users u ON u.tg_user_id=json_extract(i.payload_json,'$.message.from.id')
+                     LEFT JOIN bot_state e ON e.key='stop_input_epoch:'||i.update_id
+                     LEFT JOIN bot_state current ON current.key='stop_admission_epoch:'
+                         ||COALESCE(s.creator_user_id,json_extract(i.payload_json,'$.message.from.id'))
+                     WHERE i.status=?3 AND i.turn_id IS NULL
+                       AND json_extract(i.payload_json,'$.message.chat.id')=?1
+                       AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)=?2
+                     ORDER BY i.update_id LIMIT 1",
+                    params![key.chat_id, key.thread_id, HELD_UPDATE],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((update_id, payload, group, eligible)) = row else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if super::stopping::fenced_on(&tx, key)? || super::maintenance_writer_held_on(&tx, key)?
+            {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE incoming_updates SET status=?1,updated_at=?2,instance_id=?3
+                 WHERE update_id=?4 AND status=?5",
+                params![
+                    if eligible {
+                        "processing"
+                    } else {
+                        "undetermined"
+                    },
+                    super::now_string(),
+                    self.instance_id,
+                    update_id,
+                    HELD_UPDATE
+                ],
+            )?;
+            if eligible {
+                let update = crate::telegram::Update::from_journal(&payload, group)?;
+                tx.commit()?;
+                return Ok(Some(update));
+            }
+        }
+    }
+
     pub(crate) fn requeue_rollout_originals(
         &self,
         human: i64,
@@ -316,6 +453,129 @@ mod tests {
 
     fn expires_at(value: &Value) -> i64 {
         value["expires_at"].as_i64().unwrap()
+    }
+
+    fn journal(store: &Store, update: i64, thread: i64) {
+        let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+            "date":0,"message_id":update,"message_thread_id":thread,
+            "from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "chat":{"id":100,"type":"supergroup"},"text":"Start the next step."}});
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+            [update],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(?1,?2,'processing',?3,?4)",
+            params![
+                update,
+                raw.to_string(),
+                store.instance_id,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn update_status(store: &Store, update: i64) -> String {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM incoming_updates WHERE update_id=?1",
+                [update],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn running_turn(store: &Store, key: SessionKey) {
+        store
+            .ensure_session(key, 100, &super::super::tests::defaults())
+            .unwrap();
+        let session = store.get_session(key).unwrap().unwrap();
+        store
+            .record_turn_started(
+                session.id,
+                &crate::models::TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "Work".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn held_telegram_updates_survive_restart_and_are_claimed_once_in_order() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let work = SessionKey::new(100, Some(7));
+        let busy = SessionKey::new(100, Some(8));
+        store
+            .ensure_session(work, 100, &super::super::tests::defaults())
+            .unwrap();
+        running_turn(&store, busy);
+        for (update, thread) in [(71, 7), (72, 7), (73, 8)] {
+            journal(&store, update, thread);
+        }
+        // Without an armed window nothing is held.
+        assert!(!store.rollout_hold_update(71, work).unwrap());
+        store
+            .portable_rollout_control("begin", Uuid::now_v7(), Some(600))
+            .unwrap();
+        assert!(store.rollout_hold_update(71, work).unwrap());
+        // A turn now runs in the topic, but an earlier update is held: keep order.
+        running_turn(&store, work);
+        assert!(store.rollout_hold_update(72, work).unwrap());
+        // A running turn with nothing held lets the message steer or queue.
+        assert!(!store.rollout_hold_update(73, busy).unwrap());
+        assert_eq!(update_status(&store, 73), "processing");
+        // The armed window keeps them held.
+        assert!(store.claim_rollout_held_update(work).unwrap().is_none());
+        assert!(store.rollout_held_update_topics().unwrap().is_empty());
+        let predecessor = store.instance_id.clone();
+        drop(store);
+        let store = open(file.path());
+        assert_ne!(store.instance_id, predecessor);
+        assert_eq!(update_status(&store, 71), "rollout_held");
+        assert_eq!(update_status(&store, 72), "rollout_held");
+        assert_eq!(store.rollout_held_update_topics().unwrap(), vec![work]);
+        let first = store.claim_rollout_held_update(work).unwrap().unwrap();
+        assert_eq!(first.update_id, 71);
+        assert_eq!(update_status(&store, 71), "processing");
+        let second = store.claim_rollout_held_update(work).unwrap().unwrap();
+        assert_eq!(second.update_id, 72);
+        assert!(store.claim_rollout_held_update(work).unwrap().is_none());
+        assert!(store.rollout_held_update_topics().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_held_telegram_update_with_a_retired_generation_is_never_replayed() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let work = SessionKey::new(100, Some(7));
+        journal(&store, 81, 7);
+        let rollout = Uuid::now_v7();
+        store
+            .portable_rollout_control("begin", rollout, None)
+            .unwrap();
+        assert!(store.rollout_hold_update(81, work).unwrap());
+        store
+            .save_bot_state("stop_admission_epoch:100", "later")
+            .unwrap();
+        store
+            .portable_rollout_control("cancel", rollout, None)
+            .unwrap();
+        assert!(store.claim_rollout_held_update(work).unwrap().is_none());
+        assert_eq!(update_status(&store, 81), "undetermined");
     }
 
     #[test]
