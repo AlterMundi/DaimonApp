@@ -393,6 +393,11 @@ to the permission mode or native tool selection start a fresh Claude session.
 Tool effects use the process owner's existing OS permissions. Bash uses Claude
 Code's subprocess credential-environment scrub.
 
+A work turn carries a Bash guard for blocking waits (`wait-guard.mjs`): a
+shell loop or watch that waits on a service or run gets a 120-second Bash
+timeout, and once such a wait was cut, the identical wait is refused for the
+rest of the turn, so queued messages are not held behind a repeated wait.
+
 To try experimental Code Mode in the interactive terminal, use the same
 permission mode and disable the Bash sandbox:
 

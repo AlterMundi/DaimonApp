@@ -34,10 +34,29 @@ for example `ai003`.
   with at most 15% observed headroom can move if another verified slot has
   at least 15 percentage points more. A busy console keeps using its usable
   slot. The pool reads provider observations and never estimates a reset from
-  silence or unused capacity.
+  silence or unused capacity. Both workers opt in. When an SDK turn's early
+  move cannot commit (the copy diverged, the offer changed), the turn runs on
+  its still usable origin instead of being refused.
 - **Usage observations.** The SDK worker forwards each provider
-  `rate_limit_event`: window, status, utilization and reset. A rejection
-  with a known reset excludes the slot until that reset.
+  `rate_limit_event`: window, status, utilization and reset. A resident
+  console's status line reports the same windows on every refresh; with a
+  pool, the status-line command records them for the slot whose
+  configuration directory the console runs in, also between Gateway turns.
+  The console forwarder records every typed refusal (`rate_limit_info` with
+  `status: rejected` and a reset) in the console transcript for that slot,
+  including refusals while a native goal continues without a Gateway turn.
+  A rejection with a known reset excludes the slot until that reset.
+- **Usage-limit menu.** Claude Code's menu changes its options with the plan,
+  account role and an armed auto-resume (`Stop`, `Stop and wait for limit to
+  reset`, `Wait here, then continue automatically …`, `Don’t continue
+  automatically`, `Ask your admin for more usage`, usage-credit and upgrade
+  options). The adapter recognizes it by its header, any known option and
+  its `Enter to confirm · Esc to cancel` footer. A new original is then kept
+  `not_submitted` (`console_quota_menu`); any other selection dialog is
+  `not_submitted` too, never uncertain. Before a move the adapter selects
+  the menu's stop option, so no auto-resume stays armed, and requires an
+  empty composer. A refusal text with a date (`resets Dec 7, 1am (UTC)`)
+  resolves to that date.
 - **Failover.** Off by default. With `"failover": true`, a resumed session
   whose slot is limited, expired or logged out is offered the best other
   verified slot. The worker checks that Gateway's retained scope belongs to
@@ -222,9 +241,8 @@ pool.
   sessions, records a provider rejection with its reset, and, with failover
   on, moves a resumed session whose pinned slot is unavailable. It stops the
   resident console before the copy and restarts it on the new slot with
-  `--resume`. The console does not yet forward per-request usage
-  observations (`observe`), so balancing uses the SDK worker's
-  observations and recorded rejections.
+  `--resume`. Its usage windows come from its status line (see Usage
+  observations).
 - A provider rejection in the middle of a turn does not move that turn. The
   slot is excluded until its reset, and the next admitted input (or the quota
   continuation) moves the session. A console turn settles a mid-turn

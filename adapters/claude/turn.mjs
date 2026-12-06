@@ -7,6 +7,7 @@ import { lstat, open, readdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
+import { waitGuard } from './wait-guard.mjs';
 import { SESSION_GOAL } from '../session-goal.mjs';
 
 const SERVER = 'matrix';
@@ -645,6 +646,8 @@ export async function runClaudeTurn({
           : profile.maxTurns === undefined ? {} : { maxTurns: profile.maxTurns }),
         ...(profile.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: profile.maxBudgetUsd }),
         settingSources: [],
+        // Blocking waits are capped, and a cut wait is never repeated in the same turn.
+        ...(acknowledgement ? {} : { hooks: waitGuard() }),
         settings: {
           autoMemoryEnabled: false, autoDreamEnabled: false,
           ...(acknowledgement ? { disableAllHooks: true } : {}),

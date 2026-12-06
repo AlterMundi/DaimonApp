@@ -51,6 +51,8 @@ test('submission is recorded before input and loss leaves the same request uncer
         async initializationResult() {
           assert.equal(nativeOptions.resume, resume ? input.sessionId : undefined);
           assert.equal(nativeOptions.sessionId, resume ? undefined : input.sessionId);
+          // Every work turn carries the blocking-wait guard.
+          assert.equal(nativeOptions.hooks.PreToolUse[0].matcher, 'Bash');
           return { claude_code_version: 'fixture-version' };
         },
         async mcpServerStatus() { return connected; },
@@ -92,6 +94,7 @@ test('handoff acknowledgement resumes with read-only tools and no inherited MCP 
         assert.equal(native.permissionMode, 'dontAsk');
         assert.equal(native.allowDangerouslySkipPermissions, undefined);
         assert.equal(native.settings.disableAllHooks, true);
+        assert.equal(native.hooks, undefined);
         return {
           async initializationResult() {
             assert.equal((await native.canUseTool('Read', { file_path: 'README.md' })).behavior, 'allow');

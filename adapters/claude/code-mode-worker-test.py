@@ -2236,5 +2236,199 @@ class ConsolePoolFailover(unittest.TestCase):
         self.assertEqual((scope, moved), ("base-scope", False))
 
 
+# Synthetic screens of Claude Code's usage-limit menu variants (2.1.331).
+QUOTA_MENU_HEAD = "  You've hit your limit\n\n  What do you want to do?\n\n"
+QUOTA_MENU_FOOT = "\n\n  Enter to confirm · Esc to cancel\n"
+QUOTA_MENUS = {
+    "five_hour": ["Stop and wait for limit to reset", "Wait here, then continue automatically at 4:10pm",
+                  "Switch to a different model"],
+    "weekly": ["Stop and wait for limit to reset", "Wait here, then continue automatically when the limit resets",
+               "Upgrade your plan"],
+    "armed": ["Stop", "Don’t continue automatically", "Wait here, then continue automatically shortly"],
+    "admin": ["Stop", "Ask your admin for more usage"],
+    "credits": ["Stop", "Switch to usage credits", "Add funds to continue with extra usage"],
+}
+
+
+def quota_menu_screen(labels, selected=0):
+    lines = [f"  {'❯' if index == selected else ' '} {index + 1}. {label}" for index, label in enumerate(labels)]
+    return QUOTA_MENU_HEAD + "\n".join(lines) + QUOTA_MENU_FOOT
+
+
+class QuotaRootCause(unittest.TestCase):
+    def test_every_quota_menu_variant_is_recognized_and_other_dialogs_block_without_quota(self):
+        console = load_console()
+        for name, labels in QUOTA_MENUS.items():
+            with self.subTest(name):
+                self.assertTrue(console.quota_menu(quota_menu_screen(labels)))
+                self.assertTrue(console.blocking_dialog(quota_menu_screen(labels)))
+        permission = "Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        self.assertFalse(console.quota_menu(permission))
+        self.assertTrue(console.blocking_dialog(permission))
+        trust = "Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to cancel"
+        self.assertFalse(console.quota_menu(trust))
+        self.assertTrue(console.blocking_dialog(trust))
+        # Conversation text that quotes a menu, and an idle composer, are not dialogs.
+        self.assertFalse(console.blocking_dialog("● 1. first point\n  2. second point\n────────────────\n❯\n────────────────\n"))
+        self.assertFalse(console.quota_menu("What do you want to do?\n 1. Stop\n Enter to confirm · Esc to cancel"))
+
+    def test_quota_menu_is_dismissed_with_its_stop_option_before_rotating(self):
+        console = load_console()
+        idle = "────────────────\n❯ \n────────────────\n  ? for shortcuts"
+        for name, labels in QUOTA_MENUS.items():
+            with self.subTest(name):
+                state = {"selected": 2 if name == "armed" else 1, "closed": False, "keys": []}
+                stop = next(index for index, label in enumerate(labels)
+                            if label in ("Stop and wait for limit to reset", "Don’t continue automatically", "Stop"))
+
+                class Screen:
+                    def screen(self):
+                        return idle if state["closed"] else quota_menu_screen(labels, state["selected"])
+
+                    def key(self, name_):
+                        state["keys"].append(name_)
+                        if name_ == "Down":
+                            state["selected"] = min(state["selected"] + 1, len(labels) - 1)
+                        elif name_ == "Up":
+                            state["selected"] = max(state["selected"] - 1, 0)
+                        elif name_ == "Enter":
+                            state["closed"] = True
+                            state["chosen"] = labels[state["selected"]]
+
+                self.assertTrue(console.dismiss_quota_menu(Screen(), timeout=.5))
+                self.assertEqual(state["keys"][-1], "Enter")
+                expected = "Don’t continue automatically" if name == "armed" else labels[stop]
+                self.assertEqual(state["chosen"], expected)
+
+    def test_dated_weekly_refusal_text_resolves_its_reset(self):
+        console = load_console()
+        text = "You've hit your weekly limit · resets Dec 7, 1am (UTC)"
+        seen = datetime(2026, 12, 5, 18, 28, tzinfo=timezone.utc).timestamp()
+        reset = int(datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc).timestamp())
+        row = dict(type="assistant", error="rate_limit", sessionId="s",
+                   timestamp="2026-12-05T18:28:00.000Z",
+                   message={"model": "<synthetic>", "content": [{"type": "text", "text": text}]})
+        self.assertEqual(console.native_quota_limit(row, now=seen), {"window": "seven_day", "resets_at": reset})
+        self.assertEqual(console.subscription_limit(row, "s"), {"window": "seven_day", "resets_at": reset})
+        # A date already past this year belongs to the next one.
+        late = datetime(2026, 12, 31, 12, tzinfo=timezone.utc).timestamp()
+        wrapped = dict(row, message={"model": "<synthetic>", "content": [
+            {"type": "text", "text": "You've hit your weekly limit · resets Jan 2, 3:30pm (UTC)"}]})
+        self.assertEqual(console.native_quota_limit(wrapped, now=late)["resets_at"],
+                         int(datetime(2027, 1, 2, 15, 30, tzinfo=timezone.utc).timestamp()))
+        # The undated forms keep their meaning.
+        five = dict(row, message={"model": "<synthetic>", "content": [
+            {"type": "text", "text": "You've hit your 5-hour limit · resets 9pm (UTC)"}]})
+        self.assertEqual(console.subscription_limit(five, "s")["resets_at"],
+                         int(datetime(2026, 12, 5, 21, tzinfo=timezone.utc).timestamp()))
+
+    def test_retained_receipt_accepts_an_answer_that_met_an_earlier_goal(self):
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-goal-met-") as root:
+            path = Path(root) / "native.jsonl"
+            native, original, first, answer, status, summary, terminal = [str(uuid4()) for _ in range(7)]
+            rows = [
+                dict(type="user", uuid=first, message={"content": f"[Gateway original {original}]\nWork."}),
+                dict(type="assistant", uuid=answer, parentUuid=first,
+                     message={"content": "Native reply", "stop_reason": "end_turn"}),
+                dict(type="attachment", uuid=status, parentUuid=answer,
+                     attachment={"type": "goal_status", "met": True, "condition": "An earlier goal."}),
+                dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=status,
+                     preventedContinuation=False),
+                dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary),
+            ]
+            path.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+            path.chmod(0o600)
+            self.assertEqual(console.retained_terminal_receipt(path, native, original)["terminalId"], terminal)
+            rows[2]["attachment"]["met"] = False
+            path.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+            with self.assertRaises(ValueError):
+                console.retained_terminal_receipt(path, native, original)
+
+    def test_ordinary_turn_with_a_correction_settles_when_its_reply_meets_an_earlier_goal(self):
+        # The shape of a real turn after an account switch: a pasted
+        # original, tool work, a correction absorbed as a queued command, an
+        # end_turn reply, then a met goal_status chained before the Stop
+        # receipt and turn_duration. Synthetic text only.
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state = Path(sys.argv[2])
+native = sys.argv[3]
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+ids = {}
+
+def append(rows):
+    with transcript.open("a") as out:
+        out.write("".join(json.dumps(dict(sessionId=native, isSidechain=False, **row)) + "\n" for row in rows))
+
+def paste(packet):
+    if "root" not in ids:
+        ids["root"], ids["tool"], ids["result"] = [str(uuid4()) for _ in range(3)]
+        append([
+            dict(type="user", uuid=ids["root"], message={"content": "<pasted_content>" + packet + "</pasted_content>"}),
+            dict(type="assistant", uuid=ids["tool"], parentUuid=ids["root"], requestId="req_1",
+                 message={"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}),
+            dict(type="user", uuid=ids["result"], parentUuid=ids["tool"],
+                 message={"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}),
+        ])
+        return True
+    queued, answer, status, summary, terminal = [str(uuid4()) for _ in range(5)]
+    append([
+        dict(type="attachment", uuid=queued, parentUuid=ids["result"],
+             attachment={"type": "queued_command", "prompt": packet}),
+        dict(type="assistant", uuid=answer, parentUuid=queued, requestId="req_2",
+             message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "Synthetic reply."}]}),
+        dict(type="attachment", uuid=status, parentUuid=answer,
+             attachment={"type": "goal_status", "met": True, "condition": "A goal set in an earlier turn."}),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=status,
+             preventedContinuation=False),
+        dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary),
+    ])
+    return True
+
+console = SimpleNamespace(state=state, owned_server=lambda: True,
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True, working=lambda: False)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates, outcome,
+                console, False, None)
+"""
+        with TemporaryDirectory(prefix="claude-console-goal-reply-") as root:
+            native, steer = str(uuid4()), str(uuid4())
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    self.assertEqual(read(child)["type"], "prepare_submission")
+                    send(child, dict(**coords, type="submission_decision", committed=True,
+                                     observeAcceptance=True, steering=True))
+                    self.assertEqual(read(child)["type"], "steer_ready")
+                    self.assertEqual(read(child)["type"], "input_accepted")
+                    send(child, dict(**coords, type="steer", id=steer, text="Synthetic correction"))
+                    self.assertEqual(read(child), dict(**coords, type="steer_accepted", ids=[steer]))
+                    self.assertEqual(read(child), dict(**coords, type="steer_result", ids=[steer], text=None))
+                    result = read(child)["outcome"]
+                    self.assertEqual(result, dict(phase="completed", sessionId=native,
+                                                  text="Synthetic reply.", steerSubmitted=[steer]))
+                    self.assertEqual(child.wait(timeout=4), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+
 if __name__ == "__main__":
     unittest.main()

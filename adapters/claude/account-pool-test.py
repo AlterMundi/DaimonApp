@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,6 +14,7 @@ from uuid import uuid4
 spec = importlib.util.spec_from_file_location("claude_account_pool", Path(__file__).with_name("account-pool.py"))
 pooler = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pooler)
+STATUSLINE = Path(__file__).with_name("console-statusline.py")
 
 
 class AccountPoolTest(unittest.TestCase):
@@ -101,6 +104,99 @@ class FakeSlots:
 
 
 class BrokerTest(unittest.TestCase):
+
+    def write_pool(self, slots):
+        path = Path(slots.root) / "pool.json"
+        private_write(path, json.dumps(slots.pool).encode())
+        return path
+
+    def test_console_status_line_feeds_its_slot_and_a_high_window_offers_an_early_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            pool_file = self.write_pool(slots)
+            native = str(uuid4())
+            first = slots.select(native)
+            now = int(time.time())
+            event = {"session_id": native, "model": {"id": "fixture-model"}, "rate_limits": {
+                "five_hour": {"used_percentage": 90, "resets_at": now + 3600},
+                "seven_day": {"used_percentage": 40, "resets_at": now + 3 * 86400}}}
+            def status_line(config):
+                env = {"PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": config}
+                subprocess.run([sys.executable, "-B", str(STATUSLINE), str(Path(directory) / "statusline.json"),
+                                str(pool_file)], input=json.dumps(event), text=True, env=env, check=True,
+                               capture_output=True)
+            # A console outside the pool records nothing for any slot.
+            status_line(str(Path(directory) / "elsewhere"))
+            self.assertNotIn("claude_pool_headroom_handoff", json.dumps(slots.select(native, resumed=True)))
+            status_line(first["configurationDirectory"])
+            windows = pooler.report(slots.pool)["slots"][0]["windows"]
+            self.assertEqual(windows["five_hour"]["utilization"], .9)
+            self.assertEqual(windows["five_hour"]["status"], "allowed_warning")
+            self.assertEqual(windows["seven_day"]["status"], "allowed")
+            offered = slots.select(native, resumed=True, scope="a" * 64)
+            self.assertEqual(offered["reason"], "claude_pool_headroom_handoff")
+            self.assertEqual(offered["handoff"]["reason"], "headroom")
+            self.assertEqual(offered["handoff"]["from"]["slot"], first["slot"])
+
+    def test_out_of_turn_typed_refusal_in_the_console_transcript_limits_its_slot(self):
+        spec = importlib.util.spec_from_file_location("forwarder", Path(__file__).with_name("console-forwarder.py"))
+        forwarder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(forwarder)
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            pool_file = self.write_pool(slots)
+            native = str(uuid4())
+            first = slots.select(native)
+            _, transcript, _ = slots.transcript(0, native)
+            reset = int(time.time()) + 4 * 86400
+            refusal = {"type": "assistant", "error": "rate_limit", "sessionId": native, "isSidechain": False,
+                       "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "limit"}]},
+                       "apiErrorParams": {"rate_limit_info": {"status": "rejected", "resetsAt": reset,
+                                                              "rateLimitType": "seven_day"}}}
+            untyped = dict(refusal, apiErrorParams={})
+            self.assertEqual(forwarder.record_limits(str(pool_file), transcript, [untyped]), 0)
+            self.assertNotIn("reason", slots.select(native, resumed=True))
+            self.assertEqual(forwarder.record_limits(str(pool_file), transcript, [{"type": "user"}, refusal]), 1)
+            self.assertEqual(slots.select(native, resumed=True)["resetsAt"], reset)
+            slot = pooler.report(slots.pool)["slots"][0]
+            self.assertEqual((slot["state"], slot["limitedUntil"]), ("limited", reset))
+            self.assertEqual(slot["windows"]["seven_day"]["status"], "rejected")
+            self.assertNotEqual(slots.select(str(uuid4()))["slot"], first["slot"])
+
+    def test_a_committed_move_survives_a_worker_crash_before_gateway_records_the_new_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native, sdk_native = str(uuid4()), str(uuid4())
+            slots.select(native)
+            slots.select(sdk_native)
+            for session in (native, sdk_native):
+                index = next(i for i, a in enumerate(slots.pool["accounts"])
+                             if a["email"] == slots.select(session, resumed=True)["email"])
+                private_write(slots.transcript(index, session)[1], b'{"turn":1}\n')
+            scopes = ("a" * 64, "b" * 64)
+            def move(session, **extra):
+                pinned = slots.select(session, resumed=True, allowHandoff=False)
+                target = next(a for a in slots.pool["accounts"] if a["email"] != pinned["email"])
+                return pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=session,
+                                       origin=pinned["email"], target=target["email"],
+                                       authenticate=slots.authenticate, **extra)
+            console = move(native, console_scopes=scopes)
+            sdk = move(sdk_native, sdk_scope="c" * 64)
+            # The worker dies here. A later worker reads a copy of the committed state.
+            copy = Path(directory) / "restarted"
+            copy.mkdir(mode=0o700)
+            os.chmod(copy, 0o700)
+            source = Path(slots.pool["stateDirectory"]) / "rotation.sqlite3"
+            private_write(copy / "rotation.sqlite3", source.read_bytes())
+            restarted = dict(slots.pool, stateDirectory=str(copy))
+            self.assertTrue(pooler.console_handoff_matches(restarted, native, *scopes,
+                                                           {**console, "binary": slots.pool["binary"]}))
+            again = pooler.select_account(restarted, home=slots.home, workspace=slots.workspace, native=sdk_native,
+                                          resumed=True, scope="c" * 64, sdk=True, authenticate=slots.authenticate,
+                                          original={"email": "0@example.invalid", "configurationDirectory": None,
+                                                    "binary": "/legacy"})
+            self.assertEqual((again["slot"], again["previousScope"]), (sdk["slot"], "c" * 64))
+
     def test_eligible_slot_moves_before_observed_quota_is_exhausted(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)

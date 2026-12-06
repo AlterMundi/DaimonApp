@@ -5,26 +5,29 @@ Runs beside the console (same systemd unit). While a Gateway turn is active
 (`turn-active` exists) the worker owns delivery; otherwise each finished
 assistant reply (end_turn, main thread) is posted to the topic through
 Gateway's owner control, with the message uuid as dedup source.
+
+With the account pool file as a sixth argument it also records every typed
+provider refusal in the transcript for the slot the console runs on, also
+while no Gateway turn is collecting (a native goal or a queued reply that
+continues after a turn closed).
 """
 import base64
+import importlib.util
 import json
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-state, chat, thread, gateway, config = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-cursor_file = state / "forwarder-cursor"
 
-
-def transcript():
+def transcript(state):
     try:
         return Path((state / "transcript-path").read_text().strip())
     except FileNotFoundError:
         return None
 
 
-def load_cursor(path):
+def load_cursor(cursor_file, path):
     """The cursor belongs to one transcript; another transcript starts at its end."""
     try:
         saved = json.loads(cursor_file.read_text())
@@ -35,35 +38,70 @@ def load_cursor(path):
     return path.stat().st_size if path and path.exists() else 0
 
 
-def main():
-    path = transcript()
-    offset = load_cursor(path)
+def load_pooler():
+    spec = importlib.util.spec_from_file_location("claude_account_pool", Path(__file__).with_name("account-pool.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def record_limits(pool_file, path, rows, pooler=None):
+    """Record typed refusals of these rows for the slot owning this transcript; never raises."""
+    if not pool_file:
+        return 0
+    recorded = 0
+    try:
+        pooler = pooler or load_pooler()
+        pool = pooler.load_pool(pool_file)
+        # <config>/projects/<workspace>/<native>.jsonl: the slot's configuration directory.
+        directory = str(Path(path).parent.parent.parent)
+        for row in rows:
+            if pooler.transcript_limit(row) is not None:
+                recorded += bool(pooler.record_transcript_limit(pool, row, directory=directory))
+    except Exception:  # noqa: BLE001 - accounting never stops forwarding
+        pass
+    return recorded
+
+
+def main(state, chat, thread, gateway, config, pool_file=None):
+    cursor_file = state / "forwarder-cursor"
+    path = transcript(state)
+    offset = load_cursor(cursor_file, path)
     current = path
     while True:
         time.sleep(2)
-        path = transcript()
+        path = transcript(state)
         if path != current:
-            current, offset = path, load_cursor(path)
+            current, offset = path, load_cursor(cursor_file, path)
         if not path or not path.exists():
             continue
         try:
             floor = int((state / "forward-from").read_text())
         except (FileNotFoundError, ValueError):
             floor = 0
-        offset = max(offset, floor)
+        size = path.stat().st_size
+        # The cursor reads every row once for refusals; the forward floor only
+        # skips delivery of replies a Gateway turn already collected.
+        offset = min(offset, size)
         with open(path, "rb") as stream:
             stream.seek(offset)
             raw = stream.read(8 * 1024 * 1024)
-        if offset > path.stat().st_size:
-            offset = path.stat().st_size
         end = raw.rfind(b"\n") + 1
         if not end:
             continue
-        active = (state / "turn-active").exists()
-        for line in raw[:end].splitlines():
+        lines = raw[:end].splitlines(keepends=True)
+        rows = []
+        for line in lines:
             try:
-                row = json.loads(line)
+                rows.append(json.loads(line))
             except ValueError:
+                rows.append(None)
+        record_limits(pool_file, path, [row for row in rows if row is not None])
+        active = (state / "turn-active").exists()
+        position = offset
+        for line, row in zip(lines, rows):
+            start, position = position, position + len(line)
+            if start < floor or row is None:
                 continue
             message = row.get("message") or {}
             if (active or row.get("type") != "assistant" or row.get("isSidechain")
@@ -80,4 +118,5 @@ def main():
         cursor_file.write_text(json.dumps({"path": str(path), "offset": offset}))
 
 
-main()
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), *sys.argv[2:6], *(sys.argv[6:7] or [None]))

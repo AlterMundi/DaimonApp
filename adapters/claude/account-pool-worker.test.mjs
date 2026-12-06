@@ -270,3 +270,129 @@ test('quota capacity is read for the pinned pool slot and the failover slot, not
       await rm(root, { recursive: true, force: true });
     }
   });
+
+test('an early SDK move that cannot commit runs the turn on the usable origin; one that commits moves it',
+  { timeout: 60_000 }, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'claude-pool-worker-'));
+    try {
+      const slots = ['ai001', 'ai002'].map(slot => join(root, slot, 'config'));
+      for (const directory of slots) {
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await chmod(join(directory, '..'), 0o700);
+        await chmod(directory, 0o700);
+      }
+      await mkdir(join(root, 'state'), { mode: 0o700 });
+      await chmod(join(root, 'state'), 0o700);
+      const cli = join(root, 'claude-fixture');
+      const sdk = join(root, 'fixture.mjs');
+      const exposure = join(root, 'exposure.jsonl');
+      const emailOf = 'const emailOf = dir => dir?.includes("/ai001/") ? "a@example.test"'
+        + ' : dir?.includes("/ai002/") ? "b@example.test" : "home@example.test";';
+      await writeFile(cli, '#!' + process.execPath + '\n' + emailOf + '\n'
+        + 'if (process.argv.slice(2).join(" ") !== "auth status") process.exit(2);\n'
+        + 'console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty",'
+        + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
+      await writeFile(sdk, emailOf + '\n' + [
+        "import { appendFile } from 'node:fs/promises';",
+        'export const tool = (name) => ({ name });',
+        'export const createSdkMcpServer = (description) => description;',
+        'export function query({ prompt, options }) {',
+        '  return {',
+        '    async initializationResult() {',
+        "      return { claude_code_version: 'fixture-version', account: {",
+        "        email: emailOf(options.env.CLAUDE_CONFIG_DIR), apiProvider: 'firstParty', subscriptionType: 'max' } };",
+        '    },',
+        '    async supportedCommands() { return []; },',
+        "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools }]; },",
+        '    async *[Symbol.asyncIterator]() {',
+        '      for await (const request of prompt) {',
+        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null }) + "\\n");',
+        "        yield { type: 'system', subtype: 'status', session_id: request.session_id, user_message_uuids: [request.uuid] };",
+        "        yield { type: 'rate_limit_event', session_id: request.session_id, rate_limit_info: { status: 'allowed_warning', rateLimitType: 'five_hour', utilization: 0.4, resetsAt: Math.floor(Date.now() / 1000) + 3600 } };",
+        "        yield { type: 'result', subtype: 'success', is_error: false, session_id: request.session_id, result: 'Pooled fixture reply.' };",
+        '      }',
+        '    },',
+        '    close() {},',
+        '  };',
+        '}',
+      ].join('\n'));
+      const accounts = [
+        { slot: 'ai001', email: 'a@example.test', configurationDirectory: slots[0] },
+        { slot: 'ai002', email: 'b@example.test', configurationDirectory: slots[1] },
+      ];
+      await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
+        accounts, failover: true }), { mode: 0o600 });
+      await chmod(join(root, 'pool.json'), 0o600);
+      const body = { beingRef: 'being-test', embodimentId: 'body-test',
+        incarnationId: 'incarnation-test', manifestHash: 'manifest-test' };
+      const status = { schema: 'dm.runtime.status/v1', integrity: 'ok', manifest_hash: body.manifestHash,
+        being_ref: body.beingRef, local_origin: { embodiment_id: body.embodimentId, incarnation_id: body.incarnationId } };
+      const selection = join(root, 'profile.json');
+      await writeFile(selection, JSON.stringify({
+        sdk, cwd: root, home: root, binary: cli, subscriptionEmail: 'home@example.test',
+        accountPoolFile: join(root, 'pool.json'), cliVersion: 'fixture-version', model: 'fixture-model',
+        matrixStatusCommand: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(status), '--'],
+        body,
+      }), { mode: 0o600 });
+
+      async function turn(start) {
+        const worker = spawn(process.execPath, [executable, '--profile', selection],
+          { env: { HOME: root }, stdio: ['pipe', 'pipe', 'ignore'] });
+        const exited = once(worker, 'close');
+        const lines = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
+        try {
+          worker.stdin.write(JSON.stringify({ ...correlation, type: 'start', humanOriginal: false,
+            text: 'Synthetic pooled original.', body, ...start }) + '\n');
+          const first = JSON.parse((await lines.next()).value);
+          if (first.type !== 'prepare_submission') {
+            worker.stdin.end();
+            return { first };
+          }
+          worker.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
+            sessionId: correlation.sessionId, committed: true }) + '\n');
+          const last = JSON.parse((await lines.next()).value);
+          assert.equal((await exited)[0], 0);
+          return { first, last };
+        } finally {
+          worker.kill();
+          await exited;
+        }
+      }
+      const exposures = async () => (await readFile(exposure, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+
+      const opened = await turn({ freshNativeSessionId: native, resume: null });
+      assert.equal(opened.last.outcome.phase, 'completed');
+      const directory = join(slots[0], 'projects', slug(root));
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(join(directory, native + '.jsonl'), '{"type":"user"}\n', { mode: 0o600 });
+      await chmod(join(directory, native + '.jsonl'), 0o600);
+      // The other slot already holds a different history for this session, so the copy cannot commit.
+      const conflict = join(slots[1], 'projects', slug(root));
+      await mkdir(conflict, { recursive: true, mode: 0o700 });
+      await writeFile(join(conflict, native + '.jsonl'), '{"type":"other"}\n', { mode: 0o600 });
+      await chmod(join(conflict, native + '.jsonl'), 0o600);
+      const nearlyFull = () => pool(root, 'observe', { native, observations: [{ window: 'five_hour',
+        status: 'allowed_warning', utilization: 0.92, resetsAt: Math.floor(Date.now() / 1000) + 3600 }] });
+      await nearlyFull();
+      const resume = { sessionId: native, scope: opened.first.sessionScope };
+      const stayed = await turn({ freshNativeSessionId: other, resume });
+      assert.equal(stayed.first.type, 'prepare_submission', JSON.stringify(stayed.first));
+      assert.equal(stayed.first.sessionScope, opened.first.sessionScope);
+      assert.equal(stayed.last.outcome.phase, 'completed');
+      assert.deepEqual((await exposures()).at(-1), { config: slots[0], resume: native });
+      assert.deepEqual((await pool(root, 'report')).recentTransitions, []);
+
+      // Without the conflict the same early offer commits before any refusal.
+      await rm(join(conflict, native + '.jsonl'));
+      await nearlyFull();
+      const moved = await turn({ freshNativeSessionId: other, resume });
+      assert.equal(moved.first.type, 'prepare_submission', JSON.stringify(moved.first));
+      assert.notEqual(moved.first.sessionScope, opened.first.sessionScope);
+      assert.equal(moved.last.outcome.phase, 'completed');
+      assert.deepEqual((await exposures()).at(-1), { config: slots[1], resume: native });
+      assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target, reason }) =>
+        [origin, target, reason]), [['ai001', 'ai002', 'headroom']]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
