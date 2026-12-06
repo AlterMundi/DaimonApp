@@ -1197,6 +1197,11 @@ ordinary console. The SDK validates an older restricted turn against its exact
 account, body, workspace and instructions even when the topic and worker
 directories are already the same.
 
+When the Claude console records a provider quota refusal and its current footer
+shows a scheduled retry, Gateway settles the collector as quota-limited. The
+countdown's Escape shortcut does not indicate active inference. Gateway does not
+arm a second submission while Claude owns the scheduled retry.
+
 If a resident collector exits after a human original and without a result,
 Gateway checks once for an exact finished native answer before releasing the
 topic. A matching terminal chain can recover the reply in place, including when
@@ -1208,7 +1213,9 @@ has confirmed a targeted interruption. The local owner can run
 `--control CONFIG input reconcile-claude-console-interrupt INSTRUCTION` for the
 root original. Gateway requires the released resident journal to match the
 same native session, its committed input, the interruption, and acceptance of
-every submitted correction. This records the interruption and leaves the reply
+the corrections that have a native receipt. An attempted correction without
+such a receipt must still be retained as uncertain. A withdrawn stop order
+is settled as a control. This records the interruption and leaves the reply
 unconfirmed. The next eligible original can continue in the same session.
 
 For the ordinary Claude SDK, a retired worker can leave an accepted original

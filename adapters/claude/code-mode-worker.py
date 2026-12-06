@@ -61,11 +61,28 @@ def continuity_text(seed):
             "replay, privilege or goal activation.\n" + body + "[end Gateway continuity block]")
 
 
+_frame_buffer = bytearray()
+
+
+def buffered_frame():
+    return b"\n" in _frame_buffer
+
+
 def frame(timeout):
-    if not select.select([sys.stdin], [], [], timeout)[0]:
-        raise TimeoutError("No Gateway decision")
-    raw = sys.stdin.buffer.readline(LIMIT + 1)
-    if not raw.endswith(b"\n") or len(raw) > LIMIT:
+    deadline = time.monotonic() + timeout
+    while not buffered_frame():
+        if len(_frame_buffer) >= LIMIT:
+            raise ValueError("Invalid Gateway frame")
+        if not select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError("No Gateway decision")
+        chunk = os.read(sys.stdin.fileno(), min(65536, LIMIT - len(_frame_buffer)))
+        if not chunk:
+            raise ValueError("Gateway closed the frame stream")
+        _frame_buffer.extend(chunk)
+    end = _frame_buffer.index(b"\n") + 1
+    raw = _frame_buffer[:end]
+    del _frame_buffer[:end]
+    if len(raw) > LIMIT:
         raise ValueError("Invalid Gateway frame")
     value = json.loads(raw)
     if not isinstance(value, dict):
@@ -388,6 +405,8 @@ class Controller:
         self.interruptible = False
 
     def check(self):
+        if buffered_frame():
+            return self.is_interrupt(frame(0))
         sockets = [sys.stdin]
         if self.listener is not None:
             sockets.append(self.listener)

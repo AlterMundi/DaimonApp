@@ -2454,15 +2454,29 @@ impl Store {
                                     AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=exposed.native_thread_id
                                     AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=exposed.id
                               )
-                              -- A later turn that completed in the same native session and
-                              -- scope shows that session was resumed and settled after the
-                              -- uncertain input. That input stays retained; it is not replayed.
+                              -- A later settled writer in the same session and scope
+                              -- proves continuity independently of earlier reply outcomes.
                               AND NOT EXISTS (
                                   SELECT 1 FROM prior settled
-                                  WHERE settled.status='completed'
-                                    AND settled.native_thread_id=exposed.native_thread_id
+                                  WHERE settled.native_thread_id=exposed.native_thread_id
                                     AND settled.scope=exposed.scope
-                                    AND settled.id>exposed.id
+                                    AND ((settled.status='completed' AND settled.id>exposed.id)
+                                      OR (settled.status='failed' AND settled.id>=exposed.id
+                                        AND EXISTS (
+                                          SELECT 1 FROM interaction_instructions root
+                                          JOIN bot_state binding ON binding.key='execution_root:'||settled.id
+                                            AND binding.value=json_quote(root.id)
+                                          WHERE root.session_id=i.session_id AND root.phase='cancelled'
+                                            AND json_extract(root.doc,'$.native_interrupt_confirmed')=1
+                                            AND json_extract(root.doc,'$.native_thread')=settled.native_thread_id
+                                            AND (settled.id>exposed.id OR EXISTS (
+                                              SELECT 1 FROM json_each(root.doc,
+                                                '$.console_interrupt_reconciliation.uncertainCorrections')
+                                              WHERE value=i.id
+                                            ))
+                                        )
+                                      )
+                                    )
                               )))
                ))
                AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
@@ -3814,6 +3828,7 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_interrupted_claude_console(
         &self,
         input: &Instruction,
@@ -3821,6 +3836,8 @@ impl Store {
         attempt: Uuid,
         native: &str,
         accepted: &[Uuid],
+        uncertain: &[Uuid],
+        stop: Option<Uuid>,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3830,20 +3847,25 @@ impl Store {
                 && !super::maintenance_writer_held_on(&tx, input.target)?,
             "Topic is held or has no accepted corrections"
         );
-        for id in accepted {
+        for (id, phase) in accepted
+            .iter()
+            .map(|id| (id, Phase::Accepted))
+            .chain(uncertain.iter().map(|id| (id, Phase::Uncertain)))
+        {
             let correction =
                 super::interaction::instruction_on(&tx, &id.to_string(), input.human_id)?
                     .context("Missing retained correction")?;
             anyhow::ensure!(
                 correction.id != input.id
-                    && correction.phase == Phase::Accepted
+                    && correction.phase == phase
                     && correction.target_session == input.target_session
                     && correction.local_turn == Some(local)
                     && correction.native_thread.as_deref() == Some(native),
-                "An accepted correction changed"
+                "An interrupted correction changed"
             );
         }
-        let audit = json!({"attempt":attempt,"acceptedCorrections":accepted,"reply":"unconfirmed"});
+        let audit = json!({"attempt":attempt,"acceptedCorrections":accepted,
+            "uncertainCorrections":uncertain,"stop":stop,"reply":"unconfirmed"});
         let changed = tx.execute(
             "UPDATE interaction_instructions AS i SET phase='cancelled',
                 doc=json_set(doc,'$.phase','cancelled','$.native_interrupt_confirmed',json('true'),
@@ -3869,6 +3891,23 @@ impl Store {
             changed == 1,
             "Interrupted console attempt or selected topic changed"
         );
+        if let Some(stop) = stop {
+            let settled = tx.execute(
+                "UPDATE interaction_instructions
+                 SET phase='cancelled', doc=json_set(doc,'$.phase','cancelled',
+                    '$.console_interrupt_reconciliation',json(?4))
+                 WHERE id=?1 AND session_id=?2 AND phase IN ('queued','retained_unsent')
+                   AND json_extract(doc,'$.sequence')>?3
+                   AND COALESCE(json_extract(doc,'$.native_input_accepted'),0)=0",
+                params![
+                    stop.to_string(),
+                    input.target_session,
+                    input.sequence,
+                    audit.to_string()
+                ],
+            )?;
+            anyhow::ensure!(settled == 1, "The withdrawn stop order changed");
+        }
         tx.commit()?;
         Ok(())
     }

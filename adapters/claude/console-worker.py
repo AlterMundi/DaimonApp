@@ -1268,6 +1268,19 @@ def idle_now(console):
     return not console.working()
 
 
+def quota_waiting(console):
+    # The retry countdown itself offers Escape. Require the live composer and
+    # both lines of its quota footer, never a notice printed in conversation.
+    panel = console.screen().lower()
+    composer, separator, footer = panel.rpartition("────────────────")
+    if not separator or "❯" not in composer or "esc to interrupt" in footer:
+        return False
+    return ("usage limit reached · limit resets" in footer
+            and any(line.strip().startswith("continuing automatically at ")
+                    and line.strip().endswith(" · esc to cancel")
+                    for line in footer.splitlines()))
+
+
 def goal_reply_body(text, correction):
     marker = f"[Gateway reply {correction}]"
     if not text.startswith(marker + "\n"):
@@ -1989,6 +2002,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     quota_noticed = False
     work_observed = False
     stop_seen_at = None
+    stop_requested = False
     interrupted = False
     interrupted_at = 0.0
     deadline = time.monotonic() + 6 * 3600
@@ -2008,9 +2022,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         while time.monotonic() < deadline:
             clear = None
             # Gateway frames: interrupt, steer, controller replies (via bridge).
-            ready = [] if inbox else select.select([sys.stdin] + ([listener] if listener else []), [], [], .5)[0]
-            if inbox or sys.stdin in ready:
-                message = inbox.pop(0) if inbox else cmw.frame(0)
+            buffered = cmw.buffered_frame()
+            ready = [] if inbox or buffered else select.select([sys.stdin] + ([listener] if listener else []), [], [], .5)[0]
+            if inbox or buffered or sys.stdin in ready:
+                message = inbox.pop(0) if inbox else cmw.frame(5)
                 if any(message.get(k) != v for k, v in coordinates.items()):
                     raise ValueError("Unexpected Gateway coordinates")
                 if message.get("type") == "interrupt" and interruptible:
@@ -2023,7 +2038,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             and set(message) == {*coordinates, "type", "operationId",
                                                   "nativeSessionId", "condition"}):
                         clear = message
-                elif message.get("type") == "steer" and steering and len(pending_steers) < STEER_LIMIT:
+                elif (message.get("type") == "steer" and steering and not (stop_requested or interrupted)
+                      and len(pending_steers) < STEER_LIMIT):
                     sid = message.get("id")
                     if (cmw.canonical_uuid(sid) and sid not in submitted_steers
                             and isinstance(message.get("text"), str)):
@@ -2033,9 +2049,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             message["text"], kind, reactive=mode == "reactive")
                         if mode != "off":
                             log_decision({"steerId": sid, "kind": kind, "outcome": verdict, "reason": reason})
-                        if verdict == "stop" and not interrupted:
+                        if verdict == "stop" and interruptible:
                             # The explicit interruption, decided by Gateway;
-                            # this message then starts the next turn.
+                            # keep intervening messages in Gateway until it arrives.
+                            stop_requested = True
                             cmw.send(coordinates, "steer_stop", id=sid, reason=reason)
                             continue
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
@@ -2172,7 +2189,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
                     if found and found.group(1).strip():
                         last_text = found.group(1).strip()
-            if decider is not None and not interrupted:
+            if decider is not None and not (stop_requested or interrupted):
                 decider.tick()
             if goal_condition and not goal_verified and time.monotonic() - pasted_at > 8 and idle_now(console):
                 print("Claude did not confirm the requested native goal; input will not be repeated.",
@@ -2213,13 +2230,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             now = time.monotonic()
             if throttled is not None and not interrupted:
                 limit, seen_at = throttled
-                if now - seen_at >= 2 and idle_now(console):
+                if now - seen_at >= 2 and (idle_now(console) or quota_waiting(console)):
                     return outcome({"phase": "subscription_limited", "sessionId": native,
                                     "limit": limit, "workObserved": work_observed,
                                     "terminalObserved": True,
                                     # Only a refusal before any native work can resume the same input.
                                     "quotaResumeBound": (transcript.is_file() and not work_observed
-                                                         and not submitted_steers),
+                                                         and not submitted_steers and idle_now(console)),
                                     "steerSubmitted": submitted_steers})
             if submitted_control is not None and now >= submitted_control[1]:
                 cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
