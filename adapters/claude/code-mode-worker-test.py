@@ -1786,6 +1786,13 @@ class ConsoleEntryProfile(unittest.TestCase):
 
 
 class ConsoleQuota(unittest.TestCase):
+    def test_detects_live_permission_modal_without_matching_plain_chat(self):
+        console = load_console()
+        screen = "Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        self.assertTrue(console.permission_modal(screen))
+        self.assertTrue(console.permission_modal(screen.replace("❯ 1", "  1").replace("   2", " ❯ 2")))
+        self.assertFalse(console.permission_modal(screen.replace("Esc to cancel", "❯")))
+
     def test_steer_after_interrupt_is_left_unsent(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
             native = str(uuid4())

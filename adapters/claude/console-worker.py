@@ -1224,6 +1224,12 @@ def idle_now(console):
     return not console.working()
 
 
+def permission_modal(screen):
+    return re.search(r"Do you want to proceed\?\s*"
+                     r"(?:❯\s*)?1\. Yes[^\n]*\n\s*"
+                     r"(?:❯\s*)?2\. No[^\n]*\n\s*Esc to cancel", screen) is not None
+
+
 def quota_waiting(console):
     # The retry countdown itself offers Escape. Require the live composer and
     # both lines of its quota footer, never a notice printed in conversation.
@@ -1856,6 +1862,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         except Exception:  # noqa: BLE001 - the not-submitted outcome is still exact
             pass
         outcome({"phase": "not_submitted", "reason": "console_start_failed"})
+        return
+    if permission_modal(console.screen()):
+        outcome({"phase": "not_submitted", "reason": "console_permission_waiting"})
         return
     progress_offered = start.get("progressStream") is True
     # Offer exactly what the SDK worker would for this kind of turn.

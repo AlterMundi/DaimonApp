@@ -3681,6 +3681,7 @@ impl Store {
         input: &Instruction,
         local: i64,
         attempt: Uuid,
+        draft_only: bool,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3716,8 +3717,10 @@ impl Store {
                    AND t.resident_attempt=?4 AND t.status='failed' AND t.execution_harness='claude'
                    AND t.native_thread_id=json_extract(i.doc,'$.native_thread')
                    AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.session_id=s.id
-                     AND (newer.status='running' OR (newer.id>t.id AND newer.native_thread_id IS NOT NULL))))",
-            params![input.id,local,input.human_id,attempt.to_string(),update,self.instance_id],
+                     AND (newer.status='running' OR (newer.id>t.id AND newer.native_thread_id IS NOT NULL
+                        AND (NOT ?7 OR newer.native_thread_id<>t.native_thread_id
+                             OR newer.execution_generation IS NOT t.execution_generation)))))",
+            params![input.id,local,input.human_id,attempt.to_string(),update,self.instance_id,draft_only],
         )?;
         anyhow::ensure!(
             changed == 1,

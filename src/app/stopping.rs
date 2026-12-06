@@ -30,6 +30,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input recover-claude-console ")
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
+        || args.starts_with("input reconcile-claude-console-draft ")
         || args.starts_with("input reconcile-claude-aborted-collector ")
         || args.starts_with("input reconcile-claude-terminated-writer ")
         || args.starts_with("input delivery ")
@@ -400,7 +401,13 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_unreleased_claude_console(app, human, &id).await;
+        return super::foreground::recover_unreleased_claude_console(app, human, &id, false).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-claude-console-draft ") {
+        let id = Uuid::parse_str(selected)?.to_string();
+        anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
+        return super::foreground::recover_unreleased_claude_console(app, human, &id, true).await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console-correction ") {
