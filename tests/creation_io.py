@@ -1115,7 +1115,7 @@ timeout_seconds=5
                     "JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') WHERE s.update_id=?"
                 )
                 assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
-                assert not (working_directory / 'fresh-native-session').exists()
+                assert not (j.root / 'fresh-native-session').exists()
                 ready, _, _ = select([j.process.stdout, j.process.stderr], [], [], 1)
                 assert ready, 'Missing operator diagnostic'
                 logs = b''.join(os.read(stream.fileno(), 16384) for stream in ready).decode(errors='replace')
@@ -1123,7 +1123,7 @@ timeout_seconds=5
 
                 j.admit('/new', topic=77)
                 j.wait(lambda: j.has('The next message will start a fresh session', 77))
-                assert not (working_directory / 'fresh-native-session').exists()
+                assert not (j.root / 'fresh-native-session').exists()
                 j.admit('Handoff for the fresh session.', topic=77)
                 j.wait(lambda: j.has('Fresh session received the handoff.', 77))
                 [(new_native, new_generation)] = j.row(
@@ -1131,7 +1131,7 @@ timeout_seconds=5
                     "WHERE session_id=? AND status='completed' AND native_thread_id<>?",
                     (binding['conversation_id'], old_native),
                 )
-                assert new_native and new_native == (working_directory / 'fresh-native-session').read_text()
+                assert new_native and new_native == (j.root / 'fresh-native-session').read_text()
                 assert new_generation != old_generation
                 assert j.row(pending, (missing,)) == [('retained_unsent', 'claude_resume_session_missing', old_native)]
                 print('PASS missing Claude session retains the original, explains /new, logs the reason, and starts fresh only on the later handoff')
