@@ -105,6 +105,15 @@ It watches for `watch_minutes` (default 3). On any failure it restores the
 previous selection and restarts TeleDaimon onto the previous binary. The receipt
 is `receipts/teledaimon-<time>.json`.
 
+## Hot fixes and drift
+
+A release directory is never edited. An adapter-only fix ships as a new tag and a
+normal deploy: the drain, the watch and the rollback make that a short operation.
+If a file is hot-applied anyway, `daimon-deploy status` reports it. Under
+`drift_from_tag` it lists every release file that differs from the tag (changed,
+added or missing), and `binary_matches_release` checks the serving binary. The
+next tagged deploy clears the drift.
+
 ## Drop-ins
 
 `daimon-deploy <component> tidy [--apply]` archives drop-ins that only set

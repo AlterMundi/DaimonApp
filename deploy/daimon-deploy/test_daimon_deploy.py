@@ -162,6 +162,30 @@ class DropIns(unittest.TestCase):
                                  "zzzzzzzzzzzz-portability-char-design.conf"])[-1], name)
 
 
+class Drift(unittest.TestCase):
+    def test_hot_applied_file_shows_as_drift(self):
+        with tempfile.TemporaryDirectory() as root:
+            release = Path(root)
+            (release / "adapters" / "claude").mkdir(parents=True)
+            worker = release / "adapters" / "claude" / "console-worker.py"
+            worker.write_text("print(1)\n")
+            tracked = {"adapters/claude/console-worker.py": dd.git_blob_sha(worker),
+                       "adapters/claude/gone.py": "0" * 40}
+            self.assertEqual(dd.tree_drift(release, tracked)["changed"], [])
+            worker.write_text("print(2)\n")
+            (release / "adapters" / "claude" / "console-worker.py.rollback-x").write_text("print(1)\n")
+            drift = dd.tree_drift(release, tracked)
+            self.assertEqual(drift["changed"], ["adapters/claude/console-worker.py"])
+            self.assertEqual(drift["added"], ["adapters/claude/console-worker.py.rollback-x"])
+            self.assertEqual(drift["missing"], ["adapters/claude/gone.py"])
+
+    def test_blob_sha_matches_git(self):
+        with tempfile.NamedTemporaryFile() as handle:
+            handle.write(b"hello\n")
+            handle.flush()
+            self.assertEqual(dd.git_blob_sha(handle.name), "ce013625030ba8dba906f756967f9e9ca394464a")
+
+
 class Space(unittest.TestCase):
     def test_floor_is_the_smaller_of_percent_and_absolute(self):
         ok, free, floor = dd.free_enough("/", percent=0.0, absolute=1)
