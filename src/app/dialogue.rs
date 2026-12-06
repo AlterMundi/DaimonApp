@@ -270,7 +270,7 @@ fn portable_operation(operation: &str) -> bool {
             | "session_request"
             | "session_request_cancel"
             | "session_receive"
-    )
+    ) || super::team_board::is_operation(operation)
 }
 
 /// The invocation as store operations see it. A Claude execution was already
@@ -405,7 +405,8 @@ pub(super) fn tool_call(
                     | "session_request_cancel"
                     | "session_receive"
                     | "topic_workspace"
-            ) || (args.operation == "goal" && request.harness.is_portable())
+            ) || super::team_board::is_operation(&args.operation)
+                || (args.operation == "goal" && request.harness.is_portable())
                 || args.operation == super::session_goal::OPERATION)
                 && app
                     .shared
@@ -498,6 +499,7 @@ pub(super) fn tool_call(
                 capabilities["operations"]["topic_workspace"]=super::session_requests::topic_workspace_capability();
                 super::goal_controls::capabilities(&mut capabilities);
                 super::workflows::capabilities(&mut capabilities,true);
+                super::team_board::capabilities(&mut capabilities,true);
                 capabilities["operations"]["live_context"]=json!({"arguments":{"action":"read, part, incorporate, checkpoint, guide or guide_status","dialogue":"selected Live dialogue UUID"},"description":"Read attributed both-role Live context. read takes full:boolean and freezes its high watermark. Complete inline content is supplied; otherwise use part with revision and contiguous character offset until more=false. incorporate takes that exact revision, claims incorporation, and retires dispatch without deleting post-checkpoint text. checkpoint takes current checkpoint revision, incorporated through watermark and bounded compact text. This is internal context bookkeeping, never human/work admission, publication or proof of comprehension. guide takes generation, a stable UUID id, an incorporated basis watermark, mode context_only or spoken_offer, bounded text and optional pending supersedes id. Later speech does not itself invalidate the basis. Use only relevant corrections/facts/offers, not routine acknowledgment. guide_status takes id and exposes actual pending/submitting/sent/uncertain outcomes; sent is not applied or heard. Never reauthor a sent/uncertain guide just to obtain an application/hearing receipt; only pending known-unsent guidance can be superseded. Producer operations are unavailable here."});
                 super::interactions::task_capabilities(&mut capabilities);
                 capabilities["operations"]["companion_hint"]=super::presentation::companion_capability(&app)?;
@@ -746,6 +748,14 @@ pub(super) async fn dispatch_original(
 #[cfg(test)]
 mod foreground_tests {
     use super::*;
+
+    #[test]
+    fn team_board_operations_are_portable_for_claude_and_acp() {
+        for operation in super::super::team_board::OPERATIONS {
+            assert!(super::portable_operation(operation), "{operation}");
+        }
+        assert!(!super::portable_operation("team_board_unknown"));
+    }
 
     #[test]
     fn bounded_registry_retains_exact_reference_and_explicit_omissions() {
