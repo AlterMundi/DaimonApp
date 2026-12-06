@@ -4,8 +4,10 @@ daimon-deploy is the one deploy tool for DaimonApp's running components. It
 starts with the Gateway and TeleDaimon (the same binary, started as
 `teledaimon`). It replaces hand-built selection directories,
 per-release `deploy.sh`/`quiet.py`/`watch.py` copies and ExecStart drop-ins that
-pile up. The tool lives in `deploy/daimon-deploy/` and uses only the Python
-standard library. Every release carries its own copy of the tool.
+pile up; those scripts are retired and must not be used again. The tool and its
+rolling selector live in `deploy/daimon-deploy/` and use only the Python
+standard library (the selector also imports the release's own `dashboard/` and
+`scripts/` packages). Every release carries its own copy of both.
 
 ## Model
 
@@ -34,6 +36,16 @@ standard library. Every release carries its own copy of the tool.
   `outside_release_copies`; `daimon-deploy status` reads the serving profile and
   lists them too, with `equal` telling whether the bytes match the release's file.
   Point those lines at `@RELEASE@` in the host template.
+- **Everything DaimonApp runs comes from the release.** The profile template names
+  every DaimonApp file through `@RELEASE@`: the worker adapters (Claude, ACP,
+  Qwen, MiniMax, Muse, Antigravity), `scripts/matrix_operator.py` for every
+  transport, and `scripts/resident_worker.py` as the resident broker. Worker
+  profiles are carried files. A release needs no worker selector of its own
+  (`selected_worker.py`): the tag is the pinned worker release. Native harness
+  installs (Node, a Python virtual environment, a vendor CLI, a local model) are
+  not built from the tag; the host keeps them in one runtimes directory, never in
+  qualification or scratch directories. `adopt` lists any path that still
+  points into a qualification directory.
 - **One build output.** One detached build worktree and one Cargo target directory
   are reused for every release. The build checks free space against the host floor
   (15 % or 100 GB, whichever is smaller) before it starts.
@@ -58,47 +70,62 @@ A Gateway deploy runs these steps in order:
 1. **Build or verify** the release. Preflight the candidate and the rollback with
    `daimon-gateway --preflight` and print the selector's resident readiness.
 2. **Lock.** Take the component lock (`<releases>/.deploy.lock`, shared by Gateway and
-   TeleDaimon on a host) and every configured legacy coordinator lock. Write
+   TeleDaimon on a host) and any configured `legacy_locks` (empty once the old
+   scripts are retired). Write
    `operator.json` with who deploys, the PID, the cgroup and the action. A second
    operator gets exit 73 and the holder's record.
-3. **Drain.** Wait at most `drain_minutes` (default 10) for a quiet Gateway: two
+3. **Pause admission.** Arm the Gateway's timed rollout fence
+   (`daimon-gateway --control PROFILE rollout begin ID SECONDS`, the drain plus five
+   minutes, at most 30). While it is armed, new turns of every harness wait: the
+   Gateway retains each new original as deferred (never rejected, never lost) and
+   steering into an already running turn continues. The successor admits the
+   deferred originals when it starts; if the deploy stops before selecting, the
+   tool cancels the fence and the same Gateway admits them; if the fence expires,
+   the Gateway admits them by itself. A serving binary without the timed fence
+   refuses the request and the deploy drains without a pause.
+4. **Drain.** Wait at most `drain_minutes` (default 10) for a quiet Gateway: two
    samples with no unresident portable turn, no Codex turn without a native turn,
    no pending goal dispatch and no queued Telegram instruction. A Claude console
    that holds a Gateway turn counts as recoverable. If work is still running at
    the bound, the deploy goes ahead as a recorded cut. This follows Nicolás's
-   2026-12-05 decision (deploy promptly, with cut and recovery when needed). The
-   Gateway has no admission pause yet. Draining therefore bounds the wait and does
-   not stop new turns.
-4. **Snapshot** the running and queued turns and in-flight instructions
+   2026-12-05 decision (deploy promptly, with cut and recovery when needed).
+   Originals held by the pause do not count as busy.
+5. **Snapshot** the running and queued turns and in-flight instructions
    (`receipts/cut-snapshot.json`).
-5. **Select** through the host's supported rolling selector (`select.py --roll`).
-   The selector arms the Gateway rollout fence, CAS-replaces its one selector
-   drop-in, restarts only the Gateway (the owner socket stays held by systemd) and
-   verifies adoption, Activity, TeleDaimon, Alerts and the protected PIDs. If
-   verification fails, the selector restores the predecessor (exit 70). The tool
-   then checks that `/proc/<pid>/exe` is the release binary.
-6. **Recover** cut work (`cut_recovery.py recover`). An instruction known to be
+6. **Select** through the release's rolling selector
+   (`deploy/daimon-deploy/select.py --roll BINARY PROFILE SHA256 --fence ID`).
+   The selector adopts the deploy's admission pause (or arms its own short fence),
+   CAS-replaces its one selector drop-in (`selector_dropin`; it names only
+   `ExecStart`), restarts only the Gateway (the owner socket stays held by
+   systemd) and verifies the exact binary and profile, the owner socket, the
+   TeleDaimon adapter identity, the coordination graph, Alerts, resident worker
+   adoption, Codex turn continuity, a fresh Activity readback and unchanged
+   protected PIDs. If verification fails, the selector restores the exact previous
+   drop-in and the predecessor (exit 70). Its receipt is
+   `<release>/rolling-selection-receipt.json`. The tool then checks that
+   `/proc/<pid>/exe` is the release binary.
+7. **Recover** cut work (`cut_recovery.py recover`). An instruction known to be
    unsent is re-admitted to the same session. An uncertain instruction is
    recorded and never replayed. Each affected Claude session gets one attributed
    continuity note.
-7. **Watch** for `watch_minutes` (default 10). Every 30 s, check: same MainPID on the
+8. **Watch** for `watch_minutes` (default 10). Every 30 s, check: same MainPID on the
    release binary, an owner-control reply, unchanged protected PIDs and no repeated
    worker or console start failures in the journal. If any probe fails, the
    previous release is selected the same way and recovery runs again (exit 71).
    If that rollback selection fails, the exit is 72; inspect it by hand.
-8. **Switch links.** `previous` becomes the release that was serving and `current`
+9. **Switch links.** `previous` becomes the release that was serving and `current`
    becomes the new one.
-9. **Account-switch rehearsal** (read-only). The release's own
+10. **Account-switch rehearsal** (read-only). The release's own
    `adapters/claude/account-pool.py report <pool> --verify` reads the live Claude
    account pool and verifies every slot's login. The result
    (`switch_ready`, `no_switch_target`, `failover_off` or `pool_code_failed`) goes to
    `receipts/account-switch-rehearsal.json` with slot names only, never accounts.
    No session moves.
-10. **GC.** Remove every release directory except `current`, `previous` and any
+11. **GC.** Remove every release directory except `current`, `previous` and any
     release a running process still names (exe, argv or cwd, for example a console
     forwarder). Small text evidence (receipts, logs, `release.json`) is kept in
     `<releases>/retired/<tag>-evidence.tar.gz`.
-11. **History.** Append one line to `<releases>/history.jsonl`. A detached follow-up
+12. **History.** Append one line to `<releases>/history.jsonl`. A detached follow-up
     (`cut_recovery.py verify`) records each cut session's next turn.
 
 `daimon-deploy gateway rollback --launch` selects `previous` through the same
@@ -137,14 +164,18 @@ failed and the predecessor was retained; 71 rolled back after a failed probe; 72
 rollback selection failed; 73 locked by another operator; 74 the serving binary
 changed while draining.
 
+## Retired
+
+The per-selection `deploy.sh`, `quiet.py` and `watch.py` copies, the host-only
+`select.py` and its `maintenance.env`, and the `.gateway-roll.lock` coordinator are
+retired. Their files are archived on the host, not executed. A Gateway selection
+that does not come from daimon-deploy is a drift that `status` shows.
+
 ## Not yet covered
 
-- The rolling selector (`select.py`) and some worker installs (Qwen, MiniMax,
-  Antigravity, the resident broker) are still host files outside this
-  repository. `adopt` lists every path that still points there. Moving them into
-  release-built artifacts is the next step.
-- Drain bounds the wait but does not stop admission. A Gateway admission pause would
-  let recoverable turns finish without new ones starting.
+- A resident worker or Claude console started by an earlier release keeps the
+  broker or forwarder it was started with until it ends (resident workers end
+  within 24 hours). New ones start from the serving release.
 - Activity, the dashboard, the Matrix SDK, Cluster runtimes, DMK, Skills and alerts
   get their own manifests later (architecture review stage 1 is Gateway and
   TeleDaimon only).

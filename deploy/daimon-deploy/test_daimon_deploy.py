@@ -214,5 +214,123 @@ class Space(unittest.TestCase):
         self.assertEqual(floor, 0.0)
 
 
+
+class Selector(unittest.TestCase):
+    """deploy/daimon-deploy/select.py: the rolling selector shipped with each release."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sel = _load_selector()
+
+    def test_selection_names_only_binary_and_profile(self):
+        text = self.sel.selection(Path("/r/g-1/daimon-gateway"), Path("/r/g-1/gateway.toml"))
+        self.assertEqual(text, b"[Service]\nExecStart=\nExecStart=/r/g-1/daimon-gateway /r/g-1/gateway.toml\n")
+        self.assertNotIn(b"EnvironmentFile", text)
+
+    def test_selected_exec_reads_the_last_execstart(self):
+        legacy = (b"[Service]\nEnvironmentFile=/old/maintenance.env\nExecStart=\n"
+                  b"ExecStart=/r/g-1/daimon-gateway /r/g-1/gateway.toml\n")
+        self.assertEqual(self.sel.selected_exec(legacy), (Path("/r/g-1/daimon-gateway"), Path("/r/g-1/gateway.toml")))
+        with self.assertRaises(RuntimeError):
+            self.sel.selected_exec(b"[Service]\nExecStart=\n")
+
+    def test_replace_is_compare_and_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "selector.conf"
+            path.write_bytes(b"old")
+            path.chmod(0o640)
+            self.sel.replace(path, b"old", b"new")
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            with self.assertRaises(RuntimeError):
+                self.sel.replace(path, b"old", b"other")
+            self.assertEqual(path.read_bytes(), b"new")
+
+    def test_profiles_must_share_journal_socket_and_resident_roots(self):
+        base = ('db_path = "/s/j.sqlite3"\n[codex]\nshared_app_server = true\n'
+                '[session_control]\nsocket_path = "/s/control.sock"\nhuman_id = 1\n'
+                '[interaction.qwen_foreground]\nworker_command = ["/n", "@W@"]\n'
+                '[interaction.qwen_foreground.resident_worker]\nstate_root = "/s/resident"\n')
+        import tomllib
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, c = (Path(tmp) / n for n in ("a.toml", "b.toml", "c.toml"))
+            a.write_text(base.replace("@W@", "/r/1/w.mjs"))
+            b.write_text(base.replace("@W@", "/r/2/w.mjs"))
+            c.write_text(base.replace("/s/resident", "/elsewhere"))
+            reference = tomllib.loads(a.read_text())
+            self.assertEqual(self.sel.receiving_roots(a, reference), self.sel.receiving_roots(b, reference))
+            self.assertNotEqual(self.sel.receiving_roots(a, reference), self.sel.receiving_roots(c, reference))
+            d = Path(tmp) / "d.toml"
+            d.write_text(base.replace("/s/j.sqlite3", "/other.sqlite3"))
+            with self.assertRaises(RuntimeError):
+                self.sel.receiving_roots(d, reference)
+
+    def test_arguments(self):
+        fence = "12345678-1234-1234-1234-123456789abc"
+        parsed = self.sel.parse(["--roll", "/b", "/p", "f" * 64, "--fence", fence, "--recover-resident", "7"])
+        self.assertEqual((parsed["fence"], parsed["recover"]), (fence, 7))
+        self.assertEqual(self.sel.parse(["--resident-readiness"]), {"action": "readiness"})
+        for bad in (["--roll", "/b"], ["--roll", "/b", "/p", "s", "--fence", "nope"], ["--apply"]):
+            with self.assertRaises((SystemExit, ValueError)):
+                self.sel.parse(bad)
+
+
+def _load_selector():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("daimon_deploy_select", Path(__file__).resolve().parent / "select.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class AdmissionPause(unittest.TestCase):
+    """The deploy pauses admission through the Gateway's timed rollout fence."""
+
+    def gateway(self, tmp, script):
+        binary = Path(tmp) / "daimon-gateway"
+        binary.write_text("#!/bin/sh\n" + script)
+        binary.chmod(0o700)
+        return dd.Gateway({"releases": tmp, "repo": tmp}), binary
+
+    def test_a_binary_without_the_timed_fence_drains_without_a_pause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, binary = self.gateway(tmp, 'echo "Error: invalid UUID" >&2; exit 1\n')
+            self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 900))
+
+    def test_an_armed_fence_is_returned_with_a_bounded_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            gateway, binary = self.gateway(tmp, (
+                f'echo "$@" >> {calls}\n'
+                'printf \'{"ok":true,"result":{"rollout":"%s","armed":true,"ready":true}}\' "$5"\n'))
+            fence = gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 99999)
+            self.assertIsNotNone(fence)
+            args = calls.read_text().split()
+            self.assertEqual(args[2:6], ["rollout", "begin", fence, str(dd.PAUSE_MAX_SECONDS)])
+            gateway.admission_resume(binary, Path(tmp) / "gateway.toml", fence)
+            self.assertIn(f"rollout cancel {fence}", calls.read_text())
+
+    def test_a_reply_for_another_operation_is_not_a_pause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, binary = self.gateway(tmp, 'echo \'{"ok":true,"result":{"rollout":"other","armed":true}}\'\n')
+            self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600))
+
+    def test_the_selector_ships_beside_the_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(dd.Gateway({"releases": tmp, "repo": tmp}).selector, dd.HERE / "select.py")
+            self.assertTrue((dd.HERE / "select.py").is_file())
+
+    def test_paused_count_reads_deferred_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / "j.sqlite3"
+            db = sqlite3.connect(journal)
+            with db:
+                db.execute("CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT)")
+                db.executemany("INSERT INTO bot_state VALUES (?,?)", [
+                    ("portable_rollout", "{}"), ("portable_rollout_deferred:a", "f"),
+                    ("portable_rollout_deferred:b", "f")])
+            db.close()
+            self.assertEqual(dd.paused_count(journal), 2)
+
 if __name__ == "__main__":
     unittest.main()
