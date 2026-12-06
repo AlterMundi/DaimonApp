@@ -69,15 +69,41 @@ pub(in crate::app) struct WorkerAcceptance<'a> {
 
 pub(in crate::app) struct WorkerSteering<'a> {
     app: &'a super::App,
-    root: &'a crate::interaction::Instruction,
+    root: SteerRoot<'a>,
     workspace: &'a std::path::Path,
     active: super::ActiveTurnSteerHandle,
     receiver: tokio::sync::mpsc::UnboundedReceiver<crate::codex::CodexSteerRequest>,
+    /// Submitted steers by wire ID. A general steer is answered at its native
+    /// receipt, so its response is taken there.
     sent: Vec<(
         String,
-        tokio::sync::oneshot::Sender<crate::codex::CodexSteerResponse>,
+        Option<tokio::sync::oneshot::Sender<crate::codex::CodexSteerResponse>>,
     )>,
+    /// Wire IDs of the paired human's originals in a general turn.
+    human_ids: Vec<String>,
 }
+
+/// The input whose turn a steer enters.
+pub(in crate::app) enum SteerRoot<'a> {
+    /// A routed instruction; its journal is `interaction_instructions`.
+    Routed(&'a crate::interaction::Instruction),
+    /// A turn of the Claude-served general conversation (a human original or
+    /// an attributed delivery). Steers are the paired human's portable
+    /// originals and attributed returns, journaled in `conversation_inputs`
+    /// and `general_deliveries`.
+    General(GeneralSteerRoot),
+}
+
+pub(in crate::app) struct GeneralSteerRoot {
+    key: crate::models::SessionKey,
+    human: i64,
+    session: i64,
+}
+
+/// Wire prefixes of the general's steer requests; the rest is the UUID the
+/// worker receives.
+pub(in crate::app) const GENERAL_HUMAN_STEER: &str = "conversation:";
+pub(in crate::app) const GENERAL_RETURN_STEER: &str = "general-delivery:";
 
 const MAX_WORKER_STEERS: usize = 32;
 
@@ -1022,12 +1048,17 @@ pub(in crate::app) async fn execute_worker(
             if committed && steering.is_some() && frame["steering"] == true {
                 negotiated_steering = true;
                 decision["steering"] = json!(true);
-                live_correction_replies =
-                    engine == ForegroundEngine::Claude && frame["liveCorrectionReplies"] == true;
+                // Live correction replies and goal controls belong to a routed
+                // instruction's journal; a general turn takes ordinary input.
+                let routed_steer = steering.as_deref().is_some_and(|s| s.routed().is_some());
+                live_correction_replies = engine == ForegroundEngine::Claude
+                    && routed_steer
+                    && frame["liveCorrectionReplies"] == true;
                 if live_correction_replies {
                     decision["liveCorrectionReplies"] = json!(true);
                 }
                 if engine == ForegroundEngine::Claude
+                    && routed_steer
                     && native_goal_command
                     && frame["liveGoalClear"] == true
                     && let Some(condition) = crate::interaction::claude_live_goal_condition(text)
@@ -1209,12 +1240,17 @@ pub(in crate::app) async fn execute_worker(
                     .claude_goal_clear
                     .lock()
                     .expect("goal control mutex poisoned") = live_goal_clear.clone();
-                super::routing::started(
-                    adapter.app,
-                    adapter.root.target,
-                    id,
-                    adapter.active.clone(),
-                )?;
+                match adapter.routed() {
+                    Some(root) => super::routing::started(
+                        adapter.app,
+                        root.target,
+                        id,
+                        adapter.active.clone(),
+                    )?,
+                    // The general's ingress and return sinks offer later
+                    // inputs to this turn from now until it ends.
+                    None => adapter.install_general(),
+                }
                 frame = Value::Null;
                 continue;
             }
@@ -1228,9 +1264,12 @@ pub(in crate::app) async fn execute_worker(
                 let adapter = steering
                     .as_deref()
                     .context("No owning Claude goal collector")?;
+                let root = adapter
+                    .routed()
+                    .context("No owning Claude goal collector")?;
                 let result = settle_claude_goal_control(
                     adapter.app,
-                    adapter.root,
+                    root,
                     adapter.active.turn_id,
                     &operation,
                     condition,
@@ -1251,7 +1290,7 @@ pub(in crate::app) async fn execute_worker(
             }
             if frame["type"] == "steer_accepted" {
                 let adapter = steering
-                    .as_deref()
+                    .as_deref_mut()
                     .filter(|_| steer_ready)
                     .context("Unexpected native steering receipt")?;
                 let ids = frame["ids"]
@@ -1271,28 +1310,36 @@ pub(in crate::app) async fn execute_worker(
                     );
                     selected.push(id);
                 }
-                adapter.app.shared.store.acknowledge_claude_steer(
-                    adapter.root,
-                    adapter.active.turn_id,
-                    &selected,
-                    adapter
-                        .app
-                        .shared
-                        .config
-                        .interaction
-                        .as_ref()
-                        .map(|config| config.entry()),
-                    false,
-                )?;
-                // Held attributed inputs may enter after this native boundary.
-                super::routing::steers_settled(
-                    adapter.app,
-                    adapter.root.target,
-                    &adapter.active,
-                    &selected,
-                );
+                let target = if let Some(root) = adapter.routed() {
+                    adapter.app.shared.store.acknowledge_claude_steer(
+                        root,
+                        adapter.active.turn_id,
+                        &selected,
+                        adapter
+                            .app
+                            .shared
+                            .config
+                            .interaction
+                            .as_ref()
+                            .map(|config| config.entry()),
+                        false,
+                    )?;
+                    // Held attributed inputs may enter after this native boundary.
+                    super::routing::steers_settled(
+                        adapter.app,
+                        root.target,
+                        &adapter.active,
+                        &selected,
+                    );
+                    root.target
+                } else {
+                    let native = native_session
+                        .as_deref()
+                        .context("No committed native session")?;
+                    adapter.accept_general(&selected, native)?
+                };
                 accepted_steers.extend(selected.into_iter().map(str::to_owned));
-                super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
+                super::topic_publications::wake(adapter.app.shared.clone(), target);
                 frame = Value::Null;
                 continue;
             }
@@ -1302,9 +1349,12 @@ pub(in crate::app) async fn execute_worker(
                     .as_deref()
                     .filter(|_| steer_ready)
                     .context("Unexpected live correction reply")?;
+                let root = adapter
+                    .routed()
+                    .context("Unexpected live correction reply")?;
                 publish_live_claude_correction(
                     adapter.app,
-                    adapter.root,
+                    root,
                     adapter.active.turn_id,
                     &frame,
                     &accepted_steers,
@@ -1601,12 +1651,125 @@ fn settle_claude_goal_control(
     })
 }
 
-impl WorkerSteering<'_> {
+impl<'a> WorkerSteering<'a> {
+    /// Steering of one turn of the Claude-served general conversation. It is
+    /// offered to later inputs only after the worker reports readiness.
+    pub(in crate::app) fn general(
+        app: &'a super::App,
+        key: crate::models::SessionKey,
+        human: i64,
+        session: i64,
+        workspace: &'a std::path::Path,
+        local: i64,
+    ) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            app,
+            root: SteerRoot::General(GeneralSteerRoot {
+                key,
+                human,
+                session,
+            }),
+            workspace,
+            active: super::ActiveTurnSteerHandle {
+                harness: Harness::Claude,
+                turn_id: local,
+                attributed_root: false,
+                claude_goal_clear: Default::default(),
+                physical_turn: Default::default(),
+                sender,
+                attachments: Default::default(),
+                controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
+            },
+            receiver,
+            sent: Vec::new(),
+            human_ids: Vec::new(),
+        }
+    }
+
+    fn routed(&self) -> Option<&'a crate::interaction::Instruction> {
+        match self.root {
+            SteerRoot::Routed(root) => Some(root),
+            SteerRoot::General(_) => None,
+        }
+    }
+
+    /// Offer this general turn to later inputs (see `AppShared::general_steer`).
+    fn install_general(&self) {
+        *self
+            .app
+            .shared
+            .general_steer
+            .lock()
+            .expect("general steer mutex poisoned") = Some(self.active.clone());
+    }
+
+    /// Record the worker's receipt for general steers and answer their
+    /// submitters. Returns the general's key for publication wakeups.
+    fn accept_general(&mut self, ids: &[&str], native: &str) -> Result<crate::models::SessionKey> {
+        let SteerRoot::General(general) = &self.root else {
+            anyhow::bail!("Not a general steering turn");
+        };
+        self.app.shared.store.general_steers_accepted(
+            general.session,
+            general.human,
+            self.active.turn_id,
+            ids,
+        )?;
+        for id in ids {
+            if let Some((_, response)) = self.sent.iter_mut().find(|(sent, _)| sent == id)
+                && let Some(response) = response.take()
+            {
+                let _ = response.send(Ok(Some(native.to_owned())));
+            }
+        }
+        Ok(general.key)
+    }
+
+    /// Withdraw the general turn from later inputs, then settle every steer
+    /// that has no native receipt yet.
+    pub(in crate::app) fn finish_general(self, outcome: &Value) -> Result<()> {
+        {
+            let mut slot = self
+                .app
+                .shared
+                .general_steer
+                .lock()
+                .expect("general steer mutex poisoned");
+            if slot
+                .as_ref()
+                .is_some_and(|active| active.turn_id == self.active.turn_id)
+            {
+                *slot = None;
+            }
+        }
+        self.resolve(outcome)
+    }
+
     async fn authorize(&self, request: &crate::codex::CodexSteerRequest) -> Result<String> {
-        let id = request
+        let requested = request
             .client_message_id
             .as_deref()
             .context("Steer ID missing")?;
+        let id = match &self.root {
+            SteerRoot::Routed(_) => requested,
+            SteerRoot::General(_) => {
+                let wire = requested
+                    .strip_prefix(GENERAL_HUMAN_STEER)
+                    .or_else(|| requested.strip_prefix(GENERAL_RETURN_STEER))
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == *id))
+                    .context("General steering requires a retained original or delivery")?;
+                // A native goal command keeps its own turn.
+                anyhow::ensure!(
+                    !crate::interaction::native_claude_goal(&request.text)
+                        && request.admission_check.is_some(),
+                    "General steering requires a bounded ordinary input"
+                );
+                wire
+            }
+        };
         anyhow::ensure!(
             self.sent.len() < MAX_WORKER_STEERS
                 && !self.sent.iter().any(|(sent, _)| sent == id)
@@ -1621,12 +1784,15 @@ impl WorkerSteering<'_> {
         if let Some(check) = &request.admission_check {
             check.check().await?;
         }
+        let SteerRoot::Routed(root) = self.root else {
+            return Ok(id.to_owned());
+        };
         let request_goal_clear = (self.active.harness == Harness::Claude)
             .then(|| crate::interaction::ClaudeGoalClear::from_command(&request.text))
             .flatten();
         anyhow::ensure!(
             self.app.shared.store.routed_worker_steer_allowed(
-                self.root,
+                root,
                 self.active.turn_id,
                 id,
                 self.workspace,
@@ -1639,7 +1805,7 @@ impl WorkerSteering<'_> {
                 .app
                 .shared
                 .store
-                .interaction_instruction(id, self.root.human_id)?
+                .interaction_instruction(id, root.human_id)?
                 .context("Claude goal control has no retained original")?;
             anyhow::ensure!(
                 crate::interaction::ClaudeGoalClear::from_command(&original.text) == Some(action),
@@ -1656,15 +1822,27 @@ impl WorkerSteering<'_> {
         id: &str,
         modes: super::steer_modes::SteerModes,
     ) -> Option<&'static str> {
+        let root = match self.root {
+            SteerRoot::Routed(root) => root,
+            // The general's portable originals are the paired human's text.
+            SteerRoot::General(_) => {
+                return self
+                    .human_ids
+                    .iter()
+                    .any(|human| human == id)
+                    .then(|| modes.kind(false))
+                    .flatten();
+            }
+        };
         let store = &self.app.shared.store;
         if !store
-            .interaction_paired_original(id, self.root.human_id)
+            .interaction_paired_original(id, root.human_id)
             .unwrap_or(false)
         {
             return None;
         }
         let voice = store
-            .interaction_source(id, self.root.human_id)
+            .interaction_source(id, root.human_id)
             .ok()?
             .transcription
             .is_some();
@@ -1678,9 +1856,11 @@ impl WorkerSteering<'_> {
             return false;
         };
         let (_, response) = self.sent.remove(index);
-        let _ = response.send(Err(crate::codex::CodexSteerError::Rejected(
-            "A stop order interrupts the turn and starts the next one".into(),
-        )));
+        if let Some(response) = response {
+            let _ = response.send(Err(crate::codex::CodexSteerError::Rejected(
+                "A stop order interrupts the turn and starts the next one".into(),
+            )));
+        }
         true
     }
 
@@ -1691,7 +1871,15 @@ impl WorkerSteering<'_> {
         use crate::codex::CodexSteerError;
         match self.authorize(&request).await {
             Ok(id) => {
-                self.sent.push((id.clone(), request.response));
+                if matches!(self.root, SteerRoot::General(_))
+                    && request
+                        .client_message_id
+                        .as_deref()
+                        .is_some_and(|requested| requested.starts_with(GENERAL_HUMAN_STEER))
+                {
+                    self.human_ids.push(id.clone());
+                }
+                self.sent.push((id.clone(), Some(request.response)));
                 Some((id, request.text))
             }
             Err(error) => {
@@ -1727,25 +1915,32 @@ impl WorkerSteering<'_> {
                 "The native turn ended before submission".into(),
             )));
         }
+        let not_submitted = |id: &str| {
+            outcome["steerSubmitted"]
+                .as_array()
+                .is_some_and(|submitted| !submitted.iter().any(|value| value == id))
+        };
         for (id, response) in self.sent {
-            let retained = self
-                .app
-                .shared
-                .store
-                .interaction_instruction(&id, self.root.human_id)?;
+            // A general steer with a native receipt was answered there.
+            let Some(response) = response else {
+                continue;
+            };
+            let retained = match self.root {
+                SteerRoot::Routed(root) => self
+                    .app
+                    .shared
+                    .store
+                    .interaction_instruction(&id, root.human_id)?,
+                SteerRoot::General(_) => None,
+            };
             let result = match retained {
                 Some(input) if input.phase == crate::interaction::TransportPhase::Cancelled => {
                     Ok(None)
                 }
                 Some(input) if input.native_turn.is_some() => Ok(input.native_turn),
-                _ if outcome["steerSubmitted"]
-                    .as_array()
-                    .is_some_and(|submitted| !submitted.iter().any(|value| value == &id)) =>
-                {
-                    Err(CodexSteerError::Rejected(
-                        "Native worker closed before submission".into(),
-                    ))
-                }
+                _ if not_submitted(&id) => Err(CodexSteerError::Rejected(
+                    "Native worker closed before submission".into(),
+                )),
                 _ => Err(CodexSteerError::Undetermined(
                     "Native incorporation unconfirmed".into(),
                 )),
@@ -2107,6 +2302,22 @@ pub(super) async fn run_portable_turn(
     let cancel = app.shared.shutdown.child_token();
     *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
     let local = store.begin_portable_turn(input, request)?;
+    // A Claude-served general's running turn takes the paired human's later
+    // originals and attributed returns when its worker offers steering.
+    let general_session = match cfg.general_claude(request.session_key) {
+        Some(_) => store.get_session(request.session_key)?,
+        None => None,
+    };
+    let mut steering = general_session.as_ref().map(|session| {
+        WorkerSteering::general(
+            app,
+            request.session_key,
+            input.human,
+            session.id,
+            session.cwd.as_path(),
+            local,
+        )
+    });
     let observed = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Portable worker cancelled")),
@@ -2194,7 +2405,7 @@ pub(super) async fn run_portable_turn(
                 body: body.clone(),
                 cancel: &cancel,
                 shutdown: &app.shared.shutdown,
-                steering: None,
+                steering: steering.as_mut(),
                 acceptance: None,
                 progress: None,
                 resident: None,
@@ -2219,6 +2430,11 @@ pub(super) async fn run_portable_turn(
     .await
     .ok();
     let outcome = outcome.unwrap_or(Value::Null);
+    if let Some(steering) = steering
+        && let Err(error) = steering.finish_general(&outcome)
+    {
+        tracing::warn!(%error, "General steers retained without a settled receipt");
+    }
     log_topic_continuation_failure(local, engine, &outcome);
     let deliveries = store.finish_portable_turn(input, local, &outcome)?;
     super::topic_publications::wake(app.shared.clone(), input.entry);
@@ -2693,8 +2909,9 @@ pub(super) async fn recover_resident_turn(
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
                 app,
-                root: input,
+                root: SteerRoot::Routed(input),
                 workspace,
+                human_ids: Vec::new(),
                 active: super::ActiveTurnSteerHandle {
                     harness: engine.harness(),
                     turn_id: local,
@@ -3357,8 +3574,9 @@ pub(super) async fn run_routed_portable(
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
                 app,
-                root: input,
+                root: SteerRoot::Routed(input),
                 workspace: session.cwd.as_path(),
+                human_ids: Vec::new(),
                 active: super::ActiveTurnSteerHandle {
                     harness: match engine {
                         ForegroundEngine::Qwen => Harness::Qwen,

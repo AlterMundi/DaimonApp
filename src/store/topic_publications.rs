@@ -904,6 +904,8 @@ fn conversation_echo_on(
 /// attributed input, then the reply, once per source. `author` names who
 /// spoke (the human through the app, or a Gateway duty).
 #[allow(clippy::too_many_arguments)]
+/// Echo one completed general turn: its own original, the originals that
+/// entered it as steers, its reply, then any steer the worker answered apart.
 pub(super) fn portable_general_exchange_on(
     conn: &Connection,
     human: i64,
@@ -913,6 +915,7 @@ pub(super) fn portable_general_exchange_on(
     source: &str,
     author: &str,
     input: &str,
+    steered: &[super::general_deliveries::SteeredEcho],
 ) -> Result<()> {
     let selected: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='telegram_entry_projection' AND value=?1)",
@@ -933,10 +936,30 @@ pub(super) fn portable_general_exchange_on(
     let Some(reply) = reply else {
         return Ok(());
     };
-    for (kind, body) in [
-        ("portable_general_original", format!("{author}\n\n{input}")),
-        ("portable_general_exchange", reply),
-    ] {
+    let mut items = vec![(
+        "portable_general_original",
+        source,
+        format!("{author}\n\n{input}"),
+    )];
+    for echo in steered.iter().filter(|echo| echo.reply.is_none()) {
+        items.push((
+            "portable_general_original",
+            &echo.source,
+            format!("{}\n\n{}", echo.author, echo.input),
+        ));
+    }
+    items.push(("portable_general_exchange", source, reply));
+    for echo in steered {
+        if let Some(own) = &echo.reply {
+            items.push((
+                "portable_general_original",
+                &echo.source,
+                format!("{}\n\n{}", echo.author, echo.input),
+            ));
+            items.push(("portable_general_exchange", &echo.source, own.clone()));
+        }
+    }
+    for (kind, source, body) in items {
         conn.execute("INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
             VALUES(?1,?2,?3,?4,?5,?6,'ready','')", params![local, session, human, kind, source, body])?;
     }

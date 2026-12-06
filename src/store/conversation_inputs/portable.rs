@@ -56,6 +56,19 @@ impl ConversationInput {
         let (Some(target), Some(local)) = (&self.portable, self.local_turn) else {
             return Ok(None);
         };
+        // A steer the worker answered separately keeps its own reply.
+        let separate: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(doc,'$.general_steer_reply') FROM conversation_inputs
+                 WHERE id=?1 AND human_id=?2 AND local_turn=?3",
+                params![self.id, self.human, local],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if separate.is_some() {
+            return Ok(separate);
+        }
         Ok(conn
             .query_row(
                 "SELECT assistant_text FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3
@@ -280,6 +293,97 @@ impl Store {
         Ok(ready && changed == 1)
     }
 
+    /// Enter a fresh portable original of the Claude-served general into its
+    /// running turn `local`. Refused (false) when an earlier original is still
+    /// waiting for its own turn, so ingress order is kept.
+    pub(crate) fn portable_steer_begin(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read_on(&tx, &input.id, input.human)?;
+        let waiting: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND id<>?2
+               AND phase IN ('retained','queued') AND retired=0
+               AND json_type(doc,'$.portable')='object')",
+            params![current.session, current.id],
+            |r| r.get(0),
+        )?;
+        if current.phase != "retained"
+            || current.local_turn.is_some()
+            || current.portable.is_none()
+            || waiting
+            || !admitted_on(&tx, &current, &self.instance_id)?
+            || !crate::store::general_deliveries::general_turn_running_on(
+                &tx,
+                current.session,
+                current.human,
+                local,
+            )?
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE conversation_inputs SET phase='steering',local_turn=?1,
+               doc=json_set(doc,'$.general_steer',json('true'))
+             WHERE id=?2 AND phase='retained' AND instance_id=?3",
+            params![local, current.id, self.instance_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Admission of a general steer at the moment the worker would take it.
+    pub(crate) fn portable_steer_validate(&self, human: i64, id: &str, local: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let current = read_on(&conn, id, human)?;
+        anyhow::ensure!(
+            current.phase == "steering"
+                && current.local_turn == Some(local)
+                && admitted_on(&conn, &current, &self.instance_id)?
+                && crate::store::general_deliveries::general_turn_running_on(
+                    &conn,
+                    current.session,
+                    human,
+                    local,
+                )?,
+            "General steering admission changed"
+        );
+        Ok(())
+    }
+
+    /// The worker proved the steer never reached the native session: the
+    /// original is retained again for its own turn.
+    pub(crate) fn portable_steer_known_unsent(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE conversation_inputs SET phase='retained',local_turn=NULL
+             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='steering' AND local_turn=?4",
+            params![input.id, input.human, self.instance_id, local],
+        )? == 1)
+    }
+
+    /// The steer may have reached the native session; it is never resent.
+    pub(crate) fn portable_steer_unconfirmed(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='claude_unconfirmed'
+             WHERE id=?1 AND human_id=?2 AND phase='steering' AND local_turn=?3",
+            params![input.id, input.human, local],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn begin_portable_turn(
         &self,
         input: &ConversationInput,
@@ -490,6 +594,14 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
+        let steered = crate::store::general_deliveries::settle_general_steers_on(
+            &tx,
+            current.session,
+            current.human,
+            local,
+            outcome,
+            phase == "claude_replied",
+        )?;
         if phase == "claude_replied" {
             let author = if current.voice.is_some() {
                 "Your voice transcript"
@@ -505,6 +617,7 @@ impl Store {
                 &current.id,
                 author,
                 &current.text,
+                &steered,
             )?;
         }
         if let Some(limit) = limit {

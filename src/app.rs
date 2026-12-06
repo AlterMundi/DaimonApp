@@ -163,6 +163,10 @@ struct AppShared {
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
     routing_runs: StdMutex<HashMap<SessionKey, routing::Run>>,
+    /// The running turn of a Claude-served general conversation once its
+    /// worker reported steering readiness. Only the general's own ingress
+    /// and return sinks read it; Codex keeps the session worker's slot.
+    general_steer: StdMutex<Option<ActiveTurnSteerHandle>>,
     matrix_foreground_runs:
         StdMutex<HashMap<String, (crate::interaction::ForegroundEngine, CancellationToken)>>,
     worker_budget: Arc<attention::WorkerBudget>,
@@ -557,6 +561,7 @@ impl App {
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
                 routing_runs: StdMutex::new(HashMap::new()),
+                general_steer: StdMutex::new(None),
                 matrix_foreground_runs: StdMutex::new(HashMap::new()),
                 worker_budget,
                 shutdown: CancellationToken::new(),

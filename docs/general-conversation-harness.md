@@ -31,7 +31,7 @@ now dispatches on the selected harness (`src/app/general.rs`):
 | | Codex (default) | Claude |
 |---|---|---|
 | Idle general | native tool output of a new turn | attributed next-turn input |
-| Busy general | steer of the running turn (not heartbeat) | queued behind the running turn (heartbeat waits for idle) |
+| Busy general | steer of the running turn (not heartbeat) | steer of the running turn when the worker negotiated steering, else queued behind it (heartbeat waits for idle) |
 | Readiness | `bounded_idle_readiness` | session busy or a running portable/delivery turn |
 | Receipt | `workflow_native_outcome_attempt` | same, plus `general_deliveries` |
 
@@ -57,6 +57,25 @@ and queues it on the general's worker. `foreground::run_general_delivery` then:
 A restart turns another writer's queued deliveries into `retained_unsent` and
 its sending ones into `uncertain`, failing their local turns. Owner
 diagnostics: `general deliveries` on the owner socket (receipts, no content).
+
+### Steering a busy Claude general
+
+Once a general turn's worker reports `steer_ready`, the turn is offered
+(`AppShared::general_steer`) to later inputs until it ends:
+
+- a paired human's plain-text original (app or Telegram) enters it as a steer
+  with the human's priority, unless an earlier original still waits for its
+  own turn;
+- an attributed non-heartbeat return (workflow, routed, Live) enters it with
+  its reservation linked to that turn.
+
+Each steer is journaled (`conversation_inputs` / `general_deliveries`
+phases `steering` → `accepted` on the worker's receipt) and settled with
+the turn: replied/delivered and echoed with it, or unconfirmed. A steer the
+worker proves unsent returns to the queue (an original) or to the
+reservation's bounded retry (a return); anything that may have reached the
+native session is never resent. Without a steering offer, inputs queue as
+before. The Codex general keeps its own session-worker steer path.
 
 Human originals to a Claude-served general take the existing Claude route
 (`capture_portable_turn` → `run_portable_turn`) without an explicit target,
@@ -98,8 +117,9 @@ both binding identities, routed returns across a restart, switch back to Codex).
 
 ## Remaining gaps
 
-Steer of a running Claude turn, voice and files to the general, and Telegram
-`/goal` forwarding.
+Voice and files to the general, and Telegram `/goal` forwarding. Steering is
+fixture-qualified; a live steer into a running console turn is not yet
+observed.
 
 After an `uncertain` delivery (a restart while the worker held the input) the
 general's native session cannot be continued automatically: the next delivery
