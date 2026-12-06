@@ -32,6 +32,14 @@ export function boundedMcpServers(profile, controller) {
   }];
 }
 
+// The shared standing identity is longer than per-body guidance; it has its own bound.
+export async function readStandingIdentity(path) {
+  const identity = new TextDecoder('utf-8', { fatal: true })
+    .decode(await privateBytes(path, 32 * 1024)).trim();
+  if (!identity || identity.includes('\0')) throw new Error('Invalid standing identity');
+  return identity;
+}
+
 export async function readBodyGuidance(path) {
   const guidance = new TextDecoder('utf-8', { fatal: true })
     .decode(await privateBytes(path, 6 * 1024)).trim();

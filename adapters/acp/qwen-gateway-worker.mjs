@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { closed, privateBytes } from '../worker-pipes.mjs';
 import { observeMatrixBody, validObservationCommand } from '../owner-observation.mjs';
-import { BODY, readBodyGuidance, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
+import { BODY, readBodyGuidance, readStandingIdentity, runBoundedWorker, validBoundedProfileTools } from './bounded-worker.mjs';
 import { runQwenTurn } from './qwen-turn.mjs';
 
 const SCHEMA = 'daimon-gateway.qwen-turn/v1';
@@ -59,7 +59,7 @@ async function prepareProfile(profile, signal) {
   await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
   if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
   const document = await readBodyGuidance(profile.bodyGuidanceFile);
-  if (profile.standingIdentityFile) await readBodyGuidance(profile.standingIdentityFile);
+  if (profile.standingIdentityFile) await readStandingIdentity(profile.standingIdentityFile);
   await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
   const credential = (await privateBytes(profile.providerKeyFile, 4096)).toString('utf8').trim();
   if (!/^[!-~]+$/.test(credential)) throw new Error('Invalid Qwen subscription credential');
