@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { observeMatrixBody, readDmkObservation, validObservationCommand } from '../owner-observation.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 import { CONTROLLER, callController, controllerBridge, controllerCallKey, controllerError } from './controller-bridge.mjs';
+import { SESSION_GOAL, SESSION_GOAL_SCHEMA, sessionGoalCall } from '../session-goal.mjs';
 import { runAntigravityTurn, validSystemPromptAppend } from './antigravity-turn.mjs';
 import { handoffOutcome } from './handoff-acknowledgement.mjs';
 import { runGooseTurn } from './goose-turn.mjs';
@@ -143,7 +144,7 @@ async function serveMcp(binding) {
               type: 'object', required: ['operation', 'arguments'], additionalProperties: false,
               properties: { operation: { type: 'string' }, arguments: { type: 'object' } },
             },
-          }] : []),
+          }, { name: SESSION_GOAL.name, description: SESSION_GOAL.description, inputSchema: SESSION_GOAL_SCHEMA }] : []),
           toolDefinition(STATUS, 'Read authenticated metadata for this Matrix body.'),
           ...(binding.selectedMemory ? [toolDefinition(MEMORY, 'Read the one memory selected by the owner.')] : []),
           ...(binding.sharedMemory ? [toolDefinition(RECALL,
@@ -165,6 +166,20 @@ async function serveMcp(binding) {
             response.result = { content: [{ type: 'text', text }] };
           } catch {
             response.result = { isError: true, content: [{ type: 'text', text: 'Workspace file unavailable.' }] };
+          }
+          break;
+        }
+        if (params?.name === SESSION_GOAL.name && binding.controller) {
+          const call = sessionGoalCall(params.arguments);
+          if (!call) {
+            response.result = controllerError('Supply action, a condition for set and an optional selector.');
+            break;
+          }
+          try {
+            await observe(binding, AbortSignal.timeout(8000));
+            response.result = await callController(binding.controller, call, AbortSignal.timeout(40_000));
+          } catch {
+            response.result = controllerError('Current receiving body unavailable.');
           }
           break;
         }
@@ -407,14 +422,15 @@ async function main(path) {
         systemPromptAppend: first.standingIdentity,
         onInputAccepted: accept,
         async onToolPermission(nativeSessionId, toolCall) {
-          if (toolCall.name !== 'mcp_matrix_' + CONTROLLER) return true;
-          const key = controllerCallKey(toolCall.rawInput);
+          const goal = toolCall.name === 'mcp_matrix_' + SESSION_GOAL.name;
+          if (toolCall.name !== 'mcp_matrix_' + CONTROLLER && !goal) return true;
+          const key = controllerCallKey(goal ? sessionGoalCall(toolCall.rawInput) : toolCall.rawInput);
           if (!bridge || !reportAcceptance || !key || controllerGrants.size >= 8) return false;
           await accept(nativeSessionId);
           controllerGrants.set(key, (controllerGrants.get(key) ?? 0) + 1);
           return true;
         },
-        allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
+        allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER, 'mcp_matrix_' + SESSION_GOAL.name] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
           ...(sharedSkillsDirectory ? ['mcp_matrix_' + SKILL] : []),
           ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : [])],
       } : {}),

@@ -75,6 +75,7 @@ mod questions;
 mod rename;
 mod routing;
 mod scoped_maintenance;
+mod session_goal;
 mod session_requests;
 mod steer_modes;
 mod stopping;
@@ -1731,7 +1732,7 @@ impl App {
                                 crate::interaction::ForegroundEngine::MiniMax => "MiniMax Code",
                             };
                             if engine == crate::interaction::ForegroundEngine::Claude {
-                                let text = self
+                                let mut text = self
                                     .claude_topic_status(
                                         profile,
                                         session_key,
@@ -1741,6 +1742,11 @@ impl App {
                                         queued,
                                     )
                                     .await?;
+                                if let Some(goal) =
+                                    session_goal::status_line(&self.shared, session_key)
+                                {
+                                    text.push_str(&format!("\n{goal}"));
+                                }
                                 self.send_status(message.chat.id, message.message_thread_id, &text)
                                     .await?;
                                 return Ok(());
@@ -1802,6 +1808,10 @@ impl App {
                                     ));
                                 }
                             }
+                            if let Some(goal) = session_goal::status_line(&self.shared, session_key)
+                            {
+                                text.push_str(&format!("\n{goal}"));
+                            }
                             self.send_status(message.chat.id, message.message_thread_id, &text)
                                 .await?;
                             return Ok(());
@@ -1840,6 +1850,9 @@ impl App {
                                 }
                                 text.push_str(" (native acknowledgment is separate from useful recovered work)");
                             }
+                        }
+                        if let Some(goal) = session_goal::status_line(&self.shared, session_key) {
+                            text.push_str(&format!("\n- {goal}"));
                         }
                         text.push_str(
                             &self

@@ -109,7 +109,7 @@ export async function runQwenTurn({
       });
       args.push('--mcp-config', configuration, '--allowed-mcp-server-names', ...Object.keys(namedServers));
       if (Object.hasOwn(namedServers, 'matrix')) {
-        args.push('--allowed-tools', ...['daimon_status', 'shared_skill', 'dmk_recall', 'interaction_controller']
+        args.push('--allowed-tools', ...['daimon_status', 'shared_skill', 'dmk_recall', 'interaction_controller', 'session_goal']
           .map(tool => `mcp__matrix__${tool}`));
       }
       mcpServers = [];

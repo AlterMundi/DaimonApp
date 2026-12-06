@@ -853,7 +853,9 @@ fn claude_goal_parent_on(
     parent: &Instruction,
     target: SessionKey,
 ) -> Result<bool> {
-    if goal_root_on(conn, parent)? {
+    // A session changes its own goal under its current turn, whatever
+    // started that turn: no human needs to type /goal for it.
+    if parent.target == target || goal_root_on(conn, parent)? {
         return Ok(true);
     }
     if author_on(conn, &parent.input_id)?.is_some_and(|author| author["kind"] == "session_result") {
@@ -1390,9 +1392,10 @@ impl Store {
             ));
         }
         let root = if claude_goal {
+            // Any owned caller may send it (a Codex session through
+            // session_goal too); the parent was validated as its current turn.
             anyhow::ensure!(
-                portable_local.is_some()
-                    && crate::interaction::native_claude_goal(text)
+                crate::interaction::native_claude_goal(text)
                     && claude_goal_parent_on(&tx, human, &p, target)?,
                 "A Claude goal requires an eligible paired parent and a /goal command"
             );

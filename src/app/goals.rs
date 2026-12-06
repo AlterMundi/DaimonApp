@@ -192,9 +192,33 @@ pub(super) async fn handle_command(
     requester: i64,
     args: &str,
 ) -> Result<()> {
-    if let Err(error) = command(app, message, requester, args).await {
-        app.send_plain_status(message.chat.id,message.message_thread_id,
-            &format!("Goal command failed: {error:#}\nInspect /goal before retrying an unconfirmed change.")).await?;
+    match command(app, message, requester, args).await {
+        Err(error) => {
+            app.send_plain_status(message.chat.id,message.message_thread_id,
+                &format!("Goal command failed: {error:#}\nInspect /goal before retrying an unconfirmed change.")).await?;
+        }
+        Ok(())
+            if !args.is_empty()
+                && args != "edit"
+                && !is_primary_forum_dashboard(
+                    &app.shared.config,
+                    &message.chat,
+                    message.message_thread_id,
+                ) =>
+        {
+            let key = SessionKey::new(message.chat.id, message.message_thread_id);
+            // The human's own /goal overrides any goal a session set.
+            if !arbiter_goal_refused(&app.shared, key)
+                && portable_goal_unavailable(&app.shared, key).is_none()
+            {
+                super::session_goal::record_human(
+                    &app.shared,
+                    key,
+                    super::session_goal::human_action(args.strip_prefix("edit ").unwrap_or(args)),
+                );
+            }
+        }
+        Ok(()) => {}
     }
     Ok(())
 }
@@ -1064,7 +1088,21 @@ pub(super) async fn session_control(
                 "detail":"Native goal work queued; inspect with action status."}),
             )
         }
-        _ => bail!("Use set with an objective, or status, pause, resume or clear without one"),
+        ("complete", None) => {
+            revoke_queued(app, key)?;
+            let thread = session
+                .codex_thread_id
+                .as_deref()
+                .context("No goal currently set")?;
+            app.shared
+                .codex
+                .set_goal(thread, json!({"status":"complete"}))
+                .await?;
+            Ok(view(&app.shared.codex.get_goal(thread).await?))
+        }
+        _ => bail!(
+            "Use set with an objective, or status, pause, resume, complete or clear without one"
+        ),
     }
 }
 

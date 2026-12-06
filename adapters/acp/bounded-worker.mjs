@@ -6,6 +6,7 @@ import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.
 
 import { validSharedMemory } from './shared-memory.mjs';
 import { controllerBridge, controllerCallKey } from './controller-bridge.mjs';
+import { SESSION_GOAL, sessionGoalCall } from '../session-goal.mjs';
 
 import { handoffOutcome } from './handoff-acknowledgement.mjs';
 
@@ -60,6 +61,9 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     const correlation = { schema, inputId: input.inputId, sessionId: input.sessionId };
     if (input.controller === true) bridge = await controllerBridge(correlation, process.stdout, stop);
     const nativeTools = new Map();
+    // The session_goal tool's native title names it where the controller's does.
+    const goalTitle = controllerTitle.replace('interaction_controller', SESSION_GOAL.name);
+    const goalTools = new Set();
     let reportAcceptance = false;
     let longTurn = false;
     let steering = false;
@@ -73,12 +77,14 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     }
     async function onToolUpdate(update, acceptInput) {
       if (!bridge || !reportAcceptance || typeof update.toolCallId !== 'string') return;
-      if (update.sessionUpdate === 'tool_call' && update.title === controllerTitle && nativeTools.size < 16
-          && !nativeTools.has(update.toolCallId)) {
+      if (update.sessionUpdate === 'tool_call' && (update.title === controllerTitle || update.title === goalTitle)
+          && nativeTools.size < 16 && !nativeTools.has(update.toolCallId)) {
         nativeTools.set(update.toolCallId, null);
+        if (update.title === goalTitle) goalTools.add(update.toolCallId);
       }
       if (update.status !== 'in_progress' || nativeTools.get(update.toolCallId) !== null) return;
-      const key = controllerCallKey(update.rawInput);
+      const key = controllerCallKey(goalTools.has(update.toolCallId)
+        ? sessionGoalCall(update.rawInput) : update.rawInput);
       if (!key) return;
       await acceptInput();
       nativeTools.set(update.toolCallId, key);

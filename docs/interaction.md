@@ -596,6 +596,51 @@ currently assigned to Claude. The shared goal controller still needs a
 portable goal binding for inspection and delegated mutations from other
 conversations.
 
+### A session manages its own goal
+
+Every session can set, update, pause, resume, complete, clear or read its own
+goal at any time during its turn, in any topic and harness, without the human
+typing `/goal` (Nicolas, 538ccb72). It uses the `session_goal` tool, which
+Gateway exposes beside `interaction_controller` in the Claude SDK, Claude
+Code Mode and console, agy and Qwen/MiniMax MCP configurations. A Codex session
+calls `interaction_controller` with operation `session_goal`: Codex persists
+its dynamic tool set when the thread is created. Arguments:
+
+- `action`: `set`, `status`, `pause`, `resume`, `complete` or `clear`.
+- `condition`: required for `set` and rejected otherwise. At most 4,000
+  characters.
+- `selector`: optional stable selector such as `t123`, or `general`.
+  Defaults to the calling topic. Another topic must be an enrolled topic of
+  the same paired human, through the existing owner-scoped controller.
+
+Gateway applies the change through the selected topic's own harness:
+
+| Target | Effect |
+| --- | --- |
+| Claude (SDK, Code Mode, console) | The native `/goal <condition>`, `/goal pause`, `/goal resume` or `/goal clear` is admitted as a session-authored instruction to that topic. It reaches Claude as a typed single-line command (the #1293 path, never a bracketed paste) at the topic's next turn boundary. An idle topic receives it immediately. `complete` clears the goal, because Claude has no native completion. |
+| Codex | The topic's native thread goal. A running turn receives it as a steer. |
+| Antigravity, Muse, Goose, Qwen, MiniMax | The Gateway goal loop continues the topic after each completed turn until the goal is complete, paused or cleared. |
+
+The current turn's own instruction anchors the change. A session can change its
+own goal regardless of how its turn started, including a result or heartbeat
+turn. A repeated identical call in the same turn returns its retained
+admission without a second command.
+
+Muse, the Antigravity SDK worker and Goose have no outbound controller. Their
+session ends its reply with one final line `/goal <condition>`, `/goal pause`,
+`/goal resume`, `/goal complete` or `/goal clear`. Gateway removes that line
+from the delivered reply and applies it to the same topic through the goal loop.
+
+Each change is attributed to the being. Gateway posts a short line in the
+target topic, such as "Goal set by CompAII: …", with "(from …)" when another
+topic made the change. `/status` shows the last change and its author. The
+optional `[interaction] daimon_name` setting supplies the name. It defaults to
+"Daimon", as the dashboard does. The human's own `/goal` always overrides the
+session's change, and `/status` then names the human. Paused or blocked goals
+remain unchanged until a session explicitly changes its own goal. No global
+Stop or automatic resume is added, and uncertain inputs are never replayed.
+Consult-only arbiter topics refuse goals from every surface.
+
 Gateway reserves a reply to an accepted direct Telegram message from the same
 Claude exchange even if the worker declares coverage only for earlier work.
 Declared coverage and completion stay intact. An existing public delivery to

@@ -14,6 +14,8 @@ import { promisify } from 'node:util';
 import { frames, writeFrame } from '../worker-pipes.mjs';
 import { callController, controllerBridge, controllerCallKey } from './controller-bridge.mjs';
 import { sharedMemory } from './shared-memory.mjs';
+import { SESSION_GOAL, sessionGoalCall } from '../session-goal.mjs';
+import { createServer as createSocketServer } from 'node:net';
 
 const binary = process.env.GOOSE_TEST_ACP_BINARY;
 const worker = fileURLToPath(new URL('./gateway-worker.mjs', import.meta.url));
@@ -643,4 +645,64 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     workspace: root, resumeNativeSessionId: null, standingIdentity: ' ',
   }).catch(error => error);
   assert.ok(invalid instanceof Error, 'a blank standing identity fails the worker start');
+});
+
+
+test('session_goal maps only a bounded goal call onto the controller operation', () => {
+  assert.deepEqual(sessionGoalCall({ action: 'set', condition: 'Ship it', toolSummary: 'why' }),
+    { operation: 'session_goal', arguments: { action: 'set', condition: 'Ship it' } });
+  assert.deepEqual(sessionGoalCall({ action: 'pause', selector: 't7' }),
+    { operation: 'session_goal', arguments: { action: 'pause', selector: 't7' } });
+  for (const invalid of [undefined, [], {}, { action: 'stop' }, { action: 'set', condition: ' ' },
+    { action: 'set', condition: 'x'.repeat(4001) }, { action: 'status', operation: 'dispatch' }]) {
+    assert.equal(sessionGoalCall(invalid), undefined, JSON.stringify(invalid));
+  }
+  const key = controllerCallKey(sessionGoalCall({ action: 'complete', toolSummary: 'done' }));
+  assert.equal(key, controllerCallKey({ operation: 'session_goal', arguments: { action: 'complete' } }));
+});
+
+test('the agy and ACP MCP server exposes session_goal beside the controller', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'acp-session-goal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const received = [];
+  const path = join(root, 'controller.sock');
+  const server = createSocketServer(socket => {
+    void (async () => {
+      const { value } = await frames(socket).next();
+      received.push(value);
+      socket.end(JSON.stringify({ content: [{ type: 'text', text: '{"kind":"goal"}' }] }) + '\n');
+    })();
+  });
+  server.listen(path);
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const binding = { body, matrixStatusCommand: await fixtureObservation(root),
+    controller: { path, nonce: 'n'.repeat(64) } };
+  const requests = [
+    { method: 'tools/list' },
+    { method: 'tools/call', params: { name: SESSION_GOAL.name,
+      arguments: { action: 'set', condition: 'Keep the fixture green', toolSummary: 'own goal' } } },
+    { method: 'tools/call', params: { name: SESSION_GOAL.name, arguments: { action: 'stop' } } },
+  ];
+  const child = spawn(process.execPath, [worker, '--matrix-mcp'], {
+    env: { DAIMON_OBSERVATION: JSON.stringify(binding) }, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const done = once(child, 'close');
+  t.after(() => { child.kill('SIGKILL'); });
+  const replies = frames(child.stdout);
+  const results = [];
+  for (const [id, request] of requests.entries()) {
+    await writeFrame(child.stdin, { jsonrpc: '2.0', id, ...request });
+    results.push((await replies.next()).value.result);
+  }
+  child.stdin.end();
+  assert.deepEqual(await done, [0, null]);
+  const names = results[0].tools.map(tool => tool.name);
+  assert.ok(names.includes('interaction_controller') && names.includes(SESSION_GOAL.name), names);
+  const listed = results[0].tools.find(tool => tool.name === SESSION_GOAL.name);
+  assert.deepEqual(listed.inputSchema.properties.action.enum, SESSION_GOAL.actions);
+  assert.equal(results[1].content[0].text, '{"kind":"goal"}');
+  assert.deepEqual(received, [{ nonce: 'n'.repeat(64),
+    call: { operation: 'session_goal', arguments: { action: 'set', condition: 'Keep the fixture green' } } }]);
+  assert.ok(results[2].isError);
 });

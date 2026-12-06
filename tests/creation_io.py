@@ -624,6 +624,15 @@ if harness == 'claude':
         (Path(first['workspace']) / 'fresh-native-session').write_text(session)
     elif owner_moved:
         completion = 'Owner-configured Claude ran the moved topic.'
+    elif first['text'] == 'Manage your own goal.':
+        pass
+    elif first['text'].startswith('/goal '):
+        # The session's own goal arrives typed as Claude's native command at
+        # the next turn boundary, in the same native session.
+        assert first.get('nativeGoalCommand') is True and resume and resume['sessionId'] == session, first
+        assert first['text'] == '/goal Keep the fixture green', first
+        (Path(first['workspace']) / 'native-goal-command').write_text(first['text'])
+        completion = 'Native goal command received.'
     elif first['text'] in ('Fable first', 'Fable last', 'Standing profile'):
         expected_model = 'claude-fable-5-2' if first['text'].startswith('Fable') else 'opus'
         assert first['selection'] == {'model':expected_model,'effort':'medium'}, first['selection']
@@ -769,6 +778,25 @@ if first['text'] == 'Coordinate one fixture task and retain the result.':
         'parent_instruction':root,'request_id':'one-qualified-handoff','selector':'Beta',
         'text':'Relay back the selected canonical fixture result.'})
     assert admitted['new_admission']
+if first['text'] == 'Manage your own goal.':
+    # A session manages its own goal with session_goal; no human types /goal.
+    assert first['controller']
+    def own_goal(call_id, arguments):
+        respond({'type':'controller_call','nativeSessionId':session,'callId':call_id,
+                 'operation':'session_goal','arguments':arguments})
+        answer = json.loads(sys.stdin.readline())
+        assert answer['type'] == 'controller_reply' and answer['callId'] == call_id and answer['success'], answer
+        return json.loads(answer['text'])
+    result = own_goal(1, {'action':'set','condition':'Keep the fixture green'})
+    assert result['attribution']['by'] == 'session' and result['attribution']['action'] == 'set', result
+    if harness == 'claude':
+        assert result['kind'] == 'local_session_request' and result['new_admission'], result
+    else:
+        assert result['harness'] == 'gateway' and result['goal']['status'] == 'active', result
+        assert result['goal']['objective'] == 'Keep the fixture green', result
+        done = own_goal(2, {'action':'complete'})
+        assert done['goal']['status'] == 'complete' and done['attribution']['action'] == 'complete', done
+    completion = 'Own goal recorded.'
 if 'Qualified canonical fixture result.' in first['text']:
     assert first['controller'] and resume == session
     completion = 'Canonical fixture return resumed the same portable session.'
@@ -1053,6 +1081,19 @@ timeout_seconds=5
                 ) == [(3, 1)]
                 assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=77') == [(None,)]
                 assert sum(m.get('method') in ('thread/start', 'turn/start') for m in j.rpc) == before
+                # The session sets its own goal without a human /goal: Gateway
+                # announces it and types the native /goal at the next boundary.
+                j.admit('Manage your own goal.', topic=77)
+                j.wait(lambda: j.has('Own goal recorded.', 77))
+                j.wait(lambda: j.has('Goal set by Daimon: Keep the fixture green', 77))
+                goal_inputs = lambda: [row for row in j.instructions(77)
+                                       if json.loads(row[2]).get('text') == '/goal Keep the fixture green']
+                j.wait(lambda: len(goal_inputs()) == 1 and j.row(
+                    'SELECT status FROM turns WHERE id=?', (json.loads(goal_inputs()[0][2])['local_turn'],)
+                ) == [('completed',)])
+                # The worker received it as Claude's native /goal command, in the same session.
+                assert (working_directory / 'native-goal-command').read_text() == '/goal Keep the fixture green'
+                print('PASS a Claude session sets its own goal: announced, then typed as native /goal at its next turn')
                 from select import select
                 [(old_native, old_generation)] = j.row(
                     "SELECT native_thread_id,execution_generation FROM turns WHERE session_id=? AND status='completed' ORDER BY id DESC LIMIT 1",
@@ -1483,6 +1524,18 @@ timeout_seconds=5
                          (binding['conversation_id'],)) == [(1,)]
             assert len(j.instructions(8)) == 1
             print(f'PASS {label} one attributed request and exact native return')
+
+        if not live_provider:
+            # The session sets and completes its own goal through the Gateway
+            # goal loop, with no human /goal; Gateway announces each change.
+            previously = len(j.instructions(77))
+            j.admit('Manage your own goal.', topic=77)
+            j.wait(lambda: j.has('Goal marked complete by Daimon.', 77))
+            j.wait(lambda: len(j.instructions(77)) == previously + 1 and j.instructions(77)[-1][1] == 'accepted')
+            j.wait(lambda: j.has('Goal set by Daimon: Keep the fixture green', 77))
+            assert j.row("SELECT status,objective FROM gateway_goals WHERE thread_id=77") == [
+                ('complete', 'Keep the fixture green')]
+            print(f'PASS {label} session sets and completes its own goal through the Gateway goal loop')
 
         if harness in ('qwen', 'minimax') and not live_provider:
             previously = len(j.instructions(77))

@@ -860,8 +860,37 @@ def cancelled_caller(binary):
     finally:j.close()
 
 
+def codex_session_goal(binary):
+    """A Codex topic session sets, reads and pauses its own native goal with
+    session_goal: no human /goal, the change attributed to the session."""
+    j=Sessions(binary,control=True)
+    try:
+        j.prepare()
+        j.admit('/self#Alpha Work on the selected task.',topic=1)
+        j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
+        ok,caps=j.tool(7,'capabilities',{});assert ok and 'session_goal' in caps['operations'],caps
+        ok,result=j.tool(7,'session_goal',{'action':'set','condition':'Finish the selected task'})
+        assert ok and result['kind']=='goal' and result['harness']=='codex',result
+        assert result['attribution']['by']=='session' and result['attribution']['action']=='set',result
+        assert result['attribution']['condition']=='Finish the selected task',result
+        j.wait(lambda:j.goals.get('native-topic-7',{}).get('objective')=='Finish the selected task')
+        ok,status=j.tool(7,'session_goal',{'action':'status'})
+        assert ok and status['goal']['objective']=='Finish the selected task' and 'attribution' not in status,status
+        ok,paused=j.tool(7,'session_goal',{'action':'pause'})
+        assert ok and paused['goal']['status']=='paused' and paused['attribution']['action']=='pause',paused
+        ok,rejected=j.tool(7,'session_goal',{'action':'set'})
+        assert ok and rejected['kind']=='goal_rejected',rejected
+        ok,unknown=j.tool(7,'session_goal',{'action':'set','condition':'x','selector':'Nowhere'})
+        assert ok and unknown['kind']=='clarification_required',unknown
+        attributed=j.row("SELECT value FROM bot_state WHERE key LIKE 'goal_attribution:%:7'")
+        assert attributed and json.loads(attributed[0][0])['action']=='pause',attributed
+        print('PASS Codex session sets, reads and pauses its own native goal with session_goal, attributed and without a human /goal')
+    finally:j.close()
+
+
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
+    codex_session_goal(binary)
     live_return(binary)
     attributed_steers_yield_to_human(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))

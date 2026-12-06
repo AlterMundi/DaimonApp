@@ -3832,6 +3832,28 @@ pub(super) async fn run_routed_portable(
             let _ = std::fs::remove_dir(&workspace.root);
         }
     }
+    // A harness with no outbound controller (Muse, the Antigravity SDK, Goose)
+    // manages its own goal with one final `/goal …` line in its reply.
+    if outcome["phase"] == "completed"
+        && routed_host_access
+        && paired_work
+        && !(engine == ForegroundEngine::Claude
+            || config.agy_cli
+            || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
+        && let Some((reply, arguments)) = outcome["text"]
+            .as_str()
+            .and_then(super::session_goal::reply_directive)
+    {
+        let shown = super::session_goal::apply_reply_directive(app, input, arguments)
+            .await
+            .ok()
+            .flatten();
+        outcome["text"] = json!(if reply.is_empty() {
+            shown.unwrap_or_else(|| "Goal updated.".to_owned())
+        } else {
+            reply
+        });
+    }
     log_topic_continuation_failure(local, engine, &outcome);
     if human_authored {
         retain_complete_claude_reply(engine, &mut outcome);
