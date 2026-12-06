@@ -12,8 +12,24 @@ pub struct HeartbeatReportSource {
     pub pointers: Vec<String>,
 }
 
+/// Upper bound on selected owner reports in one heartbeat contract.
+///
+/// Every source keeps its own stable `report:{id}` cursor key, so raising this
+/// bound never renames, reorders or resets an existing source's cursor. The
+/// bound stays small because each Reports-lane check reads every selected
+/// document (at most 256 KiB each, so at most 4 MiB per check), each new source
+/// consumes one of the 256 shared cursor entries, and offers are batched four
+/// at a time inside the 16 KiB envelope; sixteen sources therefore still clear
+/// in four checks and fit the finite 256 KiB parent document with room for
+/// retained returns. Adding a source no longer requires merging another
+/// owner's report into it.
+pub(super) const MAX_REPORT_SOURCES: usize = 16;
+
 pub(super) fn validate(sources: &[HeartbeatReportSource]) -> Result<()> {
-    anyhow::ensure!(sources.len() <= 8, "Select at most eight owned reports");
+    anyhow::ensure!(
+        sources.len() <= MAX_REPORT_SOURCES,
+        "Select at most sixteen owned reports"
+    );
     let mut names = std::collections::BTreeSet::new();
     for source in sources {
         anyhow::ensure!(
@@ -252,5 +268,33 @@ mod tests {
                 json!({"state":"unavailable"})
             );
         }
+    }
+
+    #[test]
+    fn sixteen_sources_validate_and_existing_offers_keep_their_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let sources: Vec<HeartbeatReportSource> = (0..=MAX_REPORT_SOURCES)
+            .map(|n| {
+                let path = directory.path().join(format!("r{n}.json"));
+                std::fs::write(&path, format!(r#"{{"value":{n}}}"#)).unwrap();
+                HeartbeatReportSource {
+                    id: format!("owner-{n}"),
+                    path,
+                    pointers: vec!["/value".into()],
+                }
+            })
+            .collect();
+        validate(&sources[..8]).unwrap();
+        validate(&sources[..MAX_REPORT_SOURCES]).unwrap();
+        assert!(validate(&sources).is_err());
+        // Appending a ninth (and later) source leaves the first eight offers'
+        // keys and revisions untouched: cursors are keyed by ID, not position.
+        let before = offers(&sources[..8]).unwrap();
+        let after = offers(&sources[..MAX_REPORT_SOURCES]).unwrap();
+        assert_eq!(after.len(), MAX_REPORT_SOURCES);
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!((&old.key, &old.revision), (&new.key, &new.revision));
+        }
+        assert_eq!(after[8].key, "report:owner-8");
     }
 }
