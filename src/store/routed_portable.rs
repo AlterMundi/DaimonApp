@@ -4080,6 +4080,7 @@ impl Store {
         Ok(deliveries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_routed_portable_inner(
         &self,
         input: &Instruction,
