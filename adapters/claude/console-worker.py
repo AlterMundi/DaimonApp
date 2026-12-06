@@ -929,15 +929,18 @@ def native_continued_after_quota(transcript, native):
     The interactive console arms its own continuation at the reset while its
     process lives. A Gateway continuation must not repeat that work.
     """
-    refused = False
+    # Only work after the LAST refusal counts. A long session can hold earlier
+    # refusals it already recovered from; reading those as "continued" refused
+    # every Gateway continuation while the session sat paused at its newest one.
+    refused = continued = False
     for row in _tail_rows(transcript):
         if row.get("sessionId") not in (None, native) or row.get("isSidechain"):
             continue
         if native_quota_limit(row) is not None:
-            refused = True
+            refused, continued = True, False
         elif refused and row.get("type") == "assistant" and not row.get("error"):
-            return True
-    return False
+            continued = True
+    return continued
 
 
 def quota_stopped_agents(transcript):
