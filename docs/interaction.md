@@ -140,6 +140,15 @@ reads the same settlement. Recover subsequent definitively unsent Telegram
 originals with `input recover-retained-telegram INSTRUCTION`; that operation
 pins the just-reconciled native session and respects the ingress epoch.
 
+If the resident broker recorded a clean, completed Claude console outcome but
+the Gateway still shows its accepted original as uncertain and its turn as
+running, the local owner can run `input recover-closed-claude-resident
+INSTRUCTION`. It verifies the exact attempt, prior and effective native
+session, controller call and reply pairs, and accepted steering receipts before
+using the ordinary result writer. It does not restart Claude, submit anything,
+or infer success from a missing receipt. Check the reply's actual delivery
+receipt, then recover any distinct, definitively unsent originals in order.
+
 If a retired Claude console completed an earlier reply but left its last
 accepted correction unanswered, the local owner can run
 `input reconcile-claude-console INSTRUCTION` for that exact correction. Gateway

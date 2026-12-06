@@ -3563,6 +3563,26 @@ impl Store {
             projection_entry,
             artifact_job,
             None,
+            false,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finish_closed_resident_console(
+        &self,
+        input: &Instruction,
+        local: i64,
+        outcome: &Value,
+        projection_entry: SessionKey,
+    ) -> Result<Vec<Delivery>> {
+        self.finish_routed_portable_inner(
+            input,
+            local,
+            outcome,
+            Some(projection_entry),
+            None,
+            None,
+            true,
         )
     }
 
@@ -3643,6 +3663,7 @@ impl Store {
             Some(projection_entry),
             None,
             Some((attempt, receipt)),
+            false,
         )
     }
 
@@ -4059,6 +4080,7 @@ impl Store {
         Ok(deliveries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_routed_portable_inner(
         &self,
         input: &Instruction,
@@ -4067,6 +4089,7 @@ impl Store {
         projection_entry: Option<SessionKey>,
         artifact_job: Option<&Value>,
         recovery: Option<(Uuid, &ConsoleTerminalReceipt)>,
+        closed_resident: bool,
     ) -> Result<Vec<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4076,6 +4099,47 @@ impl Store {
             current.local_turn == Some(local),
             "Retained routed attempt changed"
         );
+        if closed_resident {
+            let attempt = outcome["residentAttempt"]
+                .as_str()
+                .context("Missing resident attempt")?;
+            let native = outcome["sessionId"]
+                .as_str()
+                .context("Missing native session")?;
+            let scope = outcome["residentPreparedScope"]
+                .as_str()
+                .context("Missing prepared scope")?;
+            let cursor = outcome["residentOutputCursor"]
+                .as_u64()
+                .context("Missing terminal cursor")?;
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                 JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                 JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 JOIN bot_state b ON b.key='execution_root:'||t.id AND b.value=json_quote(?7)
+                 WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.resident_attempt=?4
+                   AND t.native_thread_id=?5 AND t.execution_native_scope=?6
+                   AND t.execution_harness='claude' AND t.status='running' AND t.resident_output_cursor<?8
+                   AND NOT EXISTS(SELECT 1 FROM turns peer WHERE peer.session_id=t.session_id AND peer.id<>t.id
+                       AND (peer.status='running' OR (peer.id>t.id AND peer.native_thread_id IS NOT NULL)))
+                   AND NOT EXISTS(SELECT 1 FROM interaction_instructions correction
+                       WHERE correction.session_id=t.session_id AND correction.id<>?7
+                         AND json_extract(correction.doc,'$.local_turn')=t.id
+                         AND (correction.phase<>'accepted' OR correction.id NOT IN (SELECT value FROM json_each(?9)))))",
+                params![local, current.target_session, current.human_id, attempt, native, scope, current.id,
+                    cursor, outcome["steerSubmitted"].to_string()],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                valid
+                    && current.phase == Phase::Uncertain
+                    && current.native_input_accepted
+                    && current.native_thread.as_deref() == Some(native)
+                    && outcome["phase"] == "completed",
+                "Closed console outcome no longer matches the retained execution"
+            );
+        }
         if let Some((attempt, receipt)) = recovery {
             let native = receipt.session_id.to_string();
             anyhow::ensure!(
@@ -4135,7 +4199,9 @@ impl Store {
                         .context("Routed native reply missing")?,
                 )
             }
-            (Phase::Uncertain, Some("completed")) if recovery.is_some() => outcome["text"].as_str(),
+            (Phase::Uncertain, Some("completed")) if recovery.is_some() || closed_resident => {
+                outcome["text"].as_str()
+            }
             (Phase::Submitting | Phase::Queued | Phase::Cancelled, _) => None,
             _ => bail!("Routed native attempt already settled"),
         };
@@ -4579,11 +4645,11 @@ impl Store {
                 [&input.id],
             )?;
         }
-        if current.phase == Phase::Submitting {
+        if current.phase == Phase::Submitting || closed_resident {
             super::retain_claude_session_usage_on(&tx, local, outcome)?;
             super::retain_native_model_on(&tx, local, outcome)?;
         }
-        if current.phase == Phase::Submitting
+        if (current.phase == Phase::Submitting || closed_resident)
             && let Some(attempt) = outcome["residentAttempt"].as_str()
         {
             let cursor = outcome["residentOutputCursor"]

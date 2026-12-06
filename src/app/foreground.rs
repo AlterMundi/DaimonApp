@@ -2412,6 +2412,17 @@ pub(super) async fn recover_claude_console(
         .resident_worker
         .as_ref()
         .context("Resident console is unavailable")?;
+    if receipt_flag == "--closed-resident-outcome" {
+        let outcome = resident::completed_console_outcome(resident, attempt, id, native)?;
+        let deliveries =
+            store.finish_closed_resident_console(&input, local, &outcome, cfg.entry())?;
+        super::topic_publications::wake(app.shared.clone(), input.target);
+        super::routing::publish_results(app, human, deliveries);
+        let _ = resident::release_settled(resident, id, &outcome).await;
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"accepted","native_session":native}),
+        );
+    }
     if receipt_flag == "--terminated-writer-boundary" {
         let scope = store.claude_sdk_abort_scope(&input, local, native)?;
         let accepted = input.native_input_accepted;

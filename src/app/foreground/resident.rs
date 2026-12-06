@@ -316,18 +316,29 @@ fn retired_console_frames(
     attempt: uuid::Uuid,
     root: &str,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    use rusqlite::{Connection, OpenFlags};
     let directory = config.state_root.join(attempt.simple().to_string());
     ensure!(
         directory.join("released").is_file(),
         "Console worker has not been released"
     );
+    closed_console_frames(config, attempt, root)
+}
+
+fn closed_console_frames(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    use rusqlite::{Connection, OpenFlags};
+    let directory = config.state_root.join(attempt.simple().to_string());
     let db = Connection::open_with_flags(
         directory.join("journal.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let exited: bool = db.query_row(
-        "SELECT count(*)=1 AND min(status)='exited' AND min(code)=0 FROM terminal",
+        "SELECT count(*)=1 AND min(status)='exited' AND min(code)=0
+            AND (SELECT count(*)=max(seq) FROM input)
+            AND (SELECT count(*)=max(seq) FROM output) FROM terminal",
         [],
         |r| r.get(0),
     )?;
@@ -370,6 +381,165 @@ fn retired_console_frames(
         "Console attempt coordinates changed"
     );
     Ok((written, observed))
+}
+
+pub(super) fn completed_console_outcome(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+    root: &str,
+    native: &str,
+) -> Result<Value> {
+    let (input, output) = closed_console_frames(config, attempt, root)?;
+    let mut outcome = completed_console_frames(&input, &output, native)?;
+    outcome["residentAttempt"] = json!(attempt);
+    outcome["residentSchema"] = json!("daimon-gateway.claude-turn/v2");
+    outcome["residentOutputCursor"] = json!(output.len());
+    Ok(outcome)
+}
+
+fn completed_console_frames(input: &[Value], output: &[Value], native: &str) -> Result<Value> {
+    let [start, decision, writes @ ..] = input else {
+        anyhow::bail!("Console original was not committed");
+    };
+    let [prepared, events @ .., terminal] = output else {
+        anyhow::bail!("Console outcome was not retained");
+    };
+    let mut outcome = terminal["outcome"].clone();
+    ensure!(
+        start["type"] == "start"
+            && start["resume"]["sessionId"] == native
+            && decision["type"] == "submission_decision"
+            && decision["committed"] == true
+            && prepared["type"] == "prepare_submission"
+            && prepared["nativeSessionId"] == native
+            && terminal["type"] == "outcome"
+            && outcome["phase"] == "completed"
+            && super::submitted_worker_outcome_matches(
+                crate::interaction::ForegroundEngine::Claude,
+                Some(native),
+                None,
+                false,
+                false,
+                &outcome
+            )
+            && outcome.get("steerResults").is_none(),
+        "Console outcome does not match the committed original"
+    );
+    let mut submitted = Vec::new();
+    let mut replies = Vec::new();
+    for frame in writes {
+        match frame["type"].as_str() {
+            Some("steer") => {
+                let id = frame["id"].as_str().context("Missing steer ID")?;
+                ensure!(!submitted.contains(&id), "Duplicate steer");
+                submitted.push(id);
+            }
+            Some("controller_reply") => replies.push(&frame["callId"]),
+            _ => anyhow::bail!("Unrecognized console write"),
+        }
+    }
+    let mut accepted = std::collections::HashSet::new();
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut original_accepted = false;
+    for frame in events {
+        match frame["type"].as_str() {
+            Some("steer_ready") => {}
+            Some("input_accepted") if !original_accepted && frame["nativeSessionId"] == native => {
+                original_accepted = true;
+            }
+            Some("controller_call") if frame["nativeSessionId"] == native => {
+                ensure!(
+                    frame["callId"].as_u64() == Some(calls.len() as u64 + 1),
+                    "Unexpected controller call"
+                );
+                calls.push(&frame["callId"]);
+            }
+            Some("steer_accepted") => {
+                for id in frame["ids"].as_array().context("Missing accepted steers")? {
+                    let id = id.as_str().context("Missing accepted steer ID")?;
+                    ensure!(
+                        submitted.contains(&id) && accepted.insert(id.to_owned()),
+                        "Unmatched steer receipt"
+                    );
+                }
+            }
+            Some("steer_result") => results.push(json!({"ids":frame["ids"],"text":frame["text"]})),
+            _ => anyhow::bail!("Unrecognized console event"),
+        }
+    }
+    ensure!(
+        original_accepted
+            && calls == replies
+            && (outcome["steerSubmitted"] == json!(submitted)
+                || (submitted.is_empty() && outcome["steerSubmitted"].is_null()))
+            && accepted.len() == submitted.len()
+            && results
+                .iter()
+                .filter_map(|result| result["ids"].as_array())
+                .map(Vec::len)
+                .sum::<usize>()
+                == submitted.len()
+            && results.iter().all(|result| result["ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty())
+                && (result["text"].is_null()
+                    || result["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty() && text.len() <= 65536))),
+        "Incomplete console acceptance or controller receipts"
+    );
+    super::validate_steer_outcome(
+        crate::execution::Harness::Claude,
+        submitted.len(),
+        |id| submitted.contains(&id),
+        &outcome,
+        &results,
+        &accepted,
+    )?;
+    outcome["steerSubmitted"] = json!(submitted);
+    outcome["steerResults"] = json!(results);
+    outcome["residentPreparedScope"] = json!(
+        prepared["sessionScope"]
+            .as_str()
+            .context("Missing prepared scope")?
+    );
+    Ok(outcome)
+}
+
+#[cfg(test)]
+#[test]
+fn completed_console_recovers_two_steers_without_replaying_any_write() {
+    let input = [
+        json!({"type":"start","resume":{"sessionId":"native","scope":"previous"}}),
+        json!({"type":"submission_decision","committed":true}),
+        json!({"type":"steer","id":"first"}),
+        json!({"type":"controller_reply","callId":1}),
+        json!({"type":"steer","id":"second"}),
+    ];
+    let mut output = [
+        json!({"type":"prepare_submission","nativeSessionId":"native","sessionScope":"current"}),
+        json!({"type":"steer_ready"}),
+        json!({"type":"input_accepted","nativeSessionId":"native"}),
+        json!({"type":"steer_accepted","ids":["first"]}),
+        json!({"type":"controller_call","callId":1,"nativeSessionId":"native"}),
+        json!({"type":"steer_accepted","ids":["second"]}),
+        json!({"type":"steer_result","ids":["first","second"],"text":null}),
+        json!({"type":"outcome","outcome":{"sessionId":"native","phase":"completed","text":"Reply","steerSubmitted":["first","second"]}}),
+    ];
+    let outcome = completed_console_frames(&input, &output, "native").unwrap();
+    assert_eq!(outcome["text"], "Reply");
+    assert_eq!(outcome["residentPreparedScope"], "current");
+    assert_eq!(
+        outcome["steerResults"][0]["ids"],
+        json!(["first", "second"])
+    );
+    assert!(completed_console_frames(&input, &output, "another").is_err());
+    output[4]["callId"] = json!(2);
+    assert!(completed_console_frames(&input, &output, "native").is_err());
+    output[4]["callId"] = json!(1);
+    output[6]["ids"] = json!(["first", "first"]);
+    assert!(completed_console_frames(&input, &output, "native").is_err());
 }
 
 #[derive(Debug, PartialEq, Eq)]
