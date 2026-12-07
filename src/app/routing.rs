@@ -2760,13 +2760,15 @@ pub(super) fn running_work(
     id: &str,
     own_turn: Option<i64>,
 ) -> Option<RunningWork> {
-    let root = shared
-        .routing_runs
-        .lock()
-        .expect("routing mutex poisoned")
-        .get(&key)
-        .filter(|run| run.active.is_some() && run.root != id)
-        .map(|run| run.root.clone());
+    let root = {
+        let runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+        match runs.get(&key) {
+            // This original's own execution (being prepared or running).
+            Some(run) if run.root == id => return None,
+            Some(run) if run.active.is_some() => Some(run.root.clone()),
+            _ => None,
+        }
+    };
     if let Some(root) = root {
         let human = shared.config.interaction.as_ref().map(|c| c.human_id)?;
         let channel = shared
