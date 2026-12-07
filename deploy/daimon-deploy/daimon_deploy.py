@@ -474,6 +474,96 @@ def watch(unit, binary, profile, others, minutes, interval=30.0, extra=None):
         time.sleep(interval)
 
 
+
+# ---------------------------------------------------------------- canary: one original and its visible reply
+
+CANARY_SCHEMA = "daimon-deploy.canary/v1"
+CANARY_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+NEWEST = str(2**63 - 1)
+
+
+def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
+    """Send ONE synthetic original through the serving Gateway and wait for its visible reply.
+
+    cfg is the host's [gateway.canary] table: 'target' names an owner-configured
+    Interaction target whose worker costs no model quota (for example the
+    release's deploy/daimon-deploy/canary_worker.py, which echoes the nonce).
+    The original enters through owner control ('input submit' with the explicit
+    '#target' selector, so no integrating model turn is needed) and is verified
+    by the Gateway's own delivery status ('input delivery') plus the reply
+    item in the conversation presentation. Without a target the result is
+    'not_configured', never a success. PID, socket and login checks stay
+    diagnostics; this is the end-to-end proof."""
+    receipt = {"schema": CANARY_SCHEMA, "at": now_iso()}
+    target = (cfg or {}).get("target")
+    if not target:
+        return {**receipt, "state": "not_configured"}
+    if not isinstance(target, str) or not CANARY_TARGET_RE.match(target):
+        return {**receipt, "state": "failed", "reason": "invalid canary target name"}
+    timeout = float(cfg.get("timeout_seconds", 120))
+    require_publication = bool(cfg.get("require_publication", False))
+    nonce = "canary-" + uuid.uuid4().hex
+    original = str(uuid.uuid4())
+    receipt.update(target=target, original=original, nonce=nonce, require_publication=require_publication)
+    started = clock()
+
+    def control(*args):
+        reply = run([binary, "--control", profile, *args], check=False, timeout=20)
+        try:
+            value = json.loads(reply.stdout)
+        except ValueError:
+            value = None
+        if reply.returncode or not isinstance(value, dict) or value.get("ok") is not True:
+            raise Refused(f"owner control {' '.join(args[:2])} refused: {(reply.stderr or reply.stdout)[-200:]}")
+        return value.get("result") or {}
+
+    last = {}
+    try:
+        binding = control("presentation", "list", "0", "0")["binding"]
+        submitted = control("input", "submit", json.dumps({"id": original, "binding": binding,
+                                                            "text": f"#{target} {nonce}"}))
+        routing = submitted.get("routing") or {}
+        instruction = routing.get("instruction")
+        if not instruction or routing.get("label") != target:
+            return {**receipt, "state": "failed", "phase": submitted.get("phase"),
+                    "reason": f"the original was not routed to the canary target {target}"}
+        receipt["instruction"] = instruction
+        while True:
+            delivery = control("input", "delivery", instruction)
+            # The newest page of the conversation presentation (the human-visible conversation surface).
+            items = control("presentation", "before", NEWEST, NEWEST).get("items") or []
+            visible = any(item.get("kind") == "worker_result" and nonce in (item.get("preview") or "")
+                          for item in items)
+            last = {"incorporation": (delivery.get("incorporation") or {}).get("state"),
+                    "publication": (delivery.get("publication") or {}).get("state"),
+                    "next_action": delivery.get("next_action"), "reply_visible": visible}
+            if last["incorporation"] == "verified" and visible and \
+                    (last["publication"] == "published" or not require_publication):
+                return {**receipt, **last, "state": "verified", "seconds": round(clock() - started, 2)}
+            if clock() - started >= timeout:
+                break
+            sleep(2.0)
+    except (Refused, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return {**receipt, **last, "state": "failed", "reason": str(error)[:300],
+                "seconds": round(clock() - started, 2)}
+    return {**receipt, **last, "state": "failed", "seconds": round(clock() - started, 2),
+            "reason": f"no verified original with a visible reply within {timeout:g}s"}
+
+
+def canary_probe(binary, profile, cfg, receipts, phase):
+    """Run the canary and keep its receipt (receipts/canary-PHASE.json)."""
+    result = canary(binary, profile, cfg)
+    result["phase"] = phase
+    if receipts:
+        write_json(Path(receipts) / f"canary-{phase}.json", result)
+    log(f"canary ({phase}):", result["state"], result.get("reason", ""))
+    return result
+
+
+def canary_reason(result):
+    """A failed canary is a rollback reason; not_configured is recorded, never a pass or a failure."""
+    return f"canary {result['phase']}: {result.get('reason')}" if result["state"] == "failed" else None
+
 # ---------------------------------------------------------------- account switch rehearsal
 
 def account_switch_rehearsal(release):
@@ -731,7 +821,8 @@ class Gateway:
         if dry_run:
             return {"dry_run": True, "release": str(release), "sha256": meta["sha256"],
                     "rollback": str(rollback), "rollback_sha256": rb_sha,
-                    "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"])}
+                    "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]),
+                    "canary": "configured" if (self.cfg.get("canary") or {}).get("target") else "not_configured"}
         receipts = release / "receipts"
         with component_lock(self.releases, self.name, f"deploy {tag}", self.cfg.get("legacy_locks", [])):
             fence = self.admission_pause(live["binary"], live["profile"], 60 * drain_minutes + PAUSE_SELECT_SECONDS)
@@ -762,12 +853,15 @@ class Gateway:
             run([*cut, "recover", receipts / "cut-snapshot.json", release / "daimon-gateway",
                  release / "gateway.toml", receipts / "cut-recovery.json"], env=cut_env, timeout=600, check=False)
             others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
-            reason = watch(self.unit, release / "daimon-gateway", release / "gateway.toml", others, watch_minutes)
+            reason, canary_state = self.verify_serving(release, receipts, others, watch_minutes)
+            entry["canary"] = canary_state
             if reason:
                 log("probe failed:", reason, "; rolling back to", rollback)
                 if self.select(rollback, rb_sha):
                     run([*cut, "recover", receipts / "cut-snapshot.json", rb_bin, rb_prof,
                          receipts / "cut-recovery-after-rollback.json"], env=cut_env, timeout=600, check=False)
+                    # Recorded for the operator; the rollback itself is already decided.
+                    canary_probe(rb_bin, rb_prof, self.cfg.get("canary"), receipts, "after_rollback")
                     history(self.releases, {**entry, "outcome": "rolled_back", "reason": reason})
                     raise Refused(f"rolled back: {reason}", EXIT_ROLLED_BACK)
                 history(self.releases, {**entry, "outcome": "rollback_failed", "reason": reason})
@@ -785,7 +879,22 @@ class Gateway:
                              env=dict(os.environ, **cut_env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
             return {"serving": tag, "commit": meta["commit"], "sha256": meta["sha256"], "previous": str(rollback),
-                    "drain": mode, "account_switch": rehearsal.get("state"), "gc": collected}
+                    "drain": mode, "canary": canary_state, "account_switch": rehearsal.get("state"), "gc": collected}
+
+    def verify_serving(self, release, receipts, others, watch_minutes):
+        """After selection: the canary, the watch, then the canary again at the end of the watch.
+
+        Returns (rollback reason or None, canary state). PID, socket, owner
+        control and journal checks in the watch remain diagnostics; the canary
+        is the proof that an original reaches a visible reply."""
+        binary, profile = Path(release) / "daimon-gateway", Path(release) / "gateway.toml"
+        cfg = self.cfg.get("canary")
+        first = canary_probe(binary, profile, cfg, receipts, "after_selection")
+        reason = canary_reason(first) or watch(self.unit, binary, profile, others, watch_minutes)
+        if reason:
+            return reason, first["state"]
+        last = canary_probe(binary, profile, cfg, receipts, "end_of_watch")
+        return canary_reason(last), last["state"]
 
     def rollback(self, watch_minutes):
         refuse_inside(self.unit)
@@ -800,12 +909,12 @@ class Gateway:
             if not self.select(previous, sha):
                 raise Refused("rollback selection failed; predecessor retained", EXIT_SELECTION_FAILED)
             others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
-            reason = watch(self.unit, previous / "daimon-gateway", previous / "gateway.toml", others, watch_minutes)
+            reason, canary_state = self.verify_serving(previous, previous / "receipts", others, watch_minutes)
             set_link(self.releases, "current", previous)
             set_link(self.releases, "previous", current)
             history(self.releases, {"component": self.name, "outcome": "manual_rollback", "to": str(previous),
-                                    "watch": reason or "ok"})
-            return {"serving": str(previous), "watch": reason or "ok"}
+                                    "watch": reason or "ok", "canary": canary_state})
+            return {"serving": str(previous), "watch": reason or "ok", "canary": canary_state}
 
 
 class TeleDaimon:
@@ -899,6 +1008,13 @@ class TeleDaimon:
                                {self.gateway.unit: gateway_pid}, watch_minutes)
                 if reason:
                     raise Refused(reason)
+                # The Gateway serves the canary; TeleDaimon's restart must not break it.
+                live_gateway = self.gateway.live()
+                checked = canary_probe(live_gateway["binary"], live_gateway["profile"],
+                                       self.gateway.cfg.get("canary"), release / "receipts", "teledaimon")
+                receipt["canary"] = checked["state"]
+                if canary_reason(checked):
+                    raise Refused(canary_reason(checked))
             except Exception as error:  # every fault after selection is a rollback reason
                 receipt.update(phase="rolling-back", failure=str(error))
                 write_json(path, receipt)
@@ -998,7 +1114,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="daimon-deploy", description=__doc__.splitlines()[0])
     parser.add_argument("component", choices=("gateway", "teledaimon", "status"))
     parser.add_argument("action", nargs="?", default="status",
-                        choices=("status", "tag", "adopt", "build", "deploy", "rollback", "gc", "tidy", "rehearse"))
+                        choices=("status", "tag", "adopt", "build", "deploy", "rollback", "gc", "tidy", "rehearse",
+                                 "canary"))
     parser.add_argument("--tag")
     parser.add_argument("--push", action="store_true", help="tag: push the new tag to origin")
     parser.add_argument("--apply", action="store_true", help="adopt/gc/tidy: change files (default: plan only)")
@@ -1030,6 +1147,8 @@ def main(argv=None):
                    "tidy": lambda: tidy(gateway.unit, args.apply),
                    "rehearse": lambda: account_switch_rehearsal(link_target(gateway.releases, "current")
                                                                 or Path(gateway.live()["binary"]).parent),
+                   "canary": lambda: canary(gateway.live()["binary"], gateway.live()["profile"],
+                                            cfg["gateway"].get("canary")),
                    }[args.action]()
         else:
             td = TeleDaimon(cfg.get("teledaimon", {}), cfg["gateway"])

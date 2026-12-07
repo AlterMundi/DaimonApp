@@ -99,7 +99,9 @@ def note_text(release, at, session_turns, recovered, uncertain):
 def recover(snap_path, binary, profile, out):
     snap = json.loads(Path(snap_path).read_text())
     release = Path(binary).parent.name
-    time.sleep(45)  # let the new Gateway finish its own startup recovery and adoption
+    # Let the new Gateway finish its own startup recovery and adoption. The
+    # isolated parity soak shortens this wait; a deploy keeps the default.
+    time.sleep(float(os.environ.get("DAIMON_DEPLOY_RECOVER_SETTLE_SECONDS", "45")))
     result = {"schema": "compaii.gateway-deploy-cut-recovery/v1", "release": release,
               "started_at": time.time(), "turns": [], "instructions": [], "notes": []}
     affected = {}

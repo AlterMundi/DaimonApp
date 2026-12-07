@@ -108,11 +108,16 @@ A Gateway deploy runs these steps in order:
    unsent is re-admitted to the same session. An uncertain instruction is
    recorded and never replayed. Each affected Claude session gets one attributed
    continuity note.
-8. **Watch** for `watch_minutes` (default 10). Every 30 s, check: same MainPID on the
-   release binary, an owner-control reply, unchanged protected PIDs and no repeated
-   worker or console start failures in the journal. If any probe fails, the
-   previous release is selected the same way and recovery runs again (exit 71).
-   If that rollback selection fails, the exit is 72; inspect it by hand.
+8. **Canary and watch.** Right after selection the canary sends ONE synthetic
+   original and waits for its visible reply (see [Canary](#canary)). Then the
+   watch runs for `watch_minutes` (default 10): every 30 s, same MainPID on the
+   release binary, an owner-control reply, unchanged protected PIDs and no
+   repeated worker or console start failures in the journal. At the end of the
+   watch the canary runs once more. PID, socket, owner control and login stay
+   diagnostics; the canary is the end-to-end proof. If the canary or any probe
+   fails, the previous release is selected the same way, recovery runs again and
+   the canary is recorded on the rollback too (exit 71). If that rollback
+   selection fails, the exit is 72; inspect it by hand.
 9. **Switch links.** `previous` becomes the release that was serving and `current`
    becomes the new one.
 10. **Account-switch rehearsal** (read-only). The release's own
@@ -138,6 +143,59 @@ as `teledaimon`, that the Gateway PID did not change and that owner control answ
 It watches for `watch_minutes` (default 3). On any failure it restores the
 previous selection and restarts TeleDaimon onto the previous binary. The receipt
 is `receipts/teledaimon-<time>.json`.
+
+## Canary
+
+The canary proves that one original reaches a visible reply on the selected
+release. It is configured per host in `daimon-deploy.toml`:
+
+```toml
+[gateway.canary]
+target = "Canary"          # an Interaction target whose worker costs no model quota
+timeout_seconds = 120      # per canary run
+require_publication = false  # true: also require the Telegram topic publication
+```
+
+The tool submits `#<target> canary-<nonce>` through owner control
+(`input submit` with the explicit selector, so no integrating model turn runs),
+then polls the Gateway's own `input delivery` status and the newest page of the
+conversation presentation. It passes when incorporation is `verified` and a
+`worker_result` carrying the nonce is visible (and, with
+`require_publication`, the delivery is `published`). Each run writes
+`receipts/canary-<phase>.json` (`after_selection`, `end_of_watch`,
+`after_rollback`, `teledaimon`) with the original, instruction, states and
+seconds. The canary original and its reply are visible in the paired human's
+conversation; that is intended.
+
+A route that costs no quota: give one Interaction target its own harness slot
+that the host does not use for real work and point that slot at the release's
+echo worker, for example:
+
+```toml
+[[interaction.targets]]
+name = "Canary"
+topic_id = 4242                      # a topic reserved for the canary
+harness = "minimax"
+
+[interaction.minimax_foreground]
+worker_command = ["/usr/bin/python3", "-B", "@RELEASE@/deploy/daimon-deploy/canary_worker.py"]
+interaction_direct = true
+[interaction.minimax_foreground.transport]
+# the host's existing body-status command and source, as for the other foreground slots
+```
+
+`canary_worker.py` answers each original with its nonce; it reads nothing else
+and opens no connection. Where no free slot exists, the cheapest existing route
+can be named instead (it then costs that route's quota per canary).
+
+Without `[gateway.canary]` every receipt says `not_configured`. That is never
+counted as a pass: the deploy goes on with the watch alone and records
+`canary: not_configured` in its result and `history.jsonl`. A failed canary
+is a rollback reason. `daimon-deploy gateway canary` runs it once against the
+serving Gateway. TeleDaimon deploys run it after their watch too.
+
+`scripts/parity_soak.py` checks this canary end to end against an isolated
+Gateway on every smoke run (see [docs/parity-soak.md](parity-soak.md)).
 
 ## Hot fixes and drift
 

@@ -387,6 +387,8 @@ jobs:
       - run: python3 -B tests/artifact_projection_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --external
       - run: python3 -B tests/original_delivery_io.py target/release/telecodex
+      - name: Smoke the bounded parity soak and the deploy canary (isolated, fixtures only)
+        run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --report parity-soak-smoke.json
       - run: python3 -B tests/late_originals_io.py target/release/telecodex
       - run: python3 -B tests/provider_fallback_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
