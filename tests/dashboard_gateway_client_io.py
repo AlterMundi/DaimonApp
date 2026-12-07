@@ -175,13 +175,13 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_descriptor_and_authorization(self):
         owner = valid('descriptor', self.client.get('/api/gateway/v1', headers=self.owner).json())
-        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events'} | ORIGINAL_OPERATIONS)
+        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events'} | ORIGINAL_OPERATIONS)
         self.assertEqual(owner['operations']['original.updates'],
                          {'method': 'GET', 'path': '/api/gateway/v1/originals/{original}/updates'})
         device = self.device()
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
-        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS)
+        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | {'stream.events'})
         body = self.original()
         self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=device).status_code, 200)
         self.assertEqual(self.submissions[-1][0], 'submit')  # A device never gets private host access.
@@ -204,6 +204,13 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 self.assertEqual(permitted(method, '/api/gateway/v1/originals' + current, scope),
                                  permitted(method, '/api/interaction/inputs' + legacy, scope), (scope, method, current))
         self.assertFalse(permitted('POST', '/api/gateway/v1/originals', 'monitor_readonly'))
+        # stream.events reads with exactly original.list's permission and never writes.
+        for scope in ('interaction_only', 'monitor_readonly'):
+            self.assertEqual(permitted('GET', '/api/gateway/v1/stream', scope),
+                             permitted('GET', '/api/interaction/inputs', scope), scope)
+            self.assertFalse(permitted('POST', '/api/gateway/v1/stream', scope))
+        self.assertEqual(self.client.get('/api/gateway/v1/stream', headers=device).status_code, 503)  # No stream yet.
+        self.assertEqual(self.client.get('/api/gateway/v1/stream').status_code, 401)
 
     def test_local_client_submit_receipt_lookup(self):
         self.assertIs(ReExported, LocalClient)
@@ -248,7 +255,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         script = ("const c=require(process.argv[1]);const id='0123abcd-0000-4000-8000-000000000000';"
                   "console.log(JSON.stringify({routes:c.routes,frozen:Object.isFrozen(c)&&Object.isFrozen(c.routes),"
                   "list:c.list(),page:c.list({before:3,direction:'after',draft:true}),submit:c.submit(),"
-                  "receipt:c.receipt(id),trace:c.trace(id),updates:c.updates(id),telegram:c.trace('telegram:7')}))")
+                  "receipt:c.receipt(id),trace:c.trace(id),updates:c.updates(id),telegram:c.trace('telegram:7'),"
+                  "stream:c.stream(),streamAfter:c.stream(42)}))")
         value = json.loads(subprocess.run([node, '-e', script, str(ROOT / 'dashboard/web/gateway-client.js')],
                                           capture_output=True, text=True, check=True, timeout=20).stdout)
         self.assertTrue(value['frozen'])
@@ -259,6 +267,46 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             'gateway/v1/originals', 'gateway/v1/originals?before=3&direction=after&draft=text', 'gateway/v1/originals',
             'gateway/v1/originals/' + ident, 'gateway/v1/originals/' + ident + '/trace',
             'gateway/v1/originals/' + ident + '/updates', 'gateway/v1/originals/telegram%3A7/trace'])
+        self.assertEqual([value['stream'], value['streamAfter']], ['gateway/v1/stream', 'gateway/v1/stream?after=42'])
+
+    def test_stream_events_reads_only_the_owner_stream_in_order(self):
+        # A synthetic stream as Gateway's triggers record it (one table, one writer).
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                human_id INTEGER NOT NULL,session_id INTEGER,kind TEXT NOT NULL,source TEXT NOT NULL,
+                source_key TEXT NOT NULL,at TEXT NOT NULL,text TEXT,doc TEXT,UNIQUE(source,source_key,kind));''')
+            rows = [(100, 2, 'original', 'interaction_sources', 'in-1', '2026-12-07T10:00:00.000Z', 'Topic original',
+                     '{"channel":"telegram:9","role":"human","input_id":"in-1"}'),
+                    (101, 3, 'original', 'interaction_sources', 'foreign', '2026-12-07T10:00:01.000Z', 'Foreign', '{}'),
+                    (100, 1, 'original', 'conversation_inputs', 'web-1', '2026-12-07T10:00:02.000Z', 'Web original',
+                     '{"channel":"conversation","role":"human","input_id":"web-1"}'),
+                    (100, 2, 'status', 'interaction_instructions', 'i-1:accepted', '2026-12-07T10:00:03.000Z', None,
+                     '{"input_id":"in-1","local_turn":5}'),
+                    (100, 2, 'reply', 'interaction_native_messages', 'n:t:f', '2026-12-07T10:00:04.000Z', 'Topic reply',
+                     '{"local_turn":5}'),
+                    (100, 99, 'status', 'turns', '9:completed', '2026-12-07T10:00:05.000Z', None, 'not json')]
+            db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) '
+                           'VALUES(?,?,?,?,?,?,?,?)', rows)
+        topics = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
+        page = valid('streamPage', self.client.get('/api/gateway/v1/stream', headers=self.owner).json())
+        self.assertEqual([(i['seq'], i['kind'], i['text']) for i in page['items']],
+                         [(1, 'original', 'Topic original'), (3, 'original', 'Web original'), (4, 'status', None),
+                          (5, 'reply', 'Topic reply'), (6, 'status', None)])
+        self.assertEqual([i['topic'] for i in page['items']], [topics[2], topics[1], topics[2], topics[2], None])
+        self.assertEqual(page['items'][2]['doc'], {'input_id': 'in-1', 'local_turn': 5})
+        self.assertIsNone(page['items'][4]['doc'])
+        self.assertEqual((page['after'], page['more']), (6, False))
+        self.assertEqual(self.local.stream(), page)
+        after = self.client.get('/api/gateway/v1/stream?after=3', headers=self.owner).json()
+        self.assertEqual([i['seq'] for i in after['items']], [4, 5, 6])
+        self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'after': 6, 'more': False})
+        with patch.object(self.provider, 'STREAM_PAGE', 2):
+            first = self.provider.integrator_stream(0, 2)
+        self.assertEqual(([i['seq'] for i in first['items']], first['after'], first['more']), ([1, 3], 3, True))
+        self.assertEqual(self.client.get('/api/gateway/v1/stream?after=-1', headers=self.owner).status_code, 400)
+        self.assertEqual(self.client.get('/api/gateway/v1/stream?after=x', headers=self.owner).status_code, 422)
+        self.assertEqual(self.client.get('/api/gateway/v1/stream', headers=self.device()).status_code, 200)
+        self.assertIn('stream.events', LocalClient.OPERATIONS)
 
     def test_local_topic_history_is_the_http_page(self):
         page = {'revision': 'c' * 64, 'items': [{'id': 'm', 'text': 'Retained'}], 'before': 4, 'before_scan': False,

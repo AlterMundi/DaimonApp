@@ -41,6 +41,11 @@ def permitted(method, path, scope='interaction_only', artifact_access=False, ale
         return method == 'GET' and scope in ('interaction_only', 'monitor_readonly')
     if topic := re.fullmatch(r'/api/gateway/v1/topics/([a-f0-9]{24})/(?:history|events)', path):
         path = '/api/interaction/sessions/' + topic[1]
+    if path == '/api/gateway/v1/stream':
+        # stream.events reads the owner's originals, replies and statuses:
+        # exactly the permission of original.list, and only for reading.
+        return method == 'GET' and permitted('GET', '/api/interaction/inputs', scope, artifact_access, alerts_access,
+            coordination_access, coordination_control_access, workspace_access, native_decision_access)
     if original := re.fullmatch(r'/api/gateway/v1/originals(?:(/[a-f0-9-]{36}|/telegram:[0-9]+)(/trace|/updates)?)?', path):
         # Each v1 original route has its interaction route's permission;
         # original.updates reads the same receipt first, so it has its permission.

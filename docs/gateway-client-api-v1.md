@@ -45,6 +45,7 @@ takes effect at once.
 | `original.receipt` | `GET /api/gateway/v1/originals/{original}` | original receipt |
 | `original.trace` | `GET /api/gateway/v1/originals/{original}/trace` | saved routing observation |
 | `original.updates` | `GET /api/gateway/v1/originals/{original}/updates` | native items of the original's local turn |
+| `stream.events` | `GET /api/gateway/v1/stream?after=SEQ` | the paired owner's [integrator stream](#integrator-stream) |
 | `home.read` | `GET /api/gateway/v1/topics/{topic}/home` | scoped Home publisher |
 | `home.publish` | `POST /api/gateway/v1/topics/{topic}/home/publications` | scoped Home publisher |
 | `home.set-visibility` | `POST /api/gateway/v1/topics/{topic}/home/visibility` | scoped Home publisher |
@@ -84,7 +85,7 @@ operation names and result objects without HTTP:
 - Python in-process: `from dashboard.gateway_local import LocalClient`
   (also re-exported by `dashboard.gateway_client`). The module imports no web
   framework. `LocalClient(provider)` offers `list`, `submit`, `receipt`,
-  `lookup`, `trace`, `updates` and `topic_history`. `submit(body, *,
+  `lookup`, `trace`, `updates`, `topic_history` and `stream`. `submit(body, *,
   private_host_access=False)` keeps the provider's meaning: the default is the
   ordinary writer, `True` is the one the paired owner's own browser session uses;
   an adapter keeps the value it used before. `lookup(original)` returns `None`
@@ -124,6 +125,8 @@ polling the fake Bot API through an owner-socket observer. It checks:
   by reading `original.receipt`, with one original and one native turn;
 - a wrong binding (web and Holodeck), another pair, a revoked device grant and
   finally a revoked owner are refused with nothing written;
+- the web original is recorded once in the integrator stream at ingest and read
+  through `stream.events`;
 - TeleDaimon's owner-socket frame is v1 `original.submit` (never a legacy
   Admit) and `telegram:<update_id>` is admitted once; a redelivered update is a
   `duplicate` at the same cursor with no new turn; a bot-authored Telegram echo
@@ -193,6 +196,59 @@ original ID and CSRF header. An identical retry returns the existing receipt; an
 interrupted HTTP response is resolved by reading the receipt. Admission, native
 acceptance, completion and projection delivery stay distinct. The topic reads
 do not add a direct topic writer or a transport grant.
+
+## Integrator stream
+
+The integrating conversation integrates everything. Gateway records every
+original, reply and status that reaches any topic of the paired human, by any
+path (Telegram topic message, web, Holodeck, voice, topic-native turn, goal
+round, console reply, session request or result), in one per-human stream at
+the moment it is stored. Per-topic stores keep working unchanged; they are the
+sources the stream is derived from, and no reader is switched yet.
+
+- **One writer.** The `integrator_stream` table is written only by SQLite
+  triggers on the source tables (`src/store/integrator_stream.rs`). No Rust
+  code path inserts into it, so no ingress or reply path can bypass it, and
+  each event commits in the same transaction as the row that caused it.
+- **Events.** Each row has `seq` (capture order), `human_id`, `session_id`
+  (the topic, or the integrating entry session for a Conversation original),
+  `kind` (`original`, `reply` or `status`), `source` and `source_key` (the
+  source table and row; a status key includes its phase, one row per
+  transition), `at` (UTC, trigger time), `text` (at most 4000 characters; the
+  source keeps the whole text) and `doc` (links: channel, role `human`,
+  `authored` or `peer`, `input_id`, `instruction`, `local_turn`, native
+  item, publication kind). An original is followed to its reply through
+  `input_id` → instruction → `local_turn`.
+- **Sources.** Originals: `interaction_sources` (every channel),
+  `conversation_inputs`, `general_deliveries`. Replies: native final items,
+  `interaction_results` (finals and live corrections), a completed turn's text
+  when no native item carries it, and topic publications (console replies,
+  notices, handoff results, artifacts). Statuses: instructions, turns,
+  Conversation input phases (a voice transcript arrives with its phase),
+  Telegram voice inputs, session requests, deliveries, goal controls, Gateway
+  goals and rounds, goal retries, native questions, Matrix requests and
+  clarifications. Native commentary progress and derived topic projections
+  (native items, entry progress, input echoes, portable exchange copies) stay
+  per topic.
+- **Bypass test.** `STREAM_SOURCES` registers each source table with its
+  triggers and `STREAM_EXCLUSIONS` justifies every other table that has a human
+  column and a text or status column. Tests fail when a registered trigger is
+  missing, when anything else writes the stream, or when a new table holding a
+  human's content is neither registered nor excluded; behavioural tests drive
+  each ingress and reply path through the store and check order and links.
+- **Backfill.** When the stream (or a newly registered source) is first created
+  at startup, existing rows are inserted in historical order with their best
+  recorded time, once (`integrator_stream_backfills`). Earlier status
+  transitions were never retained by the source tables, so each status source
+  contributes its current status. On the reference journal (about 48,000
+  events) the backfill takes under a second.
+
+`stream.events` (`GET /api/gateway/v1/stream?after=SEQ`, `LocalClient.stream`)
+returns `daimon.gateway-stream/v1` (`streamPage` in the schema): at most 256 of
+the paired owner's events after `SEQ`, oldest first, with `after` to resume
+and `more`. `topic` is the owner's topic identity when the event's session is
+one of the owner's bindings. It has the permission of `original.list` and reads
+the journal read-only. The owner socket also serves `input stream SEQ`.
 
 ## Scoped Home publisher
 
