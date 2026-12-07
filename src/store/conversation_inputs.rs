@@ -273,7 +273,7 @@ impl ConversationInput {
     }
 
     pub fn rendered(&self) -> String {
-        crate::client_surface::prefixed(self.client_surface(), &self.rendered_body())
+        crate::client_surface::after_header(self.client_surface(), &self.rendered_body())
     }
 
     fn rendered_body(&self) -> String {
@@ -3095,7 +3095,7 @@ mod tests {
         assert_eq!(read.client, Some(web));
         let rendered = read.rendered();
         assert!(
-            rendered.starts_with("From: DaimonApp web (phone)\n["),
+            rendered.starts_with("[Original conversation input]\nFrom: DaimonApp web (phone)\n"),
             "{rendered}"
         );
         assert_eq!(rendered.matches("From:").count(), 1);

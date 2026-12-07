@@ -96,6 +96,17 @@ pub fn prefixed(surface: Option<ClientSurface>, text: &str) -> String {
     }
 }
 
+/// Put the surface line right after a prompt's first bracketed header line
+/// (for example `[Interaction controller]`), so the header stays first.
+pub fn after_header(surface: Option<ClientSurface>, text: &str) -> String {
+    match (surface, text.split_once('\n')) {
+        (Some(surface), Some((first, rest))) if first.starts_with('[') => {
+            format!("{first}\n{}\n{rest}", surface.line())
+        }
+        _ => prefixed(surface, text),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +163,10 @@ mod tests {
         assert_eq!(prefixed(s, "hola"), "From: Telegram\nhola");
         assert_eq!(prefixed(s, "/goal ship it"), "/goal ship it");
         assert_eq!(prefixed(None, "hola"), "hola");
+        assert_eq!(
+            after_header(s, "[Interaction controller]\nRelayed input"),
+            "[Interaction controller]\nFrom: Telegram\nRelayed input"
+        );
+        assert_eq!(after_header(s, "hola"), "From: Telegram\nhola");
     }
 }
