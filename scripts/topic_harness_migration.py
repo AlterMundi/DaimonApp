@@ -398,7 +398,7 @@ def recheck(gw, p):
         raise ValueError('refused:' + ','.join(current['refusals']))
 
 
-def console_profile(template, p, slot):
+def console_profile(template, p, slot, chat=None):
     profile = {k: v for k, v in template.items()}
     profile.update({'workspace': p['to']['workspace'], 'topicId': str(p['session']), 'model': p['to']['model'],
                     'effort': p['to']['effort'], 'codeMode': True,
@@ -407,7 +407,14 @@ def console_profile(template, p, slot):
     if isinstance(template.get('forward'), dict):
         # The console forwards its replies to this Telegram topic; a template
         # copied from another topic's console would otherwise post them there.
+        # The console worker requires both chat and thread: the shared console
+        # default template names neither, and a forward without the chat made
+        # every first turn fail at console start.
         profile['forward'] = dict(template['forward'], thread=str(p['topic']))
+        if chat is not None:
+            profile['forward']['chat'] = str(chat)
+        if not profile['forward'].get('chat'):
+            raise ValueError('console_forward_chat_required')
     return profile
 
 
@@ -463,7 +470,7 @@ def apply(gw, p, receipts, archive_root, staging, template=None, slots=None, exe
         slot = slots.get(p['to']['pool_slot'])
         if not slot:
             raise ValueError('unknown_pool_slot')
-        profile = console_profile(template, p, slot)
+        profile = console_profile(template, p, slot, gw.chat)
         raw = json.dumps(profile, indent=2) + '\n'
         private_write(stage / 'console-profile.json', raw)
         if p['from'].get('harness', 'codex') == 'claude':
