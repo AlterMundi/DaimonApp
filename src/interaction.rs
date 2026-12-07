@@ -254,6 +254,12 @@ pub struct InteractionConfig {
     /// entry is never included.
     #[serde(default)]
     pub muse_quota_resume_topics: ClaudeQuotaResumeTopics,
+    /// Direct owned Antigravity (agy CLI) topics eligible for one
+    /// continuation after a verified quota refusal before any native work: a
+    /// list of topic IDs, or "all" for every agy-routed work topic. The
+    /// integrating entry is never included.
+    #[serde(default)]
+    pub antigravity_quota_resume_topics: ClaudeQuotaResumeTopics,
     /// Gateway's own delivery of retained paired human originals.
     #[serde(default)]
     pub original_delivery: OriginalDeliveryConfig,
@@ -828,6 +834,25 @@ impl InteractionConfig {
             "Muse quota recovery requires explicitly selected owned Muse work topics"
         );
         anyhow::ensure!(
+            self.antigravity_quota_resume_topics.topics.len() <= 8
+                && (!self.antigravity_quota_resume_topics.all
+                    || self.antigravity_quota_resume_topics.topics.is_empty())
+                && self
+                    .antigravity_quota_resume_topics
+                    .topics
+                    .iter()
+                    .all(|id| {
+                        *id > 0
+                            && *id != self.topic_id
+                            && self
+                                .configured_route(SessionKey::new(self.chat_id, Some(*id)))
+                                .is_some_and(|(engine, worker)| {
+                                    engine == ForegroundEngine::Antigravity && worker.agy_cli
+                                })
+                    }),
+            "Antigravity quota recovery requires explicitly selected owned agy work topics"
+        );
+        anyhow::ensure!(
             self.muse_foreground
                 .as_ref()
                 .and_then(|worker| worker.lean_resume_tokens)
@@ -1138,33 +1163,67 @@ impl InteractionConfig {
         self.claude_quota_resume_topics.all || !self.claude_quota_resume_topics.topics.is_empty()
     }
 
-    /// Whether Gateway may continue a verified Muse quota refusal in this topic.
-    pub(crate) fn muse_quota_resume(&self, topic: i64) -> bool {
-        let selected = &self.muse_quota_resume_topics;
+    /// The owner's topic selection for a portable provider's quota
+    /// continuation: Muse, or Antigravity through the agy CLI.
+    fn provider_quota_selection(
+        &self,
+        engine: ForegroundEngine,
+    ) -> Option<&ClaudeQuotaResumeTopics> {
+        match engine {
+            ForegroundEngine::Muse => Some(&self.muse_quota_resume_topics),
+            ForegroundEngine::Antigravity => Some(&self.antigravity_quota_resume_topics),
+            _ => None,
+        }
+    }
+
+    /// Whether Gateway may continue a verified quota refusal before work of
+    /// this portable provider (Muse or agy) in this topic.
+    pub(crate) fn provider_quota_resume(&self, engine: ForegroundEngine, topic: i64) -> bool {
+        let Some(selected) = self.provider_quota_selection(engine) else {
+            return false;
+        };
         topic > 0
             && topic != self.topic_id
             && (selected.all || selected.topics.contains(&topic))
             && self
                 .portable_route(SessionKey::new(self.chat_id, Some(topic)))
-                .is_some_and(|(engine, _)| engine == ForegroundEngine::Muse)
+                .is_some_and(|(routed, worker)| {
+                    routed == engine && (engine != ForegroundEngine::Antigravity || worker.agy_cli)
+                })
     }
 
-    pub(crate) fn muse_quota_resume_enabled(&self) -> bool {
-        self.muse_quota_resume_topics.all || !self.muse_quota_resume_topics.topics.is_empty()
+    pub(crate) fn provider_quota_resume_enabled(&self, engine: ForegroundEngine) -> bool {
+        self.provider_quota_selection(engine)
+            .is_some_and(|selected| selected.all || !selected.topics.is_empty())
     }
 
-    /// The Muse topics a quota recovery tick visits, in configuration order.
-    pub(crate) fn muse_quota_resume_candidates(&self) -> Vec<i64> {
-        let selected = &self.muse_quota_resume_topics;
+    /// The topics of one portable provider a quota recovery tick visits, in
+    /// configuration order.
+    pub(crate) fn provider_quota_resume_candidates(&self, engine: ForegroundEngine) -> Vec<i64> {
+        let Some(selected) = self.provider_quota_selection(engine) else {
+            return Vec::new();
+        };
         if selected.all {
             self.targets
                 .iter()
                 .map(|target| target.topic_id)
-                .filter(|topic| self.muse_quota_resume(*topic))
+                .filter(|topic| self.provider_quota_resume(engine, *topic))
                 .collect()
         } else {
             selected.topics.clone()
         }
+    }
+
+    /// Whether Gateway may continue a verified Muse quota refusal in this topic.
+    #[cfg(test)]
+    pub(crate) fn muse_quota_resume(&self, topic: i64) -> bool {
+        self.provider_quota_resume(ForegroundEngine::Muse, topic)
+    }
+
+    /// The Muse topics a quota recovery tick visits, in configuration order.
+    #[cfg(test)]
+    pub(crate) fn muse_quota_resume_candidates(&self) -> Vec<i64> {
+        self.provider_quota_resume_candidates(ForegroundEngine::Muse)
     }
 
     /// The topics a quota recovery tick visits, in configuration order.
@@ -1965,6 +2024,7 @@ mod tests {
             claude_foreground: None,
             claude_quota_resume_topics: Default::default(),
             muse_quota_resume_topics: Default::default(),
+            antigravity_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             supervision: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,

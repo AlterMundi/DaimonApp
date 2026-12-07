@@ -10,7 +10,7 @@ import { observeMatrixBody, readDmkObservation, validObservationCommand } from '
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 import { CONTROLLER, callController, controllerBridge, controllerCallKey, controllerError } from './controller-bridge.mjs';
 import { SESSION_GOAL, SESSION_GOAL_SCHEMA, sessionGoalCall } from '../session-goal.mjs';
-import { runAntigravityTurn, validSystemPromptAppend } from './antigravity-turn.mjs';
+import { agyCapacityAvailable, readAgyUsage, runAntigravityTurn, validSystemPromptAppend } from './antigravity-turn.mjs';
 import { handoffOutcome } from './handoff-acknowledgement.mjs';
 import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
@@ -535,9 +535,28 @@ async function main(path) {
   }
 }
 
+/**
+ * One model-free observation of the paired agy account's quota for the
+ * profile's model, for Gateway's quota continuation: allowance is reported
+ * for one minute when every bucket of the model's group has some left.
+ */
+async function observeCapacity(path) {
+  const profile = JSON.parse(await privateBytes(path, 16 * 1024));
+  if (profile?.adapter !== 'agy' || !isAbsolute(profile.binary ?? '') || !isAbsolute(profile.home ?? '')
+      || profile.home.includes(delimiter) || typeof profile.model !== 'string' || !profile.model) {
+    throw new Error('Antigravity owner profile required');
+  }
+  const usage = await readAgyUsage({ binary: profile.binary,
+    env: { HOME: profile.home, PATH: '/usr/bin:/bin' } });
+  process.stdout.write(JSON.stringify({
+    availableUntilMs: agyCapacityAvailable(usage, profile.model) ? Date.now() + 60_000 : null,
+  }) + '\n');
+}
+
 try {
   const [flag, path, ...rest] = process.argv.slice(2);
   if (flag === '--profile' && path && !rest.length) await main(path);
+  else if (flag === '--observe-capacity' && path && !rest.length) await observeCapacity(path);
   else if (flag === '--matrix-mcp' && !path) await serveMcp(JSON.parse(process.env.DAIMON_OBSERVATION));
   else throw new Error('Explicit worker mode required');
 } catch {

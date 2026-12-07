@@ -105,6 +105,18 @@ every refused original of that window as history. A refusal after work stays
 uncertain and is not continued automatically. See
 [the Muse adapter](../adapters/muse/README.md#subscription-quota).
 
+## Antigravity topics
+
+Antigravity topics served by the agy CLI use the same receipts. A quota refusal
+of a prompt that carried no native activity is a bound refusal before work; its
+reset comes from the refusal or from the account's model-free
+`agy usage --json`. Select topics with `antigravity_quota_resume_topics` (a
+list or `"all"`, never the integrating entry). After the reset, the recovery
+tick observes the pinned agy worker profile's model group and claims one
+`quota_recovery` turn that quotes the refused original as history. A refusal
+after any native activity stays uncertain and is not continued automatically.
+See [the ACP adapter](../adapters/acp/README.md#quota-refusals-in-an-antigravity-topic).
+
 ## Persistent console topics
 
 A topic selected for the persistent interactive console reports the same

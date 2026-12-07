@@ -46,6 +46,8 @@ SEED_TEXT = 'Seed the synthetic topic.'
 SEED_REPLY = 'Initial goal turn delivered.'
 BUDGET_MS = 250.0
 CANARY_TOPIC = 11
+# The Gateway's limit on configured Interaction targets (interaction.rs MAX_LOCAL_TARGETS).
+MAX_TARGETS = 127
 # Delivery states in which the Gateway itself says it will not deliver again.
 TERMINAL_UNCERTAIN = {'kept_uncertain_never_replayed', 'publication_uncertain_not_repeated',
                       'recover_native_reply_without_replay'}
@@ -603,7 +605,10 @@ class Soak:
         if self.args.smoke:
             return len(self.args.faults)
         planned = int(self.args.hours * 3600 // max(1.0, self.args.fault_every)) + 1
-        return min(self.args.fault_pool, max(planned, len(self.args.faults)))
+        # Every non-Codex fault topic is an Interaction target; the Gateway
+        # refuses a profile with more than MAX_TARGETS of them.
+        room = MAX_TARGETS - sum(1 for route in ROUTES.values() if route['name']) - (1 if self.args.canary else 0)
+        return min(self.args.fault_pool, room, max(planned, len(self.args.faults)))
 
     def canary_config(self, python):
         worker = ROOT / 'deploy' / 'daimon-deploy' / 'canary_worker.py'

@@ -224,15 +224,41 @@ instant (`…Z`). Work seen before the refusal is reported as
 `workObserved: true`; otherwise work is not reported, never denied. Any other
 prompt error, including a provider 429, stays an ordinary uncertain outcome.
 
-Gateway accepts the agy refusal as it does Qwen's: the original is retained as
-quota-limited and uncertain, and it is never replayed. The human receives the
-provider quota notice from `dashboard/alert_lexicon.json`
-(`provider_quota_wait`, with `Antigravity` as the provider) instead of a
-generic failure. Gateway does not offer automatic continuation after the
-reset: agy exposes no verified reset instant or capacity read over ACP. The
-notice says the message is saved and asks the human to write again once
-Antigravity is available. (`agy usage --json` reports account quota outside
-ACP; it is not used here.)
+A refusal of a prompt that carried no native activity at all (no session
+update other than `available_commands_update` or `current_mode_update`, no
+client request, no permission request, no reply text and no acceptance) is a
+refusal before work: the worker reports `workObserved: false`,
+`quotaResumeBound: true` and `steerSubmitted: []`. Any activity, including a
+thought, leaves work unreported, never denied.
+
+When the refusal names no reset, the worker reads the account's quota with
+`agy usage --json` (model-free: no turn, no tokens). Qualified on agy 1.5.22:
+`command.data.groups[]` lists each model group, naming its models in the
+group description, with buckets (`5h`, `weekly`) that carry
+`remaining_fraction` and `reset_time` (UTC). Exactly one group must name the
+selected model (compared case-insensitively with punctuation as `-`, so
+`gemini-4-neon` matches `Gemini 4 Neon`). The reset is the latest
+`reset_time` among that group's exhausted buckets, and only when it is in the
+future. An unused bucket reports `1970-01-01T00:00:00Z`; it is never
+exhausted. Without a known reset nothing is bound.
+
+Gateway accepts other agy refusals as it does Qwen's: the original is retained
+as quota-limited and uncertain, and it is never replayed. A bound refusal before
+work is rejected instead (nothing ran), and in a topic selected with
+`[interaction] antigravity_quota_resume_topics` (a list of agy-routed work
+topics, or `"all"`; never the integrating entry) it is continued once after
+the reset, the same way as Muse: the recovery tick observes the pinned worker
+profile with `gateway-worker.mjs --observe-capacity <profile>` (it runs
+`agy usage --json` as the profile's account and reports allowance only when
+every bucket of the model's group has some left), four times five minutes
+apart, then hourly, at most 24 times within a day, and then admits one
+attributed `quota_recovery` turn in the same native session that quotes the
+refused original as history. A newer human original supersedes it. Uncertain
+results are never replayed. The human receives the provider quota notice from
+`dashboard/alert_lexicon.json` (`provider_quota_wait`, with `Antigravity` as
+the provider). It promises the automatic continuation only for a bound refusal
+in a selected topic; otherwise it asks the human to write again once
+Antigravity is available.
 
 ## Qwen Code candidate
 

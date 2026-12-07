@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { frames, writeFrame } from '../worker-pipes.mjs';
-import { antigravityPromptQuota, runAntigravityTurn } from './antigravity-turn.mjs';
+import { agyCapacityAvailable, agyQuotaReset, antigravityPromptQuota, runAntigravityTurn } from './antigravity-turn.mjs';
 
 const binary = process.env.AGY_TEST_AUTHENTICATED_BINARY;
 
@@ -138,6 +138,10 @@ test('agy classifies only its exact quota refusal as a provider quota limit', as
   await writeFile(server, String.raw`#!${process.execPath}
 const readline = require('node:readline');
 const sessionId = ${JSON.stringify(sessionId)};
+if (process.argv[2] === 'usage') {
+  process.stdout.write(process.env.FIXTURE_USAGE || '');
+  process.exit(process.env.FIXTURE_USAGE ? 0 : 1);
+}
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method } = JSON.parse(line);
@@ -152,6 +156,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     if (process.env.FIXTURE_WORK === 'tool') {
       send({ method: 'session/update', params: { sessionId,
         update: { sessionUpdate: 'tool_call', toolCallId: 'fixture', title: 'Read', status: 'completed' } } });
+    } else if (process.env.FIXTURE_WORK === 'thought') {
+      send({ method: 'session/update', params: { sessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning' } } } });
+    } else if (process.env.FIXTURE_WORK === 'quiet') {
+      send({ method: 'session/update', params: { sessionId,
+        update: { sessionUpdate: 'available_commands_update', availableCommands: [] } } });
     }
     send({ id, error: JSON.parse(process.env.FIXTURE_ERROR) });
   }
@@ -159,12 +169,27 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 `, { mode: 0o700 });
   const sentence = 'You have exhausted your quota on this model.';
   const reset = Date.UTC(2027, 0, 2, 5, 30, 0) / 1000;
+  // A prompt refused with no native activity at all is a refusal before work.
+  const before = { workObserved: false, quotaResumeBound: true, steerSubmitted: [] };
+  const usageReset = new Date(Date.now() + 3 * 3600_000);
+  usageReset.setUTCMilliseconds(0);
+  const usage = JSON.stringify(usageFixture(0, usageReset.toISOString().replace('.000Z', 'Z')));
   const scenarios = [
     [{ code: -32603, message: sentence }, undefined,
-      { phase: 'subscription_limited', sessionId, terminalObserved: true, limit: { window: 'provider_tier' } }],
+      { phase: 'subscription_limited', sessionId, terminalObserved: true, ...before,
+        limit: { window: 'provider_tier' } }],
     [{ code: -32603, message: `${sentence} Quota resets at 2027-01-02T05:30:00Z.` }, undefined,
-      { phase: 'subscription_limited', sessionId, terminalObserved: true,
+      { phase: 'subscription_limited', sessionId, terminalObserved: true, ...before,
         limit: { window: 'provider_tier', resets_at: reset } }],
+    // Without an instant in the refusal, the exhausted bucket of the selected
+    // model's group in `agy usage --json` names the reset.
+    [{ code: -32603, message: sentence }, 'quiet',
+      { phase: 'subscription_limited', sessionId, terminalObserved: true, ...before,
+        limit: { window: 'provider_tier', resets_at: usageReset.getTime() / 1000 } }, usage],
+    // A thought is native activity: work is not reported, never denied.
+    [{ code: -32603, message: sentence }, 'thought',
+      { phase: 'subscription_limited', sessionId, terminalObserved: true,
+        limit: { window: 'provider_tier' } }, usage],
     [{ code: -32603, message: sentence }, 'tool',
       { phase: 'subscription_limited', sessionId, terminalObserved: true, workObserved: true,
         limit: { window: 'provider_tier' } }],
@@ -175,10 +200,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     [{ code: -32603, message: sentence + ' '.repeat(2048) }, undefined,
       { phase: 'uncertain', reason: 'native_result_unconfirmed', sessionId }],
   ];
-  for (const [error, work, expected] of scenarios) {
+  for (const [error, work, expected, usageText] of scenarios) {
     const outcome = await runAntigravityTurn({
       binary: server, cwd, model: 'gemini-4-neon', effort: 'medium',
-      env: { ...process.env, FIXTURE_ERROR: JSON.stringify(error), FIXTURE_WORK: work ?? '' },
+      env: { ...process.env, FIXTURE_ERROR: JSON.stringify(error), FIXTURE_WORK: work ?? '',
+        FIXTURE_USAGE: usageText ?? '' },
       text: 'A synthetic prompt refused for quota.', beforeSubmit: async () => true,
       signal: AbortSignal.timeout(5000),
     });
@@ -304,4 +330,40 @@ test('real agy places the standing identity at the end of its system instruction
     assert.equal(text.split(identity).length, 2, 'an unchanged identity is not repeated on load');
   }
   console.log(JSON.stringify({ readbackSha256: createHash('sha256').update(identity).digest('hex') }));
+});
+
+// The shape of `agy usage --json` reported by agy 1.5.22 (synthetic values).
+function usageFixture(geminiFiveHour, geminiFiveHourReset, geminiWeekly = 0.98) {
+  return { conversation_id: '', status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+    { name: 'Gemini Models',
+      description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Orchestrator (Neon)',
+      buckets: [
+        { id: 'gemini-weekly', window: 'weekly', remaining_fraction: geminiWeekly, reset_time: '2027-01-08T16:52:59Z' },
+        { id: 'gemini-5h', window: '5h', remaining_fraction: geminiFiveHour, reset_time: geminiFiveHourReset },
+      ] },
+    { name: 'Claude and GPT models', description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+      buckets: [
+        { id: '3p-weekly', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+        { id: '3p-5h', window: '5h', remaining_fraction: 0, reset_time: '2027-01-02T10:00:00Z' },
+      ] },
+  ] } } };
+}
+
+test('agy usage names the selected model group reset and its allowance', () => {
+  const now = Date.UTC(2027, 0, 2, 3, 0, 0);
+  const exhausted = usageFixture(0, '2027-01-02T05:30:00Z');
+  assert.equal(agyQuotaReset(exhausted, 'gemini-4-neon', now), Date.UTC(2027, 0, 2, 5, 30, 0) / 1000);
+  assert.equal(agyCapacityAvailable(exhausted, 'gemini-4-neon'), false);
+  // Another group's exhausted bucket says nothing about the selected model.
+  assert.equal(agyQuotaReset(usageFixture(0.5, '2027-01-02T05:30:00Z'), 'gemini-4-neon', now), undefined);
+  assert.equal(agyCapacityAvailable(usageFixture(0.5, '2027-01-02T05:30:00Z'), 'gemini-4-neon'), true);
+  assert.equal(agyQuotaReset(exhausted, 'claude-opus-5-5', now), Date.UTC(2027, 0, 2, 10, 0, 0) / 1000);
+  // A weekly bucket at zero keeps the group unavailable.
+  assert.equal(agyCapacityAvailable(usageFixture(0.5, '2027-01-02T05:30:00Z', 0), 'gemini-4-neon'), false);
+  // A reset already past, an unknown model or an unsuccessful read is nothing.
+  assert.equal(agyQuotaReset(exhausted, 'gemini-4-neon', Date.UTC(2027, 0, 3)), undefined);
+  assert.equal(agyQuotaReset(exhausted, 'gemini-9', now), undefined);
+  assert.equal(agyCapacityAvailable(exhausted, 'gemini-9'), false);
+  assert.equal(agyCapacityAvailable({ ...exhausted, status: 'ERROR' }, 'gemini-4-neon'), false);
+  assert.equal(agyCapacityAvailable(undefined, 'gemini-4-neon'), false);
 });

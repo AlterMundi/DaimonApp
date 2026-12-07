@@ -760,3 +760,33 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   // No grant for this topic: nothing registered, nothing else changes.
   assert.deepEqual((await opened('43')).map(server => server.name), ['matrix']);
 });
+
+test('agy capacity observation reads only the model-free usage of the profile account', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-observe-capacity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const profile = join(root, 'profile.json');
+  const binary = join(root, 'agy-fixture');
+  const argv = join(root, 'argv');
+  const usage = join(root, 'usage.json');
+  await writeFile(binary, `#!/bin/sh
+printf '%s|%s' "$*" "$HOME" > "${argv}"
+cat "${usage}"
+`, { mode: 0o700 });
+  await writeFile(profile, JSON.stringify({
+    adapter: 'agy', binary, cwd: root, home: root,
+    model: 'gemini-4-neon', effort: 'medium', body, matrixStatusCommand: await fixtureObservation(root),
+  }), { mode: 0o600 });
+  const read = async fraction => {
+    await writeFile(usage, JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+      { name: 'Gemini Models', description: 'Models within this group: Gemini 4 Neon',
+        buckets: [{ window: '5h', remaining_fraction: fraction, reset_time: '2027-01-02T05:30:00Z' },
+          { window: 'weekly', remaining_fraction: 0.9, reset_time: '2027-01-08T05:30:00Z' }] }] } } }));
+    const { stdout } = await exec(process.execPath, [worker, '--observe-capacity', profile], { env: {} });
+    return JSON.parse(stdout);
+  };
+  const before = Date.now();
+  const available = await read(0.4);
+  assert.ok(available.availableUntilMs > before);
+  assert.equal(await readFile(argv, 'utf8'), `usage --json|${root}`);
+  assert.deepEqual(await read(0), { availableUntilMs: null });
+});
