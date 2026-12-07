@@ -465,6 +465,14 @@ impl Store {
             late,
             publication,
         );
+        // The delivery loop redelivers only paired Telegram and web originals.
+        let next = if next == "gateway_redelivers_automatically"
+            && !(channel.starts_with("telegram:") || channel == "conversation")
+        {
+            "retained_without_automatic_delivery"
+        } else {
+            next
+        };
         let mut status = json!({
             "instruction": id,
             "reception": {"retained": true, "captured_at": captured, "channel": channel},
@@ -869,6 +877,18 @@ mod tests {
             .unwrap();
         assert_eq!(record["certainty"], "possibly_submitted");
         assert_eq!(record["stage"], "dispatch");
+
+        // A known-unsent session result is not on the automatic path; its
+        // status says so instead of promising a redelivery.
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_sources SET channel='local-session-result'
+             WHERE id=(SELECT input_id FROM interaction_instructions WHERE id=?1)",
+            [&before.id],
+        )?;
+        assert_eq!(
+            store.original_delivery_status(&before.id, 100)?["next_action"],
+            "retained_without_automatic_delivery"
+        );
         Ok(())
     }
 
