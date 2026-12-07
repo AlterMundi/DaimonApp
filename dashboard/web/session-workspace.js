@@ -10,7 +10,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},listen={}}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -34,7 +34,7 @@
     back.innerHTML='<svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m11 5-7 7 7 7M4 12h16"/></svg>';
     function setView(detail){
       if(technical===detail)return;
-      technical=detail;syncView();clearHistory();void history();
+      technical=detail;syncView();clearHistory();show();
     }
     function syncView(){
       entries.dataset.raw=String(technical);
@@ -48,6 +48,7 @@
     viewBar.append(heading,technicalButton);view.append(viewBar,historyStatus,retryHistory,entries);
     let historyScrollTop=0,touchStart;
     function pageAtEdge(direction){
+      if(!view.hidden&&streamTopic&&streamTopic===expanded?.id){streamPage(direction);return;}
       if(view.hidden||!retryHistory.hidden||!activeHistory)return;
       if(direction==='before'&&activeHistory.hasEarlier&&entries.scrollTop<=24)void history('before');
       if(direction==='after'&&activeHistory.moreAfter&&entries.scrollHeight-entries.clientHeight-entries.scrollTop<=24)void history('after');
@@ -148,11 +149,13 @@
     const localSubmissions=new Map(),listenButtons=new Map();
     const canListen=()=>!!(allowed&&listen.allowed?.());
     function syncListen(){
-      for(const [button,{source}] of listenButtons){
+      for(const [button,{source,label}] of listenButtons){
         button.hidden=!canListen();
-        window.ReplyListen?.apply(button,listen.state?.(source)||'listen',text=>`${text} ${source.label}`);
+        // A stream reply is resolved to its history event only when pressed.
+        window.ReplyListen?.apply(button,(source&&listen.state?.(source))||'listen',text=>`${text} ${source?.label||label}`);
       }
     }
+    let streamTopic,streamFrom,streamTo,streamPaging=false;
     let activeHistory,retryDirection,historyBusy=false,refreshAfterRead=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
     function selected(){return expanded||pin;}
     const canOpen=row=>!!(row&&(row.is_entry||row.destination||row.view_available===true));
@@ -187,13 +190,13 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
       expanded={id:row.id,title:row.title,destination:copy(row.destination),audio_key:row.audio_key,readOnly:!row.destination};
       technical=false;syncView();clearHistory();view.hidden=false;timeline.hidden=true;heading.textContent=row.title;
-      showRail(false);changed();if(!restore){if(expanded.readOnly)entries.focus?.();else focusComposer();}void history();
+      showRail(false);changed();if(!restore){if(expanded.readOnly)entries.focus?.();else focusComposer();}show(true);
     }
     function annotate(row){
       const states=[];
@@ -251,7 +254,7 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;loadReviewed();pin=undefined;expanded=undefined;restoreChecked=false;showAll=false;syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
+      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();loadReviewed();pin=undefined;expanded=undefined;restoreChecked=false;showAll=false;syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
       allowed=false;complete=false;shell.hidden=false;toolbar.hidden=true;status.textContent='';retryStatus.hidden=true;onReady(false);onTarget();
     }
     let refreshFlight;
@@ -289,7 +292,8 @@
           renderSelection();onTarget();
         }
         reviewVisibleResult();render();onReady(true);
-        if(expanded&&!expanded.is_entry&&(activeHistory||!retryHistory.hidden&&Date.now()-lastHistoryAttempt>=5000))
+        syncStream();
+        if(expanded&&!expanded.is_entry&&!streamTopic&&(activeHistory||!retryHistory.hidden&&Date.now()-lastHistoryAttempt>=5000))
           void history(activeHistory?'after':undefined);
         return true;
       }catch(error){
@@ -345,7 +349,7 @@
       }};
     }
     function revoke(){
-      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
+      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
       shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
@@ -356,15 +360,17 @@
     }
     function observeSubmission(reference){
       if(!matchesDestination(reference))return;
+      if(streamTopic===expanded.id){void stream.follow();return;}
       if(historyBusy){refreshAfterRead=true;return;}
       void history(activeHistory?'after':undefined);
     }
     function previewSubmission(reference,id,text){
-      if(!matchesDestination(reference)||!activeHistory?.linksInputIds||technical||!text.trim())return;
+      const streamed=streamTopic===expanded?.id;
+      if(!matchesDestination(reference)||!streamed&&!activeHistory?.linksInputIds||technical||!text.trim())return;
       if(localSubmissions.size>=8)return;
       const item={id:'original:'+id,input_id:id,kind:'message',role:'user',text,pending:true,local:true};
       localSubmissions.set(id,item);
-      appendItem(item);
+      if(streamed)renderStream();else appendItem(item);
       entries.scrollTop=entries.scrollHeight;
     }
     function settlePreview(id,state){
@@ -390,22 +396,59 @@
     }
     function appendItem(item,prepend=false,consoleReply=false,unconfirmed=false){
       const found=[...entries.children].find(box=>box.dataset.event===item.id);
+      if(found){updateBox(found,item);return;}
+      const box=messageBox(item,{consoleReply,unconfirmed});
+      if(prepend)entries.insertBefore(box,entries.children[0]||null);
+      else if(item.pending)entries.append(box);
+      else entries.insertBefore(box,chronological(item));
+    }
+    function updateBox(found,item){
       const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
-      if(found){
-        const reply=[...found.children].find(child=>child.dataset.handoffReply);
-        if(reply)reply.hidden=!item.reply;
-        const status=found.children[2];
-        if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
-        return;
+      const reply=[...found.children].find(child=>child.dataset.handoffReply);
+      if(reply&&!item.stream)reply.hidden=!item.reply;
+      const status=found.children[2];
+      if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
+      if(item.stream){
+        if(item.pending)found.dataset.pending="true";else delete found.dataset.pending;
+        if(item.unconfirmed)found.dataset.unconfirmed="true";else delete found.dataset.unconfirmed;
+        if(!delivery&&status?.className==='reply-status'&&!item.local)status.remove();
+        else if(delivery&&status?.className!=='reply-status')found.insertBefore(el('p',delivery,'reply-status'),found.children[2]||null);
       }
+    }
+    // A stream item is matched to the selected history only when an action
+    // needs its exact event (Listen, Continue reading, a request reply).
+    const comparable=text=>String(text||'').replace(/\s+/g,' ').trim().slice(0,160);
+    async function resolveStreamItem(item){
+      const owned=historyEpoch,selection=expanded,want=comparable(item.text);
+      let query=new URLSearchParams({technical:'false'});
+      for(let n=0;n<6&&selection;n++){
+        const page=await api(`interaction/sessions/${selection.id}?${query}`);
+        if(owned!==historyEpoch)return;
+        if(page.schema!=='daimon.session-view/v1'||!Array.isArray(page.items))throw Error('Conversation unavailable');
+        const found=[...page.items].reverse().find(value=>value.kind==='message'&&value.role===item.role&&!value.pending&&
+          (item.input_id&&value.input_id===item.input_id||comparable(value.text)===want));
+        if(found)return {...found,revision:page.revision};
+        if(!page.has_earlier)return;
+        query=new URLSearchParams({technical:'false',revision:page.revision,before:String(page.before)});
+        if(page.before_scan)query.set('scan','true');
+      }
+    }
+    async function resultRevisionOf(itemId){
+      if(!globalThis.crypto?.subtle||!globalThis.TextEncoder)return;
+      const digest=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(itemId));
+      return [...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
+    }
+    function messageBox(item,{consoleReply=false,unconfirmed=false}={}){
+      const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
       const ordinary=!technical&&item.kind==='message';
       const messageStyle=ordinary?'session-message reply'+(item.role==='user'?' human-message':''):'session-message';
-      const box=el('article',undefined,messageStyle);box.dataset.event=item.id;box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);
+      const box=el('article',undefined,messageStyle);box.dataset.event=item.id;
+      if(!item.stream){box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);}
       if(ordinary&&item.role==='assistant'&&!item.pending)box.dataset.sessionAnswer="true";
       if(item.pending)box.dataset.pending="true";
       if(item.handoff_acknowledgement)box.dataset.handoffAcknowledgement="true";
       if(consoleReply)box.dataset.consoleReply="true";
-      if(unconfirmed)box.dataset.unconfirmed="true";
+      if(unconfirmed||item.stream&&item.unconfirmed)box.dataset.unconfirmed="true";
       if(item.role)box.dataset.role=item.role;
       if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
@@ -423,23 +466,48 @@
       if(item.handoff_acknowledgement&&item.reply&&resultId(item.reply.revision)){
         const reply=button('Reply','Reply to the request question',()=>onReply(copy(item.reply),label));
         reply.dataset.handoffReply="true";box.append(reply);
+      }else if(item.stream&&item.latest_acknowledgement){
+        // Its reply reference is read from the selected history when pressed.
+        const owned=historyEpoch;
+        const reply=button('Reply','Reply to the request question',async()=>{
+          if(owned!==historyEpoch||!expanded)return;
+          try{
+            const page=await api(`interaction/sessions/${expanded.id}?technical=false`);
+            if(owned!==historyEpoch)return;
+            const ack=(Array.isArray(page.handoff_acknowledgements)?page.handoff_acknowledgements:[])
+              .find(value=>typeof value?.id==='string'&&value.id.endsWith(':'+item.publication)&&resultId(value.reply?.revision));
+            if(ack)onReply(copy(ack.reply),label);else historyStatus.textContent='This request question no longer takes a reply.';
+          }catch(error){if(owned===historyEpoch){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This request question could not be read. Select the session again.';}}
+        });
+        reply.dataset.handoffReply="true";box.append(reply);
       }
       if(item.local||delivery)box.append(el('p',delivery||item.status||'Sending…','reply-status'));
       // Every retained daimon reply in this topic can be heard in full, including
       // long paginated replies and ones whose request arrived from Telegram. The
       // exact native event is spoken from the server's canonical text, never the
       // visible preview. Pending, local and acknowledgement rows have no event.
+      const historyEvent=Number.isSafeInteger(item.position)&&typeof item.id==='string'&&/^[a-f0-9]{32}$/.test(item.id)&&activeHistory;
       if(ordinary&&item.role==='assistant'&&!item.pending&&!item.local&&!item.handoff_acknowledgement
-          &&Number.isSafeInteger(item.position)&&typeof item.id==='string'&&/^[a-f0-9]{32}$/.test(item.id)
-          &&expanded&&!expanded.is_entry&&activeHistory&&window.ReplyListen){
-        const source={id:`session-message:${expanded.id}:${item.position}:${item.id}`,revision:activeHistory.revision,
-          kind:'session_message',label:expanded.title||label};
-        const owned=historyEpoch;
-        const listenButton=window.ReplyListen.create({className:'session-message-listen',label:text=>`${text} ${source.label}`,
-          onClick:()=>{if(owned!==historyEpoch||!canListen()||!listenButtons.has(listenButton))return;return listen.start?.(source);}});
+          &&(historyEvent||item.stream&&item.turn_reply)&&expanded&&!expanded.is_entry&&window.ReplyListen){
+        const owned=historyEpoch,title=expanded.title||label;
+        const owner={box,label:title,source:item.stream?undefined:{id:`session-message:${expanded.id}:${item.position}:${item.id}`,
+          revision:activeHistory.revision,kind:'session_message',label:title}};
+        const listenButton=window.ReplyListen.create({className:'session-message-listen',label:text=>`${text} ${title}`,
+          onClick:async()=>{
+            if(owned!==historyEpoch||!canListen()||!listenButtons.has(listenButton))return;
+            if(!owner.source){
+              let found;
+              try{found=await resolveStreamItem(item);}catch(error){if(error.status===401||error.status===403){revoke();return;}}
+              if(owned!==historyEpoch)return;
+              if(!Number.isSafeInteger(found?.position)||!/^[a-f0-9]{32}$/.test(found?.id||'')){
+                historyStatus.textContent='This reply cannot be heard here yet. Select the session again.';return;}
+              owner.source={id:`session-message:${expanded.id}:${found.position}:${found.id}`,revision:found.revision,kind:'session_message',label:title};
+            }
+            return listen.start?.(owner.source);
+          }});
         listenButton.hidden=!canListen();
-        window.ReplyListen.apply(listenButton,listen.state?.(source)||'listen',text=>`${text} ${source.label}`);
-        listenButtons.set(listenButton,{source,box});
+        window.ReplyListen.apply(listenButton,(owner.source&&listen.state?.(owner.source))||'listen',text=>`${text} ${title}`);
+        listenButtons.set(listenButton,owner);
         const actions=el('div',undefined,'reply-actions');actions.append(listenButton);box.append(actions);
       }
       if(item.timestamp&&!item.timestamp_estimated){
@@ -450,26 +518,156 @@
           :item.timestamp;
         box.append(time);
       }
-      let offset=item.next;
+      let offset=item.next,part=item.stream?undefined:{position:item.position,id:item.id};
       if(item.more){
         const more=button('Continue reading','Read the next part of this message',async()=>{
-          const owned=historyEpoch,selection=expanded,revision=activeHistory?.revision;if(!selection||!revision||more.disabled)return;
+          const owned=historyEpoch,selection=expanded;if(!selection||more.disabled)return;
           more.disabled=true;
           try{
-            const result=await api(`interaction/sessions/${selection.id}?${new URLSearchParams({technical:String(technical),revision,event:item.position,text_offset:offset})}`);
+            if(!part){
+              // A stream event keeps its first 4000 characters; the selected
+              // history holds the whole message and its later parts.
+              const found=await resolveStreamItem(item);
+              if(owned!==historyEpoch)return;
+              if(!found||!Number.isSafeInteger(found.position))throw Error('Message unavailable');
+              part={position:found.position,id:found.id,revision:found.revision};
+              if(found.text.length>=sourceText.length||!found.more){sourceText=found.text;renderText();offset=found.next;more.hidden=!found.more;return;}
+              offset=found.next;sourceText=found.text;
+            }
+            const revision=part.revision||activeHistory?.revision;if(!revision)return;
+            const result=await api(`interaction/sessions/${selection.id}?${new URLSearchParams({technical:String(technical),revision,event:part.position,text_offset:offset})}`);
             if(owned!==historyEpoch)return;
-            const part=result.items?.[0];if(!part||part.id!==item.id||part.offset!==offset)throw Error('Message changed');
-            sourceText+=part.text;renderText();offset=part.next;more.hidden=!part.more;trimHistory(false,box);
+            const next=result.items?.[0];if(!next||next.id!==part.id||next.offset!==offset)throw Error('Message changed');
+            sourceText+=next.text;renderText();offset=next.next;more.hidden=!next.more;if(!item.stream)trimHistory(false,box);
           }catch(error){if(owned===historyEpoch){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This message could not be read. Select the session again.';}}
           finally{if(owned===historyEpoch)more.disabled=false;}
         });box.append(more);
       }
-      if(prepend)entries.insertBefore(box,entries.children[0]||null);
-      else if(item.pending)entries.append(box);
-      else entries.insertBefore(box,chronological(item));
       if(ordinary&&resultId(item.result_revision)){
         box.dataset.resultRevision=item.result_revision;
         resultObserver?.observe(box);
+      }else if(ordinary&&item.result_item){
+        const owned=historyEpoch;
+        void resultRevisionOf(item.result_item).then(revision=>{
+          if(owned!==historyEpoch||!resultId(revision)||box.parentNode!==entries)return;
+          box.dataset.resultRevision=revision;resultObserver?.observe(box);
+        }).catch(()=>{});
+      }
+      return box;
+    }
+    // The selected topic is a filter over the integrating conversation's
+    // stream, already in memory: selecting it renders at once, without a read.
+    const STREAM_WINDOW=60,STREAM_STEP=40,STREAM_MAX=240;
+    function syncStream(){
+      if(!stream)return;
+      if(stream.retryable)stream.reset();
+      if(stream.state==='idle'){
+        void stream.initial().then(ready=>{
+          if(ready)void stream.backfill();
+          else if(expanded&&!expanded.is_entry&&!view.hidden&&!technical&&!activeHistory&&!historyBusy){streamTopic=undefined;void history();}
+        });
+      }else if(stream.state==='ready')void stream.follow();
+    }
+    let streamQueued=false;
+    stream?.subscribe(changed=>{
+      if(streamQueued||view.hidden||technical||!expanded||expanded.is_entry||activeHistory||historyBusy)return;
+      if(changed.size&&!changed.has(expanded.id))return;
+      streamQueued=true;
+      Promise.resolve().then(()=>{streamQueued=false;if(!view.hidden&&expanded&&!expanded.is_entry&&!technical)renderStream(streamTopic!==expanded.id);});
+    });
+    function show(opening=false){
+      if(!technical&&stream&&stream.state!=='unavailable')renderStream(opening);
+      else void history();
+    }
+    function streamItems(topic){
+      const thread=stream.thread(topic);
+      if(!localSubmissions.size)return thread;
+      const known=new Set(thread.map(item=>item.input_id).filter(Boolean));
+      for(const id of [...localSubmissions.keys()])if(known.has(id))localSubmissions.delete(id);
+      return thread.concat([...localSubmissions.values()]);
+    }
+    function renderStream(opening=false){
+      if(!expanded||expanded.is_entry||technical||!stream)return;
+      if(stream.state!=='ready'){
+        if(stream.state==='unavailable'){streamTopic=undefined;void history();}
+        else {historyStatus.textContent='Reading…';if(stream.state==='idle')syncStream();}
+        return;
+      }
+      const topic=expanded.id;
+      if(streamTopic!==topic){streamTopic=topic;streamFrom=streamTo=undefined;opening=true;}
+      const items=streamItems(topic);
+      let end=streamTo===undefined?items.length:items.findIndex(item=>item.id===streamTo)+1;
+      if(end<=0){end=items.length;streamTo=undefined;}
+      let start=streamFrom===undefined?-1:items.findIndex(item=>item.id===streamFrom);
+      // Fill the window when earlier events arrive for a short page.
+      if(start<0||end-start<STREAM_WINDOW)start=Math.max(0,end-STREAM_WINDOW);
+      const shown=items.slice(start,end);
+      streamFrom=shown[0]?.id;
+      const previousHeight=entries.scrollHeight,previousTop=entries.scrollTop,first=entries.children[0];
+      const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
+      const keep=new Set();
+      const present=new Map([...entries.children].map(box=>[box.dataset.event,box]));
+      shown.forEach((item,at)=>{
+        let box=present.get(item.id);
+        if(box)updateBox(box,item);else box=messageBox(item);
+        keep.add(box);
+        if(entries.children[at]!==box)entries.insertBefore(box,entries.children[at]||null);
+      });
+      for(const box of [...entries.children])if(!keep.has(box)){
+        resultObserver?.unobserve(box);visibleResults.delete(box);
+        for(const [button,owner] of listenButtons)if(owner.box===box)listenButtons.delete(button);
+        box.remove();
+      }
+      historyStatus.textContent=shown.length?'':stream.hasEarlier?'Reading earlier messages…':'No messages yet.';
+      retryHistory.hidden=true;
+      if(opening)openAtLatest();
+      else if(first&&first.parentNode===entries&&entries.children[0]!==first)entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
+      else if(nearEnd&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
+      historyScrollTop=entries.scrollTop;
+      onReady(true);
+    }
+    // Earlier and later windows come from memory; only a topic whose earlier
+    // events are not in this page yet reads earlier stream pages.
+    async function streamPage(direction){
+      if(streamPaging||!expanded||streamTopic!==expanded.id)return;
+      const items=streamItems(streamTopic);
+      const start=items.findIndex(item=>item.id===streamFrom);
+      if(direction==='after'){
+        if(streamTo===undefined)return;
+        const end=items.findIndex(item=>item.id===streamTo)+1;
+        const next=Math.min(items.length,end+STREAM_STEP);
+        streamTo=next>=items.length?undefined:items[next-1].id;
+        streamFrom=items[Math.max(0,start,next-STREAM_MAX)]?.id;
+        renderStream();return;
+      }
+      if(start>0){
+        const from=Math.max(0,start-STREAM_STEP),end=streamTo===undefined?items.length:items.findIndex(item=>item.id===streamTo)+1;
+        streamFrom=items[from].id;
+        if(end-from>STREAM_MAX)streamTo=items[from+STREAM_MAX-1].id;
+        renderStream();return;
+      }
+      if(!stream.hasEarlier)return;
+      streamPaging=true;const owned=historyEpoch,topic=streamTopic,before=items.length;
+      historyStatus.textContent='Reading earlier messages…';
+      try{
+        for(let n=0;n<8&&stream.hasEarlier&&streamItems(topic).length===before;n++)await stream.more();
+      }finally{if(owned===historyEpoch)streamPaging=false;}
+      if(owned!==historyEpoch||streamTopic!==topic)return;
+      const after=streamItems(topic),at=after.findIndex(item=>item.id===streamFrom);
+      if(at>0)streamFrom=after[Math.max(0,at-STREAM_STEP)].id;
+      renderStream();
+    }
+    function openAtLatest(){
+      entries.scrollTop=entries.scrollHeight;
+      if(entries.lastElementChild?.dataset.pending){
+        // Replies are in time order; a console reply without a known time
+        // has no place in it, so prefer the latest reply that has one.
+        const answers=Array.from(entries.children).filter(box=>box.dataset.sessionAnswer);
+        const answer=answers.findLast(box=>box.dataset.timestamp)||answers.at(-1);
+        if(answer){
+          const bottom=answer.getBoundingClientRect().bottom,viewport=entries.getBoundingClientRect();
+          if(bottom<=viewport.top)entries.scrollTop+=bottom-viewport.bottom;
+        }
       }
     }
     function trimHistory(backward,keep){
@@ -538,19 +736,8 @@
         }
         historyStatus.textContent=result.skipped_records?'Some content could not be previewed.':entries.children.length?'':'No messages yet.';
         if(direction==='before')entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
-        else if(!direction || direction==='after'&&nearEnd){
-          entries.scrollTop=entries.scrollHeight;
-          if(!direction&&entries.lastElementChild?.dataset.pending){
-            // Replies are in time order; a console reply without a known time
-            // has no place in it, so prefer the latest reply that has one.
-            const answers=Array.from(entries.children).filter(box=>box.dataset.sessionAnswer);
-            const answer=answers.findLast(box=>box.dataset.timestamp)||answers.at(-1);
-            if(answer){
-              const bottom=answer.getBoundingClientRect().bottom,viewport=entries.getBoundingClientRect();
-              if(bottom<=viewport.top)entries.scrollTop+=bottom-viewport.bottom;
-            }
-          }
-        }
+        else if(!direction)openAtLatest();
+        else if(direction==='after'&&nearEnd)entries.scrollTop=entries.scrollHeight;
         historyScrollTop=entries.scrollTop;
         onReady(true);
       }catch(error){

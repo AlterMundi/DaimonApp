@@ -256,7 +256,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                   "console.log(JSON.stringify({routes:c.routes,frozen:Object.isFrozen(c)&&Object.isFrozen(c.routes),"
                   "list:c.list(),page:c.list({before:3,direction:'after',draft:true}),submit:c.submit(),"
                   "receipt:c.receipt(id),trace:c.trace(id),updates:c.updates(id),telegram:c.trace('telegram:7'),"
-                  "stream:c.stream(),streamAfter:c.stream(42)}))")
+                  "stream:c.stream(),streamAfter:c.stream(42),streamBefore:c.streamBefore(42),newest:c.streamBefore(0)}))")
         value = json.loads(subprocess.run([node, '-e', script, str(ROOT / 'dashboard/web/gateway-client.js')],
                                           capture_output=True, text=True, check=True, timeout=20).stdout)
         self.assertTrue(value['frozen'])
@@ -268,6 +268,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             'gateway/v1/originals/' + ident, 'gateway/v1/originals/' + ident + '/trace',
             'gateway/v1/originals/' + ident + '/updates', 'gateway/v1/originals/telegram%3A7/trace'])
         self.assertEqual([value['stream'], value['streamAfter']], ['gateway/v1/stream', 'gateway/v1/stream?after=42'])
+        self.assertEqual([value['streamBefore'], value['newest']], ['gateway/v1/stream?before=42', 'gateway/v1/stream?before=0'])
 
     def test_stream_events_reads_only_the_owner_stream_in_order(self):
         # A synthetic stream as Gateway's triggers record it (one table, one writer).
@@ -303,6 +304,19 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         with patch.object(self.provider, 'STREAM_PAGE', 2):
             first = self.provider.integrator_stream(0, 2)
         self.assertEqual(([i['seq'] for i in first['items']], first['after'], first['more']), ([1, 3], 3, True))
+        # Additive: the latest page before a sequence (0: newest), oldest first.
+        newest = valid('streamPage', self.client.get('/api/gateway/v1/stream?before=0', headers=self.owner).json())
+        self.assertEqual(([i['seq'] for i in newest['items']], newest['before'], newest['earlier'], newest['after'], newest['more']),
+                         ([1, 3, 4, 5, 6], 1, False, 6, False))
+        self.assertEqual(self.local.stream(before=0), newest)
+        with patch.object(self.provider, 'STREAM_PAGE', 2):
+            latest = self.provider.integrator_stream(0, 2, before=0)
+            earlier = self.provider.integrator_stream(0, 2, before=latest['before'])
+            first = self.provider.integrator_stream(0, 2, before=earlier['before'])
+        self.assertEqual([([i['seq'] for i in p['items']], p['before'], p['earlier'], p['after'], p['more']) for p in (latest, earlier, first)],
+                         [([5, 6], 5, True, 6, False), ([3, 4], 3, True, 4, True), ([1], 1, False, 1, True)])
+        self.assertEqual(self.client.get('/api/gateway/v1/stream?before=3&after=1', headers=self.owner).status_code, 400)
+        self.assertEqual(self.client.get('/api/gateway/v1/stream?before=-1', headers=self.owner).status_code, 400)
         self.assertEqual(self.client.get('/api/gateway/v1/stream?after=-1', headers=self.owner).status_code, 400)
         self.assertEqual(self.client.get('/api/gateway/v1/stream?after=x', headers=self.owner).status_code, 422)
         self.assertEqual(self.client.get('/api/gateway/v1/stream', headers=self.device()).status_code, 200)

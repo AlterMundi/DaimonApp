@@ -1,0 +1,323 @@
+"use strict";
+// The paired human's integrator stream in this page: one chronological event
+// stream (Gateway client API v1 stream.events) read once and followed
+// incrementally, kept in memory and indexed by topic. A topic view is a pure
+// filter over it (thread), so selecting a topic needs no network read. The
+// caller's api() keeps credentials, CSRF, timeouts and error handling; this
+// module adds no timer, poller or service: the caller asks it to follow.
+(function (root, factory) {
+  const value = factory();
+  if (typeof module === "object" && module.exports) module.exports = value;
+  else root.IntegratorStream = value;
+})(typeof window !== "undefined" ? window : globalThis, () => {
+  const SCHEMA = "daimon.gateway-stream/v1";
+  const PAGE = 256;
+  // The stream keeps at most 4000 characters of an event's text.
+  const TEXT_BOUND = 4000;
+  // An original still waiting for its session. Others are history.
+  const WAITING = new Set(["queued", "submitting", "steering", "retained_unsent"]);
+  // Phases that stay labelled after the original stopped waiting.
+  const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled"]);
+  // Replies whose text is a native turn reply the selected history can read
+  // again (Listen and Continue reading resolve it there on demand).
+  const TURN_REPLIES = new Set(["interaction_native_messages", "interaction_results", "turns"]);
+
+  // The web adapter's stream.events routes (gateway-client.js) when loaded.
+  const adapter = () => (typeof window !== "undefined" ? window : globalThis).GatewayClientV1;
+  const route = (direction, cursor) => {
+    const client = adapter();
+    if (direction === "before") return client?.streamBefore ? client.streamBefore(cursor) : `gateway/v1/stream?before=${cursor}`;
+    return client?.stream && cursor ? client.stream(cursor) : `gateway/v1/stream?after=${cursor}`;
+  };
+  const unavailable = (message, status) => Object.assign(Error(message), { status });
+
+  // Match Telecodex's visible answer: only a trailing Coverage declaration is
+  // metadata (dashboard/session_view.py _conversation_answer).
+  function visibleAnswer(text) {
+    if (typeof text !== "string") return "";
+    const start = "<daimon-result>", end = "</daimon-result>";
+    const visible = text.replace(/\s+$/, "");
+    if (!visible.endsWith(end)) return text;
+    const at = visible.lastIndexOf("\n" + start);
+    let body, raw;
+    if (at >= 0) { body = visible.slice(0, at); raw = visible.slice(at + 1 + start.length); }
+    else if (visible.startsWith(start)) { body = ""; raw = visible.slice(start.length); }
+    else return text;
+    let fields;
+    try { fields = JSON.parse(raw.slice(0, -end.length)); } catch { return text; }
+    const keys = fields && typeof fields === "object" && !Array.isArray(fields) ? Object.keys(fields) : [];
+    if (!keys.includes("requests") || !keys.includes("covered") ||
+        keys.some((key) => !["requests", "covered", "completed", "deferred"].includes(key)) ||
+        keys.some((key) => !Array.isArray(fields[key]) || fields[key].some((item) => typeof item !== "string")))
+      return text;
+    return body.replace(/\s+$/, "");
+  }
+
+  const key = (value) => (value === undefined || value === null ? undefined : String(value));
+
+  // The original's identity as the Conversation knows it (web original ID or
+  // telegram:<update_id>), used to settle a local preview.
+  function inputId(event, doc) {
+    if (event.source === "conversation_inputs") return key(doc.input_id ?? event.key);
+    if (doc.channel === "conversation" && typeof doc.event_id === "string") return doc.event_id;
+    if (typeof doc.channel === "string" && doc.channel.startsWith("telegram:") && Number.isSafeInteger(doc.update_id))
+      return "telegram:" + doc.update_id;
+    return undefined;
+  }
+
+  // One topic's conversation from its stream events (seq order): human and
+  // peer originals and replies in capture order, each original before the
+  // reply of its turn, statuses as the original's delivery phase, and only
+  // originals that still wait last. Authored originals (goal rounds, session
+  // returns) and statuses are not messages.
+  function thread(events) {
+    const items = [], originals = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set();
+    let lastReply = 0, lastAck;
+    const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
+    for (const event of events) {
+      if (event.kind !== "original") continue;
+      const d = doc(event);
+      if (d.role !== "human" && d.role !== "peer") continue;
+      const text = typeof event.text === "string" ? event.text : "";
+      if (!text.trim()) continue;
+      const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
+        role: "user", text, timestamp: event.at, more: text.length >= TEXT_BOUND };
+      const id = inputId(event, d);
+      if (id) item.input_id = id;
+      originals.set(key(d.input_id ?? event.key), item);
+      items.push(item);
+    }
+    for (const event of events) {
+      const d = doc(event);
+      if (event.kind === "status") {
+        if (event.source === "interaction_instructions") {
+          const original = originals.get(key(d.input_id));
+          if (!original) continue;
+          if (typeof d.phase === "string") original.phase = d.phase;
+          const turn = key(d.local_turn);
+          if (turn && original.turn !== turn) {
+            original.turn = turn;
+            if (!byTurn.has(turn)) byTurn.set(turn, []);
+            byTurn.get(turn).push(original);
+          }
+        } else if (event.source === "turns") {
+          const turn = key(d.local_turn);
+          if (turn && typeof d.status === "string") turnStatus.set(turn, d.status);
+        } else if (event.source === "topic_publications" && d.kind === "handoff_acknowledgement") {
+          const text = typeof event.text === "string" ? event.text : "";
+          if (!text.trim()) continue;
+          lastAck = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
+            role: "assistant", text, timestamp: event.at, handoff_acknowledgement: true, publication: key(d.publication),
+            more: text.length >= TEXT_BOUND };
+          items.push(lastAck);
+        }
+        continue;
+      }
+      if (event.kind !== "reply" || d.internal === true) continue;
+      // A selected portable report repeats the result reply it publishes.
+      if (event.source === "topic_publications" && d.kind === "portable_report" && results.has(key(d.source))) continue;
+      const text = visibleAnswer(event.text);
+      if (!text.trim()) continue;
+      const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
+        role: "assistant", text, timestamp: event.at, more: (event.text || "").length >= TEXT_BOUND };
+      const turn = key(d.local_turn);
+      if (turn && event.source !== "topic_publications") { item.turn = turn; replyTurns.add(turn); }
+      if (d.console === true) item.console = true;
+      if (TURN_REPLIES.has(event.source)) {
+        item.turn_reply = true;
+        if (typeof d.item === "string" && d.item) item.result_item = d.item;
+      }
+      if (d.result !== undefined && d.result !== null) results.add(key(d.result));
+      lastReply = Math.max(lastReply, event.seq);
+      items.push(item);
+    }
+    if (lastAck) lastAck.latest_acknowledgement = true;
+    for (const original of originals.values()) {
+      const phase = original.phase, turn = original.turn;
+      const running = turn !== undefined && turnStatus.get(turn) === "running";
+      let waiting = WAITING.has(phase) || (running && (phase === "accepted" || phase === "uncertain"));
+      // Gateway can carry an unsent original into a later turn as late
+      // context: a later reply means it no longer waits.
+      if (phase === "retained_unsent" && lastReply > original.seq) waiting = false;
+      if (waiting && turn !== undefined && replyTurns.has(turn)) waiting = false;
+      original.pending = waiting;
+      if (phase && (waiting || SETTLED_LABELS.has(phase))) original.portable_phase = phase;
+      if (phase === "uncertain" && !waiting) original.unconfirmed = true;
+    }
+    // Capture order, except that a turn's reply follows the originals of that
+    // turn (a steer recorded later still precedes its answer) and originals
+    // that still wait come last.
+    const order = new Map();
+    for (const item of items) {
+      let at = item.seq;
+      if (item.role === "assistant" && item.turn !== undefined)
+        for (const original of byTurn.get(item.turn) || []) if (!original.pending) at = Math.max(at, original.seq + 0.5);
+      order.set(item, item.pending ? Number.MAX_SAFE_INTEGER : at);
+    }
+    return items.sort((a, b) => order.get(a) - order.get(b) || a.seq - b.seq);
+  }
+
+  // In-memory per-topic index of the owner's stream. Pages are read with the
+  // caller's api(); initial() reads the newest window and then earlier pages
+  // up to a bound (the stream is delivered once), follow() reads what was
+  // recorded since the last read.
+  function create({ api, initialEvents = 4096, maxEvents = 131072, maxFollowPages = 16 } = {}) {
+    const topics = new Map(), listeners = new Set();
+    let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
+    let loading, following, backfilling;
+    function index(topic) {
+      let entry = topics.get(topic);
+      if (!entry) { entry = { head: [], tail: [], flat: [], dirty: false, version: 0, thread: undefined, threadVersion: -1 }; topics.set(topic, entry); }
+      return entry;
+    }
+    function valid(page) {
+      if (!page || page.schema !== SCHEMA || !Array.isArray(page.items) || page.items.length > PAGE ||
+          !Number.isSafeInteger(page.after) || typeof page.more !== "boolean")
+        throw unavailable("Integrator stream unavailable");
+      let previous = 0;
+      for (const event of page.items) {
+        if (!event || !Number.isSafeInteger(event.seq) || event.seq <= previous) throw unavailable("Integrator stream out of order");
+        previous = event.seq;
+      }
+      return page;
+    }
+    // Earlier pages extend each topic's head, later pages its tail.
+    function ingest(items, direction) {
+      const changed = new Set();
+      if (direction === "before") {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const event = items[i];
+          if (first && event.seq >= first) continue;
+          if (typeof event.topic === "string") { const entry = index(event.topic); entry.head.push(event); entry.dirty = true; changed.add(event.topic); }
+          total++;
+        }
+        if (items.length) { first = first ? Math.min(first, items[0].seq) : items[0].seq; last = Math.max(last, items.at(-1).seq); }
+      } else {
+        for (const event of items) {
+          if (event.seq <= last) continue;
+          if (typeof event.topic === "string") { const entry = index(event.topic); entry.tail.push(event); entry.dirty = true; changed.add(event.topic); }
+          total++;
+          last = event.seq;
+          if (!first) first = event.seq;
+        }
+      }
+      for (const topic of changed) index(topic).version++;
+      if (changed.size) for (const listener of listeners) listener(changed);
+      return changed;
+    }
+    async function read(direction, cursor, owned) {
+      const page = valid(await api(route(direction, cursor)));
+      if (owned !== generation) throw unavailable("Integrator stream reset");
+      return page;
+    }
+    async function earlierPage(owned) {
+      const page = await read("before", first || 0, owned);
+      if (!Object.hasOwn(page, "earlier")) throw unavailable("Integrator stream cannot read earlier events", 501);
+      earlier = page.earlier === true && page.items.length > 0;
+      ingest(page.items, "before");
+      return page;
+    }
+    // The newest window, then earlier pages until the bound; only the first
+    // page decides availability.
+    function initial() {
+      if (loading) return loading;
+      const owned = generation;
+      state = "loading";
+      loading = (async () => {
+        try {
+          await earlierPage(owned);
+          state = "ready";
+          for (const listener of listeners) listener(new Set());
+        } catch (error) {
+          if (owned === generation) {
+            state = "unavailable";
+            failedAt = Date.now();
+            // A Gateway or dashboard without the stream, or a refused grant,
+            // keeps the per-topic reads; a transient failure may be retried.
+            permanent = [401, 403, 404, 405, 501].includes(error?.status) || error?.status === undefined && !!error?.message?.startsWith?.("Integrator stream");
+          }
+          return false;
+        }
+        backfilling = (async () => {
+          try {
+            while (owned === generation && earlier && total < initialEvents) await earlierPage(owned);
+          } catch { /* Kept as read; earlier() can resume. */ }
+        })();
+        return true;
+      })();
+      return loading;
+    }
+    // Delivered once: after the initial window, continue reading earlier
+    // pages up to the memory bound, one page at a time.
+    async function backfill() {
+      const owned = generation;
+      await backfilling;
+      try {
+        while (owned === generation && earlier && total < maxEvents) await earlierPage(owned);
+      } catch { return false; }
+      return true;
+    }
+    async function more() {
+      if (state !== "ready" || !earlier) return false;
+      const owned = generation;
+      try { return (await earlierPage(owned)).items.length > 0; } catch { return false; }
+    }
+    function follow() {
+      if (state !== "ready") return Promise.resolve(new Set());
+      if (following) { following.again = true; return following.promise; }
+      const owned = generation, flight = { again: false };
+      flight.promise = (async () => {
+        const changed = new Set();
+        try {
+          do {
+            flight.again = false;
+            for (let n = 0; n < maxFollowPages; n++) {
+              const page = await read("after", last, owned);
+              for (const topic of ingest(page.items, "after")) changed.add(topic);
+              if (!page.more) break;
+            }
+          } while (flight.again && owned === generation);
+        } catch { /* The next follow reads again from the same cursor. */ }
+        finally { if (following === flight) following = undefined; }
+        return changed;
+      })();
+      following = flight;
+      return flight.promise;
+    }
+    function events(topic) {
+      const entry = topics.get(topic);
+      if (!entry) return [];
+      if (entry.dirty) {
+        entry.flat = entry.head.length ? entry.head.slice().reverse().concat(entry.tail) : entry.tail.slice();
+        entry.dirty = false;
+      }
+      return entry.flat;
+    }
+    function topicThread(topic) {
+      const entry = topics.get(topic);
+      if (!entry) return [];
+      if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic)); entry.threadVersion = entry.version; }
+      return entry.thread;
+    }
+    function reset() {
+      generation++;
+      topics.clear();
+      first = last = total = 0;
+      earlier = false;
+      state = "idle";
+      loading = following = backfilling = undefined;
+    }
+    return {
+      initial, backfill, follow, more, events, thread: topicThread, reset, ingest,
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+      get state() { return state; },
+      // A transient first-page failure may be read again after 30 s.
+      get retryable() { return state === "unavailable" && !permanent && Date.now() - failedAt >= 30000; },
+      get hasEarlier() { return earlier; },
+      get size() { return total; },
+      get last() { return last; },
+    };
+  }
+
+  return Object.freeze({ create, thread, visibleAnswer, TEXT_BOUND, PAGE });
+});
