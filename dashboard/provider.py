@@ -843,6 +843,45 @@ class Provider:
             return ident
         return cls.input_id(ident)
 
+    STREAM = 'daimon.gateway-stream/v1'
+    STREAM_PAGE = 256
+
+    def integrator_stream(self, after=0, limit=STREAM_PAGE):
+        """stream.events: the paired owner's integrator stream after a sequence.
+
+        Gateway records every original, reply and status of every topic in one
+        per-human stream at ingest time (SQLite triggers are its only writer).
+        This read is read-only and returns only the paired owner's own events,
+        oldest first; topic is the owner's topic identity when the event's
+        session is one of the owner's bindings.
+        """
+        if type(after) is not int or not 0 <= after <= 2**63 - 1:
+            raise ValueError('Invalid stream cursor')
+        if type(limit) is not int or not 1 <= limit <= self.STREAM_PAGE:
+            raise ValueError('Invalid stream page')
+        if not self.authorized(self.human):
+            raise ProviderUnavailable('Integrator stream is not available for this account')
+        topics = {row['id']: self.identity(row) for row in self.bindings()}
+        with closing(readonly(self.receiver['db_path'])) as db:
+            try:
+                rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                    FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
+                    (self.human, after, limit + 1)).fetchall()
+            except sqlite3.OperationalError:
+                raise ProviderUnavailable('Integrator stream unavailable') from None
+        items = []
+        for row in rows[:limit]:
+            try:
+                doc = json.loads(row['doc']) if row['doc'] is not None else None
+            except ValueError:
+                doc = None
+            items.append({'seq': row['seq'], 'topic': topics.get(row['session_id']),
+                          'session_id': row['session_id'], 'kind': row['kind'], 'source': row['source'],
+                          'key': row['source_key'], 'at': row['at'], 'text': row['text'],
+                          'doc': doc if isinstance(doc, dict) else None})
+        return {'schema': self.STREAM, 'items': items, 'after': items[-1]['seq'] if items else after,
+                'more': len(rows) > limit}
+
     def conversation_telegram_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63-1 or direction not in ('before','after'):
             raise ValueError('Invalid Telegram observation cursor')

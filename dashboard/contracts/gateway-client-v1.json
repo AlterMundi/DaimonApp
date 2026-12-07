@@ -66,7 +66,8 @@
               "original.submit",
               "original.receipt",
               "original.trace",
-              "original.updates"
+              "original.updates",
+              "stream.events"
             ]
           },
           "additionalProperties": {
@@ -380,6 +381,99 @@
         "original",
         "turn",
         "items"
+      ],
+      "additionalProperties": false
+    },
+    "streamPage": {
+      "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-stream/v1"
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "topic": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/topic"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "session_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "original",
+                  "reply",
+                  "status"
+                ]
+              },
+              "source": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "doc": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "seq",
+              "topic",
+              "session_id",
+              "kind",
+              "source",
+              "key",
+              "at",
+              "text",
+              "doc"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "more": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "items",
+        "after",
+        "more"
       ],
       "additionalProperties": false
     }

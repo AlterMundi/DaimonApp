@@ -187,9 +187,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    # The final lifecycle group can reach the 35-minute job cutoff after
-    # compilation and the preceding integration suites.
-    timeout-minutes: 45
+    # Compilation, the integration suites and the parity soak smoke take
+    # 41-45 minutes on a hosted runner; keep headroom above that.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
@@ -387,8 +387,8 @@ jobs:
       - run: python3 -B tests/artifact_projection_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --external
       - run: python3 -B tests/original_delivery_io.py target/release/telecodex
-      - name: Smoke the bounded parity soak and the deploy canary (isolated, fixtures only)
-        run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --report parity-soak-smoke.json
+      - name: Smoke the bounded parity soak, its faults and the deploy canary (isolated, fixtures only)
+        run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --report parity-soak-smoke.json
       - run: python3 -B tests/late_originals_io.py target/release/telecodex
       - run: python3 -B tests/provider_fallback_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration

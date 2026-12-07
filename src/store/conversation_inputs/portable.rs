@@ -296,6 +296,52 @@ impl Store {
             .optional()?)
     }
 
+    /// The newest original of a Claude-served general refused before any
+    /// work whose reset is still ahead (within eight days), for a pool
+    /// failover probe: the broker's claude-pool-decision/v1 may move the
+    /// session to another slot before the reset. Probed at most every five
+    /// minutes until the reset; the same single continuation as after it.
+    pub(crate) fn due_general_claude_quota_failover(
+        &self,
+        entry: SessionKey,
+        human: i64,
+        now: i64,
+    ) -> Result<Option<DueGeneralQuota>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT c.id,json_extract(c.doc,'$.subscription_limit.window'),
+                        json_extract(c.doc,'$.subscription_limit.resets_at'),t.native_thread_id
+                 FROM conversation_inputs c JOIN sessions s ON s.id=c.session_id
+                 JOIN turns t ON t.id=c.local_turn AND t.native_thread_id IS NOT NULL
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND c.human_id=?3 AND c.instance_id=?5
+                   AND c.retired=0 AND c.phase='claude_rejected'
+                   AND json_type(c.doc,'$.portable')='object'
+                   AND json_extract(c.doc,'$.subscription_limit.window') IN ('five_hour','seven_day')
+                   AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4+1 AND ?4+691200
+                   AND json_type(c.doc,'$.quota_continuation') IS NULL
+                   AND COALESCE(json_extract(c.doc,'$.quota_failover_probe'),0) <= ?4-300
+                   AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
+                       WHERE later.session_id=c.session_id AND later.rowid>c.rowid
+                         AND json_type(later.doc,'$.portable')='object')
+                 ORDER BY c.rowid DESC LIMIT 1",
+                params![entry.chat_id, entry.thread_id, human, now, self.instance_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    }
+
+    /// Count one failover probe of a due general original (five minutes apart).
+    pub(crate) fn note_general_failover_probe(&self, id: &str, now: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.quota_failover_probe',?2)
+             WHERE id=?1 AND phase='claude_rejected'
+               AND COALESCE(json_extract(doc,'$.quota_failover_probe'),0) <= ?2-300",
+            params![id, now],
+        )? == 1)
+    }
+
     /// Count one model-free capacity observation for a due general original:
     /// at most four, five minutes apart, as for other Claude topics.
     pub(crate) fn note_general_quota_observation(&self, id: &str, now: i64) -> Result<bool> {
@@ -321,18 +367,43 @@ impl Store {
         resets_at: i64,
         now: i64,
     ) -> Result<Option<ConversationInput>> {
+        self.requeue_general_claude(id, human, resets_at, now, false)
+    }
+
+    /// The same single continuation before the reset, because the pool
+    /// broker's decision verified capacity on another slot; the worker moves
+    /// the session there when it resumes it.
+    pub(crate) fn requeue_general_claude_failover(
+        &self,
+        id: &str,
+        human: i64,
+        resets_at: i64,
+        now: i64,
+    ) -> Result<Option<ConversationInput>> {
+        self.requeue_general_claude(id, human, resets_at, now, true)
+    }
+
+    fn requeue_general_claude(
+        &self,
+        id: &str,
+        human: i64,
+        resets_at: i64,
+        now: i64,
+        failover: bool,
+    ) -> Result<Option<ConversationInput>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE conversation_inputs SET phase='retained',local_turn=NULL,
                 doc=json_remove(json_set(doc,'$.quota_continuation',
-                    json_object('refused_turn',local_turn,'resets_at',?4,'at',?5)),
+                    json_object('refused_turn',local_turn,'resets_at',?4,'at',?5,
+                        'failover',json(CASE WHEN ?6 THEN 'true' ELSE 'false' END))),
                     '$.queue_start_claimed')
              WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND retired=0
                AND phase='claude_rejected'
                AND json_extract(doc,'$.subscription_limit.resets_at')=?4
                AND json_type(doc,'$.quota_continuation') IS NULL",
-            params![id, human, self.instance_id, resets_at, now],
+            params![id, human, self.instance_id, resets_at, now, failover],
         )?;
         if changed != 1 {
             return Ok(None);

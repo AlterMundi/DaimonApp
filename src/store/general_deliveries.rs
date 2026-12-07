@@ -530,6 +530,17 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 ("Tribu · public request".to_owned(), text)
+            } else if record.kind == super::QUOTA_KIND {
+                // The human's own original, continued after Codex's usage limit.
+                let text: String = tx.query_row(
+                    "SELECT prompt FROM general_quota_refusals WHERE CAST(local_turn AS TEXT)=?1",
+                    [&record.source],
+                    |r| r.get(0),
+                )?;
+                (
+                    "You · continued after the Codex usage limit".to_owned(),
+                    text,
+                )
             } else {
                 (
                     format!("Gateway · {}", record.kind),

@@ -198,6 +198,8 @@ enum JsonResult {
         description: String,
         retry_after: Option<u64>,
     },
+    /// The Bot API connection could not be opened: nothing was sent.
+    NotSubmitted,
     Unconfirmed,
 }
 
@@ -321,6 +323,7 @@ async fn read_result(input: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<
             retry_after,
         }
         .into()),
+        JsonResult::NotSubmitted => Err(anyhow::Error::new(crate::telegram::NotSubmitted)),
         JsonResult::Unconfirmed => anyhow::bail!("Telegram operation outcome unconfirmed"),
     }
 }
@@ -636,6 +639,7 @@ async fn write_result(
                 description: provider.description.chars().take(1024).collect(),
                 retry_after: provider.retry_after,
             },
+            None if error.is::<crate::telegram::NotSubmitted>() => JsonResult::NotSubmitted,
             None => JsonResult::Unconfirmed,
         },
     };

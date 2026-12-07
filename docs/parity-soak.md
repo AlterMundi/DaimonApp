@@ -22,7 +22,11 @@ It reuses the IO journey machinery in `tests/` (`questions_io.Journey` and
 - Telegram is the journeys' fake Bot API on a loopback port;
 - Codex is the journeys' fake app-server (WebSocket on loopback);
 - portable harnesses run a fixture worker that speaks the Gateway's portable
-  worker protocol and never calls a model;
+  worker protocol and never calls a model. Like a real native session, a
+  Claude fixture session remembers the original it committed: a Gateway
+  recovery prompt that resumes that session (for example the rollout
+  continuation after a restart) is answered for that original and recorded as
+  a continuation, not as a second commit;
 - the body-status transport is a local fixture script.
 
 Every model, account, token and message is synthetic. The state directory is
@@ -77,12 +81,13 @@ surface is not part of this measure.
 Faults are injected one at a time while ordinary traffic is paused, each on a
 fresh topic of its own (a fault never colours another fault or the steady
 routes). After each fault one ordinary original goes to the same topic
-(`topic_serves_after`).
+(`topic_serves_after`); a fault holds only when every original kept its
+invariants and that topic served again.
 
 | Fault | Kind | What actually happens |
 |---|---|---|
 | `worker_crash` | real process | the fixture worker SIGKILLs itself after its native commit and first text |
-| `gateway_restart` | real process | the Gateway is SIGKILLed during an active turn and the same binary is started again (starts are retried while the crashed instance's lease is still held) |
+| `gateway_restart` | real process | the Gateway is SIGKILLed during an active turn and the same binary is started again; the successor must serve within `--restart-budget` (default 10 s) |
 | `telegram_restart` | real socket (fake Bot API) | the fake Bot API server is shut down during a turn (connection refused) and restarted on the same port |
 | `acp_reconnect` | simulated | the ACP fixture reports a dropped and re-established native connection inside its turn; the Gateway only sees a delay |
 | `quota_refusal` | simulated | the worker returns `not_submitted` `claude_account_limited` before any native write; the Gateway's real retention and redelivery run |
@@ -128,10 +133,11 @@ outcomes, delivery status and violations.
 - the soak stops by itself on any bound, writes one JSON report (`--report`) and
   prints a short summary.
 
-The crashed-instance lease is shortened for the isolated Gateway
-(`--instance-stale`, default 10 s; production keeps 120 s), and smoke shortens
-`cut_recovery.py`'s startup wait (`--recover-settle`, default 45 s as in a
-deploy). Both are recorded in the report's `bounds`.
+The isolated Gateway keeps the production lease of a live but silent owner
+(`--instance-stale`, default 120 s): a Gateway that starts after its
+predecessor was SIGKILLed takes the journal at once (see "Fixed findings").
+Smoke shortens `cut_recovery.py`'s startup wait (`--recover-settle`, default
+45 s as in a deploy). Both are recorded in the report's `bounds`.
 
 ## Exit status and report
 
@@ -139,8 +145,44 @@ Exit 0 when steady traffic kept every invariant, every fault was injected and
 the deploy canary behaved (verified on its zero-quota route, failed on a route
 that never echoes, `not_configured` without a target). Fault findings are
 reported under `faults` and `fault_invariants_held`; `--strict` turns them
-into exit 3. The CI smoke runs without `--strict` so it measures the current
-Gateway without hiding what it finds.
+into exit 3. The CI smoke runs with `--strict`: every fault below must hold.
+
+## Fixed findings
+
+The first smoke against master found four failures. Each is reproduced by the
+fault named here (run it alone with `--faults NAME`) and fixed in the Gateway
+or, where the finding came from the fixture, in the fixture:
+
+- `worker_crash`: the next original to the same Claude topic stayed retained
+  (`topic_native_session_unavailable`) because the crashed turn left the
+  native session without a verified writer boundary. Gateway kills and reaps
+  the whole process group of a pipe worker that fails; it now records that as
+  the writer's retirement (`proof: process_group_reaped`). The crashed
+  original stays uncertain and is never replayed; the next distinct original
+  resumes the same native session.
+- `gateway_restart` and `deploy_rollback`: the original was reported
+  `published` while its reply never looked complete. The Gateway's rollout
+  continuation had resumed the native session and published that session's
+  answer to the original; the fixture answered the continuation without
+  knowing the original, so the reply lacked it. The fixture session now
+  remembers its original. A successor Gateway additionally stops any pipe
+  worker group its departed predecessor left running (registered beside the
+  journal while it runs) before it recovers or continues a turn, so a
+  continuation never meets a second writer when the process was not run under
+  a control group that already does this.
+- `telegram_restart`: a reply sent while the Bot API was unreachable was
+  marked uncertain and never shown. A request whose connection to Telegram
+  could not be opened provably sent nothing, so its reply part is released
+  (earlier acknowledged parts keep their receipts), and the same reply is
+  published again every 5 s until Telegram answers. A lost response after the
+  request was written stays uncertain and is not repeated.
+- `gateway_restart` with the production lease: a Gateway started right after
+  SIGKILL could not open the journal for up to 120 s ("already owned by live
+  instance"). Each owner now records its process identity (boot, PID
+  namespace, PID and start time). On the same boot and namespace, an owner
+  whose process exited (or whose PID now names another process) is taken over
+  at once; a live owner, another host or a predecessor without the record
+  keeps the lease rule.
 
 The report (`daimon-gateway.parity-soak/v1`) holds `routes` (outcomes, Gateway
 and direct distributions, added first-text p95 and the budget flag), `faults`,

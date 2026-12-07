@@ -909,6 +909,19 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             offset.parse()?,
         );
     }
+    if let Some(after) = args.strip_prefix("stream ") {
+        // The paired human's integrator stream: every original, reply and
+        // status recorded at ingest, in capture order (read-only).
+        let after: i64 = after
+            .trim()
+            .parse()
+            .context("Expected input stream AFTER")?;
+        return app.shared.store.integrator_stream_page(
+            human,
+            after,
+            crate::store::INTEGRATOR_STREAM_PAGE,
+        );
+    }
     if let Some(args) = args.strip_prefix("telegram-list ") {
         let fields: Vec<_> = args.split_whitespace().collect();
         let [cursor, direction] = fields.as_slice() else {
@@ -1671,6 +1684,7 @@ fn enqueue(
             workflow_return: None,
             tribu_admission: None,
             general_tribu: None,
+            general_quota: None,
             goal: None,
             nexus: None,
             merge: None,

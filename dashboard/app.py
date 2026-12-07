@@ -824,6 +824,20 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         await authorize_async(request)
         return result
 
+    @app.get('/api/gateway/v1/stream')
+    async def integrator_stream(request: Request, after: int = 0):
+        """stream.events: the paired owner's integrator stream after a sequence."""
+        await authorize_async(request)
+        try:
+            from starlette.concurrency import run_in_threadpool
+            result = await run_in_threadpool(provider.integrator_stream, after)
+        except ValueError:
+            raise HTTPException(400, 'Invalid stream cursor') from None
+        except (ProviderUnavailable, OSError, sqlite3.Error):
+            raise HTTPException(503, 'Integrator stream unavailable; read again from the same cursor') from None
+        await authorize_async(request)
+        return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
+
     @app.get('/api/gateway/v1/originals/{ident}/updates')
     async def conversation_input_updates(request: Request, ident: str):
         """original.updates: native items of one retained original, read through its receipt."""

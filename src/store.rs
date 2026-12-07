@@ -55,6 +55,9 @@ tokio::task_local! {
     /// runs a controller operation; it may select its own active original.
     pub(crate) static PORTABLE_ORIGINAL_TURN: Option<i64>;
 }
+pub(crate) mod instance_takeover;
+mod integrator_stream;
+pub(crate) use integrator_stream::PAGE_BOUND as INTEGRATOR_STREAM_PAGE;
 mod interaction;
 mod interactions;
 mod late_originals;
@@ -256,6 +259,7 @@ pub use conversation_inputs::{
 };
 pub use stopping::{StopOperation, StopTarget};
 mod continuity_seed;
+mod general_quota;
 mod native_recovery;
 mod nexus;
 mod observer;
@@ -264,6 +268,7 @@ mod project_checkpoint;
 pub(crate) mod provider_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::ContinuitySeed;
+pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
 pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
 pub(crate) use workspace_migration::{WorkspaceMigration, WorkspaceRelocation};
 mod observer_freshness;
@@ -424,6 +429,20 @@ impl Store {
         let instance_id = Uuid::now_v7().to_string();
         let stale_cutoff = stale_instance_cutoff();
         Self::claim_instance_lock(&mut conn, &instance_id, &stale_cutoff, external_bot_id)?;
+        // Exclusive now: stop any pipe worker a departed owner left running
+        // before its interrupted turns are recovered or continued.
+        #[cfg(not(test))]
+        {
+            let registry = instance_takeover::worker_registry_dir(db_path);
+            let stopped = instance_takeover::reap_departed_workers(&registry, &instance_id);
+            if stopped > 0 {
+                tracing::warn!(
+                    stopped,
+                    "stopped worker process groups left by a departed instance"
+                );
+            }
+            instance_takeover::set_worker_registry(db_path, &instance_id);
+        }
         let store = Self {
             conn: Mutex::new(conn),
             presentation_reader: Mutex::new(presentation_reader),
@@ -474,8 +493,11 @@ impl Store {
         store.init_workspace_migrations()?;
         store.init_continuity_seeds()?;
         store.init_provider_fallbacks()?;
+        store.init_general_quota()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
+        // Last: every source table exists before its stream triggers.
+        store.init_integrator_stream()?;
         // A restarted process cannot continue a previous command's activity lease.
         store.conn.lock().expect("store mutex poisoned").execute(
             "DELETE FROM bot_state WHERE key LIKE 'command_activity:%' OR key LIKE 'interaction-response-draft:%'",
@@ -562,7 +584,18 @@ impl Store {
                 acquired_at TEXT NOT NULL
             );",
         )?;
-        let changed = tx.execute(
+        // Each owner's process identity, keyed by its instance. A predecessor
+        // binary leaves none, so its lease keeps the stale-heartbeat rule.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_instance_process(
+                instance_id TEXT PRIMARY KEY,
+                pid INTEGER NOT NULL,
+                start_ticks INTEGER NOT NULL,
+                boot_id TEXT NOT NULL,
+                pid_ns TEXT NOT NULL
+            );",
+        )?;
+        let mut changed = tx.execute(
             "INSERT INTO app_instance_lock(key, instance_id, heartbeat_at, acquired_at)
              VALUES ('main', ?1, ?2, ?2)
              ON CONFLICT(key) DO UPDATE
@@ -573,7 +606,57 @@ impl Store {
                 OR app_instance_lock.heartbeat_at < ?3",
             params![instance_id, now, stale_cutoff],
         )?;
+        if changed == 0 {
+            // A fresh heartbeat from a holder whose process provably exited
+            // (SIGKILL, crash) cannot be renewed: take the lease at once.
+            let departed = tx
+                .query_row(
+                    "SELECT l.instance_id, l.heartbeat_at, p.pid, p.start_ticks, p.boot_id, p.pid_ns
+                     FROM app_instance_lock l JOIN app_instance_process p ON p.instance_id = l.instance_id
+                     WHERE l.key = 'main'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            instance_takeover::ProcessIdentity {
+                                pid: row.get(2)?,
+                                start: row.get::<_, i64>(3)? as u64,
+                                boot: row.get(4)?,
+                                pid_ns: row.get(5)?,
+                            },
+                        ))
+                    },
+                )
+                .optional()?
+                .filter(|(_, _, holder)| instance_takeover::departed(holder));
+            if let Some((holder, heartbeat, process)) = departed {
+                changed = tx.execute(
+                    "UPDATE app_instance_lock SET instance_id = ?1, heartbeat_at = ?2, acquired_at = ?2
+                     WHERE key = 'main' AND instance_id = ?3 AND heartbeat_at = ?4",
+                    params![instance_id, now, holder, heartbeat],
+                )?;
+                if changed != 0 {
+                    tracing::warn!(
+                        departed_instance = %holder,
+                        departed_pid = process.pid,
+                        "took the journal from an instance whose process has exited"
+                    );
+                }
+            }
+        }
         if changed != 0 {
+            tx.execute(
+                "DELETE FROM app_instance_process WHERE instance_id <> ?1",
+                params![instance_id],
+            )?;
+            if let Some(me) = instance_takeover::current() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO app_instance_process(instance_id, pid, start_ticks, boot_id, pid_ns)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![instance_id, me.pid, me.start as i64, me.boot, me.pid_ns],
+                )?;
+            }
             tx.commit()?;
             return Ok(());
         }
@@ -2456,6 +2539,11 @@ fn release_instance_lock_for(conn: &Connection, instance_id: &str) -> Result<()>
         "DELETE FROM app_instance_lock WHERE key = 'main' AND instance_id = ?1",
         params![instance_id],
     )?;
+    conn.execute(
+        "DELETE FROM app_instance_process WHERE instance_id = ?1",
+        params![instance_id],
+    )
+    .ok();
     Ok(())
 }
 
@@ -3426,6 +3514,42 @@ mod tests {
             store.turn_status(turn_id).unwrap().as_deref(),
             Some("failed")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takes_the_journal_at_once_from_an_owner_whose_process_exited() {
+        let tmp = NamedTempFile::new().unwrap();
+        let first = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        // A live owner (this very process) keeps its lease.
+        assert!(Store::open(tmp.path(), &[100], &defaults()).is_err());
+        // The same owner record, but its process has exited (SIGKILL, crash).
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        first
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE app_instance_process SET pid=?1 WHERE instance_id=?2",
+                params![i64::from(child.id()), first.instance_id],
+            )
+            .unwrap();
+        let second = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        assert_ne!(second.instance_id, first.instance_id);
+        // The departed owner can no longer renew its lease.
+        assert_eq!(
+            first.heartbeat_instance().unwrap_err().to_string(),
+            INSTANCE_LOCK_LOST_ERROR
+        );
+        // An owner that left no identity (a predecessor binary) keeps the lease rule.
+        second
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM app_instance_process", [])
+            .unwrap();
+        assert!(Store::open(tmp.path(), &[100], &defaults()).is_err());
     }
 
     #[test]

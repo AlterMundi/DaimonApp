@@ -31,6 +31,7 @@ OPERATIONS = {
     "original.receipt": ("GET", "/api/gateway/v1/originals/{original}", ORIGINAL_SAMPLE),
     "original.trace": ("GET", "/api/gateway/v1/originals/{original}/trace", ORIGINAL_SAMPLE + "/trace"),
     "original.updates": ("GET", "/api/gateway/v1/originals/{original}/updates", ORIGINAL_SAMPLE + "/updates"),
+    "stream.events": ("GET", "/api/gateway/v1/stream", "/api/gateway/v1/stream"),
 }
 HOME_OPERATIONS = {
     "home.read": ("GET", "/api/gateway/v1/topics/{topic}/home"),

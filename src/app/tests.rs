@@ -712,6 +712,7 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
             workflow_return: None,
             tribu_admission: Some("queued-before-hold".into()),
             general_tribu: None,
+            general_quota: None,
             goal: None,
             stop_resume: None,
             interaction: None,
@@ -3834,6 +3835,7 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
         workflow_return: None,
         tribu_admission: None,
         general_tribu: None,
+        general_quota: None,
         goal: None,
         nexus: None,
         merge: None,
@@ -4922,6 +4924,272 @@ print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
     assert!(
         store
             .due_general_claude_quota(entry, 100, chrono::Utc::now().timestamp())
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The Claude-served general does not wait for its quota reset when the
+/// pool broker can move its session: an original refused before any work
+/// with the reset still ahead is probed (model-free, five minutes apart);
+/// once the broker's claude-pool-decision/v1 names a transfer slot with
+/// room, the original continues once, on the same native session, before
+/// the reset. A wait decision continues nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn general_claude_quota_refusal_moves_to_a_pool_slot_before_the_reset() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("general.sqlite");
+    let log = root.path().join("starts.jsonl");
+    let probes = root.path().join("probes.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    let profile = root.path().join("claude-profile.json");
+    std::fs::write(
+        &profile,
+        r#"{"subscriptionEmail":"fixture@example.invalid"}"#,
+    )
+    .unwrap();
+    let reset = chrono::Utc::now().timestamp() + 3 * 3600;
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, format!(r#"
+import json, os, sys, time
+log, probes = sys.argv[1], sys.argv[2]
+if "--observe-failover" in sys.argv:
+    with open(probes, "a") as f:
+        f.write(json.dumps(sys.argv[3:]) + "\n")
+    count = sum(1 for _ in open(probes))
+    action = "transfer" if os.path.exists(probes + ".transfer") else "wait"
+    print(json.dumps(dict(session=dict(available=70, resets_at={reset} + 7200), slot="ai002",
+        decision=dict(schema="claude-pool-decision/v1", revision=count, action=action,
+                      target="ai002" if action == "transfer" else None))))
+    sys.exit(0)
+if "--observe-models" in sys.argv:
+    print(json.dumps([dict(value="opus", resolved="claude-opus-5-5")]))
+    sys.exit(0)
+if "--observe-runtime" in sys.argv:
+    print("{{}}")
+    sys.exit(0)
+refused = log + ".refused"
+first = json.loads(sys.stdin.readline())
+ids = {{key: first[key] for key in ("schema", "inputId", "sessionId")}}
+with open(log, "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({{"workspace": first["workspace"]}} if "workspace" in first else {{}}))), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack == dict(ids, type="submission_decision", committed=True)
+if "QUOTA" in first["text"] and not os.path.exists(refused):
+    open(refused, "w").close()
+    outcome = dict(phase="subscription_limited", sessionId=native, workObserved=False,
+                   terminalObserved=True, limit=dict(window="five_hour", resets_at={reset}))
+else:
+    outcome = dict(phase="completed", sessionId=native, text="Done on another slot: " + first["text"][:40])
+print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
+"#)).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,probes,"--profile",profile,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.claude_quota_resume_topics = serde_json::from_value(json!("all")).unwrap();
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = uuid::Uuid::now_v7().to_string();
+    stopping::command(
+        &app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":binding,"id":id,"text":"QUOTA bound task"})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let phase = |app: App, id: String| async move {
+        stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap()["phase"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for _ in 0..400 {
+        if phase(app.clone(), id.clone()).await == "claude_rejected" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(phase(app.clone(), id.clone()).await, "claude_rejected");
+    let store = &app.shared.store;
+    let cfg = store
+        .interaction_profile(app.shared.config.interaction.as_ref().unwrap())
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    assert!(
+        store
+            .due_general_claude_quota(entry, 100, now)
+            .unwrap()
+            .is_none(),
+        "the reset is still ahead"
+    );
+    assert!(
+        store
+            .due_general_claude_quota_failover(entry, 100, now)
+            .unwrap()
+            .is_some_and(|(due, window, at, native)| due == id
+                && window == "five_hour"
+                && at == reset
+                && native.is_some()),
+        "the refusal is due for a failover probe before its reset: {:?}",
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row(
+                "SELECT c.phase,c.local_turn,c.instance_id,coalesce(json_extract(c.doc,'$.subscription_limit'),json_extract(c.doc,'$.gateway_failure')),
+                    t.native_thread_id,t.status,(SELECT count(*) FROM conversation_inputs) FROM conversation_inputs c
+                 LEFT JOIN turns t ON t.id=c.local_turn WHERE c.id=?1",
+                [&id],
+                |r| Ok(format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?}", r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?)),
+            )
+            .unwrap()
+            + &std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    assert!(
+        !app.shared
+            .store
+            .session_turn_running_besides(entry, None)
+            .unwrap()
+    );
+    // First probe: the broker decides to wait, so nothing continues.
+    goal_recovery::recover_general_claude_quota(&app, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(phase(app.clone(), id.clone()).await, "claude_rejected");
+    let probed = std::fs::read_to_string(&probes).unwrap().lines().count();
+    assert!(probed >= 1);
+    // Probes are five minutes apart.
+    goal_recovery::recover_general_claude_quota(&app, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&probes).unwrap().lines().count(),
+        probed
+    );
+    std::fs::write(format!("{}.transfer", probes.display()), "").unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.quota_failover_probe',?2) WHERE id=?1",
+            rusqlite::params![id, now - 301],
+        )
+        .unwrap();
+    // Second probe: the decision names a transfer slot with room.
+    goal_recovery::recover_general_claude_quota(&app, &cfg)
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if phase(app.clone(), id.clone()).await == "claude_replied" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let status = stopping::command(&app, 100, &format!("input status {id}"), None)
+        .await
+        .unwrap();
+    assert_eq!(status["phase"], "claude_replied", "{status}");
+    assert!(
+        chrono::Utc::now().timestamp() < reset,
+        "continued before the reset"
+    );
+    let starts: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    // Same native session; the worker moves it to the decided slot on resume.
+    assert_eq!(
+        starts[1]["resume"]["sessionId"], starts[0]["freshNativeSessionId"],
+        "{}",
+        starts[1]
+    );
+    let probe: Vec<String> = serde_json::from_str(
+        std::fs::read_to_string(&probes)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    // The probe names the general the way its turns do (by session), and
+    // the refused native session.
+    let general = store.get_session(entry).unwrap().unwrap().id;
+    assert_eq!(probe[0], "--observe-failover");
+    assert_eq!(probe[2], general.to_string());
+    assert_eq!(
+        starts[0]["topicId"],
+        json!(general.to_string()),
+        "{}",
+        starts[0]
+    );
+    assert_eq!(
+        probe[3],
+        starts[0]["freshNativeSessionId"].as_str().unwrap()
+    );
+    let continuation: String = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(doc,'$.quota_continuation') FROM conversation_inputs WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let continuation: serde_json::Value = serde_json::from_str(&continuation).unwrap();
+    assert_eq!(continuation["failover"], true, "{continuation}");
+    assert_eq!(continuation["resets_at"], reset);
+    // Continued once: nothing is due any more.
+    assert!(
+        store
+            .due_general_claude_quota_failover(entry, 100, chrono::Utc::now().timestamp() + 600)
             .unwrap()
             .is_none()
     );

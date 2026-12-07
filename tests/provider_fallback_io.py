@@ -50,7 +50,9 @@ resume = packet.get("resume")
 native = resume["sessionId"] if resume else packet.get("freshNativeSessionId", packet["sessionId"])
 seed = (packet.get("continuitySeed") or {}).get("text")
 entry = {"input": packet["inputId"], "key": key, "step": step, "native": native,
-         "resumed": bool(resume), "seed": seed, "history": packet.get("historySeed") is not None}
+         "resumed": bool(resume), "seed": seed, "history": packet.get("historySeed") is not None,
+         "human": packet.get("humanOriginal"), "routed": packet.get("routedHuman"),
+         "access": packet.get("routedHostAccess"), "text": text}
 with log.open("a") as output:
     output.write(json.dumps(entry) + "\n")
 if step != "ok":
@@ -80,6 +82,9 @@ class Fallback(CanonicalRouting):
     def __init__(self, binary):
         self.keys = []
         self.codex_turns = []
+        # Keys whose Codex turn fails at the usage limit before any work,
+        # with the rollout limits file that names the reset.
+        self.usage_limited = {}
         super().__init__(binary)
 
     def handle_extra_rpc(self, message, send):
@@ -97,6 +102,9 @@ class Fallback(CanonicalRouting):
                     self.broadcast(thread, "turn/started", {"turn": {"id": turn, "status": "inProgress"}})
                 else:
                     send({"id": message["id"], "result": {"turnId": turn}})
+                if key in self.usage_limited and len([t for t in self.codex_turns if t["key"] == key]) == 1:
+                    threading.Thread(target=self.codex_limited, args=(thread, turn, key), daemon=True).start()
+                    return True
                 threading.Thread(target=self.codex_answer, args=(thread, turn, key, text), daemon=True).start()
                 return True
         return super().handle_extra_rpc(message, send)
@@ -113,6 +121,21 @@ class Fallback(CanonicalRouting):
         self.broadcast(thread, "item/completed", {"turnId": turn, "item": {
             "id": turn + "-answer", "type": "agentMessage", "phase": "final_answer", "text": reply}})
         self.broadcast(thread, "turn/completed", {"turn": {"id": turn, "status": "completed"}})
+
+    def codex_limited(self, thread, turn, key):
+        """The OpenAI usage limit, before any item of the turn."""
+        time.sleep(0.2)
+        limits, reset = self.usage_limited[key]
+        limits.parent.mkdir(parents=True, exist_ok=True)
+        limits.write_text(json.dumps({
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "payload": {"type": "token_count", "rate_limits": {
+                "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": reset},
+                "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": reset + 86400}}}}) + "\n")
+        error = {"codexErrorInfo": "usageLimitExceeded", "message": "You've hit your usage limit.",
+                 "additionalDetails": None}
+        self.broadcast(thread, "error", {"turnId": turn, "error": error, "willRetry": False})
+        self.broadcast(thread, "turn/completed", {"turn": {"id": turn, "status": "failed", "error": error}})
 
     def history(self, entry):
         """The gateway_history fragments of one Codex turn, joined."""
@@ -155,6 +178,8 @@ timeout_seconds=5
 """
 
         config = journey.config.read_text().replace("[telegram]", '[telegram]\nhuman_request_language="es"', 1)
+        # The general's Claude exchanges are echoed in its Telegram topic.
+        config = config.replace("\n[interaction]\n", "\n[interaction]\ntelegram_entry_projection=true\n", 1)
         config += journey.target_config.replace('name="Alpha"', 'name="Alpha"\nharness="claude"')
         config += '[[interaction.targets]]\nname="Gamma"\ntopic_id=9\nharness="muse"\n'
         config += "[interaction.original_delivery]\ninterval_seconds=5\n"
@@ -199,7 +224,7 @@ timeout_seconds=5
             for log in (claude_log, muse_log):
                 print(log.name, log.read_text() if log.exists() else None)
             print("codex", [(t["method"], t["key"]) for t in journey.codex_turns])
-            for topic in (7, 8, 9):
+            for topic in (1, 7, 8, 9):
                 print("topic", topic, topic_texts(topic))
             import os
             for stream in (journey.process.stdout, journey.process.stderr):
@@ -291,6 +316,66 @@ timeout_seconds=5
         assert fallback(9) == ("active", "muse", "claude")
         wait(lambda: len(notices(9, "Muse")) == 1)
         print("PASS Muse->Claude: the original reached the available harness once")
+
+        # The general conversation (Codex-served) at the OpenAI usage limit.
+        refused, follow, back = ("General: Codex limit question.", "General: follow-up while Codex is out.",
+                                 "General: Codex back question.")
+        journey.keys += [refused, follow, back]
+        claude_plan.write_text(json.dumps({refused: ["ok"], follow: ["ok"]}))
+        journey.usage_limited[refused] = (sessions / "rollout-limits.jsonl", int(time.time()) + RESET)
+        journey.admit(refused, topic=1)
+        wait(lambda: [e for e in entries(claude_log, refused) if e["step"] == "committed"])
+        assert len(codex(refused)) == 1, "Codex refused it once and is not asked again while exhausted"
+        sent = [e for e in entries(claude_log, refused) if e["step"] == "ok"]
+        assert len(sent) == 1, sent
+        assert sent[0]["human"] is False and sent[0]["routed"] and sent[0]["access"], sent[0]
+        assert "[Gateway quota continuation" in sent[0]["text"] and refused in sent[0]["text"], sent[0]["text"]
+        assert sent[0]["seed"] and "Provider fallback. Codex is exhausted" in sent[0]["seed"], sent[0]
+        assert fallback(1) == ("active", "codex", "claude")
+        wait(lambda: journey.has("Reply to: " + refused, 1))
+        assert journey.has("You · continued after the Codex usage limit", 1)
+        wait(lambda: len(notices(1, "Codex")) == 1)
+        assert journey.row("SELECT state,continued_via FROM general_quota_refusals") == [("continued", "claude")]
+        print("PASS general Codex limit: the refused original continued once on Claude, with its seed")
+
+        journey.admit(follow, topic=1)
+        wait(lambda: journey.has("Reply to: " + follow, 1))
+        assert not codex(follow), "Codex is not called while it is exhausted"
+        later = [e for e in entries(claude_log, follow) if e["step"] == "ok"]
+        assert len(later) == 1 and later[0]["human"] is True, later
+        assert len(notices(1, "Codex")) == 1, "the human hears once"
+        assert len([e for e in entries(claude_log, refused) if e["step"] == "ok"]) == 1, "continued once"
+        print("PASS general Codex limit: later originals are answered by Claude, not held")
+
+        wait(lambda: fallback(1)[0] == "returned", seconds=RESET + 40)
+        journey.admit(back, topic=1)
+        wait(lambda: journey.has("Codex reply to: " + back, 1))
+        assert not entries(claude_log, back)
+        history = journey.history(codex(back)[0])
+        assert "Provider fallback ended" in history and follow in history, history[:600]
+        print("PASS general Codex limit: the general returned to its Codex thread with the fallback seed")
+
+        # No other provider has room: the refused original waits, the human
+        # hears once that it resumes by itself, and it continues on Codex
+        # after the reset, on the same Codex thread.
+        alone = "General: Codex limit while Claude is out."
+        journey.keys.append(alone)
+        journey.row("INSERT INTO provider_exhaustion(harness,until,reason,observed_at) VALUES('claude',?,"
+                    "'claude_account_limited',?) ON CONFLICT(harness) DO UPDATE SET until=excluded.until",
+                    (int(time.time()) + 3600, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        journey.usage_limited[alone] = (sessions / "rollout-limits.jsonl", int(time.time()) + 8)
+        journey.admit(alone, topic=1)
+        waiting = lambda: [t for t in topic_texts(1) if t.startswith("Codex agotó su cuota")]
+        wait(lambda: len(waiting()) == 1)
+        assert "lo retomo automáticamente" in waiting()[0], waiting()
+        assert len(codex(alone)) == 1 and not entries(claude_log, alone)
+        wait(lambda: journey.has("Codex reply to: " + alone, 1), seconds=RESET + 60)
+        resumed = codex(alone)
+        assert len(resumed) == 2 and "[Gateway quota continuation" in resumed[1]["text"], resumed
+        assert resumed[1]["params"]["threadId"] == resumed[0]["params"]["threadId"], "same Codex thread"
+        assert not entries(claude_log, alone) and len(waiting()) == 1
+        assert ("continued", "codex") in journey.row("SELECT state,continued_via FROM general_quota_refusals")
+        print("PASS general Codex limit with no fallback: continued once on Codex after the reset")
     finally:
         journey.close()
 
