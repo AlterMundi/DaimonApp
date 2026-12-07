@@ -167,12 +167,52 @@ fn category(cause: &str, spanish: bool) -> &'static str {
     }
 }
 
+/// What the session is executing, named for the human.
+fn running_label(work: routing::RunningWork, spanish: bool) -> &'static str {
+    use routing::RunningWork as W;
+    match (work, spanish) {
+        (W::HumanOriginal, true) => "tu mensaje anterior",
+        (W::HumanOriginal, false) => "your previous message",
+        (W::HelperResult, true) => "el resultado que le devolvió otra sesión",
+        (W::HelperResult, false) => "a result another session returned to it",
+        (W::Delegation, true) => "una consulta que le delegó otra sesión",
+        (W::Delegation, false) => "a consultation another session delegated to it",
+        (W::GoalRound, true) => "una ronda de su objetivo",
+        (W::GoalRound, false) => "a round of its goal",
+        (W::Other, true) => "otro trabajo",
+        (W::Other, false) => "other work",
+    }
+}
+
+/// "Guardé tu mensaje. La sesión sigue ejecutando X": the status of a human
+/// original waiting while the topic's writer runs other work. A steer in
+/// flight waits for the native receipt; otherwise the message goes at the
+/// first boundary, before internal returns and goal rounds.
+fn busy_text(label: &str, phase: &str, work: routing::RunningWork, es: bool) -> String {
+    let what = running_label(work, es);
+    let text = match (phase, es) {
+        ("steering", true) => format!(
+            "Guardé tu mensaje. La sesión sigue ejecutando {what}; se lo estoy pasando ahora y espero su confirmación."
+        ),
+        ("steering", false) => format!(
+            "Your message is saved. The session is still running {what}; I am passing it in now and waiting for its receipt."
+        ),
+        (_, true) => format!(
+            "Guardé tu mensaje. La sesión sigue ejecutando {what}; se lo paso en la primera pausa, antes que otros retornos."
+        ),
+        (_, false) => format!(
+            "Your message is saved. The session is still running {what}; it gets your message at the first boundary, before other returns."
+        ),
+    };
+    format!("#{label}: {text}")
+}
+
 fn status_text(
     shared: &AppShared,
     key: SessionKey,
     phase: &str,
     circuit: Option<&CircuitIncident>,
-    busy: bool,
+    running: Option<routing::RunningWork>,
 ) -> (&'static str, String) {
     let label = routing::label(shared, key);
     let es = spanish(shared);
@@ -191,12 +231,12 @@ fn status_text(
             },
         );
     }
+    if let Some(work) = running
+        && matches!(phase, "queued" | "steering")
+    {
+        return ("waiting_busy", busy_text(&label, phase, work, es));
+    }
     let (kind, es_text, en_text) = match phase {
-        "queued" | "steering" if busy => (
-            "waiting_busy",
-            "guardé tu mensaje. La sesión está terminando otro trabajo; se lo paso apenas se libere.",
-            "your message is saved. The session is finishing other work; it gets your message as soon as it is free.",
-        ),
         "queued" | "submitting" | "steering" => (
             "waiting_delivery",
             "guardé tu mensaje y lo estoy entregando a la sesión; todavía no confirmó que lo recibió.",
@@ -241,13 +281,16 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         if circuit.is_none() && age < after {
             continue;
         }
-        let busy = routing::busy_with_other(&app.shared, original.target, &original.id);
+        let own_turn = store
+            .interaction_instruction(&original.id, human)?
+            .and_then(|instruction| instruction.local_turn);
+        let running = routing::running_work(&app.shared, original.target, &original.id, own_turn);
         let (kind, text) = status_text(
             &app.shared,
             original.target,
             &original.phase,
             circuit.as_ref(),
-            busy,
+            running,
         );
         if !store.original_status_claim(&original.id, human, kind, now.timestamp())? {
             continue;
@@ -334,5 +377,34 @@ pub(super) fn command(app: &App, args: &str) -> Result<Value> {
             Ok(serde_json::json!({"kind": "topic_circuit_closed", "incident": closed}))
         }
         _ => bail!("Use input circuit list|close TOPIC"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use routing::RunningWork as W;
+
+    #[test]
+    fn a_waiting_original_names_what_the_session_is_running() {
+        assert_eq!(
+            busy_text("General", "queued", W::HumanOriginal, true),
+            "#General: Guardé tu mensaje. La sesión sigue ejecutando tu mensaje anterior; se lo paso en la primera pausa, antes que otros retornos."
+        );
+        assert!(
+            busy_text("General", "queued", W::HelperResult, true)
+                .contains("sigue ejecutando el resultado que le devolvió otra sesión")
+        );
+        assert!(
+            busy_text("General", "queued", W::GoalRound, true)
+                .contains("sigue ejecutando una ronda de su objetivo")
+        );
+        assert!(
+            busy_text("General", "steering", W::Delegation, true)
+                .contains("espero su confirmación")
+        );
+        assert!(busy_text("General", "queued", W::Other, false).starts_with(
+            "#General: Your message is saved. The session is still running other work"
+        ));
     }
 }

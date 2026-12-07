@@ -299,6 +299,38 @@ tokio::task_local! {
     static HUMAN_UPDATE_ID: i64;
 }
 
+/// An internal return (helper, workflow, routed or Live result) queued on a
+/// writer. It is context for earlier work, never a new human request.
+fn internal_return(turn: &QueuedTurn) -> bool {
+    turn.workflow_return.is_some()
+}
+
+/// A direct original of the paired human: Telegram, Conversation (web and
+/// Holodeck) or a routed paired original.
+fn human_original(store: &Store, turn: &QueuedTurn) -> bool {
+    turn.update_id.is_some()
+        || turn.conversation_input.is_some()
+        || turn.interaction.as_deref().is_some_and(|id| {
+            store
+                .interaction_paired_original(id, turn.request.from_user_id)
+                .unwrap_or(false)
+        })
+}
+
+/// The next turn at a writer boundary. A human original waiting only behind
+/// internal returns goes first; otherwise arrival order. Order within humans
+/// and within returns is kept, and nothing is dropped or replayed.
+fn human_first<T>(
+    pending: &mut std::collections::VecDeque<T>,
+    internal: impl Fn(&T) -> bool,
+    human: impl Fn(&T) -> bool,
+) -> Option<T> {
+    match pending.iter().position(|turn| !internal(turn)) {
+        Some(index) if index > 0 && human(&pending[index]) => pending.remove(index),
+        _ => pending.pop_front(),
+    }
+}
+
 #[derive(Clone)]
 struct CachedLimitsSnapshot {
     fetched_at: Instant,
@@ -3565,7 +3597,14 @@ impl App {
             }
             let mut pending = std::collections::VecDeque::new();
             loop {
-                let turn = match pending.pop_front() {
+                // See every arrival at this boundary: a human original that
+                // came in behind internal returns is served first.
+                while let Ok(next) = rx.try_recv() {
+                    pending.push_back(next);
+                }
+                let turn = match human_first(&mut pending, internal_return, |turn| {
+                    human_original(&shared.store, turn)
+                }) {
                     Some(turn) => turn,
                     None => match rx.recv().await {
                         Some(turn) => turn,

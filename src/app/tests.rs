@@ -4749,6 +4749,225 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     }
 }
 
+#[test]
+fn human_first_moves_a_human_only_past_internal_returns() {
+    use std::collections::VecDeque;
+    // (name, internal return, human)
+    let mut pending: VecDeque<(&str, bool, bool)> = VecDeque::from(vec![
+        ("return-1", true, false),
+        ("human-1", false, true),
+        ("return-2", true, false),
+        ("human-2", false, true),
+    ]);
+    let mut order = vec![];
+    while let Some(next) = human_first(&mut pending, |t| t.1, |t| t.2) {
+        order.push(next.0);
+    }
+    assert_eq!(order, ["human-1", "human-2", "return-1", "return-2"]);
+    // Other automatic work (a Tribu original, a merge) keeps arrival order.
+    let mut pending: VecDeque<(&str, bool, bool)> = VecDeque::from(vec![
+        ("return", true, false),
+        ("tribu", false, false),
+        ("human", false, true),
+    ]);
+    let mut order = vec![];
+    while let Some(next) = human_first(&mut pending, |t| t.1, |t| t.2) {
+        order.push(next.0);
+    }
+    assert_eq!(order, ["return", "tribu", "human"]);
+}
+
+/// P1 "free the integrator" (2026-12-07 stability plan), writer half: while
+/// the integrating conversation is busy, an internal return queues first and
+/// two human messages arrive after it. At the next boundary both human
+/// messages are served, in their order, before the return; the return is
+/// still delivered exactly once. Nothing is dropped or replayed.
+#[cfg(unix)]
+#[tokio::test]
+async fn integrator_serves_later_humans_before_a_queued_return() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("general.sqlite");
+    let log = root.path().join("starts.jsonl");
+    let release = root.path().join("starts.jsonl.release");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, r#"
+import json, os, sys, time
+log = sys.argv[1]
+release = log + ".release"
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(log, "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack == dict(ids, type="submission_decision", committed=True)
+if "LONG" in first["text"]:
+    while not os.path.exists(release):
+        time.sleep(0.02)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                      text="Done: " + first["text"][:40]))), flush=True)
+"#).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let starts = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let submit = |text: &str| {
+        let id = uuid::Uuid::now_v7().to_string();
+        let app = app.clone();
+        let line = format!(
+            "input submit-human {}",
+            json!({"binding":binding,"id":id,"text":text})
+        );
+        async move {
+            stopping::command(&app, 100, &line, None).await.unwrap();
+            id
+        }
+    };
+
+    // 1. The integrator is busy with long work for the human.
+    let first = submit("LONG first task").await;
+    for _ in 0..400 {
+        if starts().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        starts().len(),
+        1,
+        "{}",
+        stopping::command(&app, 100, &format!("input status {first}"), None)
+            .await
+            .unwrap()
+    );
+
+    // 2. An internal return queues on the busy writer first ...
+    let dialogue = uuid::Uuid::now_v7().to_string();
+    let generation = uuid::Uuid::now_v7().to_string();
+    let live = |value: serde_json::Value| {
+        app.shared
+            .store
+            .live_context(100, entry, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    live(json!({"action":"open","dialogue":dialogue,"generation":generation,"binding":binding}));
+    live(
+        json!({"action":"append","dialogue":dialogue,"generation":generation,
+        "source":uuid::Uuid::now_v7().to_string(),"role":"assistant","text":"Spoken context","interrupted":true}),
+    );
+    live(
+        json!({"action":"checkpoint_needed","dialogue":dialogue,"generation":generation,
+        "reason":"tokens","tokens":105000,"usage_kind":"observed"}),
+    );
+    let selected = app
+        .shared
+        .store
+        .native_foreground_reserve(100, entry, &dialogue)
+        .unwrap()
+        .unwrap();
+    let (return_id, attempt, name) = (selected.id.clone(), selected.attempts, selected.name);
+    workflows::deliver(&app, selected).await.unwrap();
+    // ... and two human messages arrive after it.
+    let second = submit("second human message").await;
+    let third = submit("third human message").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(starts().len(), 1, "nothing starts while the writer is busy");
+
+    // 3. At the boundary the humans go first, in order; the return once.
+    std::fs::write(&release, b"").unwrap();
+    let delivery = crate::store::general_delivery_id(name, &return_id, attempt);
+    for _ in 0..400 {
+        if starts().len() == 4
+            && app
+                .shared
+                .store
+                .general_delivery(&delivery)
+                .unwrap()
+                .is_some_and(|r| r.phase == "delivered")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let starts = starts();
+    let texts: Vec<&str> = starts
+        .iter()
+        .map(|start| start["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(starts.len(), 4, "{texts:#?}");
+    assert!(texts[0].contains("LONG first task"));
+    assert!(texts[1].contains("second human message"), "{texts:#?}");
+    assert!(texts[2].contains("third human message"), "{texts:#?}");
+    assert_eq!(starts[1]["humanOriginal"], true);
+    assert_eq!(starts[2]["humanOriginal"], true);
+    assert_eq!(starts[3]["humanOriginal"], false);
+    assert!(texts[3].contains("Gateway internal return"), "{texts:#?}");
+    for id in [&second, &third] {
+        let status = stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap();
+        assert_ne!(status["phase"], "retained", "{status}");
+    }
+    assert_eq!(
+        app.shared
+            .store
+            .general_delivery(&delivery)
+            .unwrap()
+            .unwrap()
+            .phase,
+        "delivered"
+    );
+}
+
 /// A Claude-served general conversation receives a human original and an
 /// integrator return through the same native session; the return is an
 /// attributed next-turn input that is delivered once and never replayed.

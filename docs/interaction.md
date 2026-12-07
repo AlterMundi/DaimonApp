@@ -2335,7 +2335,17 @@ from observed incorporation. Existing explicit controls and known-unsent recover
 use the same instruction journals as human routing.
 
 Admission is nonblocking. A caller can continue independent work or finish its
-turn with a dependency deferred; it must not poll or wait in a tool loop. The
+turn with a dependency deferred; it must not poll or wait in a tool loop. To
+yield, the caller saves its `continuation` (at most 4000 bytes, the same
+request ID) and ends its turn, so the integrating conversation stays free for
+the human while helpers, CI or long work run. The continuation is stored with
+the open request and comes back once inside the completed result, attached to
+the same original; it is the caller's own note, never a human instruction. At
+every writer boundary a direct human original that waits only behind internal
+returns is served first, keeping the order among human originals and among
+returns. While the writer stays busy, the silence supervisor names what it is
+running: "Guardé tu mensaje. La sesión sigue ejecutando X", with a steer
+waiting for its native receipt where the harness accepts one. The
 helper's current canonical report can reserve an attributed context input to
 the original logical caller. A report that explicitly covers and defers the
 dependency returns the advance once and leaves the request open. A completed
