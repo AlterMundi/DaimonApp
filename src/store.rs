@@ -269,6 +269,7 @@ pub use observer_freshness::ObserverFreshness;
 pub(crate) mod topic_publications;
 mod topics;
 mod tribu;
+mod turn_failure_guard;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub use tribu::TribuAdmission;
 
@@ -461,6 +462,7 @@ impl Store {
         store.reconcile_goal_retries()?;
         store.init_goal_recovery()?;
         store.init_goal_alerts()?;
+        store.init_turn_failure_guard()?;
         store.init_observer_cards()?;
         store.init_project_checkpoints()?;
         store.init_workspace_migrations()?;

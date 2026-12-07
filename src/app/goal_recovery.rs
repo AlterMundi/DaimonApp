@@ -79,13 +79,29 @@ pub(super) async fn run(app: App) {
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
         }
+        if let Some(human) = session_holds {
+            // Repeatedly failing topics raise one incident and tell the human once.
+            let alerts = settings.alerts.as_ref();
+            match app
+                .shared
+                .store
+                .turn_failure_guard_prepare(human, alerts, Utc::now().timestamp())
+            {
+                Ok(noticed) => {
+                    for key in noticed {
+                        super::topic_publications::wake(app.shared.clone(), key);
+                    }
+                }
+                Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
+            }
+        }
         let mailbox_alerts = app
             .shared
             .config
             .interaction
             .as_ref()
             .is_some_and(|cfg| cfg.mailbox_observation());
-        if (codex_enabled || mailbox_alerts)
+        if (codex_enabled || mailbox_alerts || session_holds.is_some())
             && let Some(settings) = &settings.alerts
             && publish_alerts(&app, settings, codex_enabled).await.is_err()
         {
