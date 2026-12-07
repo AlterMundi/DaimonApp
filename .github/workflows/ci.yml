@@ -187,9 +187,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    # The final lifecycle group can reach the 35-minute job cutoff after
-    # compilation and the preceding integration suites.
-    timeout-minutes: 45
+    # Compilation, the integration suites and the parity soak smoke take
+    # 41-45 minutes on a hosted runner; keep headroom above that.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067

@@ -24,8 +24,12 @@ same continuation: its newest original refused before any work in a five-hour
 or weekly window is readmitted once, on the same native session at the quota
 boundary, after a model-free observation shows room again (at most four, five
 minutes apart, within a day of the reset). A later original, a second refusal
-or uncertain work is never continued. Pool failover before the reset is not
-offered there yet. This uses
+or uncertain work is never continued. Before the reset, the same original
+continues once on another pool slot when the broker's `claude-pool-decision/v1`
+names a transfer target whose room a model-free probe verifies (every five
+minutes until the reset); the worker moves the session when it resumes it.
+A Codex-served general is covered by
+[provider-fallback.md](provider-fallback.md#the-general-conversation). This uses
 the existing recovery driver and interval. Codex goal
 recovery keeps its independent `goal_recovery.enabled` setting.
 The first route requires the adapter's exact no-work terminal receipt, a pinned

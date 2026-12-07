@@ -702,13 +702,37 @@ impl InteractionConfig {
             .unwrap_or(crate::execution::Harness::Codex)
     }
 
-    /// The Claude worker that serves the general conversation, if selected.
+    /// The Claude worker that serves the general conversation: the selected
+    /// harness, or Claude standing in for an exhausted Codex while a provider
+    /// fallback is active (docs/provider-fallback.md#the-general-conversation).
     /// See docs/general-conversation-harness.md.
     pub(crate) fn general_claude(&self, key: SessionKey) -> Option<&ForegroundConfig> {
-        (key == self.entry() && self.general_harness() == crate::execution::Harness::Claude)
+        use crate::execution::Harness;
+        let claude = key == self.entry()
+            && match self.general_harness() {
+                Harness::Claude => true,
+                Harness::Codex => {
+                    self.provider_fallback.enabled
+                        && self.fallback_routes.get(self.topic_id) == Some(Harness::Claude)
+                }
+                _ => false,
+            };
+        claude
             .then_some(self.claude_foreground.as_ref())
             .flatten()
             .filter(|worker| worker.interaction_direct)
+    }
+
+    /// A Codex-served general can answer through Claude while Codex is
+    /// exhausted: provider fallback is on and an interaction-direct Claude
+    /// worker is configured.
+    pub(crate) fn general_codex_fallback(&self) -> bool {
+        self.general_harness() == crate::execution::Harness::Codex
+            && self.provider_fallback.enabled
+            && self
+                .claude_foreground
+                .as_ref()
+                .is_some_and(|worker| worker.interaction_direct)
     }
 
     /// The selected integrator reads its mailbox without a model; see

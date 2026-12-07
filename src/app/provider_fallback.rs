@@ -34,7 +34,7 @@ fn claude_worker(
 
 /// The instant until which Codex is known to be exhausted: a recorded usage
 /// limit, or a current rate-limit window at 100%.
-async fn codex_exhausted_until(shared: &Arc<AppShared>) -> Option<i64> {
+pub(super) async fn codex_exhausted_until(shared: &Arc<AppShared>) -> Option<i64> {
     if let Ok(Some(until)) = shared.store.provider_exhausted_until(Harness::Codex) {
         return Some(until);
     }
@@ -279,6 +279,19 @@ async fn preflight_inner(
     origin: crate::interaction::ReturnRoute,
 ) -> Result<()> {
     let cfg = routing::profile(&app.shared)?;
+    if key == cfg.entry() {
+        // A Codex-served general answers through Claude while Codex is out.
+        if cfg.human_id == human
+            && !app
+                .shared
+                .store
+                .get_session(key)?
+                .is_some_and(|session| session.busy)
+        {
+            general(app, &cfg, origin).await?;
+        }
+        return Ok(());
+    }
     if cfg.human_id != human
         || eligible(app, &cfg, key) != Some(Harness::Codex)
         || app.shared.store.provider_fallback_active(key)?.is_some()
@@ -311,6 +324,48 @@ async fn preflight_inner(
     sync(&app.shared)?;
     notify(&app.shared, &fallback, Harness::Codex, origin);
     Ok(())
+}
+
+/// The Codex-served general conversation answers through Claude while Codex
+/// is known exhausted and Claude has room: one fallback of the entry, the
+/// same continuity block and notice as a topic, and the same return at the
+/// reset. True when Claude serves the general now.
+pub(super) async fn general(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    origin: crate::interaction::ReturnRoute,
+) -> Result<bool> {
+    let entry = cfg.entry();
+    if !cfg.general_codex_fallback() {
+        return Ok(false);
+    }
+    if let Some(active) = app.shared.store.provider_fallback_active(entry)? {
+        return Ok(active.fallback == Harness::Claude);
+    }
+    let Some(until) = codex_exhausted_until(&app.shared).await else {
+        return Ok(false);
+    };
+    if !available(&app.shared, cfg, Harness::Claude).await {
+        return Ok(false);
+    }
+    let (fallback, fresh) = app.shared.store.provider_fallback_activate(
+        entry,
+        cfg.human_id,
+        Harness::Codex,
+        Harness::Claude,
+        "codex_usage_limit",
+        until,
+        true,
+    )?;
+    sync(&app.shared)?;
+    if fresh {
+        tracing::info!(
+            topic = entry.thread_id,
+            "Codex exhausted; the general conversation answers through Claude until its reset"
+        );
+    }
+    notify(&app.shared, &fallback, Harness::Codex, origin);
+    Ok(fallback.fallback == Harness::Claude)
 }
 
 /// Return due topics to their native harness, or keep them on the fallback
@@ -351,6 +406,12 @@ pub(super) async fn returns(app: &App) -> Result<()> {
     sync(&app.shared)
 }
 
+/// Codex's structured classification of a usage-limit failure.
+pub(super) fn usage_limited(error: &serde_json::Value) -> bool {
+    let info = &error["codexErrorInfo"];
+    info == "usageLimitExceeded" || info.get("usageLimitExceeded").is_some()
+}
+
 /// Codex reported a usage limit: remember it so the next original of a
 /// Codex topic goes to Claude instead.
 pub(super) async fn codex_usage_limited(shared: &Arc<AppShared>) {
@@ -360,6 +421,8 @@ pub(super) async fn codex_usage_limited(shared: &Arc<AppShared>) {
         .as_ref()
         .map_or(3600, |cfg| cfg.provider_fallback.unknown_reset_seconds)
         .clamp(60, 7 * 86400) as i64;
+    // The refusal is newer than any cached reading: read the windows afresh.
+    *shared.limits_cache.lock().await = None;
     let snapshot_reset = super::turns::latest_limits_snapshot_from_shared(shared)
         .await
         .ok()

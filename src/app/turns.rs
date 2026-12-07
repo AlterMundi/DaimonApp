@@ -51,6 +51,21 @@ pub(super) async fn process_turn(
         )
         .await;
     }
+    // A Codex usage-limit refusal continued on a Claude-served general is
+    // carried only by the general delivery journal, never by Codex.
+    if let Some(local) = queued.general_quota {
+        anyhow::ensure!(
+            super::general::claude(&app.shared, queued.request.session_key).is_some(),
+            "A quota continuation of the Claude general is not resent to another harness"
+        );
+        return super::foreground::run_general_delivery(
+            &app,
+            &queued.request,
+            super::foreground::GeneralSource::Quota { local },
+            cancel_slot,
+        )
+        .await;
+    }
     if let Some(input) = conversation
         .as_ref()
         .filter(|input| input.portable.is_some())
@@ -88,6 +103,10 @@ pub(super) async fn process_turn(
         .and_then(|c| c.scope.as_ref())
         .is_some_and(|scope| scope.recovery);
     let capacity_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Any message, tool, approval or question of this turn is native work; a
+    // usage-limit refusal after it is never continued automatically.
+    let native_work = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let human_turn = queued.update_id.is_some() || queued.conversation_input.is_some();
     let _goal_execution =
         super::goal_controls::GoalExecutionGuard::new(shared.clone(), queued.goal.as_ref());
     let initial_binding = if queued.request.review_mode.is_none()
@@ -1002,6 +1021,7 @@ pub(super) async fn process_turn(
                 let shared = shared.clone();
                 let approval_cancel = cancel.clone();
                 let capacity_failure=capacity_failure.clone();
+                let native_work=native_work.clone();
                 let artifact_workspace = turn_workspace.clone();
                 let requester_user_id = queued.request.from_user_id;
                 let session_key = session.key;
@@ -1042,6 +1062,14 @@ pub(super) async fn process_turn(
                     let initial_binding=initial_binding.clone();
                     let sink = sink.clone();
                     let capacity_failure=capacity_failure.clone();
+                    let native_work=native_work.clone();
+                    if matches!(&event, CodexEvent::Progress(_) | CodexEvent::AssistantText(_)
+                        | CodexEvent::CommentaryCompleted(_) | CodexEvent::FinalAnswerCompleted(_)
+                        | CodexEvent::NativeMessageDraft { .. } | CodexEvent::NativeMessageCompleted { .. }
+                        | CodexEvent::ApprovalRequest(_) | CodexEvent::UserInputRequest { .. }
+                        | CodexEvent::DynamicToolRequest { .. }) {
+                        native_work.store(true,std::sync::atomic::Ordering::Release);
+                    }
                     let shared = shared.clone();
                     let cancel = approval_cancel.clone();
                     let attach_native=attach_native.clone();
@@ -1421,8 +1449,11 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::NativeTurnFailure { thread_id: native, id: native_turn, error } => {
-                                if error["codexErrorInfo"]=="usageLimitExceeded" {
+                                if super::provider_fallback::usage_limited(&error) {
                                     super::provider_fallback::codex_usage_limited(&shared).await;
+                                    if human_turn && !native_work.load(std::sync::atomic::Ordering::Acquire) {
+                                        super::general_quota::refused(&routing_app,session_key,requester_user_id,turn_id,&native,&native_turn);
+                                    }
                                 }
                                 if recovering && error["codexErrorInfo"]=="serverOverloaded" && shared.store.goal_retry_quiet_capacity(turn_id).unwrap_or(false) {
                                     capacity_failure.store(true,std::sync::atomic::Ordering::Release);
