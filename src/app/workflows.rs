@@ -598,6 +598,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
                 workflow_return: Some(selected.id),
                 tribu_admission: None,
                 general_tribu: None,
+                general_quota: None,
                 goal: None,
                 nexus: None,
                 merge: None,

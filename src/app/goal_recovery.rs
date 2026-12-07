@@ -350,7 +350,7 @@ pub(super) async fn owner_continue_claude_arm(
 /// verified reset continuation as other Claude topics when every topic is
 /// selected ("all"): its newest original refused before work is readmitted
 /// once, on the same session, after the provider shows room again.
-async fn recover_general_claude_quota(
+pub(super) async fn recover_general_claude_quota(
     app: &App,
     cfg: &crate::interaction::InteractionConfig,
 ) -> Result<()> {
@@ -371,25 +371,33 @@ async fn recover_general_claude_quota(
     }
     let store = &app.shared.store;
     let now = Utc::now().timestamp();
-    let Some((id, window, reset, native)) =
-        store.due_general_claude_quota(entry, cfg.human_id, now)?
-    else {
-        return Ok(());
-    };
     let command = &worker.worker_command;
     let Some(profiles) = super::execution_status::claude_quota_profiles(command) else {
         return Ok(());
     };
+    let Some((id, window, reset, native)) =
+        store.due_general_claude_quota(entry, cfg.human_id, now)?
+    else {
+        // Before the reset, the pool broker may move the general's session to
+        // another slot with room (claude-pool-decision/v1); the worker makes
+        // and proves the move when it resumes the session.
+        return recover_general_claude_failover(app, cfg, entry, command, &profiles, now).await;
+    };
     if !store.note_general_quota_observation(&id, now)? {
         return Ok(());
     }
+    // The worker names the general by its session (general_topic); the
+    // pool's pin and workspace are read for that same topic.
+    let Some(topic) = store.get_session(entry)?.map(|session| session.id) else {
+        return Ok(());
+    };
     let mut available = false;
     for profile in &profiles {
         available = tokio::select! {
             biased;
             _ = app.shared.shutdown.cancelled() => return Ok(()),
             available = super::execution_status::claude_reset_available(
-                command, entry.thread_id, native.as_deref(), profile, &window, reset) => available,
+                command, topic, native.as_deref(), profile, &window, reset) => available,
         };
         if available {
             break;
@@ -405,6 +413,62 @@ async fn recover_general_claude_quota(
         input = %input.id,
         window,
         "General conversation original continues after its Claude quota reset"
+    );
+    super::conversation_inputs::resume_portable(app, &input).await
+}
+
+/// The Claude-served general's newest original refused before work, whose
+/// reset is still ahead, continues once now on the slot the pool broker's
+/// versioned decision chose, when a model-free probe verifies its room.
+async fn recover_general_claude_failover(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    entry: SessionKey,
+    command: &[String],
+    profiles: &[String],
+    now: i64,
+) -> Result<()> {
+    let store = &app.shared.store;
+    let Some((id, window, reset, Some(native))) =
+        store.due_general_claude_quota_failover(entry, cfg.human_id, now)?
+    else {
+        return Ok(());
+    };
+    if !store.note_general_failover_probe(&id, now)? {
+        return Ok(());
+    }
+    let Some(topic) = store.get_session(entry)?.map(|session| session.id) else {
+        return Ok(());
+    };
+    let mut available = false;
+    for profile in profiles {
+        available = tokio::select! {
+            biased;
+            _ = app.shared.shutdown.cancelled() => return Ok(()),
+            available = super::execution_status::claude_failover_available(
+                command, topic, &native, profile, &window) => available,
+        };
+        if available {
+            break;
+        }
+    }
+    if !available
+        || app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .contains_key(&entry)
+    {
+        return Ok(());
+    }
+    let Some(input) = store.requeue_general_claude_failover(&id, cfg.human_id, reset, now)? else {
+        return Ok(());
+    };
+    tracing::info!(
+        input = %input.id,
+        window,
+        "General conversation original continues on another Claude pool slot before its reset"
     );
     super::conversation_inputs::resume_portable(app, &input).await
 }

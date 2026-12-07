@@ -3,7 +3,8 @@ mod general_delivery;
 #[cfg(target_os = "linux")]
 mod resident;
 pub(in crate::app) use general_delivery::{
-    GeneralSource, attributed_packet, general_topic, run_general_delivery, tribu_packet,
+    GeneralSource, attributed_packet, general_topic, quota_packet, run_general_delivery,
+    tribu_packet,
 };
 
 use super::AppShared;
@@ -2384,6 +2385,20 @@ pub(super) async fn run_portable_turn(
             }),
             None => None,
         };
+        // While Claude stands in for an exhausted Codex general, work turns
+        // carry the fallback's continuity block until one that carried it
+        // completes (docs/provider-fallback.md#the-general-conversation).
+        let continuity = if cfg.general_claude(request.session_key).is_some()
+            && !native_goal_command
+            && !input.text.trim_start().starts_with('/')
+        {
+            store.pending_continuity_seed(request.session_key, input.session)?
+        } else {
+            None
+        };
+        let continuity_start = continuity
+            .as_ref()
+            .map(crate::store::ContinuitySeed::start_value);
         execute_worker(
             &config.worker_command,
             engine,
@@ -2405,7 +2420,7 @@ pub(super) async fn run_portable_turn(
                 selected_profile: None,
                 output_directory: None,
                 history_seed: None,
-                continuity_seed: None,
+                continuity_seed: continuity_start.as_ref(),
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -2431,6 +2446,9 @@ pub(super) async fn run_portable_turn(
             |prepared| {
                 if cancel.is_cancelled() {
                     return Ok(false);
+                }
+                if let Some(seed) = &continuity {
+                    store.continuity_seed_carried(seed, local, &input.id)?;
                 }
                 store.expose_portable_turn(input, local, &body, &prepared, model_activation)
             },

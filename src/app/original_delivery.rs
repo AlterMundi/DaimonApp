@@ -55,6 +55,10 @@ pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     if let Err(error) = super::provider_fallback::returns(app).await {
         tracing::warn!(%error, "Provider fallback returns wait for the next pass");
     }
+    // The general conversation never stays stopped by a Codex usage limit.
+    if let Err(error) = super::general_quota::run(app).await {
+        tracing::warn!(%error, "General quota continuation waits for the next pass");
+    }
     // Originals that waited past the late threshold go once, together, as a
     // late packet of historical context; only fresher ones are requeued live.
     if let Err(error) = super::late_originals::tick(app, human, cutoff).await {

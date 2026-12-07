@@ -91,6 +91,7 @@ pub(super) async fn deliver_claude(
         selected.human,
         None,
         Some(selected.id),
+        None,
         selected.epoch,
     )
     .await
@@ -98,6 +99,7 @@ pub(super) async fn deliver_claude(
 
 /// Queue one retained delivery on the general's worker. A delivery that is
 /// queued, being sent or settled is never queued again.
+#[allow(clippy::too_many_arguments)]
 async fn enqueue(
     app: &App,
     record: &crate::store::GeneralDeliveryRecord,
@@ -105,6 +107,7 @@ async fn enqueue(
     human: i64,
     general_tribu: Option<String>,
     workflow_return: Option<String>,
+    general_quota: Option<i64>,
     epoch: String,
 ) -> Result<()> {
     let store = &app.shared.store;
@@ -137,6 +140,7 @@ async fn enqueue(
             workflow_return,
             tribu_admission: None,
             general_tribu,
+            general_quota,
             goal: None,
             nexus: None,
             merge: None,
@@ -177,6 +181,7 @@ pub(super) async fn deliver_tribu(
         input.human,
         Some(input.id.clone()),
         None,
+        None,
         epoch,
     )
     .await
@@ -205,6 +210,7 @@ pub(super) async fn recover_tribu(app: &App) -> Result<()> {
             cfg.human_id,
             Some(record.source.clone()),
             None,
+            None,
             epoch,
         )
         .await
@@ -214,6 +220,44 @@ pub(super) async fn recover_tribu(app: &App) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A Codex usage-limit refusal of the general, continued once on Claude
+/// while Claude serves the general: one attributed delivery of the retained
+/// original (never a human original), keyed by the refused local turn. A
+/// known-unsent delivery is queued again (at most three times); one that may
+/// have reached the native session is never resent.
+pub(super) async fn deliver_quota(
+    app: &App,
+    refusal: &crate::store::GeneralQuotaRefusal,
+    entry: SessionKey,
+) -> Result<()> {
+    let store = &app.shared.store;
+    let body = super::foreground::quota_packet(refusal);
+    let (record, _) = store.general_delivery_capture(
+        refusal.human,
+        entry,
+        crate::store::QUOTA_KIND,
+        &refusal.local_turn.to_string(),
+        1,
+        crate::execution::Harness::Claude,
+        &body,
+    )?;
+    if !store.general_delivery_requeue_allowed(&record.id)? {
+        return Ok(());
+    }
+    let epoch = store.stop_admission_epoch(entry)?;
+    enqueue(
+        app,
+        &record,
+        entry,
+        refusal.human,
+        None,
+        None,
+        Some(refusal.local_turn),
+        epoch,
+    )
+    .await
 }
 
 /// Owner control: settle an uncertain delivery with the evidence observed.

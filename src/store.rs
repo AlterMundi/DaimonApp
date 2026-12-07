@@ -256,6 +256,7 @@ pub use conversation_inputs::{
 };
 pub use stopping::{StopOperation, StopTarget};
 mod continuity_seed;
+mod general_quota;
 mod native_recovery;
 mod nexus;
 mod observer;
@@ -264,6 +265,7 @@ mod project_checkpoint;
 pub(crate) mod provider_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::ContinuitySeed;
+pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
 pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
 pub(crate) use workspace_migration::{WorkspaceMigration, WorkspaceRelocation};
 mod observer_freshness;
@@ -474,6 +476,7 @@ impl Store {
         store.init_workspace_migrations()?;
         store.init_continuity_seeds()?;
         store.init_provider_fallbacks()?;
+        store.init_general_quota()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
         // A restarted process cannot continue a previous command's activity lease.
