@@ -375,7 +375,20 @@
       item.status=state;
       if(box)box.children[2].textContent=state;
     }
-    function appendItem(item,prepend=false,consoleReply=false){
+    // Journal times differ in precision and zone spelling; compare instants.
+    const instant=value=>{const time=typeof value==='string'?Date.parse(value):NaN;return Number.isFinite(time)?time:undefined;};
+    const roleOrder=role=>role==='user'?0:1;
+    function chronological(item){
+      const time=instant(item.timestamp),order=roleOrder(item.role);
+      // Before the first pending entry, or the first entry that is later. A
+      // human original sorts before an answer recorded at the same time.
+      return [...entries.children].find(value=>{
+        if(value.dataset.pending)return true;
+        const other=instant(value.dataset.timestamp);
+        return time!==undefined&&other!==undefined&&(other>time||other===time&&order<roleOrder(value.dataset.role));
+      })||null;
+    }
+    function appendItem(item,prepend=false,consoleReply=false,unconfirmed=false){
       const found=[...entries.children].find(box=>box.dataset.event===item.id);
       const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
       if(found){
@@ -392,6 +405,8 @@
       if(item.pending)box.dataset.pending="true";
       if(item.handoff_acknowledgement)box.dataset.handoffAcknowledgement="true";
       if(consoleReply)box.dataset.consoleReply="true";
+      if(unconfirmed)box.dataset.unconfirmed="true";
+      if(item.role)box.dataset.role=item.role;
       if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
       const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
@@ -427,7 +442,7 @@
         listenButtons.set(listenButton,{source,box});
         const actions=el('div',undefined,'reply-actions');actions.append(listenButton);box.append(actions);
       }
-      if(item.timestamp&&!consoleReply){
+      if(item.timestamp&&!item.timestamp_estimated){
         const time=el('time');time.dateTime=item.timestamp;
         const stamp=new Date(item.timestamp);
         time.textContent=ordinary&&Number.isFinite(stamp.valueOf())
@@ -451,10 +466,7 @@
       }
       if(prepend)entries.insertBefore(box,entries.children[0]||null);
       else if(item.pending)entries.append(box);
-      else entries.insertBefore(box,[...entries.children].find(value=>value.dataset.pending ||
-        (!consoleReply && value.dataset.consoleReply) ||
-        (item.timestamp && value.dataset.timestamp > item.timestamp &&
-         (consoleReply || item.handoff_acknowledgement || value.dataset.consoleReply || value.dataset.handoffAcknowledgement)))||null);
+      else entries.insertBefore(box,chronological(item));
       if(ordinary&&resultId(item.result_revision)){
         box.dataset.resultRevision=item.result_revision;
         resultObserver?.observe(box);
@@ -462,7 +474,7 @@
     }
     function trimHistory(backward,keep){
       const size=box=>Math.max(box.textContent.length,Number(box.dataset.characters)||0);
-      const messages=[...entries.children].filter(box=>!box.dataset.pending&&!box.dataset.handoffAcknowledgement&&!box.dataset.consoleReply);
+      const messages=[...entries.children].filter(box=>!box.dataset.pending&&!box.dataset.handoffAcknowledgement&&!box.dataset.consoleReply&&!box.dataset.unconfirmed);
       let characters=messages.reduce((sum,box)=>sum+size(box),0);
       while(messages.length>240 || characters>4*1024*1024){
         const box=backward?messages.pop():messages.shift();
@@ -500,6 +512,13 @@
           const consoleIds=new Set(consoleReplies.map(item=>item.id));
           for(const box of [...entries.children])if(box.dataset.consoleReply&&!consoleIds.has(box.dataset.event))box.remove();
           for(const item of consoleReplies)appendItem(item,false,true);
+          // Originals whose ended turn left delivery unconfirmed are history,
+          // not pending: they keep their capture time and delivery label.
+          const unconfirmed=Array.isArray(result.unconfirmed_items)?result.unconfirmed_items.slice(0,8)
+            .filter(item=>item?.kind==='message'&&item.role==='user'&&item.pending!==true&&typeof item.text==='string'):[];
+          const unconfirmedIds=new Set(unconfirmed.map(item=>item.id));
+          for(const box of [...entries.children])if(box.dataset.unconfirmed&&!unconfirmedIds.has(box.dataset.event))box.remove();
+          for(const item of unconfirmed){localSubmissions.delete(item.input_id);appendItem(item,false,false,true);}
           if(Array.isArray(result.handoff_acknowledgements)){
             const messages=result.handoff_acknowledgements.slice(0,16)
               .filter(item=>item.kind==='message'&&item.role==='assistant'&&item.handoff_acknowledgement===true);
@@ -522,10 +541,10 @@
         else if(!direction || direction==='after'&&nearEnd){
           entries.scrollTop=entries.scrollHeight;
           if(!direction&&entries.lastElementChild?.dataset.pending){
-            // Console replies carry no turn position and follow the turn replies,
-            // so prefer the latest turn reply when there is one.
+            // Replies are in time order; a console reply without a known time
+            // has no place in it, so prefer the latest reply that has one.
             const answers=Array.from(entries.children).filter(box=>box.dataset.sessionAnswer);
-            const answer=answers.findLast(box=>!box.dataset.consoleReply)||answers.at(-1);
+            const answer=answers.findLast(box=>box.dataset.timestamp)||answers.at(-1);
             if(answer){
               const bottom=answer.getBoundingClientRect().bottom,viewport=entries.getBoundingClientRect();
               if(bottom<=viewport.top)entries.scrollTop+=bottom-viewport.bottom;

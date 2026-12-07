@@ -1,6 +1,34 @@
 import { runAcpTurn, validateSessionId } from './turn.mjs';
 
 const MAX_SYSTEM_APPEND_BYTES = 8 * 1024;
+// The user-facing refusal the installed agy release (1.5.22) carries for an
+// exhausted model quota. Its ACP error shape has not been observed, so only
+// this exact sentence in a bounded session/prompt error message qualifies.
+const QUOTA_REFUSAL = 'You have exhausted your quota on this model.';
+const MAX_QUOTA_MESSAGE = 2048;
+const UTC_INSTANT = /\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z\b/g;
+
+/** Classify an agy session/prompt refusal as a provider quota limit, or nothing. */
+export function antigravityPromptQuota(error) {
+  const message = error?.message;
+  if (typeof message !== 'string' || message.length > MAX_QUOTA_MESSAGE
+      || !message.includes(QUOTA_REFUSAL)) return undefined;
+  // A reset is reported only for one unambiguous RFC 3339 UTC instant.
+  const instants = new Set();
+  for (const [, year, month, day, hour, minute, second] of message.matchAll(UTC_INSTANT)) {
+    const seconds = Date.UTC(+year, +month - 1, +day, +hour, +minute, +second) / 1000;
+    const exact = new Date(seconds * 1000);
+    if (exact.getUTCFullYear() !== +year || exact.getUTCMonth() !== +month - 1
+        || exact.getUTCDate() !== +day || exact.getUTCHours() !== +hour
+        || exact.getUTCMinutes() !== +minute || exact.getUTCSeconds() !== +second) return { window: 'provider_tier' };
+    instants.add(seconds);
+  }
+  const [reset] = instants;
+  return {
+    window: 'provider_tier',
+    ...(instants.size === 1 && reset > 0 && reset <= 253402300799 ? { resets_at: reset } : {}),
+  };
+}
 
 /** Validate the standing identity text placed at the native system prompt rank. */
 export function validSystemPromptAppend(value) {
@@ -40,6 +68,7 @@ export async function runAntigravityTurn({
     unavailable: 'antigravity_cli_unavailable',
     openFailure: 'antigravity_cli_session_unconfirmed',
     allowLargeCommandList: true,
+    promptQuota: antigravityPromptQuota,
     async selectPermission({ sessionId, toolCall, options }) {
       if (!Array.isArray(options)) return;
       const selected = kind => options.filter(option => option?.kind === kind

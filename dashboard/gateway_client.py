@@ -142,7 +142,7 @@ def install(app, read_owned_history, db_path, authorize_async=None, home_publish
 
         async def stream():
             nonlocal position, scan
-            console_replies = []
+            outside_turns = ([], [])
             # This installs the file watch before the first actual catch-up.
             async for _ in changes([db_path()]):
                 for _ in range(16):
@@ -156,10 +156,12 @@ def install(app, read_owned_history, db_path, authorize_async=None, home_publish
                         reason = {401: "auth-required", 403: "auth-required", 409: "resync"}
                         yield f"event: {reason.get(failure.status_code, 'unavailable')}\ndata: {{}}\n\n"
                         return
-                    latest_console_replies = page.get("console_replies", [])
+                    # Console replies and unconfirmed originals have no cursor.
+                    latest_outside_turns = (page.get("console_replies", []),
+                                            page.get("unconfirmed_items", []))
                     if ((page["after"], page["after_scan"]) != (position, scan)
-                            or latest_console_replies != console_replies):
-                        console_replies = latest_console_replies
+                            or latest_outside_turns != outside_turns):
+                        outside_turns = latest_outside_turns
                         position, scan = page["after"], page["after_scan"]
                         payload = json.dumps(public_page(page), ensure_ascii=False, separators=(",", ":"))
                         yield f'id: {cursor(page, "after")}\nevent: history\ndata: {payload}\n\n'

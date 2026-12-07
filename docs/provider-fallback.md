@@ -62,6 +62,48 @@ delivery loop no longer waits for the reset when another provider has room.
 8. **Both exhausted.** If no other provider has room, the original keeps the
    ordinary delivery schedule and is delivered when one has.
 
+## The general conversation
+
+The general conversation (the interaction entry) never stays stopped by a
+provider quota. When Codex serves it (`general_harness` omitted or
+`"codex"`):
+
+1. **Before Codex sees a new original.** A Telegram original to the general
+   while Codex is known exhausted (a recorded usage limit, or a current
+   window at 100%) starts one fallback of the entry to Claude, when an
+   interaction-direct Claude worker is configured and Claude has room. The
+   general then answers through the Claude-served general path
+   ([general-conversation-harness.md](general-conversation-harness.md)):
+   human originals, duties and returns alike. Its first Claude work turns
+   carry the fallback's continuity block (a fresh Claude session, not an old
+   one), and the human hears once.
+2. **The original Codex refused.** A Codex turn of the general that fails
+   with `usageLimitExceeded` before any native work (no message, tool,
+   approval or question in that turn) is retained once in
+   `general_quota_refusals`. Gateway reads the limit windows afresh to name
+   the reset. The newest refusal is continued exactly once, on the next
+   original-delivery pass or right away:
+   - while Codex is still exhausted and Claude has room, the entry fallback
+     starts and the refusal goes to Claude as one attributed general delivery
+     (`quota_continuation`, never a human original; host access as for the
+     human's own work). The echo pair is `You · continued after the Codex
+     usage limit` and the reply;
+   - with no other provider available, the human is told once that the
+     message is saved and resumes automatically, and when Codex has room
+     again it is continued on the same Codex thread as one Gateway-authored
+     turn.
+   A refusal after observed work, uncertain effects, a Stop fence, a
+   maintenance hold or an open turn-failure circuit is never continued.
+3. **Return.** At the reset the entry returns to its Codex thread like a
+   topic (no running turn, queued Claude delivery or portable original), and
+   the next Codex turn carries the seed of what Claude did meanwhile.
+
+There is one OpenAI credential per Codex home today, so no Codex account
+switch is attempted; the stand-in is Claude. When Claude serves the general,
+its own quota path applies
+([claude-subscription-continuation.md](claude-subscription-continuation.md)),
+including the pool switch before the reset.
+
 ## Controls and evidence
 
 - `[interaction.provider_fallback] enabled = false` turns it off (diagnosis
@@ -73,8 +115,10 @@ delivery loop no longer waits for the reset when another provider has room.
 
 ## Limits
 
-- The entry (general conversation) and topics created with their own worker
-  profile keep their route.
+- Topics created with their own worker profile keep their route. The entry
+  is covered as described above.
+- Voice notes, attachments and commands to a Codex general keep Codex's own
+  route while Codex is out; a refused one after work is not continued.
 - The Codex preflight runs for Telegram text and attachments in a Codex topic.
   Voice notes and web originals that reach Codex while it is exhausted keep
   Codex's own failure; later originals go to Claude once the limit is recorded.
@@ -90,6 +134,10 @@ delivery loop no longer waits for the reset when another provider has room.
   Telegram, Codex app server and Claude/Muse workers, zero model calls:
   Claude→Codex and back, Codex→Claude and back, and Muse→Claude. In each case
   the original reaches the fallback exactly once, the human hears once, and
-  the return carries the fallback seed.
+  the return carries the fallback seed. For the Codex general it also checks
+  that a refused original continues once on Claude with the seed, later
+  originals are answered by Claude, the general returns to its Codex thread,
+  and, with Claude out too, the refused original continues once on Codex
+  after the reset with a single notice.
 - Rust: `store::provider_fallback` tests and
   `app::provider_fallback` tests.

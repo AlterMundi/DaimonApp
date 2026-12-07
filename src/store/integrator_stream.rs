@@ -157,6 +157,10 @@ pub(crate) const STREAM_SOURCES: &[StreamSource] = &[
 pub(crate) const STREAM_EXCLUSIONS: &[(&str, &str)] = &[
     ("integrator_stream", "the stream itself"),
     (
+        "general_quota_refusals",
+        "quota continuation ledger of a Claude-served general; its prompt is the original the stream records from its source, the refused turn's status comes from turns and the human-visible notice is a topic publication",
+    ),
+    (
         "merge_operations",
         "topic merge control ledger; each leg runs as a local turn whose statuses and replies the stream records",
     ),

@@ -43,8 +43,40 @@ command before allowing submission. Direct Telegram text and workspace status
 are supported. The topic can receive private session work under a paired
 human original (8 KiB maximum for attributed task text). Gateway binds the
 result to the original request and returns it to the caller. Visible handoff
-reports, outbound controller calls from Muse, mid-turn steering and Matrix
-messaging require separate adapter support.
+reports, outbound controller calls from Muse and Matrix messaging require
+separate adapter support.
+
+## Native acceptance and later originals
+
+The worker offers `inputAcceptance` and `workAcceptance`. It reports
+`input_accepted` once, at the first native item of the submitted turn other
+than the user message. A quota refusal before any model step therefore never
+marks the original accepted.
+
+The worker also offers `steering`. After Gateway's decision it sends
+`steer_ready`. A later original of the paired human in the same direct topic
+then enters the running turn through MSP `turn/steer`, bound to the exact
+running turn with `expectedTurnId`. Muse's accepted answer names the turn that
+absorbed the input; the worker forwards it as `steer_accepted`, and the
+topic's root reply covers both originals. A refused steer (the named turn is no
+longer running) is reported as not submitted, and Gateway queues that original
+for the next turn. A steer without an answer stays unconfirmed and is never
+replayed. `steerSubmitted` in the outcome lists the injected corrections; a
+quota refusal with a submitted correction is not bound for resumption.
+
+## Home publisher
+
+Muse 1.4.25 refuses per-session MCP admission
+(`session_mcp_admission_unserved`, see below). The scoped Home publisher is
+therefore a host setting: the owner profile may select `homePublisher`
+(`command`, `base`, `grants`, as for Claude), Gateway sends the topic in
+`topicId`, and while `<grants>/<topicId>.json` holds a current grant the
+worker starts its `muse serve` host with
+`-c mcpServers.home_publisher={"command":…,"args":[…]}`. Each host serves only
+this topic's turn. On the installed 1.4.25 canary with a trusted workspace,
+`mcpServer/readInventory` reported `home_publisher` as `connected` with the
+tools `publish`, `read` and `set-visibility`; without a trusted workspace
+Muse reports it `withheld`. Without a grant nothing is registered.
 
 ## Subscription quota
 

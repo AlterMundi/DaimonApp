@@ -750,7 +750,12 @@ impl Store {
                     AND phase IN ('queued','submitting')
                     AND json_extract(doc,'$.target_execution.harness')=?2)
                 OR EXISTS(SELECT 1 FROM topic_publications WHERE session_id=?1
-                    AND phase IN ('ready','publishing'))",
+                    AND phase IN ('ready','publishing'))
+                OR EXISTS(SELECT 1 FROM general_deliveries WHERE session_id=?1
+                    AND phase IN ('queued','sending'))
+                OR EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND retired=0
+                    AND phase IN ('queued','sending','preparing')
+                    AND json_type(doc,'$.portable')='object')",
             params![row.session, row.fallback.name()],
             |r| r.get(0),
         )?;

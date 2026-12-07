@@ -138,7 +138,12 @@ selected-session view on a synthetic Gateway journal. A human original answered
 by a resident console turn appears with its reply, a reply the console
 published outside a turn is in `console_replies`, and an unsent original that
 Gateway later carried into a turn as late context is no longer pending, while
-an original that is still unsent is.
+an original that is still unsent is. A second journal with two turn pairs,
+console replies published between them (one written before publications had
+a creation time), an original whose failed turn left delivery unconfirmed and
+was answered in the console, and a queued original is rendered by the actual
+Sessions workspace module: it reads in time order with only the queued
+original last, and a page with earlier history omits the older replies.
 
 Not covered yet: the topic event stream items, reconnect and restart
 ID stability, expired cursors, stale writes and a slow subscriber (see
@@ -168,6 +173,22 @@ history page's opaque `earlier` on older-page reads. A stream starts from the
 latest page's `resume` and reconnects with its last event ID. Discard a stale
 cursor on HTTP 409 or an SSE `resync` event. IDs and message rows come from the
 native projection.
+
+A page holds turn `items` (each original at its turn's start, each answer at
+its completion), `console_replies` that a persistent Claude console published
+outside a turn, `unconfirmed_items` and `pending_items`. A console reply's
+`timestamp` is when Gateway created the publication; a reply written before
+Gateway recorded that time carries the latest known time not after it (its
+anchor turn, the previous publication of the topic with a known time, the
+latest Telegram original of the chat with a smaller message ID) and
+`timestamp_estimated: true`. An unconfirmed item is a human original whose
+delivery stayed uncertain while its turn ended; it keeps its capture time and
+phase and waits for nothing. Only originals that still wait (queued, sending,
+steering, unsent, waiting for a subscription reset, or in a running turn) are
+pending. Clients show every item that has a time in time order, a human
+original before an answer recorded at the same time, and the pending ones
+last. When the page has earlier history, console replies and unconfirmed items
+older than its first item are left out, so later reads stay in order.
 
 The originals routes use the existing paired Conversation entry writer and
 receipt. The writer still requires its entry binding revision, client-allocated

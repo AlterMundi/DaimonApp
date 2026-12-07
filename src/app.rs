@@ -34,6 +34,7 @@ mod execution_status;
 mod foreground;
 mod forum;
 mod general;
+mod general_quota;
 mod goal_controls;
 mod goal_recovery;
 mod goals;
@@ -287,6 +288,9 @@ struct QueuedTurn {
     /// A Tribu original carried to a Claude-served general by its delivery
     /// journal (the conversation input id); see general::deliver_tribu.
     general_tribu: Option<String>,
+    /// A Codex usage-limit refusal of the general continued once on a
+    /// Claude-served general (the refused local turn); see general_quota.
+    general_quota: Option<i64>,
     goal: Option<crate::codex::GoalActivation>,
     nexus: Option<String>,
     merge: Option<String>,
@@ -3354,6 +3358,7 @@ impl App {
                 workflow_return: None,
                 tribu_admission: admission.map(|a| a.id),
                 general_tribu: None,
+                general_quota: None,
                 goal,
                 nexus,
                 merge: None,
