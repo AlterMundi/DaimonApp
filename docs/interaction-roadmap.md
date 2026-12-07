@@ -780,12 +780,9 @@ and timeouts. Its [paper](https://arxiv.org/abs/2612.02442) reports gains with
 frontier models in its evaluated settings and weaker results with lower-tier
 models; treat those as published results, not Gateway acceptance.
 
-- Run each topic in its own container or VM with a scoped workspace and
-  only the credentials and network access it needs. Freehand has no built-in
-  sandbox or approval prompts; load project instructions and skills only
-  from trusted folders within that boundary.
-- Bind the Gateway topic to the exact Freehand session in durable, isolated
-  storage. Qualify reattachment after worker restart without silently
+- Run it like the other Gateway harnesses, with the same system
+  permissions and no sandbox.
+- Bind the Gateway topic to the exact Freehand session in durable storage. Qualify reattachment after worker restart without silently
   selecting the directory's last session or replaying an uncertain original.
 - Map goals onto the existing [Gateway-run goal lifecycle](native-goals.md#gateway-run-goals-for-other-harnesses).
   Evaluate an end-of-reply `/goal` line as a control input to that lifecycle,
