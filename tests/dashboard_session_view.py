@@ -203,7 +203,7 @@ class PortableHistory(unittest.TestCase):
                 CREATE TABLE interaction_session_authors(input_id);
                 CREATE TABLE interaction_results(id,local_turn,native_thread,native_turn,item_id,body);
                 CREATE TABLE interaction_native_messages(native_thread,native_turn,item_id,observed_at);
-                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body);
+                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body,phase);
                 CREATE TABLE turns(id, session_id, from_user_id, execution_harness,
                   execution_generation, status, assistant_text, started_at, completed_at, native_thread_id);
                 INSERT INTO users VALUES(10,1);
@@ -228,6 +228,16 @@ class PortableHistory(unittest.TestCase):
             exchange(7,'Unfinished',status='running')
             exchange(8,'Private running',status='running')
             db.execute('INSERT INTO interaction_session_authors VALUES(8)')
+            db.executemany("INSERT INTO topic_publications VALUES(?,?,?,?,?,?,?,?)", [
+                (20,'notice','console:owned',20,10,5,'Console answer','not_selected'),
+                (21,'notice','console:old-generation',20,10,3,'Old console answer','sent'),
+                (22,'notice','console:foreign',20,11,5,'Foreign console answer','sent'),
+                (23,'notice','collector:owned',20,10,5,'Operational notice','sent'),
+                (24,'notice','console:retired',20,10,5,'Retired answer','retired'),
+            ])
+            self.assertEqual(
+                [item['text'] for item in read_portable(db,20,10,'claude')['console_replies']],
+                ['Console answer'])
             page=read_portable(db,20,10,'claude')
             self.assertEqual([item['text'] for item in page['items']],
                              ['Human 1','First','Human 5','Last'])
@@ -286,9 +296,21 @@ class PortableHistory(unittest.TestCase):
             saved = next(row for row in limited['pending_items'] if row['input_id']=='telegram:21')
             self.assertEqual(saved['subscription_limit'],limit)
             self.assertEqual(saved['portable_phase'],'rejected')
+            # Gateway carried an unsent original into a later turn as late
+            # context: it keeps retained_unsent but no longer waits to send.
+            late = {'target_execution':{'harness':'claude','revision':binding},
+                    'late_context':{'state':'delivered_as_late_context','packet':'packet1'}}
+            db.execute("UPDATE interaction_instructions SET phase='retained_unsent',doc=? WHERE sequence=20",
+                       (json.dumps(late),))
+            unsent = dict(late); del unsent['late_context']
+            db.execute("UPDATE interaction_instructions SET phase='retained_unsent',doc=? WHERE sequence=22",
+                       (json.dumps(unsent),))
+            carried = [row['input_id'] for row in read_portable(db,20,10,'claude')['pending_items']]
+            self.assertNotIn('telegram:20',carried)
+            self.assertIn('telegram:22',carried)
             db.execute('DELETE FROM interaction_instructions WHERE sequence>=20')
-            db.execute("INSERT INTO topic_publications VALUES(4,'portable_handoff_input','instruction8',20,10,8,'Handoff from #Design')")
-            db.execute("INSERT INTO topic_publications VALUES(5,'portable_handoff_input','foreign',20,11,8,'Foreign handoff')")
+            db.execute("INSERT INTO topic_publications VALUES(4,'portable_handoff_input','instruction8',20,10,8,'Handoff from #Design','sent')")
+            db.execute("INSERT INTO topic_publications VALUES(5,'portable_handoff_input','foreign',20,11,8,'Foreign handoff','sent')")
             db.execute("CREATE VIEW visible_portable_handoff_inputs AS SELECT * FROM topic_publications WHERE id IN (4,5)")
             early = read_portable(db,20,10,'claude')
             self.assertEqual(early['items'],page['items'])
@@ -302,13 +324,13 @@ class PortableHistory(unittest.TestCase):
             revision=page['revision']
             self.assertEqual(read_portable(db,20,10,'claude',after=end,revision=revision)['items'],[])
             self.assertEqual(read_portable(db,20,10,'claude',before=10,revision=revision)['after'],4)
-            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2,'Private result')")
+            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2,'Private result','sent')")
             report=read_portable(db,20,10,'claude')
             self.assertEqual([item['text'] for item in report['items']],
                              ['Human 1','First','Private result','Human 5','Last'])
-            db.execute("INSERT INTO topic_publications VALUES(2,'portable_report_request',2,20,10,2,?)",
+            db.execute("INSERT INTO topic_publications VALUES(2,'portable_report_request',2,20,10,2,?,'sent')",
                        ('Handoff from #Design\n\nInspect the rig.',))
-            db.execute("INSERT INTO topic_publications VALUES(3,'portable_report_request',2,20,11,2,'Foreign handoff')")
+            db.execute("INSERT INTO topic_publications VALUES(3,'portable_report_request',2,20,11,2,'Foreign handoff','sent')")
             self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
                              ['Human 1','First','Human 5','Last'])
             db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id IN (2,3)")
@@ -337,6 +359,35 @@ class PortableHistory(unittest.TestCase):
             self.assertEqual(completed['items'][2]['input_id'],'input7')
             with self.assertRaises(ValueError):
                 read_portable(db,20,11,'claude')
+            db.execute("UPDATE turns SET id=90 WHERE id=0")
+            db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.local_turn',90) WHERE sequence=0")
+            db.execute("UPDATE interaction_results SET local_turn=90 WHERE local_turn=0")
+            db.execute("""INSERT INTO turns VALUES
+                (0,20,10,'codex','generation','completed','Earlier answer','earlier','earlier','codex-old'),
+                (-1,20,10,'codex','generation','completed','Wrong thread answer','earlier','earlier','other'),
+                (-2,21,10,'codex','generation','completed','Other topic answer','earlier','earlier','codex-old')""")
+            for turn in (0,-1,-2):
+                db.execute("INSERT INTO interaction_sources(id,human_id,doc,channel,event_id) VALUES(?,10,?,'conversation',?)",
+                    (100+turn,json.dumps({'text':'Earlier original' if turn==0 else 'Foreign original'}),f'old{turn}'))
+                db.execute("INSERT INTO interaction_instructions VALUES(?,?,?,?,'accepted',?)",
+                    (100+turn,100+turn,json.dumps({'local_turn':turn}),21 if turn==-2 else 20,f'old-instruction{turn}'))
+            history=read_portable(db,20,10,'claude',codex_predecessor='codex-old')
+            archived=history['items'][:2]
+            self.assertEqual([(item['harness'],item['role'],item['text']) for item in archived],
+                [('codex','user','Earlier original'),('codex','assistant','Earlier answer')])
+            self.assertTrue(all(item['harness']=='claude' for item in history['items'][2:]))
+            cursor=history['revision']
+            prior=read_portable(db,20,10,'claude',codex_predecessor='codex-old',
+                before=history['items'][2]['position'],revision=cursor)
+            self.assertEqual(prior['items'],archived)
+            newer=read_portable(db,20,10,'claude',codex_predecessor='codex-old',
+                after=archived[-1]['next_position'],revision=cursor)
+            self.assertEqual(newer['items'],history['items'][2:])
+            part=read_portable(db,20,10,'claude',codex_predecessor='codex-old',
+                event=archived[-1]['position'],text_offset=8,revision=cursor)
+            self.assertEqual(part['items'][0]['text'],'answer')
+            with self.assertRaises(ValueError):
+                read_portable(db,20,10,'claude',codex_predecessor='replaced',revision=cursor)
             db.execute("UPDATE conversation_entry_generations SET generation='replacement'")
             with self.assertRaises(ValueError):
                 read_portable(db,20,10,'claude',after=end,revision=revision)

@@ -129,7 +129,15 @@ polling the fake Bot API through an owner-socket observer. It checks:
   `duplicate` at the same cursor with no new turn; a bot-authored Telegram echo
   of a reply enters no native turn and no original.
 
-Not covered yet: the topic history/event stream items, reconnect and restart
+`tests/gateway_client_conformance_topic_io.py` reads one owned Claude topic
+through `topic.history` over HTTP, `LocalClient.topic_history` and the
+selected-session view on a synthetic Gateway journal. A human original answered
+by a resident console turn appears with its reply, a reply the console
+published outside a turn is in `console_replies`, and an unsent original that
+Gateway later carried into a turn as late context is no longer pending, while
+an original that is still unsent is.
+
+Not covered yet: the topic event stream items, reconnect and restart
 ID stability, expired cursors, stale writes and a slow subscriber (see
 [Next slices](#next-slices)).
 
