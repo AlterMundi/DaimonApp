@@ -7,9 +7,11 @@ client on a slot of the host's subscription pool, chosen by account-pool.py's
 headroom ranking. Credentials never leave their slot directory and are never
 read here: Claude Code authenticates itself with the slot's configuration.
 
-Each configured caller has its own unix socket. The socket a request arrives on
-is the caller's identity; a guest reaches only the socket its proxy device
-names. Each caller has a daily request cap. One call runs at a time.
+Each configured caller has its own listener, which is its identity: a unix
+socket for a local caller (or a container through an incus proxy device), or a
+vsock port for a virtual machine guest. A vsock caller names the context ID
+incus assigned to its VM; connections from any other context ID are closed
+unread. Each caller has a daily request cap. One call runs at a time.
 
 Wire: one JSON line in, one JSON line out.
   request  {"schema": "daimon.pool-call.predicates/v1", "model": "claude-haiku-5-5",
@@ -249,14 +251,39 @@ def load_config(path):
     if (not isinstance(config, dict) or set(config) != {"pool", "state", "callers"}
             or not isinstance(callers, dict) or not 1 <= len(callers) <= 16):
         raise ValueError("invalid pool-call configuration")
-    sockets = set()
+    listeners = set()
     for name, caller in callers.items():
-        if (not CALLER.fullmatch(name) or not isinstance(caller, dict) or set(caller) != {"socket", "dailyCap"}
-                or not Path(caller["socket"]).is_absolute() or caller["socket"] in sockets
+        if (not CALLER.fullmatch(name) or not isinstance(caller, dict)
+                or set(caller) not in ({"socket", "dailyCap"}, {"vsock", "dailyCap"})
                 or type(caller["dailyCap"]) is not int or not 1 <= caller["dailyCap"] <= 10000):
             raise ValueError("invalid pool-call caller")
-        sockets.add(caller["socket"])
+        if "socket" in caller:
+            listener = caller["socket"]
+            valid = isinstance(listener, str) and Path(listener).is_absolute()
+        else:
+            vsock = caller["vsock"]
+            valid = (isinstance(vsock, dict) and set(vsock) == {"cid", "port"}
+                     and type(vsock["cid"]) is int and 3 <= vsock["cid"] < 2 ** 32 - 1
+                     and type(vsock["port"]) is int and 1024 <= vsock["port"] < 2 ** 32 - 1)
+            listener = ("vsock", vsock.get("port")) if valid else None
+        if not valid or listener in listeners:
+            raise ValueError("invalid pool-call caller")
+        listeners.add(listener)
     return config
+
+
+class VsockServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """One vsock port for one VM caller; any other context ID is refused before reading."""
+
+    address_family = getattr(socket, "AF_VSOCK", None)
+    daemon_threads = True
+
+    def __init__(self, port, cid, handler):
+        self.expected_cid = cid
+        super().__init__((socket.VMADDR_CID_ANY, port), handler)
+
+    def verify_request(self, request, client_address):
+        return isinstance(client_address, tuple) and client_address[0] == self.expected_cid
 
 
 def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subprocess.run):
@@ -296,6 +323,9 @@ def serve(config_path, *, run=subprocess.run, ready=None):
                                   allowance=allowance, work=work, lock=lock, run=run)
                 self.wfile.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
 
+        if "vsock" in caller:
+            servers.append(VsockServer(caller["vsock"]["port"], caller["vsock"]["cid"], Handler))
+            continue
         path = Path(caller["socket"])
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if path.is_socket():

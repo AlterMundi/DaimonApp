@@ -489,7 +489,8 @@ best, and records the call's `rate_limit_event` usage for that slot. A slot
 the provider refuses before any work, or that is logged out, is replaced by
 the next ranked slot once; a timeout, an error or an invalid answer is
 reported and never sent again. Each caller has its own unix socket and daily
-cap; the socket is the caller's identity. See the runbook for the host unit
+cap; its listener (a unix socket, or a vsock port bound to one VM's context
+ID) is the caller's identity. See the runbook for the host unit
 and the guest proxy device.
 
 Log in to each isolated account as the worker user:
