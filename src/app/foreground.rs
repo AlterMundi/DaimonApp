@@ -2035,7 +2035,9 @@ fn submitted_worker_outcome_matches(
                         outcome["workObserved"].is_boolean()
                             && outcome["terminalObserved"].is_boolean()
                     }
-                    ForegroundEngine::Qwen => {
+                    // An ACP session/prompt refusal: the terminal is observed,
+                    // and work is either seen or not reported, never denied.
+                    ForegroundEngine::Qwen | ForegroundEngine::Antigravity => {
                         outcome["terminalObserved"] == true
                             && (outcome["workObserved"].is_null()
                                 || outcome["workObserved"] == true)
@@ -2071,6 +2073,62 @@ fn submitted_worker_outcome_matches(
         },
         _ => false,
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn antigravity_quota_refusal_is_a_submitted_outcome_like_qwen() {
+    let native = "0a767c53-7740-4b98-8bab-f00b473602bb";
+    let limited = |extra: Value| {
+        let mut outcome = json!({"phase":"subscription_limited","sessionId":native,
+            "terminalObserved":true,"limit":{"window":"provider_tier"}});
+        outcome
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        outcome
+    };
+    for engine in [ForegroundEngine::Antigravity, ForegroundEngine::Qwen] {
+        let matches = |outcome: &Value| {
+            submitted_worker_outcome_matches(engine, Some(native), None, false, true, outcome)
+        };
+        assert!(matches(&limited(json!({}))), "{}", engine.name());
+        assert!(
+            matches(&limited(json!({"workObserved":true}))),
+            "{}",
+            engine.name()
+        );
+        // Neither a denied work observation nor an unobserved terminal,
+        // another session or a missing limit qualifies.
+        assert!(
+            !matches(&limited(json!({"workObserved":false}))),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(json!({"terminalObserved":false}))),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(json!({"sessionId":"other"}))),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(json!({"limit":null}))),
+            "{}",
+            engine.name()
+        );
+    }
+    assert!(!submitted_worker_outcome_matches(
+        ForegroundEngine::Goose,
+        Some(native),
+        None,
+        false,
+        true,
+        &limited(json!({}))
+    ));
 }
 
 fn publish_live_claude_correction(
@@ -4308,6 +4366,21 @@ fn notice_routed_outcome(
                 )?)
         {
             if input
+                .target_execution
+                .as_ref()
+                .is_some_and(|selected| selected.harness == Harness::Antigravity)
+            {
+                // agy exposes no verified reset or capacity read over ACP:
+                // the saved original is never continued by itself, and the
+                // human is told to write again once it is available.
+                super::routing::notice_provider_quota(
+                    app.shared.clone(),
+                    &instruction,
+                    Harness::Antigravity,
+                    &limit,
+                    false,
+                );
+            } else if input
                 .target_execution
                 .as_ref()
                 .is_some_and(|selected| selected.harness == Harness::Muse)

@@ -202,6 +202,29 @@ The Telegram reply and Conversation status explain the missing reply without
 claiming completion or resubmitting the original. A tool denial does not widen
 the topic's workspace access.
 
+## Quota refusals in an Antigravity topic
+
+The installed agy release (1.5.22) tells its user `You have exhausted your
+quota on this model.` when the selected model's quota is used up. The ACP
+shape of that refusal has not been observed, so the worker classifies only a
+`session/prompt` JSON-RPC error whose message (at most 2048 characters)
+contains exactly that sentence. Such a refusal becomes a
+`subscription_limited` outcome with `window: "provider_tier"`; it carries
+`resets_at` only when the message names exactly one valid RFC 3339 UTC
+instant (`…Z`). Work seen before the refusal is reported as
+`workObserved: true`; otherwise work is not reported, never denied. Any other
+prompt error, including a provider 429, stays an ordinary uncertain outcome.
+
+Gateway accepts the agy refusal as it does Qwen's: the original is retained as
+quota-limited and uncertain, and it is never replayed. The human receives the
+provider quota notice from `dashboard/alert_lexicon.json`
+(`provider_quota_wait`, with `Antigravity` as the provider) instead of a
+generic failure. Gateway does not offer automatic continuation after the
+reset: agy exposes no verified reset instant or capacity read over ACP. The
+notice says the message is saved and asks the human to write again once
+Antigravity is available. (`agy usage --json` reports account quota outside
+ACP; it is not used here.)
+
 ## Qwen Code candidate
 
 `runQwenTurn` uses the shared ACP transport with the owner-selected Qwen Code
