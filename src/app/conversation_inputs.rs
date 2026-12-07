@@ -20,6 +20,9 @@ struct Submit {
     reply: Option<crate::store::ConversationReply>,
     #[serde(default)]
     playback: Option<crate::store::ConversationPlayback>,
+    /// Client surface and device class reported by the submitting client.
+    #[serde(default)]
+    client: Option<crate::client_surface::ClientSurface>,
 }
 
 #[derive(Deserialize)]
@@ -1016,7 +1019,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             );
             let _ingress = app.shared.conversation_ingress.lock().await;
             let store = &app.shared.store;
-            let (input, fresh) = store.capture_portable_turn(
+            let (mut input, fresh) = store.capture_portable_turn(
                 human,
                 cfg.entry(),
                 &request.binding,
@@ -1024,6 +1027,9 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 &request.text,
                 &receiver.transport.source,
             )?;
+            if fresh {
+                store.conversation_input_record_client(&mut input, request.client)?;
+            }
             if fresh && input.phase == "retained" && store.queue_portable_turn(&input)? {
                 let scheduled = app
                     .worker_for(input.entry)
@@ -1045,7 +1051,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             .context("Claude is unavailable")?;
         let (input, fresh) = {
             let _ingress = app.shared.conversation_ingress.lock().await;
-            app.shared.store.conversation_private_matrix_capture(
+            let (mut input, fresh) = app.shared.store.conversation_private_matrix_capture(
                 human,
                 cfg.entry(),
                 &request.binding,
@@ -1054,7 +1060,13 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 &origin.source,
                 &receiver.transport.source,
                 private_host_access,
-            )?
+            )?;
+            if fresh {
+                app.shared
+                    .store
+                    .conversation_input_record_client(&mut input, request.client)?;
+            }
+            (input, fresh)
         };
         if fresh && input.phase == "retained" {
             let (app, cfg, origin) = (app.clone(), cfg.clone(), origin.clone());
@@ -1096,7 +1108,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
     }
     let interruption_targets = super::voice::snapshot(app).await;
     let _ingress = app.shared.conversation_ingress.lock().await;
-    let (input, fresh) = app.shared.store.conversation_input_capture_files(
+    let (mut input, fresh) = app.shared.store.conversation_input_capture_files(
         human,
         cfg.entry(),
         &request.binding,
@@ -1108,6 +1120,11 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         request.files,
         private_host_access,
     )?;
+    if fresh {
+        app.shared
+            .store
+            .conversation_input_record_client(&mut input, request.client)?;
+    }
     if fresh
         && input.phase == "answered"
         && input
@@ -1626,7 +1643,7 @@ fn enqueue(
                 session_key: input.entry,
                 from_user_id: input.human,
                 prompt: if input.portable.is_some() {
-                    input.text.clone()
+                    input.portable_prompt()
                 } else {
                     format!(
                         "{}{}",

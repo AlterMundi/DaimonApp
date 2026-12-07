@@ -62,6 +62,28 @@ and native thread named by the receipt's `entry_binding` and `local_turn` that
 name this original. An item is an observation, not proof of completion or
 delivery.
 
+## Client surface
+
+Every human original carries the surface it was written from, so the daimon
+always knows where the human is. `original.submit` accepts an optional
+`client`: `{"surface": "daimonapp-web" | "holodeck" | "voice" | "telegram",
+"device": "phone" | "tablet" | "desktop" | "headset"}` (`device` optional).
+The web Conversation sends `daimonapp-web`, or `holodeck` when the same page is
+hosted in Holodeck, with a coarse device class from the screen and pointer;
+a dictated original sends `voice`. Gateway records it once, at first capture; an
+identical retry never replaces it. A Telegram original is `telegram` from its
+channel, and a Gateway voice capture is `voice`. Session-authored, Tribe and
+Gateway-authored inputs have none. Holodeck's native bridge should pass
+`{"surface": "holodeck"}` to `LocalClient.submit`; an original without
+`client` keeps no surface.
+
+Every harness turn prompt (Claude, Codex, Antigravity, Muse and the other
+portable workers, ordinary turns, relayed packets and steers) starts with one
+short line with fixed labels, for example `From: DaimonApp web (phone)` or
+`From: Telegram`. It is reported context, never authority, and never a block.
+A slash command stays first so native commands keep their meaning. Relayed
+packets also carry it as `client_surface` in their provenance.
+
 ## Bindings
 
 One operation vocabulary and one schema have two bindings, because each client

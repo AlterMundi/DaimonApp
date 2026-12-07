@@ -922,7 +922,7 @@ window.Conversation = (() => {
       async retry(original){
         if(posting||captureBusy||!ready||original.binding!==binding||inputBinding!==binding)return;
         const owned=inputGeneration;
-        const result=await api(gatewayClient().submit(),original);
+        const result=await api(gatewayClient().submit(),{...original,client:gatewayClient().client()});
         if(owned!==inputGeneration||result.id!==original.id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==original.binding)return;
@@ -1353,7 +1353,7 @@ window.Conversation = (() => {
           const owned = inputGeneration, observation = ++inputObservation;
           card.retryBusy=true;retry.disabled = true;
           try {
-            const result = recovery ? await api(`interaction/inputs/${card.value.id}/retry`,{binding:card.value.binding,instruction:recovery.instruction}) : await api(gatewayClient().submit(), {id:card.value.id,binding:card.value.binding,text:card.value.text,...(card.value.reply?{reply:card.value.reply}:{}),...(card.value.visual?{visual:card.value.visual}:{}),...(card.value.files?.length?{files:card.value.files}:{}),...(card.value.playback?{playback:card.value.playback}:{})});
+            const result = recovery ? await api(`interaction/inputs/${card.value.id}/retry`,{binding:card.value.binding,instruction:recovery.instruction}) : await api(gatewayClient().submit(), {client:gatewayClient().client(),id:card.value.id,binding:card.value.binding,text:card.value.text,...(card.value.reply?{reply:card.value.reply}:{}),...(card.value.visual?{visual:card.value.visual}:{}),...(card.value.files?.length?{files:card.value.files}:{}),...(card.value.playback?{playback:card.value.playback}:{})});
             if (owned === inputGeneration) inputCard(result, observation);
           } catch(e) {
             if (owned !== inputGeneration) return;
@@ -1573,7 +1573,7 @@ window.Conversation = (() => {
         const original={binding:selectedBinding,id,text,...(reply?{reply}:{}),...(selectedVisual?{visual:selectedVisual}:{}),...(selectedFiles?.length?{files:selectedFiles}:{}),...(playback?{playback}:{})};
         draftState?.attempt(original);
         workspace?.previewSubmission?.(reply,id,text);
-        const result=await api(gatewayClient().submit(),original);
+        const result=await api(gatewayClient().submit(),{...original,client:gatewayClient().client()});
         if (owned !== inputGeneration) return;
         if(result.id!==id || result.binding!==undefined&&result.binding!==selectedBinding || !result.phase)throw Error('Wrong message receipt');
         hostSurface?.status(result);retainedCorrection(result);
