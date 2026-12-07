@@ -1,5 +1,6 @@
 """Unit tests for daimon-deploy (standard library only)."""
 import datetime
+import json
 import os
 import sqlite3
 import sys
@@ -331,6 +332,183 @@ class AdmissionPause(unittest.TestCase):
                     ("portable_rollout_deferred:b", "f")])
             db.close()
             self.assertEqual(dd.paused_count(journal), 2)
+
+
+FAKE_CONTROL = r'''#!@PYTHON@
+import json
+import pathlib
+import sys
+
+state = pathlib.Path(__file__).with_name("state.json")
+data = json.loads(state.read_text()) if state.exists() else {}
+mode = pathlib.Path(__file__).with_name("mode").read_text().strip()
+args = sys.argv[3:]
+result = None
+if args[:2] in (["presentation", "list"], ["presentation", "before"]):
+    items = []
+    if data.get("nonce") and mode in ("visible", "published", "slow") and args[1] == "before":
+        data["polls"] = data.get("polls", 0) + 1
+        if mode != "slow" or data["polls"] > 3:
+            items.append({"kind": "worker_result", "preview": "Canary reply " + data["nonce"]})
+    result = {"binding": "b" * 64, "items": items}
+elif args[:2] == ["input", "submit"]:
+    body = json.loads(args[2])
+    data["nonce"] = body["text"].split()[1]
+    assert body["text"].startswith("#Canary ")
+    routing = None if mode == "unrouted" else {"instruction": "i-1", "label": "Canary", "phase": "queued"}
+    result = {"id": body["id"], "phase": "routed" if routing else "retained_unsent", "routing": routing}
+elif args[:2] == ["input", "delivery"]:
+    result = {"incorporation": {"state": "verified"}, "next_action": "publish_pending_reply",
+              "publication": {"state": "published" if mode == "published" else "pending"}}
+state.write_text(json.dumps(data))
+print(json.dumps({"ok": True, "result": result}))
+'''
+
+
+class Canary(unittest.TestCase):
+    """daimon-deploy verifies one original and its visible reply after a selection."""
+
+    def fake(self, tmp, mode):
+        binary = Path(tmp) / "daimon-gateway"
+        binary.write_text(FAKE_CONTROL.replace("@PYTHON@", sys.executable))
+        binary.chmod(0o700)
+        (Path(tmp) / "mode").write_text(mode)
+        return binary, Path(tmp) / "gateway.toml"
+
+    @staticmethod
+    def clock():
+        now = [0.0]
+        return (lambda: now[0]), (lambda seconds: now.__setitem__(0, now[0] + seconds))
+
+    def test_without_a_target_the_receipt_says_not_configured_never_success(self):
+        for cfg in (None, {}, {"timeout_seconds": 5}):
+            result = dd.canary("/nonexistent/daimon-gateway", "/nonexistent/gateway.toml", cfg)
+            self.assertEqual(result["state"], "not_configured")
+            self.assertIsNone(dd.canary_reason({**result, "phase": "after_selection"}))
+
+    def test_one_original_with_its_visible_reply_is_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "visible")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "verified", result)
+            self.assertTrue(result["reply_visible"])
+            self.assertEqual((result["incorporation"], result["instruction"]), ("verified", "i-1"))
+            self.assertTrue(result["nonce"].startswith("canary-"))
+
+    def test_a_late_reply_is_waited_for_within_the_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "slow")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary", "timeout_seconds": 30}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "verified", result)
+
+    def test_no_visible_reply_fails_within_the_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "silent")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary", "timeout_seconds": 10}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "failed")
+            self.assertFalse(result["reply_visible"])
+            self.assertIn("visible reply", result["reason"])
+            self.assertLessEqual(clock(), 12)
+
+    def test_publication_can_be_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock, sleep = self.clock()
+            binary, profile = self.fake(tmp, "visible")
+            strict = {"target": "Canary", "timeout_seconds": 6, "require_publication": True}
+            self.assertEqual(dd.canary(binary, profile, strict, clock=clock, sleep=sleep)["state"], "failed")
+            (Path(tmp) / "mode").write_text("published")
+            self.assertEqual(dd.canary(binary, profile, strict, clock=clock, sleep=sleep)["state"], "verified")
+
+    def test_an_original_not_routed_to_the_target_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "unrouted")
+            result = dd.canary(binary, profile, {"target": "Canary"})
+            self.assertEqual(result["state"], "failed")
+            self.assertIn("not routed", result["reason"])
+
+    def test_a_refused_owner_control_fails_and_an_invalid_target_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "daimon-gateway"
+            binary.write_text("#!/bin/sh\necho 'Error: socket' >&2\nexit 1\n")
+            binary.chmod(0o700)
+            self.assertEqual(dd.canary(binary, Path(tmp) / "g.toml", {"target": "Canary"})["state"], "failed")
+            self.assertEqual(dd.canary(binary, Path(tmp) / "g.toml", {"target": "#all; rm"})["state"], "failed")
+
+    def test_a_failed_canary_is_a_rollback_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, _ = self.fake(tmp, "silent")
+            release = Path(tmp)
+            gateway = dd.Gateway({"releases": tmp, "repo": tmp, "canary": {"target": "Canary", "timeout_seconds": 0}})
+            watched = []
+            original_watch = dd.watch
+            dd.watch = lambda *a, **k: watched.append(a) or None
+            try:
+                reason, state = gateway.verify_serving(release, release / "receipts", {}, 0)
+            finally:
+                dd.watch = original_watch
+            self.assertTrue(reason.startswith("canary after_selection"), reason)
+            self.assertEqual(state, "failed")
+            self.assertEqual(watched, [], "a failed canary rolls back before the watch")
+            receipt = json.loads((release / "receipts" / "canary-after_selection.json").read_text())
+            self.assertEqual((receipt["state"], receipt["phase"]), ("failed", "after_selection"))
+
+    def test_the_end_of_watch_canary_also_decides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, _ = self.fake(tmp, "visible")
+            release = Path(tmp)
+            gateway = dd.Gateway({"releases": tmp, "repo": tmp, "canary": {"target": "Canary", "timeout_seconds": 0}})
+            original_watch = dd.watch
+
+            def watch(*_args, **_kwargs):
+                (Path(tmp) / "mode").write_text("silent")  # the reply stops arriving during the watch
+                return None
+            dd.watch = watch
+            try:
+                reason, state = gateway.verify_serving(release, release / "receipts", {}, 0)
+            finally:
+                dd.watch = original_watch
+            self.assertTrue(reason.startswith("canary end_of_watch"), reason)
+            self.assertEqual(json.loads((release / "receipts" / "canary-after_selection.json").read_text())["state"],
+                             "verified")
+
+    def test_not_configured_is_recorded_and_does_not_replace_the_watch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp)
+            gateway = dd.Gateway({"releases": tmp, "repo": tmp})
+            original_watch = dd.watch
+            dd.watch = lambda *a, **k: "owner control refused"
+            try:
+                reason, state = gateway.verify_serving(release, release / "receipts", {}, 0)
+            finally:
+                dd.watch = original_watch
+            self.assertEqual((reason, state), ("owner control refused", "not_configured"))
+            self.assertEqual(json.loads((release / "receipts" / "canary-after_selection.json").read_text())["state"],
+                             "not_configured")
+
+    def test_the_canary_worker_echoes_the_nonce_without_a_model(self):
+        import subprocess
+        worker = dd.HERE / "canary_worker.py"
+        packet = {"schema": "s", "inputId": "i", "sessionId": "n", "text": "#Canary canary-" + "a" * 32,
+                  "workspace": "/w"}
+        process = subprocess.Popen([sys.executable, "-B", str(worker)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, text=True)
+        process.stdin.write(json.dumps(packet) + "\n")
+        process.stdin.flush()
+        prepared = json.loads(process.stdout.readline())
+        self.assertEqual((prepared["type"], prepared["nativeSessionId"], prepared["workspace"]),
+                         ("prepare_submission", "n", "/w"))
+        process.stdin.write(json.dumps({"committed": True, "observeAcceptance": True}) + "\n")
+        process.stdin.flush()
+        self.assertEqual(json.loads(process.stdout.readline())["type"], "input_accepted")
+        outcome = json.loads(process.stdout.readline())["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"]), ("completed", "Canary reply canary-" + "a" * 32))
+        self.assertEqual(process.wait(timeout=10), 0)
+        process.stdin.close()
+        process.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()
