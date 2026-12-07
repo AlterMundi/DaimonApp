@@ -3203,6 +3203,36 @@ fn relevance(d: &crate::interaction::Delivery) -> &'static str {
     }
 }
 
+/// Seconds between attempts to publish replies Telegram never received
+/// because no connection could be opened.
+const UNSENT_RETRY_SECONDS: u64 = 5;
+
+/// One pending retry per Gateway for replies that provably never reached an
+/// unreachable Telegram. Each attempt reserves every ready reply again, so a
+/// long outage costs one cheap connection attempt per reply every few seconds
+/// and the replies appear as soon as Telegram is back.
+fn retry_unsent_deliveries(shared: Arc<AppShared>) {
+    static PENDING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let key = Arc::as_ptr(&shared) as usize;
+    {
+        let mut pending = PENDING.lock().expect("retry registry poisoned");
+        if pending.contains(&key) {
+            return;
+        }
+        pending.push(key);
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(UNSENT_RETRY_SECONDS)).await;
+        PENDING
+            .lock()
+            .expect("retry registry poisoned")
+            .retain(|pending| *pending != key);
+        if !shared.shutdown.is_cancelled() && recover_telegram_deliveries(shared).is_err() {
+            tracing::warn!("Known-unsent Telegram result recovery unconfirmed");
+        }
+    });
+}
+
 pub(super) fn recover_telegram_deliveries(shared: Arc<AppShared>) -> Result<()> {
     let Some(cfg) = shared
         .config
@@ -3269,9 +3299,18 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
         } else {
             format!("#{}{}\n\n{}", name, qualification, d.body)
         };
-        let mut last = None;
+        // A reply resumed after a part that provably never left keeps the
+        // receipts of the parts Telegram already acknowledged.
+        let acknowledged = shared
+            .store
+            .interaction_acknowledged_parts(&d.id)
+            .unwrap_or_default();
+        let mut last = acknowledged.last().copied();
         let mut complete = true;
         for (index, part) in split_text(&body, 3000).into_iter().enumerate() {
+            if index < acknowledged.len() {
+                continue;
+            }
             let html = render_markdown_to_html(&part);
             let writer = shared.clone();
             let delivery_id = d.id.clone();
@@ -3311,10 +3350,11 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                 if error.is::<crate::tele_daimon::projection::JsonNotSubmitted>() {
                     return true;
                 }
-                // Telegram answered 429 with retry_after: the part was
-                // definitely not sent. The reserved reply is sent again by
-                // the delivery recovery after the advertised wait.
+                // Telegram answered 429 with retry_after, or no connection to
+                // Telegram could be opened: the part was definitely not sent.
+                // The reserved reply is sent again by the delivery recovery.
                 error.is::<crate::telegram::PublicationRetired>()
+                    || error.is::<crate::telegram::NotSubmitted>()
                     || crate::telegram::telegram_retry_after(error).is_some()
             });
             let retry_after = sent
@@ -3322,12 +3362,11 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                 .err()
                 .and_then(crate::telegram::telegram_retry_after);
             match sent {
-                Err(_)
-                    if index == 0
-                        && known_unsent
+                Err(ref error)
+                    if known_unsent
                         && shared
                             .store
-                            .interaction_first_part_not_submitted(&d.id, human)
+                            .interaction_part_not_submitted(&d.id, human, index as i64)
                             .unwrap_or(false) =>
                 {
                     if let Some(wait) = retry_after {
@@ -3341,6 +3380,10 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                             .await;
                             let _ = recover_telegram_deliveries(shared);
                         });
+                    } else if error.is::<crate::telegram::NotSubmitted>() {
+                        // Telegram is unreachable: try the same reply again
+                        // until it is back, without waiting for a restart.
+                        retry_unsent_deliveries(shared.clone());
                     }
                     return;
                 }

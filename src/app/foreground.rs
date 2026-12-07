@@ -696,6 +696,9 @@ pub(in crate::app) async fn execute_worker(
         child_command.as_std_mut().process_group(0);
         let mut child = child_command.spawn().context("native worker unavailable")?;
         let group = OwnedProcessGroup(child.id().context("Missing native worker process")?);
+        // Recorded beside the journal while it runs, so the next owner can
+        // stop it if this Gateway dies without reaping it.
+        let registration = crate::store::instance_takeover::register_worker_group(group.0);
         let input = child.stdin.take().context("Missing native worker input")?;
         let output = BufReader::new(
             child
@@ -706,7 +709,7 @@ pub(in crate::app) async fn execute_worker(
         (
             Input::Pipe(input),
             Output::Pipe(output),
-            Some((child, group)),
+            Some((child, group, registration)),
         )
     };
     let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
@@ -1538,7 +1541,7 @@ pub(in crate::app) async fn execute_worker(
         );
         match &mut output {
             Output::Pipe(_) => {
-                let (child, _) = local_process
+                let (child, _, _) = local_process
                     .as_mut()
                     .context("Missing owned worker process")?;
                 anyhow::ensure!(
@@ -1615,9 +1618,10 @@ pub(in crate::app) async fn execute_worker(
     {
         tracing::warn!("Resident worker abort remains unconfirmed");
     }
-    if let Some((mut child, group)) = local_process {
+    if let Some((mut child, group, registration)) = local_process {
         drop(group);
         let _ = child.wait().await;
+        drop(registration);
     }
     result
 }
@@ -3673,6 +3677,9 @@ pub(super) async fn run_routed_portable(
 
     #[cfg(target_os = "linux")]
     let mut resident_retirements = Vec::new();
+    // A pipe worker that failed after its native exposure: execute_worker
+    // killed and reaped its whole process group before returning.
+    let mut reaped_exposed_writer = false;
     let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
@@ -4127,6 +4134,7 @@ pub(super) async fn run_routed_portable(
             if session_changed {
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
             }
+            reaped_exposed_writer = exposed && result.is_err() && config.resident_worker.is_none();
             if result.as_ref().is_err_and(|error| error.is::<crate::store::ClaudeGoalResumeUnavailable>()) {
                 return Ok(json!({"phase":"not_submitted","reason":"claude_goal_control_unavailable"}));
             }
@@ -4222,6 +4230,27 @@ pub(super) async fn run_routed_portable(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    // The writer of an uncertain original is provably gone: its original
+    // stays uncertain and is never replayed, and the next distinct original
+    // may resume the same native session instead of waiting for a recovery
+    // that has nothing left to recover.
+    if engine == ForegroundEngine::Claude
+        && reaped_exposed_writer
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+        && crate::interaction::delivery_failure::failed(&outcome)
+    {
+        match store.reconcile_reaped_claude_writer(input, local) {
+            Ok(true) => tracing::info!(
+                local_turn = local,
+                "Exited Claude worker reaped; its uncertain original is kept and the session continues"
+            ),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(local_turn=local, cause=%error, "Exited Claude worker boundary unrecorded")
+            }
+        }
+    }
     if !cancel.is_cancelled()
         && let Some(failure) = super::silence::portable_failure(&outcome)
     {

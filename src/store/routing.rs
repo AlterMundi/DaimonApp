@@ -742,7 +742,8 @@ impl Store {
              JOIN users u ON u.tg_user_id=d.human_id AND u.allowed=1
              WHERE d.human_id=?1 AND d.phase='reserved'
                AND json_extract(d.doc,'$.telegram_publication_selected')=1
-               AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=d.id)
+               AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p
+                              WHERE p.delivery_id=d.id AND p.message_id IS NULL)
                AND (json_type(d.doc,'$.origin.message_id')='integer' OR
                     (?2 AND json_extract(d.doc,'$.origin.chat_id')=?3
                         AND json_extract(d.doc,'$.origin.thread_id')=?4))
@@ -755,12 +756,16 @@ impl Store {
         docs.map(|doc| Ok(serde_json::from_str(&doc?)?)).collect()
     }
 
-    /// Release the first reservation only with evidence that the sender never
-    /// crossed its submission boundary.
-    pub(crate) fn interaction_first_part_not_submitted(
+    /// Release a reservation only with evidence that the sender never
+    /// crossed its submission boundary. The part being sent provably never reached Telegram (a 429 with
+    /// retry_after, or no connection at all). Release that part's reservation
+    /// and keep every earlier part's receipt, so the same reply resumes at
+    /// this part and no acknowledged part is sent twice.
+    pub(crate) fn interaction_part_not_submitted(
         &self,
         id: &str,
         human: i64,
+        part: i64,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -770,26 +775,39 @@ impl Store {
              WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='sending'
                AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3)
                AND message_id IS NULL
-               AND (SELECT count(*) FROM interaction_delivery_parts p WHERE p.delivery_id=?1)=1
+               AND (SELECT count(*) FROM interaction_delivery_parts p WHERE p.delivery_id=?1)=?4+1
+               AND (SELECT count(*) FROM interaction_delivery_parts p WHERE p.delivery_id=?1
+                    AND p.part<?4 AND p.message_id IS NOT NULL)=?4
                AND EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=?1
-                          AND p.part=0 AND p.message_id IS NULL)",
-            params![id, human, self.instance_id],
+                          AND p.part=?4 AND p.message_id IS NULL)",
+            params![id, human, self.instance_id, part],
         )? == 1;
         if changed {
             tx.execute(
-                "DELETE FROM interaction_delivery_parts WHERE delivery_id=?1 AND part=0",
-                [id],
+                "DELETE FROM interaction_delivery_parts WHERE delivery_id=?1 AND part=?2",
+                params![id, part],
             )?;
         }
         tx.commit()?;
         Ok(changed)
     }
 
+    /// Telegram receipts of the parts a resumed reply already published, in order.
+    pub(crate) fn interaction_acknowledged_parts(&self, id: &str) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT message_id FROM interaction_delivery_parts
+             WHERE delivery_id=?1 AND message_id IS NOT NULL ORDER BY part",
+        )?;
+        let rows = stmt.query_map([id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+    }
+
     /// This transaction is the last check before transmission may begin.
     pub fn interaction_begin_delivery(&self, id: &str, human: i64) -> Result<Option<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let raw:Option<String>=tx.query_row("SELECT d.doc FROM interaction_public_deliveries d JOIN users u ON u.tg_user_id=d.human_id WHERE d.id=?1 AND d.human_id=?2 AND u.allowed=1 AND d.phase='reserved' AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3) AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=d.id)",params![id,human,self.instance_id],|r|r.get(0)).optional()?;
+        let raw:Option<String>=tx.query_row("SELECT d.doc FROM interaction_public_deliveries d JOIN users u ON u.tg_user_id=d.human_id WHERE d.id=?1 AND d.human_id=?2 AND u.allowed=1 AND d.phase='reserved' AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3) AND NOT EXISTS(SELECT 1 FROM interaction_delivery_parts p WHERE p.delivery_id=d.id AND p.message_id IS NULL)",params![id,human,self.instance_id],|r|r.get(0)).optional()?;
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -2161,7 +2179,7 @@ mod tests {
         );
         assert!(
             store
-                .interaction_first_part_not_submitted(&selected.id, 100)
+                .interaction_part_not_submitted(&selected.id, 100, 0)
                 .unwrap()
         );
         assert_eq!(ready(), vec![selected.id.clone()]);
@@ -2182,7 +2200,7 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .interaction_first_part_not_submitted(&selected.id, 100)
+                .interaction_part_not_submitted(&selected.id, 100, 0)
                 .unwrap()
         );
         assert!(ready().is_empty());
@@ -2500,10 +2518,7 @@ mod tests {
                     .correction_pending
             );
             if acked && !changed_generation {
-                assert!(
-                    s.interaction_first_part_not_submitted(&later.id, 100)
-                        .unwrap()
-                );
+                assert!(s.interaction_part_not_submitted(&later.id, 100, 0).unwrap());
                 let ready = s
                     .interaction_ready_telegram_deliveries(
                         100,
@@ -2572,6 +2587,54 @@ mod tests {
             )
             .unwrap()
             .is_some()
+        );
+    }
+
+    #[test]
+    fn a_reply_part_telegram_never_received_resumes_without_resending_earlier_parts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let t = target(&s, 7);
+        let a = admit(&s, &t, 1, R::New);
+        let local = accept(&s, &t, &a);
+        let d = reserve(&s, &t, &a, local, "a");
+        assert!(s.interaction_begin_delivery(&d.id, 100).unwrap().is_some());
+        s.interaction_reserve_part(&d.id, 100, 0, "one", "pending")
+            .unwrap()
+            .unwrap();
+        s.interaction_part_receipt(&d.id, 100, 0, 701).unwrap();
+        s.interaction_reserve_part(&d.id, 100, 1, "two", "pending")
+            .unwrap()
+            .unwrap();
+        // Only the part that is still unacknowledged can be released, and only
+        // with every earlier part acknowledged.
+        assert!(!s.interaction_part_not_submitted(&d.id, 100, 0).unwrap());
+        assert!(s.interaction_part_not_submitted(&d.id, 100, 1).unwrap());
+        assert_eq!(
+            s.interaction_delivery(&d.id, 100).unwrap().unwrap().phase,
+            "reserved"
+        );
+        assert_eq!(s.interaction_acknowledged_parts(&d.id).unwrap(), vec![701]);
+        // The same reply is ready again and resumes at the released part.
+        assert!(s.interaction_begin_delivery(&d.id, 100).unwrap().is_some());
+        assert!(
+            s.interaction_reserve_part(&d.id, 100, 0, "one again", "pending")
+                .unwrap()
+                .is_none()
+        );
+        s.interaction_reserve_part(&d.id, 100, 1, "two", "pending")
+            .unwrap()
+            .unwrap();
+        s.interaction_part_receipt(&d.id, 100, 1, 702).unwrap();
+        s.interaction_finish_delivery(&d.id, 100, Some(702))
+            .unwrap();
+        assert_eq!(
+            s.interaction_delivery(&d.id, 100).unwrap().unwrap().phase,
+            "delivered"
+        );
+        assert_eq!(
+            s.interaction_acknowledged_parts(&d.id).unwrap(),
+            vec![701, 702]
         );
     }
 }

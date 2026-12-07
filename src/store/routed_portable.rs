@@ -4098,6 +4098,54 @@ impl Store {
         Ok(())
     }
 
+    /// A pipe worker that exited without a verified outcome after its native
+    /// exposure. Gateway killed and reaped the worker's whole process group
+    /// before this call, so no process of that attempt can write to the native
+    /// session again. The original stays uncertain and is never replayed; the
+    /// recorded boundary only lets the next distinct original resume the same
+    /// native session (as the resident worker's retirement receipts do).
+    pub(crate) fn reconcile_reaped_claude_writer(
+        &self,
+        input: &Instruction,
+        local: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if super::stopping::fenced_on(&tx, input.target)?
+            || super::maintenance_writer_held_on(&tx, input.target)?
+        {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE interaction_instructions AS i
+             SET doc=json_set(doc,
+                 CASE WHEN coalesce(json_extract(doc,'$.native_input_accepted'),0)=1
+                      THEN '$.native_claude_sdk_abort_observed'
+                      ELSE '$.native_claude_collector_abort_boundary' END,
+                 json_object('native',json_extract(doc,'$.native_thread'),'turn',?3,
+                             'attempt',NULL,'proof','process_group_reaped'))
+             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+               AND json_extract(doc,'$.local_turn')=?3
+               AND (coalesce(json_extract(doc,'$.native_input_accepted'),0)=1
+                    OR json_extract(doc,'$.native_turn') IS NULL)
+               AND json_type(doc,'$.native_claude_sdk_abort_observed') IS NULL
+               AND json_type(doc,'$.native_claude_collector_abort_boundary') IS NULL
+               AND json_type(doc,'$.native_claude_resume_fenced') IS NULL
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||?3 AND value=json_quote(?1))
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?4)
+               AND EXISTS(SELECT 1 FROM turns t
+                   WHERE t.id=?3 AND t.session_id=?2 AND t.execution_harness='claude'
+                     AND t.status='failed' AND t.resident_attempt IS NULL
+                     AND t.native_thread_id=json_extract(i.doc,'$.native_thread')
+                     AND t.execution_native_scope IS NOT NULL)
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=?2
+                   AND (t.status='running' OR (t.id>?3 AND t.native_thread_id IS NOT NULL)))",
+            params![input.id, input.target_session, local, self.instance_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_retired_claude(
         &self,
