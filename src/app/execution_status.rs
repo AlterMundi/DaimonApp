@@ -197,7 +197,14 @@ async fn sample_claude_runtime(
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let sample = tokio::time::timeout(Duration::from_secs(12), child.output()).await;
+    // A failover probe verifies the broker's decision slot by slot (at most
+    // seven usage reads within its own bound); a plain reading is one read.
+    let bound = if matches!(target, CapacityTarget::Failover(_)) {
+        60
+    } else {
+        12
+    };
+    let sample = tokio::time::timeout(Duration::from_secs(bound), child.output()).await;
     match sample {
         Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 2048 => {
             serde_json::from_slice::<Value>(&output.stdout).ok()
@@ -353,9 +360,16 @@ pub(super) async fn claude_failover_available(
         CapacityTarget::Failover(native),
     )
     .await;
-    observed["slot"]
-        .as_str()
-        .is_some_and(|slot| !slot.is_empty())
+    // The broker's versioned quota decision chose this slot for a transfer.
+    observed["decision"]["schema"] == "claude-pool-decision/v1"
+        && observed["decision"]["action"] == "transfer"
+        && observed["decision"]["target"] == observed["slot"]
+        && observed["decision"]["revision"]
+            .as_i64()
+            .is_some_and(|revision| revision > 0)
+        && observed["slot"]
+            .as_str()
+            .is_some_and(|slot| !slot.is_empty())
         && observed[field]["available"]
             .as_f64()
             .is_some_and(|n| n > 0.0 && n <= 100.0)
@@ -658,7 +672,14 @@ mod tests {
         // failover slot has room. Each reading names only what was asked for.
         let profile_read = json!({"session":{"available":90,"resets_at":reset}});
         let pinned_read = json!({"session":{"available":0,"resets_at":reset},"slot":"ai001"});
-        let failover_read = json!({"session":{"available":70,"resets_at":reset},"slot":"ai002"});
+        let failover_read = json!({"session":{"available":70,"resets_at":reset},"slot":"ai002",
+            "decision":{"schema":"claude-pool-decision/v1","revision":3,"action":"transfer","target":"ai002"}});
+        // A reading without the broker's decision, or one for another slot, is not a transfer.
+        let undecided = "0f0e6a52-3c38-4f57-9d0a-7b8a1c2d3e4f";
+        let undecided_read = json!({"session":{"available":70,"resets_at":reset},"slot":"ai002"});
+        let other = "1f0e6a52-3c38-4f57-9d0a-7b8a1c2d3e4f";
+        let other_read = json!({"session":{"available":70,"resets_at":reset},"slot":"ai003",
+            "decision":{"schema":"claude-pool-decision/v1","revision":3,"action":"transfer","target":"ai002"}});
         std::fs::write(
             &fixture,
             format!(
@@ -667,6 +688,8 @@ mod tests {
                  --observe-runtime:) printf '%s' '{profile_read}' ;;\n\
                  --observe-runtime:{native}) printf '%s' '{pinned_read}' ;;\n\
                  --observe-failover:{native}) printf '%s' '{failover_read}' ;;\n\
+                 --observe-failover:{undecided}) printf '%s' '{undecided_read}' ;;\n\
+                 --observe-failover:{other}) printf '%s' '{other_read}' ;;\n\
                  *) exit 2 ;;\n\
                  esac\n"
             ),
@@ -695,6 +718,8 @@ mod tests {
             !claude_failover_available(&args, 17, "not-a-session", &profile, "five_hour").await
         );
         assert!(!claude_failover_available(&args, 17, native, "other-profile", "five_hour").await);
+        assert!(!claude_failover_available(&args, 17, undecided, &profile, "five_hour").await);
+        assert!(!claude_failover_available(&args, 17, other, &profile, "five_hour").await);
     }
 
     #[tokio::test]

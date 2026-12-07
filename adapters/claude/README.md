@@ -827,9 +827,12 @@ Gateway topic ID use the normal profile. Remove an entry to restore its
 default on the next turn. The owner can pass the local topic ID after
 `--observe-runtime PROFILE` to read back the resolved Claude Code model.
 A native session ID after the topic ID reads the account of the pool slot
-pinned to that session. `--observe-failover PROFILE TOPIC SESSION` reads the
-slot a resume would fail over to, or returns `{}` when none would be offered.
-Both name the slot, never the account.
+pinned to that session. `--observe-failover PROFILE TOPIC SESSION` verifies
+the pool broker's quota decision for that session. It reads `/usage` on each
+chosen slot and records the reading. It tries at most seven slots until one
+has room in both windows, then returns that reading with `slot` and
+`decision` (schema, revision, action, target). It returns `{}` when no slot
+qualifies. Both name the slot, never the account.
 
 ### Choosing the model and effort from the conversation
 

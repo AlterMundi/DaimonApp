@@ -167,7 +167,13 @@ test('a pooled topic balances, records window usage and resumes its native sessi
         resume: { sessionId: native, scope: moved.first.sessionScope } });
       assert.equal(continued.first.sessionScope, moved.first.sessionScope);
       assert.deepEqual((await exposures()).at(-1), { config: slots[1], resume: native });
-      assert.equal((await pool(root, 'report')).recentTransitions.length, 1);
+      const after = await pool(root, 'report');
+      assert.equal(after.recentTransitions.length, 1);
+      // The move followed the broker's recorded decision and its journal row
+      // reached `resumed` when the session next started on the new slot.
+      assert.deepEqual(after.recentTransfers.map(({ origin, target, step }) => [origin, target, step]),
+        [['ai001', 'ai002', 'resumed']]);
+      assert.ok(after.recentTransfers[0].decision >= 1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -177,7 +183,7 @@ test('quota capacity is read for the pinned pool slot and the failover slot, not
   { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'claude-pool-capacity-'));
     try {
-      const slots = ['ai001', 'ai002'].map(slot => join(root, slot, 'config'));
+      const slots = ['ai001', 'ai002', 'ai003'].map(slot => join(root, slot, 'config'));
       for (const directory of slots) {
         await mkdir(directory, { recursive: true, mode: 0o700 });
         await chmod(join(directory, '..'), 0o700);
@@ -188,15 +194,17 @@ test('quota capacity is read for the pinned pool slot and the failover slot, not
       const cli = join(root, 'claude-fixture');
       const sdk = join(root, 'fixture.mjs');
       const emailOf = 'const emailOf = dir => dir?.includes("/ai001/") ? "a@example.test"'
-        + ' : dir?.includes("/ai002/") ? "b@example.test" : "home@example.test";';
+        + ' : dir?.includes("/ai002/") ? "b@example.test" : dir?.includes("/ai003/") ? "c@example.test"'
+        + ' : "home@example.test";';
       await writeFile(cli, '#!' + process.execPath + '\n' + emailOf + '\n'
         + 'if (process.argv.slice(2).join(" ") !== "auth status") process.exit(2);\n'
         + 'console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty",'
         + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
       // Each account reports its own five-hour usage: the profile account is
-      // idle, the pinned slot is exhausted and the other slot has room.
+      // idle, the pinned slot is exhausted, the broker's first unverified
+      // candidate (ai003) is exhausted too and the last slot has room.
       await writeFile(sdk, emailOf + '\n' + [
-        'const used = { "home@example.test": 0, "a@example.test": 100, "b@example.test": 30 };',
+        'const used = { "home@example.test": 0, "a@example.test": 100, "b@example.test": 30, "c@example.test": 100 };',
         'export function query({ prompt, options }) {',
         '  const email = emailOf(options.env.CLAUDE_CONFIG_DIR);',
         '  const resets = new Date(Date.now() + 3600_000).toISOString();',
@@ -220,6 +228,7 @@ test('quota capacity is read for the pinned pool slot and the failover slot, not
       ].join('\n'));
       const accounts = [
         { slot: 'ai001', email: 'a@example.test', configurationDirectory: slots[0] },
+        { slot: 'ai003', email: 'c@example.test', configurationDirectory: slots[2] },
         { slot: 'ai002', email: 'b@example.test', configurationDirectory: slots[1] },
       ];
       const writePool = async failover => {
@@ -259,13 +268,21 @@ test('quota capacity is read for the pinned pool slot and the failover slot, not
       assert.deepEqual(await observe('--observe-failover', '7', native), {}, 'failover is off');
       await writePool(true);
       const failover = await observe('--observe-failover', '7', native);
+      // The decision first chose ai003 (unknown reading); its own /usage read
+      // showed no room, so the next decision chose ai002, which verified.
       assert.equal(failover.slot, 'ai002');
       assert.equal(failover.session.available, 70);
+      assert.equal(failover.decision.schema, 'claude-pool-decision/v1');
+      assert.equal(failover.decision.action, 'transfer');
+      assert.equal(failover.decision.target, 'ai002');
+      assert.ok(failover.decision.revision >= 2);
       assert.doesNotMatch(JSON.stringify([slotRead, failover]), /example\.test/);
       // Observation commits nothing: the session stays pinned to ai001.
       const report = await pool(root, 'report');
       assert.equal(report.slots.find(slot => slot.slot === 'ai001').pinnedSessions, 1);
       assert.equal(report.recentTransitions.length, 0);
+      assert.equal(report.recentTransfers.length, 0);
+      assert.equal(report.slots.find(slot => slot.slot === 'ai003').state, 'limited');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
