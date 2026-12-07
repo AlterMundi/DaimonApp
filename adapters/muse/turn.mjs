@@ -154,8 +154,26 @@ export async function readSystemPromptAppend(path, runId) {
   return undefined;
 }
 
-function openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend }) {
+/** Host-level MCP server settings: name to { command, args } (stdio). */
+export function validMuseMcpServers(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length <= 4
+    && Object.entries(value).every(([name, server]) => /^[a-z][a-z0-9_]{0,39}$/.test(name)
+      && server !== null && typeof server === 'object' && Object.keys(server).sort().join() === 'args,command'
+      && typeof server.command === 'string' && isAbsolute(server.command)
+      && Array.isArray(server.args) && server.args.length <= 32
+      && [server.command, ...server.args].every(arg => typeof arg === 'string' && arg.length <= 4096
+        && !arg.includes('\0')));
+}
+
+function openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend, mcpServers }) {
   const args = ['serve', '--provider', provider, '--disable-request-user-input'];
+  // Muse 1.4 refuses session-level MCP admission. A host setting applies to
+  // every session this host serves, and each host serves one topic turn.
+  // A trusted workspace connects it; otherwise Muse withholds the server.
+  for (const [name, server] of Object.entries(mcpServers ?? {})) {
+    args.push('-c', `mcpServers.${name}=${JSON.stringify(server)}`);
+  }
   // The highest instruction rank Muse exposes to a client: appended to the
   // provider's base (system) instructions for every run this host serves.
   if (systemPromptAppend !== undefined) {
@@ -179,6 +197,13 @@ function openHost({ binary, cwd, env, provider, model, unrestricted, stop, syste
     const { done, value } = await messages.next();
     if (done || value.jsonrpc !== '2.0') throw new Error('MSP response unconfirmed');
     return value;
+  }
+  /** Send one request whose answer the caller reads from receive(). */
+  async function call(method, params, register) {
+    const id = ++nextId;
+    register(id);
+    await send({ id, method, params });
+    return id;
   }
   async function request(method, params, onEvent = () => {}) {
     const id = ++nextId;
@@ -215,7 +240,7 @@ function openHost({ binary, cwd, env, provider, model, unrestricted, stop, syste
     try { await closed; }
     finally { clearTimeout(cleanup); }
   }
-  return { initialize, request, receive, close };
+  return { initialize, request, receive, call, close };
 }
 
 /** Query the selected subscription on an MSP host without opening a session. */
@@ -271,12 +296,24 @@ function subscriptionLimit(terminal) {
   };
 }
 
-/** Execute a discrete MSP turn only after the caller journals the command and native session. */
+/**
+ * Execute a discrete MSP turn only after the caller journals the command and native session.
+ *
+ * onInputAccepted(sessionId) runs once, at the first native work of the
+ * submitted turn (any item other than the user message). A refusal before
+ * work therefore never reports the original as accepted.
+ *
+ * steers ({ listen(submit) => unsubscribe, onAccepted(id) }) lets the caller
+ * inject a later original into the running native turn through MSP
+ * turn/steer, bound to the exact running turn ID. Muse's accepted answer
+ * names the turn that absorbed the input; that is the native receipt.
+ */
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
   timeoutMs = 90_000, unrestricted = provider === 'meta', systemPromptAppend, leanResume,
+  onInputAccepted, steers, mcpServers,
 }) {
-  if (!COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
+  if ((mcpServers !== undefined && !validMuseMcpServers(mcpServers)) || !COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
     || (systemPromptAppend !== undefined && !validSystemPromptAppend(systemPromptAppend))
     || (leanResume !== undefined && (nativeSessionId === undefined || !validLeanResume(leanResume)))
     || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
@@ -289,15 +326,20 @@ export async function runMuseTurn({
   let selected;
   let exposed = false;
   let reason = 'muse_host_unavailable';
+  // Corrections submitted to the running turn; a refused one is removed.
+  const steerSubmitted = [];
+  const steerReceipt = steers ? () => ({ steerSubmitted: [...steerSubmitted] }) : () => ({});
+  let unsubscribe;
   try {
     stop.throwIfAborted();
     let request;
     let receive;
+    let call;
     // Open a host and verify the effective credential on it. Returns a
     // not_submitted outcome when the selected subscription is not in effect.
     const connect = async () => {
-      host = openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend });
-      ({ request, receive } = host);
+      host = openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend, mcpServers });
+      ({ request, receive, call } = host);
       const hello = await host.initialize();
       if (provider === 'meta') {
         // Usage is optional telemetry. Verify the effective credential on the
@@ -390,7 +432,66 @@ export async function runMuseTurn({
         || !accepted.startedNewTurn || accepted.status !== 'accepted' || accepted.disposition !== 'started') {
       throw new Error('MSP original was not confirmed on an independent native turn');
     }
-    while (terminal?.turnId !== nativeTurn) event(await receive());
+    let inputAccepted = false;
+    const acceptInput = async () => {
+      if (inputAccepted || !onInputAccepted) return;
+      inputAccepted = true;
+      await onInputAccepted(selected);
+    };
+    const steerCalls = new Map();
+    let steerOpen = true;
+    if (steers) {
+      unsubscribe = steers.listen(async ({ id, text: steerText }) => {
+        if (!steerOpen || steerSubmitted.includes(id) || steerSubmitted.length >= 8) return false;
+        const steerCommand = museCommandId();
+        steerSubmitted.push(id);
+        try {
+          await call('turn/steer', {
+            commandId: steerCommand, sessionId: selected, expectedTurnId: nativeTurn,
+            input: [{ type: 'text', text: steerText }],
+          }, rpc => steerCalls.set(rpc, { id, commandId: steerCommand }));
+        } catch {
+          // A failed write cannot prove the host did not read it: unconfirmed.
+        }
+        return true;
+      });
+    }
+    async function handle(packet) {
+      if (typeof packet.method === 'string') {
+        if (Object.hasOwn(packet, 'id')) throw new Error('Unexpected Muse host request');
+        event(packet);
+        if (itemWork) await acceptInput();
+        return;
+      }
+      const steer = steerCalls.get(packet.id);
+      if (!steer) throw new Error('MSP response for an unknown request');
+      steerCalls.delete(packet.id);
+      const result = packet.result;
+      if (!('error' in packet) && result?.commandId === steer.commandId && result.status === 'accepted'
+          && result.turnId === nativeTurn) {
+        // The running turn absorbed the correction: native receipt.
+        await acceptInput();
+        await steers.onAccepted(steer.id);
+      } else if ('error' in packet && !Object.hasOwn(packet, 'result')) {
+        // Muse refuses a steer whose named turn is no longer running.
+        steerSubmitted.splice(steerSubmitted.indexOf(steer.id), 1);
+      }
+      // Any other answer leaves the correction submitted and unconfirmed.
+    }
+    while (terminal?.turnId !== nativeTurn) await handle(await receive());
+    steerOpen = false;
+    unsubscribe?.();
+    unsubscribe = undefined;
+    if (steerCalls.size) {
+      // Read the answers to corrections written just before the terminal.
+      const drain = AbortSignal.any([stop, AbortSignal.timeout(2_000)]);
+      const ended = new Promise(resolve => drain.addEventListener('abort', () => resolve(null), { once: true }));
+      while (steerCalls.size && !drain.aborted) {
+        const packet = await Promise.race([receive().catch(() => null), ended]);
+        if (!packet) break;
+        await handle(packet);
+      }
+    }
     let identity = {};
     if (systemPromptAppend !== undefined) {
       // Report completion only when Muse's own durable record shows this run
@@ -400,7 +501,7 @@ export async function runMuseTurn({
       // Muse records the settings text without its surrounding whitespace;
       // the standing identity file ends with a newline.
       if (loaded === undefined || (loaded !== systemPromptAppend && loaded !== systemPromptAppend.trim())) {
-        return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn };
+        return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn, ...steerReceipt() };
       }
       identity = { standingIdentitySha256: createHash('sha256').update(systemPromptAppend).digest('hex') };
       reason = 'muse_native_result_unconfirmed';
@@ -417,21 +518,22 @@ export async function runMuseTurn({
         || evidence?.refused !== true || evidence.work;
       return {
         phase: 'subscription_limited', reason: 'quota_exhausted', sessionId: selected, commandId, nativeTurn,
-        terminalObserved: true, workObserved, quotaResumeBound: !workObserved, steerSubmitted: [],
-        ...identity, ...leanReceipt, limit: quota,
+        terminalObserved: true, workObserved, quotaResumeBound: !workObserved && !steerSubmitted.length,
+        steerSubmitted: [...steerSubmitted], ...identity, ...leanReceipt, limit: quota,
       };
     }
     if (terminal.terminal !== 'completed' || finalItem?.turnId !== nativeTurn
         || typeof finalItem.text !== 'string' || !finalItem.text.trim()
         || Buffer.byteLength(finalItem.text) > MAX_TEXT) {
-      return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn };
+      return { phase: 'uncertain', reason, sessionId: selected, commandId, nativeTurn, ...steerReceipt() };
     }
     return { phase: 'completed', sessionId: selected, commandId, nativeTurn, text: finalItem.text, ...identity,
-      ...leanReceipt };
+      ...leanReceipt, ...steerReceipt() };
   } catch {
-    return exposed ? { phase: 'uncertain', reason, sessionId: selected, commandId }
+    return exposed ? { phase: 'uncertain', reason, sessionId: selected, commandId, ...steerReceipt() }
       : { phase: 'not_submitted', reason };
   } finally {
+    unsubscribe?.();
     await host?.close();
   }
 }

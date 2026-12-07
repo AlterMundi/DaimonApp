@@ -17,6 +17,7 @@ import { retainedImages } from './images.mjs';
 import { sharedSkill } from './shared-skills.mjs';
 import { validateSessionId } from './turn.mjs';
 import { recallProperties, sharedMemory, validSharedMemory } from './shared-memory.mjs';
+import { HOME_PUBLISHER_SERVER, HOME_PUBLISHER_TOOLS, homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
 
 const GOOSE_SCHEMA = 'daimon-gateway.goose-turn/v1';
 const AGY_SCHEMA = 'daimon-gateway.antigravity-turn/v2';
@@ -302,6 +303,10 @@ async function main(path) {
     }
     if (agy && Object.hasOwn(profile, 'sharedSkillsDirectory')) fields.push('sharedSkillsDirectory');
     if (agy && Object.hasOwn(profile, 'sharedMemory')) fields.push('sharedMemory');
+    if (agy && Object.hasOwn(profile, 'homePublisher')) {
+      fields.push('homePublisher');
+      if (!validHomePublisherSelection(profile.homePublisher)) throw new Error('Invalid Home publisher selection');
+    }
     if (profile && Object.hasOwn(profile, 'selectedMemory')) fields.push('selectedMemory');
     if (profile && Object.hasOwn(profile, 'providerPort')) fields.push('providerPort');
     if (!closed(profile, fields) || !validBinding(profile)
@@ -322,7 +327,9 @@ async function main(path) {
       ...(agy && Object.hasOwn(first ?? {}, 'attachments') ? ['attachments'] : []),
       ...(agy && first?.controller === true ? ['controller'] : []),
       ...(agy && Object.hasOwn(first ?? {}, 'selectedProfile') ? ['selectedProfile'] : []),
-      ...(agy && Object.hasOwn(first ?? {}, 'standingIdentity') ? ['standingIdentity'] : [])])
+      ...(agy && Object.hasOwn(first ?? {}, 'standingIdentity') ? ['standingIdentity'] : []),
+      ...(agy && Object.hasOwn(first ?? {}, 'topicId') ? ['topicId'] : [])])
+        || (first.topicId !== undefined && !/^[1-9][0-9]{0,18}$/.test(first.topicId ?? ''))
         || (first.standingIdentity !== undefined && !validSystemPromptAppend(first.standingIdentity))
         || first.schema !== schema || first.type !== 'start'
         || typeof first.inputId !== 'string' || typeof first.sessionId !== 'string'
@@ -374,6 +381,11 @@ async function main(path) {
       bridge = await controllerBridge(correlation, process.stdout, stop);
       binding.controller = bridge.access;
     }
+    // The topic's scoped Home publisher, while its owner-enrolled grant is current.
+    const homePublisher = agy && first.topicId !== undefined
+      ? await homePublisherRegistration(profile.homePublisher, first.topicId, profile.home) : undefined;
+    const homeTools = homePublisher ? HOME_PUBLISHER_TOOLS.flatMap(name => [...new Set([
+      `mcp_${HOME_PUBLISHER_SERVER}_${name}`, `mcp_${HOME_PUBLISHER_SERVER}_${name.replaceAll('-', '_')}`])]) : [];
     let instructions;
     if (acknowledgement) {
       instructions = '[Read-only acknowledgement requested by Gateway]\n'
@@ -388,6 +400,7 @@ async function main(path) {
         + (developmentTools ? '\nThe current owner profile enables native shell commands and includes the owner’s local executables. Verify tool availability from this turn’s actual command results.' : '')
         + (profile.sharedMemory ? '\nUse dmk_recall when past experience or decisions matter.' : '')
         + (sharedSkillsDirectory ? '\nFor any installed skill or SKILL.md path mentioned in the body instructions, load it with the MCP tool shared_skill using the skill name. Use that tool for skills instead of read_file, shell commands or absolute paths.' : '')
+        + (homePublisher ? '\nTo publish an artifact or link in this topic\u2019s Home, use the home_publisher MCP tools (read, publish, set-visibility).' : '')
         + (bridge ? '\nFor an owned conversation request, use the MCP interaction_controller. If you need the gateway coordination skill, call shared_skill with name daimon-gateway. Then call interaction_controller with operation capabilities and arguments {} to discover current routing.' : '')
         + '\nThe following content block is the current original.';
     }
@@ -432,12 +445,13 @@ async function main(path) {
         },
         allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER, 'mcp_matrix_' + SESSION_GOAL.name] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
           ...(sharedSkillsDirectory ? ['mcp_matrix_' + SKILL] : []),
-          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : [])],
+          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools],
       } : {}),
       mcpServers: [{ name: 'matrix', command: process.execPath,
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],
         env: [{ name: 'DAIMON_OBSERVATION', value: JSON.stringify(binding) }],
-      }],
+      }, ...(homePublisher ? [{ name: HOME_PUBLISHER_SERVER, command: homePublisher.server.command,
+        args: homePublisher.server.args, env: [] }] : [])],
       toolNames: acknowledgement ? ['matrix__' + READ_WORKSPACE]
         : ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])],
       text: first.text,

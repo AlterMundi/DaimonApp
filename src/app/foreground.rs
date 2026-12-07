@@ -24,6 +24,9 @@ pub(super) struct AcpTopicTurn<'a> {
     store_id: Option<&'a str>,
     /// Muse: the owner's context threshold and the seed for a fresh session.
     lean_resume: Option<&'a Value>,
+    /// agy and Muse: the topic, so the worker can register its scoped Home
+    /// publisher (the grant file is named after it).
+    topic_id: Option<i64>,
 }
 
 pub(in crate::app) struct WorkerTurn<'a, 's> {
@@ -834,6 +837,9 @@ pub(in crate::app) async fn execute_worker(
                 && topic.native_session_id.is_some()
             {
                 start["leanResume"] = lean.clone();
+            }
+            if let Some(id) = topic.topic_id {
+                start["topicId"] = json!(id.to_string());
             }
         }
         if let Some(profile) = selected_profile {
@@ -3068,7 +3074,10 @@ pub(super) async fn recover_resident_turn(
                     steer_ready = true;
                 }
             }
-            Some("steer_accepted") if steering && engine == ForegroundEngine::Claude => {
+            Some("steer_accepted")
+                if steering
+                    && matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Muse) =>
+            {
                 let ids = frame["ids"]
                     .as_array()
                     .filter(|ids| {
@@ -3577,8 +3586,10 @@ pub(super) async fn run_routed_portable(
         && (attributed_steer_root
             || (engine == ForegroundEngine::Claude
                 && (human_authored || quota_context.is_some() || own_root))
-            || (matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-                && human_authored)))
+            || (matches!(
+                engine,
+                ForegroundEngine::Qwen | ForegroundEngine::MiniMax | ForegroundEngine::Muse
+            ) && human_authored)))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
@@ -3586,11 +3597,7 @@ pub(super) async fn run_routed_portable(
                 root: input,
                 workspace: session.cwd.as_path(),
                 active: super::ActiveTurnSteerHandle {
-                    harness: match engine {
-                        ForegroundEngine::Qwen => Harness::Qwen,
-                        ForegroundEngine::MiniMax => Harness::MiniMax,
-                        _ => Harness::Claude,
-                    },
+                    harness: engine.harness(),
                     turn_id: local,
                     attributed_root: attributed_steer_root,
                     claude_goal_clear: Default::default(),
@@ -3937,6 +3944,8 @@ pub(super) async fn run_routed_portable(
                         native_session_id: acp_resume.as_deref(),
                         store_id: goose_store,
                         lean_resume: lean_resume.as_ref(),
+                        topic_id: (engine == ForegroundEngine::Muse || config.agy_cli)
+                            .then_some(session.id),
                     }),
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
@@ -3980,8 +3989,10 @@ pub(super) async fn run_routed_portable(
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
-                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
+                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp
+                        || engine == ForegroundEngine::Muse)
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp
+                            || engine == ForegroundEngine::Muse) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
                         shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),

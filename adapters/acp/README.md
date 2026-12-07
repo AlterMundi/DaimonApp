@@ -182,6 +182,15 @@ then that a Conversation reply returns to the same Telegram topic and uses
 the exact native session. It uses the ordinary projection settings and keeps
 the real topic and its history outside the fixture.
 
+## Home publisher in an Antigravity topic
+
+Gateway names the topic in the agy start frame (`topicId`). When the owner
+profile selects `homePublisher` (`command`, `base`, `grants`, as for
+Claude) and `<grants>/<topicId>.json` holds a current grant, the worker adds
+the `home_publisher` stdio MCP server to the native session and allows its
+`read`, `publish` and `set-visibility` tools. Without a grant the session
+opens exactly as before.
+
 ## Declined tools in an Antigravity topic
 
 Antigravity defaults to sandboxed tools. An owner-selected topic profile can set
