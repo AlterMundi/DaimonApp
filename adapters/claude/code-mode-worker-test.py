@@ -2012,8 +2012,8 @@ class ConsoleQuota(unittest.TestCase):
             self.assertFalse(console.quota_waiting(type("Panel", (), {"screen": lambda _: panel})()))
 
     def run_quota_turn(self, scenario, root, native, prior=None, start_extra=None, decide=True,
-                       interrupt=False):
-        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                       interrupt=False, input_id=None):
+        coords = dict(schema=SCHEMA, inputId=input_id or str(uuid4()), sessionId=str(uuid4()))
         child = subprocess.Popen(
             ["/usr/bin/python3", "-B", "-c", QUOTA_HARNESS, str(CONSOLE), root, native, scenario],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
@@ -2113,12 +2113,46 @@ class ConsoleQuota(unittest.TestCase):
             resumed = dict(sessionId=native, type="assistant", message={"model": "claude-fixture", "content": []})
             transcript.write_text(json.dumps(refusal) + "\n" + json.dumps(resumed) + "\n")
             resume = {"resume": {"sessionId": native, "scope": "a" * 64, "quotaBoundary": True}}
-            frames = self.run_quota_turn("before-work", root, native, prior=True, start_extra=resume)
+            input_id = str(uuid4())
+            submitted = dict(sessionId=native, type="user",
+                             message={"role": "user", "content": f"[Gateway original {input_id}]\nwork"})
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in (submitted, refusal, resumed)))
+            frames = self.run_quota_turn("before-work", root, native, prior=True,
+                                         start_extra=resume, input_id=input_id)
             self.assertEqual(frames, [dict(schema=SCHEMA, inputId=frames[0]["inputId"],
                                            sessionId=frames[0]["sessionId"], type="outcome",
                                            outcome={"phase": "not_submitted",
                                                     "reason": "console_native_continued_after_quota"})])
             self.assertFalse((Path(root) / "pasted.txt").exists())
+
+    def test_new_input_after_native_auto_continue_is_submitted_without_the_stale_boundary(self):
+        # Game Mode, 2026-12-06/07: every new input after a quota cut carried the
+        # boundary; the session had continued natively, so each was refused and
+        # the boundary never cleared (176 failed turns).
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            transcript = Path(root) / "transcript.jsonl"
+            refusal = dict(sessionId=native, type="assistant", error="rate_limit",
+                           quotaLimits={"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"},
+                           message={"model": "<synthetic>", "content": []})
+            resumed = dict(sessionId=native, type="assistant", message={"model": "claude-fixture", "content": []})
+            transcript.write_text(json.dumps(refusal) + "\n" + json.dumps(resumed) + "\n")
+            resume = {"resume": {"sessionId": native, "scope": "a" * 64, "quotaBoundary": True}}
+            frames = self.run_quota_turn("before-work", root, native, prior=True, start_extra=resume)
+            self.assertEqual(frames[0]["type"], "prepare_submission")
+            pasted = (Path(root) / "pasted.txt").read_text()
+            self.assertIn("Fixture original", pasted)
+            self.assertNotIn("[Gateway resume context]", pasted)
+
+    def test_native_received_input_reads_the_whole_transcript(self):
+        console = load_console()
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            transcript = Path(root) / "transcript.jsonl"
+            marker = "[Gateway original 11111111-2222-3333-4444-555555555555]"
+            transcript.write_text("x" * 37 + marker + "y" * 50)
+            self.assertTrue(console.native_received_input(transcript, "11111111-2222-3333-4444-555555555555", chunk=16))
+            self.assertFalse(console.native_received_input(transcript, "11111111-2222-3333-4444-555555555556", chunk=16))
+            self.assertFalse(console.native_received_input(Path(root) / "missing", "x"))
 
     def test_only_work_after_the_last_refusal_counts_as_continued(self):
         # Game Mode, 2026-12-06: refusal, hours of work, then a new refusal at

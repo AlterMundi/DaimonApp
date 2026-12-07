@@ -963,6 +963,28 @@ def native_continued_after_quota(transcript, native):
     return continued
 
 
+def native_received_input(transcript, input_id, chunk=4 * 1024 * 1024):
+    """Whether this exact Gateway input already reached the native transcript.
+
+    Every console packet starts with `[Gateway original <inputId>]`, so its
+    presence anywhere in the transcript proves the input was submitted once.
+    """
+    marker = f"[Gateway original {input_id}]".encode()
+    try:
+        with open(transcript, "rb") as stream:
+            tail = b""
+            while True:
+                block = stream.read(chunk)
+                if not block:
+                    return False
+                window = tail + block
+                if marker in window:
+                    return True
+                tail = window[-(len(marker) - 1):]
+    except FileNotFoundError:
+        return False
+
+
 def quota_stopped_agents(transcript):
     """Agent IDs of this session's subagents whose last reply was a quota refusal."""
     folder = transcript.with_suffix("") / "subagents"
@@ -2208,12 +2230,18 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         else:
             refresh_console_config(console, profile)
         ensure_forwarder(console, profile)
-        if quota_resume:
+        if quota_resume and native_continued_after_quota(transcript, native):
             # A living console continues natively at the reset; its forwarder
             # already delivers that reply. Never submit the same work twice.
-            if native_continued_after_quota(transcript, native):
+            if native_received_input(transcript, start["inputId"]):
                 outcome({"phase": "not_submitted", "reason": "console_native_continued_after_quota"})
                 return
+            # A new input that never reached the session is not that work. The
+            # boundary is history once the session worked again: submit it as an
+            # ordinary turn. Refusing it kept the stale boundary forever, since
+            # only a later completed turn clears it (Game Mode, 2026-12-06/07).
+            quota_resume = False
+        if quota_resume:
             if quota_waiting(console) or live_working(console.screen()):
                 outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
                 return
