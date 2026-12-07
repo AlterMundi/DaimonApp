@@ -663,6 +663,9 @@ class Soak:
             if original.fault is None:
                 self.plan.pop(original.key, None)
         if original.fault is None:
+            # Keep only the measures of ordinary originals; a long soak stays small in memory.
+            original.measures = self.latencies(original)
+            original.events = [e for e in events if e['kind'] == 'committed']
             try:
                 (self.events / (original.key + '.jsonl')).unlink()
             except OSError:
@@ -710,6 +713,8 @@ class Soak:
             original.violations.append('no_visible_status_or_reply')
 
     def latencies(self, original):
+        if getattr(original, 'measures', None) is not None and original.complete_visible is not None:
+            return original.measures
         e = {}
         for item in original.events:
             e.setdefault(item['kind'], item['t'])
@@ -1247,7 +1252,8 @@ def parse(argv=None):
     parser.add_argument('--faults', default=','.join(FAULTS), help='comma-separated faults (default: all)')
     parser.add_argument('--max-writes', type=int, default=500_000, help='stop after this many counted writes')
     parser.add_argument('--max-originals', type=int, default=100_000, help='stop after this many originals')
-    parser.add_argument('--max-state-mb', type=float, default=512.0, help='stop when the private state exceeds this size')
+    parser.add_argument('--max-state-mb', type=float, default=1536.0,
+                        help='stop when the private state (journal, logs, two binary copies) exceeds this size')
     parser.add_argument('--log-max-bytes', type=int, default=5 * 2**20, help='rotate each log at this size')
     parser.add_argument('--log-backups', type=int, default=3)
     parser.add_argument('--disk-floor-percent', type=float, default=15.0)

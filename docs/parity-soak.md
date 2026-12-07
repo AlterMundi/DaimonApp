@@ -8,7 +8,7 @@ sustain it"). Standard library only.
 ```sh
 python3 -B scripts/parity_soak.py target/release/telecodex --smoke --report soak.json   # CI, about 2-3 minutes
 python3 -B scripts/parity_soak.py target/release/telecodex --hours 0.5 --report soak.json
-python3 -B scripts/parity_soak.py target/release/telecodex --hours 72 --fault-every 1800 --report soak.json
+python3 -B scripts/parity_soak.py target/release/telecodex --hours 72 --fault-every 1800 --report soak.json   # see "A 72 hour run"
 ```
 
 ## Isolation
@@ -147,3 +147,18 @@ and direct distributions, added first-text p95 and the budget flag), `faults`,
 `invariants`, `steady_state_invariants`, `canary`, `bounds` and `resources`
 (originals, counted writes, Bot API calls by method, Gateway starts, journal,
 state and log bytes, free disk at start and end, `model_calls`: 0).
+
+## A 72 hour run
+
+Measured on a 25 minute human-paced run (four routes, one original per route
+every 20 s, seven faults): about 10 originals per minute, 5 counted writes and
+3.3 fake Bot API writes per original, 7 MB of journal for 249 originals, logs
+far below their rotation size, and about 130 MB for the two binary copies the
+deploy fault uses. Extrapolated (an estimate, not a measurement) to 72 hours:
+about 42,000 originals, about 210,000 counted writes (under the default
+`--max-writes` of 500,000), a journal of roughly 0.6 to 1.2 GB (under the default
+`--max-state-mb` of 1536 together with the binaries), logs capped at
+`2 x log-max-bytes x (log-backups + 1)` (40 MB by default), 145 fault topics with
+`--fault-every 1800` (under `--fault-pool` 150) and zero model calls. The disk
+floor stops the run before the shared filesystem gets tight. Choose a state
+parent on a filesystem with a few GB free.
