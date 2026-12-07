@@ -2270,6 +2270,27 @@ fn telegram_transcription_prompt(source: &SourceInput, i: &Instruction) -> Optio
     })
 }
 
+/// Attributed inputs a running Claude turn takes at its next native boundary:
+/// session requests and results, and a late-originals packet of the paired
+/// human (history a native goal must not keep waiting for hours).
+fn claude_steerable_attributed(channel: &str) -> bool {
+    matches!(
+        channel,
+        "local-session" | "local-session-result" | crate::store::LATE_CHANNEL
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_packet_joins_a_running_claude_turn_instead_of_queueing() {
+    assert!(claude_steerable_attributed(crate::store::LATE_CHANNEL));
+    assert!(claude_steerable_attributed("local-session"));
+    assert!(claude_steerable_attributed("local-session-result"));
+    // Goal continuations and other automatic work still start their own turn.
+    assert!(!claude_steerable_attributed(crate::store::GOAL_CHANNEL));
+    assert!(!claude_steerable_attributed("local-quota-recovery"));
+}
+
 fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> {
     if !dispatch_allowed(&app.shared, &i)? {
         return Ok(());
@@ -2331,11 +2352,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .routed_claude_preserves_quote(&source, i.target)?
             || (attributed
                 && !live_claude_goal_clear
-                && !(claude
-                    && matches!(
-                        source.channel.as_str(),
-                        "local-session" | "local-session-result"
-                    )))
+                && !(claude && claude_steerable_attributed(&source.channel)))
             || forwarded
             || app
                 .shared

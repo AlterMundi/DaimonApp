@@ -207,6 +207,72 @@ fn busy_text(label: &str, phase: &str, work: routing::RunningWork, es: bool) -> 
     format!("#{label}: {text}")
 }
 
+/// "Tu mensaje ya entró en el turno en curso": the visible receipt of a
+/// paired human's original that a running turn took at its next native
+/// boundary while it was executing other work (a native goal round, a late
+/// packet, a delegation), instead of keeping it queued until the turn ends.
+fn steered_text(label: &str, work: routing::RunningWork, es: bool) -> String {
+    let what = running_label(work, es);
+    if es {
+        format!(
+            "#{label}: tu mensaje ya entró en el turno en curso. La sesión seguía ejecutando {what} y lo tomó en la siguiente pausa entre herramientas, sin esperar a que termine."
+        )
+    } else {
+        format!(
+            "#{label}: your message is in the running turn. The session was still running {what} and took it at the next tool boundary, without waiting for it to end."
+        )
+    }
+}
+
+/// The steers among `ids` still waiting for their native receipt. Taken
+/// before a receipt is applied, so a replayed receipt shows nothing twice.
+pub(super) fn steers_awaiting_receipt(shared: &AppShared, human: i64, ids: &[&str]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            shared
+                .store
+                .interaction_instruction(id, human)
+                .ok()
+                .flatten()
+                .is_some_and(|i| i.phase == crate::interaction::TransportPhase::Steering)
+        })
+        .map(|id| (*id).to_owned())
+        .collect()
+}
+
+/// Show the receipt for each paired human original among `ids` that a turn
+/// rooted in other work (or running a native goal) just incorporated.
+pub(super) fn steer_receipts(
+    shared: &Arc<AppShared>,
+    key: SessionKey,
+    human: i64,
+    native_goal: bool,
+    ids: &[String],
+) {
+    let es = spanish(shared);
+    for id in ids {
+        let work = match routing::running_work(shared, key, id, None) {
+            Some(routing::RunningWork::HumanOriginal) if native_goal => {
+                routing::RunningWork::GoalRound
+            }
+            Some(routing::RunningWork::HumanOriginal) | None => continue,
+            Some(work) => work,
+        };
+        let human_original = shared
+            .store
+            .interaction_source(id, human)
+            .is_ok_and(|source| human_channel(&source.channel));
+        if !human_original {
+            continue;
+        }
+        let Ok(Some(instruction)) = shared.store.interaction_instruction(id, human) else {
+            continue;
+        };
+        let text = steered_text(&routing::label(shared, key), work, es);
+        routing::notice(shared.clone(), instruction.origin, text);
+    }
+}
+
 fn status_text(
     shared: &AppShared,
     key: SessionKey,
@@ -384,6 +450,18 @@ pub(super) fn command(app: &App, args: &str) -> Result<Value> {
 mod tests {
     use super::*;
     use routing::RunningWork as W;
+
+    #[test]
+    fn a_message_taken_into_a_running_native_goal_gets_a_visible_receipt() {
+        assert_eq!(
+            steered_text("Game Mode", W::GoalRound, true),
+            "#Game Mode: tu mensaje ya entró en el turno en curso. La sesión seguía ejecutando una ronda de su objetivo y lo tomó en la siguiente pausa entre herramientas, sin esperar a que termine."
+        );
+        assert!(
+            steered_text("Game Mode", W::Other, false)
+                .starts_with("#Game Mode: your message is in the running turn.")
+        );
+    }
 
     #[test]
     fn a_waiting_original_names_what_the_session_is_running() {

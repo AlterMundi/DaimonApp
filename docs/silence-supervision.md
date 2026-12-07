@@ -46,6 +46,25 @@ While a circuit is open:
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
 
+## Messages during a running native goal
+
+A Claude turn can run for hours while a native `/goal` keeps continuing in the
+console. A human original must not wait behind it. Gateway therefore negotiates
+steering for every Claude turn rooted in the paired human's own work: a direct
+original, a late-originals packet, or a goal or rollout continuation authorized
+for that human. A later original from the same human enters that turn as a
+steer. The console pastes it while the native turn runs, and Claude Code takes
+it at the next tool boundary. A late-originals packet of the same human joins
+the same way instead of starting its own turn.
+
+When the native receipt arrives (`steer_accepted`) and the turn was executing
+other work (a goal round, a late packet, a delegation), the human sees one
+receipt in the topic: "tu mensaje ya entró en el turno en curso… sin esperar a
+que termine". A receipt replayed after a Gateway restart shows nothing twice.
+A console turn that did not negotiate steering when it started cannot take a
+steer: its new originals stay queued with the busy status above, and nothing is
+pasted outside the turn protocol.
+
 ## Owner controls
 
 On the local owner socket: `input circuit list` shows open and resolved

@@ -3442,6 +3442,18 @@ impl Store {
                     {
                         paired_host_access_on(&conn, &next)?
                     }
+                    // The paired human's own late-originals packet joins a
+                    // running Claude turn at its next native boundary.
+                    Some(author)
+                        if active
+                            .target_execution
+                            .as_ref()
+                            .is_some_and(|binding| binding.harness == Harness::Claude)
+                            && author["kind"] == super::late_originals::LATE_AUTHOR
+                            && author["authorized_human"].as_i64() == Some(next.human_id) =>
+                    {
+                        true
+                    }
                     Some(_) => false,
                 }
             })

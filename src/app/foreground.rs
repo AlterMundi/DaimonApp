@@ -165,6 +165,33 @@ fn log_stop_order(reason: &str) {
 
 #[cfg(test)]
 #[test]
+fn a_native_goal_turn_of_the_humans_own_work_takes_their_later_originals() {
+    let human = 160;
+    let own = |kind: &str, authorized: i64| json!({"kind": kind, "authorized_human": authorized});
+    // A late packet, a goal or a rollout continuation of this human: steering.
+    for kind in [
+        crate::store::LATE_AUTHOR,
+        "goal_continuation",
+        "rollout_continuation",
+    ] {
+        assert!(paired_own_root(Some(&own(kind, human)), human), "{kind}");
+        // Another human's work never takes this human's originals.
+        assert!(!paired_own_root(Some(&own(kind, 7)), human), "{kind}");
+    }
+    // Session requests and results keep their own attributed-root rules.
+    assert!(!paired_own_root(
+        Some(&own("session_request", human)),
+        human
+    ));
+    assert!(!paired_own_root(
+        Some(&json!({"kind": crate::store::LATE_AUTHOR})),
+        human
+    ));
+    assert!(!paired_own_root(None, human));
+}
+
+#[cfg(test)]
+#[test]
 fn steer_stops_carry_only_an_id_and_a_known_label() {
     let frame = |reason: &str| json!({"schema":"s","inputId":"i","sessionId":"x","type":"steer_stop","id":"c","reason":reason});
     assert_eq!(
@@ -1301,6 +1328,11 @@ pub(in crate::app) async fn execute_worker(
                     );
                     selected.push(id);
                 }
+                let receipts = super::silence::steers_awaiting_receipt(
+                    &adapter.app.shared,
+                    adapter.root.human_id,
+                    &selected,
+                );
                 adapter.app.shared.store.acknowledge_claude_steer(
                     adapter.root,
                     adapter.active.turn_id,
@@ -1323,6 +1355,19 @@ pub(in crate::app) async fn execute_worker(
                 );
                 accepted_steers.extend(selected.into_iter().map(str::to_owned));
                 super::topic_publications::wake(adapter.app.shared.clone(), adapter.root.target);
+                let native_goal = adapter
+                    .active
+                    .claude_goal_clear
+                    .lock()
+                    .expect("goal control mutex poisoned")
+                    .is_some();
+                super::silence::steer_receipts(
+                    &adapter.app.shared,
+                    adapter.root.target,
+                    adapter.root.human_id,
+                    native_goal,
+                    &receipts,
+                );
                 frame = Value::Null;
                 continue;
             }
@@ -1569,6 +1614,20 @@ pub(in crate::app) async fn execute_worker(
         let _ = child.wait().await;
     }
     result
+}
+
+/// The paired human's own session-authored work: a late-originals packet, a
+/// Gateway goal continuation or a rollout continuation authorized for this
+/// human. A Claude turn rooted there (for example a native `/goal` that keeps
+/// running after a late packet) takes the same human's later originals at the
+/// next native boundary instead of keeping them queued behind the goal.
+pub(super) fn paired_own_root(author: Option<&Value>, human: i64) -> bool {
+    author.is_some_and(|value| {
+        matches!(
+            value["kind"].as_str(),
+            Some(crate::store::LATE_AUTHOR | "goal_continuation" | "rollout_continuation")
+        ) && value["authorized_human"].as_i64() == Some(human)
+    })
 }
 
 fn supports_attributed_steering(engine: ForegroundEngine, author: Option<&Value>) -> bool {
@@ -2818,7 +2877,11 @@ pub(super) async fn recover_resident_turn(
         .filter(|workspace| {
             steering
                 && *workspace == session.cwd.as_path()
-                && (human_authored || attributed_root || quota_resume)
+                && (human_authored
+                    || attributed_root
+                    || quota_resume
+                    || (engine == ForegroundEngine::Claude
+                        && paired_own_root(author.as_ref(), input.human_id)))
         })
         .map(|workspace| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -3025,12 +3088,21 @@ pub(super) async fn recover_resident_turn(
                     );
                     accepted.push(id);
                 }
+                let receipts =
+                    super::silence::steers_awaiting_receipt(&app.shared, input.human_id, &accepted);
                 store.acknowledge_claude_steer(input, local, &accepted, Some(cfg.entry()), true)?;
                 if let Some(adapter) = &recovered_steering {
                     super::routing::steers_settled(app, input.target, &adapter.active, &accepted);
                 }
                 accepted_steers.extend(accepted.into_iter().map(str::to_owned));
                 super::topic_publications::wake(app.shared.clone(), input.target);
+                super::silence::steer_receipts(
+                    &app.shared,
+                    input.target,
+                    input.human_id,
+                    goal_condition.is_some(),
+                    &receipts,
+                );
             }
             Some("steer_reply") if steering && engine == ForegroundEngine::Claude => {
                 publish_live_claude_correction(app, input, local, &frame, &accepted_steers)?;
@@ -3499,10 +3571,12 @@ pub(super) async fn run_routed_portable(
             },
         );
     let attributed_steer_root = supports_attributed_steering(engine, author.as_ref());
+    let own_root =
+        engine == ForegroundEngine::Claude && paired_own_root(author.as_ref(), input.human_id);
     let mut steering = (routed_host_access
         && (attributed_steer_root
             || (engine == ForegroundEngine::Claude
-                && (human_authored || quota_context.is_some()))
+                && (human_authored || quota_context.is_some() || own_root))
             || (matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
                 && human_authored)))
         .then(|| {
