@@ -1140,17 +1140,25 @@ pub(super) fn set_topic_cwd(
     workspace_for_topic(app, key, human, None)
 }
 
+/// A worker whose directory is fixed by its own store or profile.
+pub(super) fn topic_workspace_fixed_worker(
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+) -> bool {
+    cfg.portable_route(key).is_some_and(|(engine, worker)| {
+        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
+            || worker.agy_cli
+            || worker.goose_topic_store_id.is_some()
+    })
+}
+
 pub(super) fn topic_workspace_pinned(
     store: &crate::store::Store,
     cfg: &crate::interaction::InteractionConfig,
     key: SessionKey,
     human: i64,
 ) -> Result<bool> {
-    let fixed_worker = cfg.portable_route(key).is_some_and(|(engine, worker)| {
-        matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-            || worker.agy_cli
-            || worker.goose_topic_store_id.is_some()
-    });
+    let fixed_worker = topic_workspace_fixed_worker(cfg, key);
     let pinned_empty_worker = store
         .empty_topic_profile(key, human)?
         .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);

@@ -127,9 +127,15 @@ paired Claude work turn advertises whether its profile pins cwd and includes
 the checkpoint control. An attributed return advertises workspace status
 only. Git checkout creation uses the shell in an authorized work turn, and the
 checkpoint writer validates the result against the workspace claim.
-Changing a present topic's cwd is still a distinct owner operation. A pinned
-Claude topic created with an older shared-directory binding (such as Bridge)
-must keep that binding until exact relocation is qualified. Newly created
+Changing a present topic's cwd is still a distinct owner operation. A Claude
+topic created empty with an older shared-directory binding (such as Bridge) is
+pinned to its worker's configured directory, and the Claude route accepts
+exactly its permanent folder instead. A projectless migration targets that
+folder, so it is that topic's per-topic transition: `prepare` and `commit`
+accept it, select the folder in the topic's console or Code Mode worker
+profile at the commit, and the relocation above resumes the same native
+session there. A repository migration would move such a topic outside its
+folder and stays refused, as do fixed workers. Newly created
 empty Claude topics with a configured permanent root can begin directly in
 their own folder, before a native transcript exists.
 

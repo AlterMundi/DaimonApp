@@ -1069,6 +1069,25 @@ timeout_seconds=5
         if harness == 'claude':
             assert status['intent']['context']['empty_profile'] == {'harness': 'claude'}
             assert j.topic_calls == 1
+            # A Claude topic created with an older shared-directory binding moves
+            # into its own permanent folder through a projectless migration.
+            import sqlite3
+            folder = workspace['conversation_folder']
+            conversation = str(binding['conversation_id'])
+            j.stop()
+            with sqlite3.connect(j.root / 'state.sqlite') as db:
+                db.execute('UPDATE sessions SET cwd=? WHERE thread_id=77', (str(j.root),))
+            j.start()
+            j.wait_control_socket(j.socket)
+            assert j.read('topics', 'workspace', 'status', '77')['result']['working_directory'] == str(j.root)
+            migration = str(uuid.uuid4())
+            prepared = j.read('topics', 'workspace', 'prepare', '77', conversation, migration)['result']
+            assert prepared['state'] == 'prepared', prepared
+            committed = j.read('topics', 'workspace', 'commit', '77', conversation, migration)['result']
+            assert committed['state'] == 'committed', committed
+            moved = j.read('topics', 'workspace', 'status', '77')['result']
+            assert moved['working_directory'] == folder, moved
+            print(f'PASS {label} pinned Claude topic moves into its own folder')
             if not resident:
                 j.admit('/model opus', topic=77)
                 j.wait(lambda: j.has('Model set for the next turns', 77))
