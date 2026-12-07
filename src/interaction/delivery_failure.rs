@@ -1,0 +1,246 @@
+//! Gateway's own account of a delivery step it could not finish.
+//!
+//! A failed turn used to collapse into `Value::Null` and a generic bubble.
+//! Gateway knows more than the human at that point: which stage failed, how
+//! sure it is about native exposure, and what it does next. That account is
+//! kept with the original (`$.gateway_failure`) and drives the human notice
+//! and the owner status. The cause is a coarse class; the raw error text stays
+//! in the local store and is never shown to the human.
+use serde_json::{Value, json};
+
+use super::TransportPhase;
+
+/// Key of the structured failure inside a worker outcome.
+pub(crate) const OUTCOME_KEY: &str = "gatewayFailure";
+const DETAIL_LIMIT: usize = 300;
+
+/// A worker outcome that carries Gateway's account of its own failure in
+/// place of the former `Value::Null`. Every other outcome field stays absent,
+/// so `outcome["phase"]` checks keep their meaning.
+pub(crate) fn outcome(stage: &str, error: &anyhow::Error) -> Value {
+    let detail: String = format!("{error:#}").chars().take(DETAIL_LIMIT).collect();
+    json!({ OUTCOME_KEY: {"stage": stage, "cause": classify(&detail), "detail": detail} })
+}
+
+/// The former null outcome or its structured replacement.
+pub(crate) fn failed(outcome: &Value) -> bool {
+    outcome.is_null() || outcome.get(OUTCOME_KEY).is_some_and(Value::is_object)
+}
+
+/// A coarse, human-safe cause class, or `None` when Gateway does not know.
+/// This reads Gateway's own error text, never model or peer output.
+pub(crate) fn classify(detail: &str) -> Option<&'static str> {
+    let text = detail.to_ascii_lowercase();
+    let has = |needle: &str| text.contains(needle);
+    Some(if has("cancelled") || has("canceled") || has("shutdown") {
+        "gateway_restart"
+    } else if has("timed out") || has("timeout") || has("deadline") || has("elapsed") {
+        "timeout"
+    } else if has("authenticat") || has("signed body") || has("integrity") {
+        "body_authentication"
+    } else if has("changed") {
+        "selection_changed"
+    } else if has("broken pipe")
+        || has("spawn")
+        || has("exited")
+        || has("closed")
+        || has("eof")
+        || has("connection")
+        || has("no such file")
+    {
+        "worker_process"
+    } else {
+        return None;
+    })
+}
+
+/// How sure Gateway is about the original's native exposure at the failure.
+pub(crate) fn certainty(phase: TransportPhase, accepted: bool) -> &'static str {
+    match phase {
+        _ if accepted => "accepted",
+        TransportPhase::Queued | TransportPhase::RetainedUnsent => "not_submitted",
+        TransportPhase::Accepted => "accepted",
+        TransportPhase::Rejected => "refused_before_work",
+        TransportPhase::Cancelled => "cancelled",
+        TransportPhase::Submitting | TransportPhase::Steering | TransportPhase::Uncertain => {
+            "possibly_submitted"
+        }
+    }
+}
+
+/// The retained record: stage, cause when known, certainty and the local
+/// detail. The next action is derived from the current phase when it is read.
+pub(crate) fn record(
+    stage: &str,
+    cause: Option<&str>,
+    detail: &str,
+    phase: TransportPhase,
+    accepted: bool,
+    local_turn: Option<i64>,
+) -> Value {
+    json!({
+        "stage": stage,
+        "cause": cause,
+        "certainty": certainty(phase, accepted),
+        "local_turn": local_turn,
+        "detail": detail.chars().take(DETAIL_LIMIT).collect::<String>(),
+        "at": chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// What Gateway does next for one original, from its current receipts.
+pub(crate) fn next_action(
+    phase: &str,
+    accepted: bool,
+    preparation_failure: Option<&str>,
+    late: bool,
+    publication: &str,
+) -> &'static str {
+    match phase {
+        _ if late => "delivered_as_late_context",
+        "retained_unsent" if preparation_failure == Some("claude_resume_session_missing") => {
+            "human_selects_new_session"
+        }
+        "retained_unsent" => "gateway_redelivers_automatically",
+        "queued" | "submitting" | "steering" => "in_progress",
+        "accepted" | "uncertain" if publication == "published" => "none",
+        "accepted" | "uncertain" if publication == "uncertain" => {
+            "publication_uncertain_not_repeated"
+        }
+        "accepted" | "uncertain" if publication == "partial" => "publish_remaining_parts",
+        "accepted" => "publish_pending_reply",
+        "uncertain" if accepted => "recover_native_reply_without_replay",
+        "uncertain" => "kept_uncertain_never_replayed",
+        "rejected" => "held_until_provider_capacity",
+        "cancelled" => "none",
+        _ => "inspect",
+    }
+}
+
+/// The plain notice for a human original whose turn failed. One sentence on
+/// what happened, one on what Gateway does; never internal detail.
+pub(crate) fn human_text(
+    spanish: bool,
+    topic: &str,
+    certainty: &str,
+    cause: Option<&str>,
+    redelivers: bool,
+) -> String {
+    let because = |es: bool| -> &'static str {
+        match (cause, es) {
+            (Some("gateway_restart"), true) => " (Gateway se reinició)",
+            (Some("gateway_restart"), false) => " (Gateway restarted)",
+            (Some("timeout"), true) => " (la sesión no respondió a tiempo)",
+            (Some("timeout"), false) => " (the session did not answer in time)",
+            (Some("body_authentication"), true) => {
+                " (no se pudo verificar la identidad del cuerpo)"
+            }
+            (Some("body_authentication"), false) => " (the body identity could not be verified)",
+            (Some("selection_changed"), true) => " (cambió la sesión o la configuración del topic)",
+            (Some("selection_changed"), false) => " (the topic's session or settings changed)",
+            (Some("worker_process"), true) => " (se cortó el proceso de la sesión)",
+            (Some("worker_process"), false) => " (the session process stopped)",
+            _ => "",
+        }
+    };
+    let cause = because(spanish);
+    match (certainty, spanish) {
+        ("not_submitted", true) if redelivers => format!(
+            "#{topic}: tu mensaje quedó guardado y todavía no llegó a la sesión{cause}. Gateway lo entrega solo apenas la sesión pueda recibirlo. No hace falta que lo reenvíes."
+        ),
+        ("not_submitted", false) if redelivers => format!(
+            "#{topic}: your message is saved and has not reached the session yet{cause}. Gateway delivers it by itself as soon as the session can take it. There is no need to resend it."
+        ),
+        ("not_submitted", true) => format!(
+            "#{topic}: tu mensaje quedó guardado y no llegó a la sesión{cause}. La entrega automática está desactivada; hace falta reintentarlo desde el control del dueño."
+        ),
+        ("not_submitted", false) => format!(
+            "#{topic}: your message is saved and did not reach the session{cause}. Automatic delivery is disabled; the owner control can retry it."
+        ),
+        ("accepted", true) => format!(
+            "#{topic}: la sesión recibió tu mensaje, pero Gateway perdió el seguimiento del turno{cause}. No lo reenvío para no duplicar efectos; si la sesión dejó una respuesta, la recupero y la publico acá."
+        ),
+        ("accepted", false) => format!(
+            "#{topic}: the session received your message, but Gateway lost track of the turn{cause}. It is not resent, to avoid duplicate effects; if the session left a reply, Gateway recovers it and posts it here."
+        ),
+        (_, true) => format!(
+            "#{topic}: no puedo confirmar si la sesión recibió tu mensaje{cause}. No lo reenvío para no duplicar efectos. Tu mensaje quedó guardado."
+        ),
+        (_, false) => format!(
+            "#{topic}: Gateway cannot confirm whether the session received your message{cause}. It is not resent, to avoid duplicate effects. Your message is saved."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_outcome_keeps_phase_checks_and_classifies_the_cause() {
+        let error = anyhow::anyhow!("Routed worker cancelled");
+        let value = outcome("native_turn", &error);
+        assert!(failed(&value));
+        assert!(failed(&Value::Null));
+        assert!(!failed(&json!({"phase":"completed"})));
+        assert!(value["phase"].is_null());
+        assert_eq!(value[OUTCOME_KEY]["cause"], "gateway_restart");
+        assert_eq!(classify("worker timed out after 30s"), Some("timeout"));
+        assert_eq!(
+            classify("Selected topic session changed"),
+            Some("selection_changed")
+        );
+        assert_eq!(classify("something odd"), None);
+        let long = anyhow::anyhow!("x".repeat(2000));
+        assert_eq!(
+            outcome("native_turn", &long)[OUTCOME_KEY]["detail"]
+                .as_str()
+                .unwrap()
+                .len(),
+            DETAIL_LIMIT
+        );
+    }
+
+    #[test]
+    fn certainty_follows_the_native_exposure_receipt() {
+        use TransportPhase as P;
+        assert_eq!(certainty(P::Queued, false), "not_submitted");
+        assert_eq!(certainty(P::Submitting, false), "possibly_submitted");
+        assert_eq!(certainty(P::Submitting, true), "accepted");
+        assert_eq!(certainty(P::Uncertain, true), "accepted");
+        assert_eq!(
+            next_action("retained_unsent", false, None, false, "not_started"),
+            "gateway_redelivers_automatically"
+        );
+        assert_eq!(
+            next_action("uncertain", true, None, false, "pending"),
+            "recover_native_reply_without_replay"
+        );
+        assert_eq!(
+            next_action("uncertain", false, None, false, "not_started"),
+            "kept_uncertain_never_replayed"
+        );
+        assert_eq!(
+            next_action("accepted", true, None, false, "partial"),
+            "publish_remaining_parts"
+        );
+        assert_eq!(
+            next_action("accepted", true, None, false, "published"),
+            "none"
+        );
+    }
+
+    #[test]
+    fn human_text_names_what_happens_next_without_internal_detail() {
+        let text = human_text(true, "Diseño", "accepted", Some("worker_process"), true);
+        assert!(text.contains("No lo reenvío"), "{text}");
+        assert!(!text.contains("/interaction"));
+        let text = human_text(false, "Design", "not_submitted", None, true);
+        assert!(text.contains("delivers it by itself"), "{text}");
+        let text = human_text(true, "Diseño", "possibly_submitted", Some("timeout"), true);
+        assert!(
+            text.contains("no puedo confirmar") && text.contains("a tiempo"),
+            "{text}"
+        );
+    }
+}

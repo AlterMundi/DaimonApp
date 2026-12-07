@@ -458,7 +458,7 @@ def publication_recovery(binary):
         j.drop_result = True
         j.answer(8, 'Lost receipt result')
         j.wait(lambda: j.row('SELECT phase FROM interaction_deliveries') == [('uncertain',)])
-        j.wait(lambda: j.has('result transmission is unconfirmed', 1))
+        j.wait(lambda: j.has('did not confirm part of the reply', 1))
         delivery = j.row('SELECT id FROM interaction_deliveries')[0][0]
         j.stop()
         j.start()

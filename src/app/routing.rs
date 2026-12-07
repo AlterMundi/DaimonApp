@@ -2891,22 +2891,84 @@ pub(super) fn finished(shared: &Arc<AppShared>, key: SessionKey, root: &str, hum
 pub(super) fn failure(shared: Arc<AppShared>, root: &str, human: i64, error: &str) {
     if let Ok(Some(i)) = shared.store.interaction_instruction(root, human) {
         let _ = shared.store.interaction_unfinished(root, human);
+        // The account is retained for every original, also session-authored
+        // ones; only a human original gets the visible notice.
+        let record = shared
+            .store
+            .original_delivery_record_failure(root, human, "dispatch", error)
+            .ok()
+            .flatten();
         if !matches!(shared.store.interaction_author(root, human), Ok(None)) {
             return;
         }
-        let message = if error.contains("cancelled") {
-            format!(
-                "#{}: turn interrupted. Completed effects remain; goal/child state is separate.",
-                label(&shared, i.target)
-            )
-        } else {
-            format!(
-                "#{} could not finish. The input and any uncertain outcome are retained. Use /interaction to inspect it.",
-                label(&shared, i.target)
-            )
+        if error.contains("cancelled") {
+            notice(
+                shared.clone(),
+                i.origin,
+                format!(
+                    "#{}: turn interrupted. Completed effects remain; goal/child state is separate.",
+                    label(&shared, i.target)
+                ),
+            );
+            return;
+        }
+        let Some(record) = record else {
+            return;
         };
-        notice(shared, i.origin, message);
+        let current = shared
+            .store
+            .interaction_instruction(root, human)
+            .ok()
+            .flatten()
+            .unwrap_or(i);
+        notice_delivery_failure(shared, &current, &record);
     }
+}
+
+/// Tell the human, once per original and certainty, what happened to a turn
+/// Gateway could not finish and what it does next. Replaces the generic
+/// bubble that sent the human to /interaction.
+pub(super) fn notice_delivery_failure(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    record: &serde_json::Value,
+) {
+    let certainty = record["certainty"].as_str().unwrap_or("possibly_submitted");
+    let key = format!("delivery_failure_notice:{}:{certainty}", input.id);
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let spanish = matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    );
+    let redelivers = shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| cfg.original_delivery.enabled);
+    let text = crate::interaction::delivery_failure::human_text(
+        spanish,
+        &label(&shared, input.target),
+        certainty,
+        record["cause"].as_str(),
+        redelivers,
+    );
+    notice_when(
+        shared,
+        input.origin.clone(),
+        text,
+        Some(ExpectedNotice {
+            instruction: input.id.clone(),
+            human: input.human_id,
+            phase: input.phase,
+            failure: None,
+        }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3157,10 +3219,18 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
             notice(
                 shared.clone(),
                 d.origin,
-                format!(
-                    "#{} result transmission is unconfirmed. The original answer and transmission history are retained. Inspect with /interaction result {}. It was not replayed.",
-                    name, d.id
-                ),
+                if matches!(
+                    shared.config.telegram.human_request_language,
+                    crate::config::HumanRequestLanguage::Es
+                ) {
+                    format!(
+                        "#{name}: Telegram no confirmó una parte de la respuesta, así que puede estar incompleta. No la repito para no duplicarla; la respuesta completa quedó guardada en la sesión."
+                    )
+                } else {
+                    format!(
+                        "#{name}: Telegram did not confirm part of the reply, so it may be incomplete. It is not repeated, to avoid a duplicate; the complete reply is kept in the session."
+                    )
+                },
             );
         }
     });

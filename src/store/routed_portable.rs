@@ -4822,6 +4822,27 @@ impl Store {
                 }
             }
         }
+        // Gateway's own account of a turn it could not finish: the stage and
+        // certainty come from the exposure receipt this transaction reads.
+        if let Some(failure) = outcome.get(crate::interaction::delivery_failure::OUTCOME_KEY) {
+            let stage = match current.phase {
+                Phase::Queued => "preparation",
+                _ if current.native_input_accepted => "native_turn",
+                _ => "native_submission",
+            };
+            let record = crate::interaction::delivery_failure::record(
+                stage,
+                failure["cause"].as_str(),
+                failure["detail"].as_str().unwrap_or_default(),
+                current.phase,
+                current.native_input_accepted,
+                Some(local),
+            );
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
+                params![input.id, record.to_string()],
+            )?;
+        }
         if current.phase == Phase::Queued {
             let reason = match outcome["reason"].as_str() {
                 Some(
@@ -4841,7 +4862,9 @@ impl Store {
                     | "console_permission_waiting"
                     | "console_workspace_busy"),
                 ) => Some(reason),
-                _ if outcome.is_null() => Some("adapter_preparation_failed"),
+                _ if crate::interaction::delivery_failure::failed(outcome) => {
+                    Some("adapter_preparation_failed")
+                }
                 _ => None,
             };
             if let Some(reason) = reason {

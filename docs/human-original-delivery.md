@@ -74,6 +74,40 @@ queue path and arrives at the next turn boundary.
 **Goals.** Delivery never changes goal state. An original sent while a goal is
 paused is delivered as ordinary input and the goal stays paused.
 
+**Publication proof is per original.** `input delivery` reports
+`published` only when an answer that belongs to this original has every part
+acknowledged at its destination: a reply delivery through one of the
+original's own requests (and, when the result names what it covered, naming
+this original), or a topic answer of the original's own native turn. The
+echoed input, notices, quota and control messages, another original's reply
+and a different native turn are listed as receipts but never prove delivery.
+A partly acknowledged answer is `partial`; one with a lost acknowledgement is
+`uncertain`. The status also carries `next_action`.
+
+**Gateway's own failures.** A turn that fails inside Gateway no longer
+collapses into a null outcome and a generic bubble. Gateway retains
+`$.gateway_failure` with the failed stage (`preparation`,
+`native_submission`, `native_turn` or `dispatch`), a coarse cause when it
+knows one, and its certainty about native exposure read from the receipts in
+the same transaction (`not_submitted`, `possibly_submitted`, `accepted`).
+The human gets one plain notice per original and certainty that says what
+happened and what Gateway does next; the raw error stays local.
+
+| Last reliable evidence | Automatic action |
+|---|---|
+| Known unsent (`not_submitted`) | The delivery loop redelivers the same original. |
+| Accepted, turn lost | The loop reattaches the Claude collector: it reads the exact native terminal receipt and publishes the reply, on its own 15 s to 10 min schedule (`collector_recovery`). It never resubmits. |
+| Possibly submitted | Kept uncertain and visible; never replayed. |
+| Reply part with a lost acknowledgement | Kept uncertain; never repeated. |
+
+**Console replies outside a Gateway turn.** The console forwarder advances
+its cursor past a reply only after Gateway accepted every part. A refused or
+unreachable post keeps the reply pending (also across a forwarder restart or a
+Gateway turn that starts meanwhile) and retries with a bounded backoff;
+Gateway deduplicates by source, so a retry after a lost acknowledgement
+publishes once. A reply longer than one console output goes whole, as ordered
+parts with stable derived sources, instead of being cut at 4000 characters.
+
 **Publication.** A reply part that Telegram definitely refused with 429
 `retry_after` was not sent. Gateway returns the reply to `reserved` and
 projects it again after the advertised wait. A lost response after a possible
@@ -153,7 +187,11 @@ their original UTC capture time.
   - all accounts exhausted;
   - a voice original;
   - a busy receiver (no interruption);
-  - a definite 429 on the reply.
+  - a definite 429 on the reply;
+  - a multipart reply whose second part's acknowledgement is lost (stays
+    `uncertain`, the part is never repeated);
+  - a worker that dies after the native write, before its outcome (retained
+    with its certainty, one explanatory notice, never replayed).
 - `tests/late_originals_io.py` drives the real binary: a pre-activation
   backlog delivered by the owner command as one packet (header contract,
   capture order, receipts, idempotent), a live original retained past the
@@ -163,5 +201,12 @@ their original UTC capture time.
   submission happens exactly once.
 - Rust tests:
   - `store::original_delivery`: candidate selection, capture order, cutoff,
-    backoff and the three-stage status;
+    backoff and the three-stage status; Gateway failure before and after the
+    native write (certainty, redelivery, collector reattachment); per-original
+    publication proof (echo, notice, another original, another native turn,
+    partial and lost acknowledgement);
+  - `interaction::delivery_failure`: cause classes, certainty and the human
+    notice text;
+- `adapters/claude/console-forwarder-test.py`: refused post, lost
+  acknowledgement, pending reply across a turn and a restart, multipart reply.
   - `terminated_writer_proof_requires_its_own_frames_and_acceptance`.
