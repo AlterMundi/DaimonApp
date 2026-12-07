@@ -50,6 +50,21 @@ SUBAGENT_SCALE = .1
 BURN_WINDOW_SECONDS = 3600
 # A session does not move early again within this interval.
 PROACTIVE_INTERVAL_SECONDS = 15 * 60
+# The one quota decision the broker emits for a session whose pinned slot
+# cannot serve it. Gateway and both workers consume this document; its schema
+# changes only with a new version.
+DECISION_SCHEMA = "claude-pool-decision/v1"
+# A slot whose latest provider reading is older than this, or that was never
+# observed, has unknown capacity: a decision marks it for verification.
+FRESH_READING_SECONDS = 15 * 60
+# Candidate verdicts, in the order a decision prefers them.
+VERDICTS = ("viable", "unverified", "invalid_login", "limited", "expired")
+# Durable transfer journal. A move is recorded before the writer retires; each
+# later step advances the same row, so a crash at any step is visible and the
+# next decision starts from the exact state the pin and transcripts show.
+# The transcript copy and the pin move are one host transaction (`committed`).
+TRANSFER_STEPS = ("decided", "writer_retired", "committed", "resumed")
+TRANSFER_ENDS = ("refused", "interrupted")
 
 
 def private_directory(value):
@@ -169,6 +184,11 @@ def database(pool):
             CREATE TABLE IF NOT EXISTS console_handoffs(
                 native TEXT PRIMARY KEY, transition INTEGER NOT NULL, profile_scope TEXT NOT NULL,
                 previous_scope TEXT NOT NULL, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS decisions(native TEXT NOT NULL, revision INTEGER NOT NULL,
+                doc TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(native, revision));
+            CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY, native TEXT NOT NULL,
+                decision INTEGER, origin TEXT NOT NULL, target TEXT NOT NULL, step TEXT NOT NULL,
+                detail TEXT, transition INTEGER, started INTEGER NOT NULL, updated INTEGER NOT NULL);
         """)
     except Exception:
         db.close()
@@ -389,6 +409,165 @@ def previous_sdk_scope(db, native, pin, requested):
     return {"previousScope": requested} if matched else {}
 
 
+def reading_known(db, email, now):
+    """Whether the slot has a provider reading recent enough to rely on."""
+    latest = db.execute("SELECT max(observed) FROM usage WHERE email=?", (email,)).fetchone()[0]
+    return latest is not None and latest >= now - FRESH_READING_SECONDS
+
+
+def assess(db, pool, account, now, limits, authenticate, home, workspace):
+    """One candidate's verdict for a quota decision (see VERDICTS)."""
+    email = account["email"]
+    if not eligible(account, now, fresh=True):
+        return "expired"
+    if email in limits or headroom(db, email, now) <= 0:
+        return "limited"
+    if account["configurationDirectory"] is None or not authenticate(pool["binary"], account, home, workspace):
+        return "invalid_login"
+    return "viable" if reading_known(db, email, now) else "unverified"
+
+
+def interrupt_transfers_on(db, native, now):
+    """A transfer row left before `committed` belongs to a writer that died.
+
+    Its pin never moved (the pin and `committed` change in one transaction),
+    so the origin copy is still the session's history. The row is closed as
+    interrupted at the step it reached; a new decision starts the move again.
+    """
+    db.execute("""UPDATE transfers SET step='interrupted', detail=step, updated=?
+                  WHERE native=? AND step IN ('decided','writer_retired')""", (now, native))
+
+
+def decide_on(db, pool, native, now, *, home, workspace, authenticate, pinned_email, pinned_state):
+    """The broker's versioned quota decision for one session, recorded durably.
+
+    Candidates are tried in rank order until one is viable or all authorized
+    slots are exhausted. A slot with an unknown or stale reading is not
+    trusted as free: it is chosen only when no verified slot exists, and the
+    decision says `verify` so a caller with a usage reader confirms it first.
+    """
+    accounts = {a["email"]: a for a in pool["accounts"]}
+    interrupt_transfers_on(db, native, now)
+    limits = dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
+    ordered, _ = ranked(db, pool, now, exclude={pinned_email}, fresh=True)
+    ranked_emails = {a["email"] for a in ordered}
+    # Slots with a recent reading first, each group in rank order; logins are
+    # checked in that order until one candidate is usable.
+    order = sorted(range(len(ordered)), key=lambda i: (not reading_known(db, ordered[i]["email"], now), i))
+    candidates, target, verify = [], None, False
+    for index in order:
+        account = ordered[index]
+        verdict = assess(db, pool, account, now, limits, authenticate, home, workspace)
+        candidates.append({"slot": account["slot"], "verdict": verdict})
+        if verdict in ("viable", "unverified"):
+            target, verify = account, verdict == "unverified"
+            break
+    for account in pool["accounts"]:
+        if account["email"] != pinned_email and account["email"] not in ranked_emails:
+            verdict = "expired" if not eligible(account, now, fresh=True) else "limited"
+            candidates.append({"slot": account["slot"], "verdict": verdict})
+    origin = accounts.get(pinned_email)
+    doc = {"schema": DECISION_SCHEMA, "native": native, "at": now,
+           "pinned": origin["slot"] if origin else None, "pinnedState": pinned_state,
+           "candidates": candidates}
+    if not pool.get("failover"):
+        doc["action"] = "failover_off"
+    elif target is not None:
+        doc.update(action="transfer", target=target["slot"], verify=verify)
+    else:
+        doc["action"] = "wait"
+        resets = [resets for email, resets in limits.items() if email in accounts]
+        if resets:
+            doc["resetsAt"] = min(resets)
+    previous = db.execute("SELECT max(revision) FROM decisions WHERE native=?", (native,)).fetchone()[0]
+    doc["revision"] = (previous or 0) + 1
+    db.execute("INSERT INTO decisions VALUES(?,?,?,?)", (native, doc["revision"], json.dumps(doc), now))
+    db.execute("""DELETE FROM decisions WHERE native=? AND revision NOT IN
+                  (SELECT revision FROM decisions WHERE native=? ORDER BY revision DESC LIMIT 16)""",
+               (native, native))
+    return doc
+
+
+def pinned_state(account, limited, now):
+    if account is None:
+        return "unknown_slot"
+    if account.get("expiresAt", float("inf")) <= now:
+        return "expired"
+    return "limited" if limited else "invalid_login"
+
+
+def latest_decision(db, native):
+    row = db.execute("SELECT doc FROM decisions WHERE native=? ORDER BY revision DESC LIMIT 1",
+                     (native,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def decision(pool, *, native, home, workspace, original, now=None, authenticate=verified):
+    """Decide (and record) where a session goes when its pinned slot cannot serve it.
+
+    A usable pinned slot gives `continue` without recording anything.
+    """
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    accounts = {a["email"]: a for a in named(pool)["accounts"]}
+    with Transaction(pool) as db:
+        pin = db.execute("SELECT email,config,binary FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is None:
+            pin = original["email"], original["configurationDirectory"], original["binary"]
+        email, config, binary = pin
+        account = accounts.get(email)
+        limited = db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
+        if (account is not None and not limited and account.get("expiresAt", float("inf")) > now
+                and authenticate(binary, {"email": email, "configurationDirectory": config}, home, workspace)):
+            return {"schema": DECISION_SCHEMA, "native": native, "at": now, "pinned": account["slot"],
+                    "pinnedState": "usable", "action": "continue"}
+        return decide_on(db, pool, native, now, home=home, workspace=workspace, authenticate=authenticate,
+                         pinned_email=email, pinned_state=pinned_state(account, limited, now))
+
+
+def begin_transfer(pool, *, native, decision, origin, target, now=None):
+    """Record a move before its writer retires; returns the transfer row id.
+
+    Only the latest recorded decision for this session may start a move, and
+    only toward the slot it chose.
+    """
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        latest = latest_decision(db, native)
+        if (latest is None or latest["revision"] != decision or latest.get("action") != "transfer"
+                or latest.get("target") != target or latest.get("pinned") != origin):
+            return None
+        interrupt_transfers_on(db, native, now)
+        return db.execute("""INSERT INTO transfers(native,decision,origin,target,step,started,updated)
+                             VALUES(?,?,?,?,'decided',?,?)""",
+                          (native, decision, origin, target, now, now)).lastrowid
+
+
+def transfer_step(pool, transfer, step, detail=None, now=None):
+    """Advance a transfer row; a closed row never reopens."""
+    if step not in TRANSFER_STEPS + TRANSFER_ENDS:
+        raise ValueError("Unknown transfer step")
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        return db.execute("""UPDATE transfers SET step=?, detail=coalesce(?,detail), updated=?
+                             WHERE id=? AND step NOT IN ('committed','resumed','refused','interrupted')""",
+                          (step, detail, now, transfer)).rowcount == 1
+
+
+def transfer_history(pool, native=None, limit=20):
+    """Recent transfers by slot name: the journal an operator or a test reads."""
+    with closing(database(pool)) as db:
+        rows = db.execute("""SELECT id,native,decision,origin,target,step,detail,transition,started,updated
+                             FROM transfers WHERE ?1 IS NULL OR native=?1 ORDER BY id DESC LIMIT ?2""",
+                          (native, limit)).fetchall()
+    keys = ("id", "native", "decision", "origin", "target", "step", "detail", "transition", "started", "updated")
+    return [dict(zip(keys, row)) for row in rows]
+
+
+
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
                    authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0):
     if str(UUID(native)) != native:
@@ -434,6 +613,9 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                     and authenticate(binary, effective, home, workspace):
                 # Persist legacy identity too. A later profile edit cannot move it.
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
+                # The session now starts on the slot a committed transfer chose.
+                db.execute("""UPDATE transfers SET step='resumed', updated=? WHERE native=? AND step='committed'
+                              AND target=?""", (now, native, account["slot"]))
                 current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
                 room = round(100 * headroom(db, email, now))
                 if (pool.get("failover") and allowHandoff and allowProactive and resumed
@@ -453,16 +635,24 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             if pool.get("failover") and allowHandoff and resumed:
                 # A legacy binding becomes an explicit pin so its handoff can commit.
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
-                # Offer, without committing, the best other slot. The worker
-                # first proves the retained scope against the pinned identity.
-                for target in ranked(db, pool, now, exclude={email})[0]:
-                    if authenticate(pool["binary"], target, home, workspace):
-                        result["handoff"] = {
-                            "from": {"email": email, "configurationDirectory": config, "binary": binary,
-                                     "slot": account["slot"] if account else None, **scope_receipt},
-                            "to": account_result(target, pool["binary"]),
-                        }
-                        break
+                # Offer, without committing, the slot the broker's decision
+                # chose. The worker first proves the retained scope against
+                # the pinned identity, then records the transfer before it
+                # retires the writer.
+                decided = decide_on(db, pool, native, now, home=home, workspace=workspace,
+                                    authenticate=authenticate, pinned_email=email,
+                                    pinned_state=pinned_state(account, email in limits, now))
+                result["decision"] = decided
+                if decided["action"] == "transfer":
+                    target = next(a for a in accounts.values() if a["slot"] == decided["target"])
+                    result["handoff"] = {
+                        "from": {"email": email, "configurationDirectory": config, "binary": binary,
+                                 "slot": account["slot"] if account else None, **scope_receipt},
+                        "to": account_result(target, pool["binary"]),
+                        "decision": decided["revision"],
+                    }
+                elif "resetsAt" in decided and "resetsAt" not in result:
+                    result["resetsAt"] = decided["resetsAt"]
             return result
 
         candidates, resets = ranked(db, pool, now)
@@ -517,8 +707,14 @@ def console_handoff_matches(pool, native, profile_scope, previous_scope, account
 
 
 def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
-             console_scopes=None, sdk_scope=None, activeAgents=0):
-    """Commit an offered handoff: copy the history, then move the pin, atomically per host."""
+             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None):
+    """Commit an offered handoff: copy the history, then move the pin, atomically per host.
+
+    With `decision`, only the latest recorded decision for this session may
+    commit, toward the slot it chose. With `transfer`, the journal row the
+    worker recorded before retiring its writer closes in the same transaction
+    as the pin: `committed` or `refused` with the reason.
+    """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     if sdk_scope is not None:
@@ -531,26 +727,36 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
     if not pool.get("failover") or account is None or target == origin:
         return {"reason": "claude_pinned_subscription_unavailable"}
     with Transaction(pool) as db:
+        def refused(value):
+            if transfer is not None:
+                db.execute("""UPDATE transfers SET step='refused', detail=?, updated=? WHERE id=? AND native=?
+                              AND step IN ('decided','writer_retired')""", (value["reason"], now, transfer, native))
+            return value
         pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
         if pin is None or pin[0] != origin:
             # Only an exact still-current binding may move; a race already moved it.
-            return {"reason": "claude_pinned_subscription_unavailable"}
+            return refused({"reason": "claude_pinned_subscription_unavailable"})
+        if decision is not None:
+            latest = latest_decision(db, native)
+            if (latest is None or latest["revision"] != decision or latest.get("action") != "transfer"
+                    or latest.get("target") != account["slot"]):
+                return refused({"reason": "claude_pool_decision_changed"})
         if (not eligible(account, now, fresh=True)
                 or db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (target, now)).fetchone()
                 or headroom(db, target, now) <= 0
                 or not authenticate(pool["binary"], account, home, workspace)):
-            return {"reason": "claude_pinned_subscription_unavailable"}
+            return refused({"reason": "claude_pinned_subscription_unavailable"})
         if reason == "headroom":
             room = round(100 * headroom(db, origin, now))
             if (room > proactive_threshold(db, origin, now, activeAgents) or recently_moved_early(db, native, now)
                     or round(100 * headroom(db, target, now)) - room < 15):
-                return {"reason": "claude_pool_headroom_changed"}
+                return refused({"reason": "claude_pool_headroom_changed"})
         try:
             source_root = config_root(pin[1], home)
             target_root = config_root(account["configurationDirectory"], home)
             export_session(source_root, target_root, workspace, native)
         except (OSError, ValueError, HistoryConflict):
-            return {"reason": "claude_continuation_history_unverified"}
+            return refused({"reason": "claude_continuation_history_unverified"})
         db.execute("UPDATE pins SET email=?, config=?, binary=? WHERE native=?",
                    (target, account["configurationDirectory"], pool["binary"], native))
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
@@ -564,6 +770,9 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
                         account["configurationDirectory"], pool["binary"]))
         else:
             db.execute("DELETE FROM console_handoffs WHERE native=?", (native,))
+        if transfer is not None:
+            db.execute("""UPDATE transfers SET step='committed', transition=?, updated=? WHERE id=? AND native=?
+                          AND step IN ('decided','writer_retired')""", (transition, now, transfer, native))
         touch(db, native, target, now)
         return account_result(account, pool["binary"], handedOff=True)
 
@@ -744,8 +953,12 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
             slots.append(entry)
         transitions = [dict(zip(("origin", "target", "reason", "at"), row)) for row in db.execute(
             "SELECT origin,target,reason,at FROM transitions ORDER BY id DESC LIMIT 20")]
+        transfers = [dict(zip(("origin", "target", "decision", "step", "detail", "started", "updated"), row))
+                     for row in db.execute("""SELECT origin,target,decision,step,detail,started,updated
+                                              FROM transfers ORDER BY id DESC LIMIT 20""")]
     result = {"observedAt": now, "failover": pool.get("failover", False), "slots": slots,
-              "recentTransitions": transitions}
+              "recentTransitions": transitions, "recentTransfers": transfers,
+              "decisionSchema": DECISION_SCHEMA}
     if profile is not None:
         result["profileConsistent"] = all(s.get("profile") != "drift" for s in slots)
     return result
@@ -772,18 +985,18 @@ def session_status(pool, native, email=None, now=None):
 
 
 def capacity_status(pool, *, native, home, workspace, original, now=None, authenticate=verified):
-    """Read-only capacity targets for one native session; commits nothing.
+    """Capacity targets for one native session; never moves a pin.
 
     Returns the slot pinned to the session and, when the owner enabled
-    failover and that slot is limited or expired, the slot a resume would be
-    offered (the same choice `select` offers). A legacy session without a pin
+    failover and that slot is limited or expired, the broker's recorded quota
+    decision and the slot it chose (the same decision `select` offers). A legacy session without a pin
     is bound to the original profile account, as `select` treats it.
     """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
     accounts = {a["email"]: a for a in named(pool)["accounts"]}
-    with closing(database(pool)) as db:
+    with Transaction(pool) as db:
         pin = db.execute("SELECT email,config,binary FROM pins WHERE native=?", (native,)).fetchone()
         if pin is None:
             pin = original["email"], original["configurationDirectory"], original["binary"]
@@ -794,10 +1007,14 @@ def capacity_status(pool, *, native, home, workspace, original, now=None, authen
         limited = db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
         expired = account is None or account.get("expiresAt", float("inf")) <= now
         if pool.get("failover") and (limited or expired):
-            for target in ranked(db, pool, now, exclude={email})[0]:
-                if authenticate(pool["binary"], target, home, workspace):
-                    result["failover"] = account_result(target, pool["binary"])
-                    break
+            # The same recorded decision a resumed turn's worker will commit.
+            decided = decide_on(db, pool, native, now, home=home, workspace=workspace,
+                                authenticate=authenticate, pinned_email=email,
+                                pinned_state=pinned_state(account, limited, now))
+            result["decision"] = decided
+            if decided["action"] == "transfer":
+                target = next(a for a in accounts.values() if a["slot"] == decided["target"])
+                result["failover"] = account_result(target, pool["binary"])
     return result
 
 
@@ -1118,7 +1335,14 @@ def main(argv):
     elif operation == "limit":
         record_limit(pool, request["native"], request["resetsAt"])
     elif operation == "observe":
-        record_usage(pool, request["native"], request.get("observations"))
+        record_usage(pool, request.get("native"), request.get("observations"),
+                     directory=request.get("configurationDirectory"))
+    elif operation == "decide":
+        print(json.dumps(decision(pool, **request)))
+    elif operation == "begin-transfer":
+        print(json.dumps({"transfer": begin_transfer(pool, **request)}))
+    elif operation == "transfers":
+        print(json.dumps(transfer_history(pool, request.get("native"))))
     elif operation == "session":
         print(json.dumps(session_status(pool, request["native"], request.get("email"))))
     elif operation == "select-call":

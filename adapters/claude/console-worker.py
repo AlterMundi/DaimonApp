@@ -1944,20 +1944,38 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
         if console.running_session() not in (None, native):
             return {"reason": "console_writer_busy"}, scope, False
+        decided = member["handoff"].get("decision")
+        transfer = None
+        if decided is not None:
+            # The move is journaled before the writer retires (menu, countdown,
+            # stop), so a crash at any later step is visible and the next
+            # decision starts again from what the pin and transcripts show.
+            transfer = account_pool.begin_transfer(pool, native=native, decision=decided,
+                                                   origin=origin["slot"], target=target["slot"])
+            if transfer is None:
+                return {"reason": "claude_pool_decision_changed"}, scope, False
+
+        def kept(value, reason):
+            if transfer is not None:
+                account_pool.transfer_step(pool, transfer, "refused", reason)
+            return value, scope, False
         if quota_menu(console.screen()) and not dismiss_quota_menu(console):
             if member["handoff"].get("reason") == "headroom":
-                return origin, scope, False
-            return {"reason": "console_quota_menu"}, scope, False
+                return kept(origin, "console_quota_menu")
+            return kept({"reason": "console_quota_menu"}, "console_quota_menu")
         footer = idle_quota_footer(console.screen())
         if (footer or console.working()) and not release_quota_retry(console, native):
             if member["handoff"].get("reason") == "headroom":
-                return origin, scope, False
-            return {"reason": "console_writer_busy"}, scope, False
+                return kept(origin, "console_writer_busy")
+            return kept({"reason": "console_writer_busy"}, "console_writer_busy")
         console.stop()
+        if transfer is not None:
+            account_pool.transfer_step(pool, transfer, "writer_retired")
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
                                       native=native, origin=origin["email"], target=target["email"],
                                       console_scopes=(scope, prior["scope"]),
-                                      reason=member["handoff"].get("reason", "quota"), activeAgents=agents)
+                                      reason=member["handoff"].get("reason", "quota"), activeAgents=agents,
+                                      decision=decided, transfer=transfer)
         if "reason" in moved:
             if member["handoff"].get("reason") == "headroom":
                 return origin, scope, False

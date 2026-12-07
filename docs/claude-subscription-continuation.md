@@ -27,9 +27,11 @@ external work, attachments, commands, provider-specific windows and historical
 cuts without a captured profile do not enter automatic task recovery.
 The drive makes at most four model-free observations per cut after the reset,
 with five minutes between samples and a one-day expiry after reset. Before the
-reset, when the owner enabled pool failover, it reads the capacity of the slot a
-resume would move to every five minutes until the reset, and claims the
-continuation as soon as that slot verifies room. It observes at most one account
+reset, when the owner enabled pool failover, it verifies the pool broker's
+versioned quota decision every five minutes until the reset. It reads each
+chosen slot's `/usage` in turn, for at most seven slots. It claims the
+continuation as soon as the decision's target verifies room. See
+[Quota decision](claude-credential-pool.md#quota-decision). It observes at most one account
 per existing tick.
 It is owned by the exact enrolled Claude topic and the retained authorization
 for the interrupted work. It keeps the original instruction and execution

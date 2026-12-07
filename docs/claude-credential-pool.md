@@ -17,8 +17,9 @@ for example `ai003`.
 - **Broker.** `adapters/claude/account-pool.py` with the private pool file
   and `rotation.sqlite3` in its `stateDirectory`. Every Claude worker on the
   host calls it and serializes on one immediate SQLite transaction.
-  Operations: `select`, `handoff`, `observe`, `limit`, `report`,
-  `prepare-slot`, `enroll` and `sync-profile`.
+  Operations: `select`, `handoff`, `decide`, `begin-transfer`, `transfers`,
+  `capacity`, `observe`, `limit`, `report`, `prepare-slot`, `enroll` and
+  `sync-profile`.
 - **One profile for every slot.** Which account serves a session must not
   change its skills, plugins or MCP servers. See
   [Canonical slot profile](#canonical-slot-profile).
@@ -66,8 +67,8 @@ for example `ai003`.
   empty composer. A refusal text with a date (`resets Dec 7, 1am (UTC)`)
   resolves to that date.
 - **Failover.** Off by default. With `"failover": true`, a resumed session
-  whose slot is limited, expired or logged out is offered the best other
-  verified slot. The worker checks that Gateway's retained scope belongs to
+  whose slot is limited, expired or logged out is offered the slot chosen by
+  the broker's [quota decision](#quota-decision). The worker checks that Gateway's retained scope belongs to
   the pinned slot. The broker then copies the transcript
   `projects/<workspace>/<session>.jsonl` and the session directory
   (subagents) into the target slot, verifies the copy, moves the pin and
@@ -99,6 +100,71 @@ for example `ai003`.
   can reconcile an existing terminal broker journal through
   `input reconcile-claude-sdk-quota INSTRUCTION` or
   `input reconcile-claude-console-quota INSTRUCTION`.
+
+## Quota decision
+
+The broker owns the binding between a native session and a slot. When the
+pinned slot cannot serve a session, the broker records one versioned decision
+(`claude-pool-decision/v1`) in `rotation.sqlite3`. Gateway's failover probe,
+the resident console worker and the SDK worker all consume that decision.
+
+- **Fields.** `revision` (per session, increasing), `pinned` and
+  `pinnedState` (`limited`, `expired`, `invalid_login`, `unknown_slot`),
+  `action` (`transfer`, `wait` or `failover_off`), `target` and `verify`
+  for a transfer, `resetsAt` for a wait, and `candidates` with a verdict per
+  slot. The decision holds slot names only. A usable pinned slot gives
+  `continue` and records nothing.
+- **Candidates.** Slots are tried in rank order until one is usable or all are
+  exhausted. Slots with a provider reading from the last 15 minutes come
+  first. Each candidate is checked for expiry, a recorded limit or no
+  headroom, and its login. Verdicts are `viable`, `unverified`,
+  `invalid_login`, `limited` and `expired`.
+- **Unknown readings.** A slot with no recent reading counts as unknown, not
+  free. It is chosen only when no verified slot is usable, and the decision
+  then says `verify: true`.
+- **Gateway verification.** Gateway's probe (`--observe-failover`) reads
+  `/usage` on each chosen slot and records the reading for that slot. A slot
+  without room in both windows is excluded, and the next decision chooses
+  again. This repeats for at most seven slots within the probe's bound.
+  Gateway claims the continuation only for a `transfer` decision whose target
+  is the slot it verified.
+- **Conditional commit.** A move commits only while its decision is the
+  latest one for the session and points at the same target. Otherwise the
+  input stays `not_submitted` (`claude_pool_decision_changed`) and the next
+  turn decides again.
+- **Wait.** When every other slot is limited or expired, the decision waits for
+  the earliest known reset. Gateway's ordinary reset continuation applies.
+
+## Transfer journal
+
+Every decided move is recorded in the `transfers` table before the writer
+retires. The row then advances through these steps:
+
+| Step | Meaning |
+|---|---|
+| `decided` | Recorded before the console's usage menu, countdown or process is touched. |
+| `writer_retired` | The resident console was stopped. |
+| `committed` | The transcript was copied and verified, and the pin moved, in one host transaction. A `transitions` row is written in the same transaction. |
+| `resumed` | The session was selected again on its new slot. |
+| `refused` | The move did not commit, with the reason. Examples: `console_writer_busy`, `claude_continuation_history_unverified`. |
+| `interrupted` | A crash left the row at `decided` or `writer_retired`, the step kept in `detail`. |
+
+The pin and `committed` change together, so a crash before that point leaves
+the origin slot as the session's history. The next decision closes the stale
+row as `interrupted` and starts the move again. A crash after the commit is
+recovered by the existing console-handoff proof. The next turn restarts on the
+new slot without a second transition.
+
+`report` lists `recentTransfers` by slot name. The acceptance rehearsal
+(`adapters/claude/account-switch-rehearsal-test.py`) covers these cases:
+
+- five-hour and weekly limits;
+- the newest usage menu and an armed countdown;
+- an invalid candidate and an unknown reading;
+- the last free slot, then a wait;
+- a crash at each step;
+- a stale decision;
+- a pre-work refusal against an already accepted effect.
 
 ## Pool file
 

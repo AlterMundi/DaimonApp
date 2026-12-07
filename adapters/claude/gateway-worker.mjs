@@ -518,25 +518,70 @@ async function capacityAccount(profile, native, failover) {
   if (native === undefined) return failover ? undefined : { profile };
   if (!UUID.test(native)) throw new Error('Invalid Claude session identity');
   if (!profile.accountPoolFile) return failover ? undefined : { profile };
+  // A decision checks candidate logins in turn; the pool call bounds it.
   const status = await subscriptionPool(profile, 'capacity', {
     native, home: profile.home, workspace: profile.cwd,
     original: { email: profile.subscriptionEmail, configurationDirectory: profile.configurationDirectory ?? null,
       binary: profile.binary },
-  }, AbortSignal.timeout(8000));
+  }, AbortSignal.timeout(failover ? 20_000 : 8000));
   const account = failover ? status?.failover : status?.pinned;
   if (typeof account?.email !== 'string' || typeof account.binary !== 'string') return undefined;
   const slot = typeof account.slot === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(account.slot)
     ? account.slot : undefined;
-  return { profile: withSubscription(profile, account), slot };
+  return { profile: withSubscription(profile, account), slot,
+    ...(failover && status?.decision ? { decision: status.decision } : {}) };
 }
 
 async function observeRuntime(path, topicId, native, failover = false) {
   const owner = topicProfile(await ownerProfile(path), topicId);
   if (!owner.subscriptionEmail) return {};
+  if (failover) return observeFailover(owner, native);
   const target = await capacityAccount(owner, native, failover);
   if (!target) return {};
   const usage = await observeUsage(target.profile);
   return target.slot && Object.keys(usage).length ? { ...usage, slot: target.slot } : usage;
+}
+
+// Each pool slot is tried at most once per probe.
+const FAILOVER_CANDIDATES = 7;
+// Gateway waits up to 60 s for the whole probe; a new candidate starts only
+// while a full usage read still fits.
+const FAILOVER_PROBE_MS = 25_000;
+
+function usageObservations(usage) {
+  const rows = [];
+  for (const [field, window] of [['session', 'five_hour'], ['weekly', 'seven_day']]) {
+    const reading = usage[field];
+    if (!Number.isFinite(reading?.available) || !Number.isSafeInteger(reading.resets_at)) continue;
+    rows.push({ window, utilization: (100 - reading.available) / 100, resetsAt: reading.resets_at,
+      status: reading.available > 0 ? 'allowed' : 'rejected' });
+  }
+  return rows;
+}
+
+// Verify the broker's decision with each chosen slot's own /usage reading.
+// A reading is recorded for that slot, so an exhausted candidate is excluded
+// from the next decision and the following candidate is tried, until one has
+// room in both windows or the authorized slots are exhausted.
+async function observeFailover(owner, native) {
+  const deadline = Date.now() + FAILOVER_PROBE_MS;
+  for (let attempt = 0; attempt < FAILOVER_CANDIDATES && Date.now() < deadline; attempt += 1) {
+    const target = await capacityAccount(owner, native, true);
+    if (!target?.slot || target.decision?.schema !== 'claude-pool-decision/v1') return {};
+    const usage = await observeUsage(target.profile);
+    const observations = usageObservations(usage);
+    if (observations.length) {
+      await subscriptionPool(owner, 'observe', {
+        configurationDirectory: target.profile.configurationDirectory, observations,
+      }, AbortSignal.timeout(8000));
+    }
+    if (observations.length === 2 && observations.every(row => row.status === 'allowed')) {
+      return { ...usage, slot: target.slot, decision: { schema: target.decision.schema,
+        revision: target.decision.revision, action: target.decision.action, target: target.decision.target } };
+    }
+    if (!observations.length) return {};
+  }
+  return {};
 }
 
 async function observeUsage(profile) {
@@ -1254,11 +1299,19 @@ async function main() {
       const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
       const prior = [beforeContinuity, beforeActive, handoff.from.previousScope].includes(first.resume.scope)
         ? first.resume : undefined;
-      const committed = prior && await subscriptionPool(profile, 'handoff', {
-        home: profile.home, workspace: profile.cwd, native: prior.sessionId,
-        origin: handoff.from.email, target: handoff.to.email,
-        reason: handoff.reason ?? 'quota', sdk_scope: prior.scope,
-      }, stop.signal);
+      // A quota move follows the broker's recorded decision: it is journaled
+      // first and commits only while that decision is still the latest.
+      const journal = prior && Number.isSafeInteger(handoff.decision)
+        ? await subscriptionPool(profile, 'begin-transfer', { native: prior.sessionId, decision: handoff.decision,
+          origin: handoff.from.slot, target: handoff.to.slot }, stop.signal) : undefined;
+      const committed = prior && (!Number.isSafeInteger(handoff.decision) || Number.isSafeInteger(journal?.transfer))
+        ? await subscriptionPool(profile, 'handoff', {
+          home: profile.home, workspace: profile.cwd, native: prior.sessionId,
+          origin: handoff.from.email, target: handoff.to.email,
+          reason: handoff.reason ?? 'quota', sdk_scope: prior.scope,
+          ...(Number.isSafeInteger(handoff.decision) ? { decision: handoff.decision, transfer: journal.transfer } : {}),
+        }, stop.signal)
+        : prior && { reason: 'claude_pool_decision_changed' };
       const moved = committed && !committed.reason && committed.email === account.email
         && committed.configurationDirectory === account.configurationDirectory;
       if (moved) {
