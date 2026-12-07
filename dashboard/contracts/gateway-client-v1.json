@@ -130,7 +130,39 @@
         },
         "console_replies": {
           "type": "array",
-          "maxItems": 16
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "properties": {
+              "timestamp": {
+                "type": "string"
+              },
+              "timestamp_estimated": {
+                "const": true
+              }
+            }
+          }
+        },
+        "unconfirmed_items": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "const": "user"
+              },
+              "pending": {
+                "const": false
+              },
+              "timestamp": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
         },
         "earlier": {
           "oneOf": [

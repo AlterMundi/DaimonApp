@@ -26,7 +26,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const reference=(n,revision='a')=>({source:`session:${n}`,revision:revision.repeat(64)});
   const observedAt=Date.now()/1000;
   const row=(id,title,n)=>({id,title,audio_key:`100:${n}`,destination:reference(n),latest_reply:{...reference(n),source:`session:${n}/42`},fresh:true,execution:'idle',goal_state:'absent',last_activity_at:observedAt});
-  let pendingItems, completedItems, acknowledgementItems, consoleReplies, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
+  let pendingItems, completedItems, acknowledgementItems, consoleReplies, unconfirmedItems, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
   const timers=new Map();let timerId=0;const noticePanel=noticeHost?new Element('aside'):undefined;if(noticePanel)root.append(noticePanel);
   const reads=[],targets=[],replies=[],focuses=[],audioCalls=[],mutes=new Set(),solos=new Set();
   async function api(route){
@@ -38,7 +38,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     if(held){const hold=held;held=undefined;return hold;}
     if(historyFailures.length)throw Object.assign(Error('Synthetic replaced history'),{status:historyFailures.shift()});
     if(failHistory)throw Object.assign(Error('Synthetic history connection lost'),{status:typeof failHistory==='number'?failHistory:undefined});
-    return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,handoff_acknowledgements:acknowledgementItems,console_replies:consoleReplies,links_input_ids:true};
+    return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,unconfirmed_items:unconfirmedItems,handoff_acknowledgements:acknowledgementItems,console_replies:consoleReplies,links_input_ids:true};
   }
   vm.runInNewContext(fs.readFileSync('dashboard/web/reply-listen.js','utf8'),{window,document,Object});
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
@@ -51,13 +51,55 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const rows=()=>all().filter(n=>n.className==='session-row');
   return {storage,root,timeline,control,noticePanel,reads,targets,replies,focuses,audioCalls,rows,all,byText,byLabel,reference,
     failHistory:value=>{failHistory=value;},failOnce:status=>historyFailures.push(status),advance:ms=>{now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}},scanPage:value=>{scanPage=value;},failWorkspace:value=>{failWorkspace=value;},setSessions:value=>{sessions=value;},setTruncated:value=>{truncated=value;},getSessions:()=>sessions,deny:()=>{deny=true;},
-    resultHistory:value=>{resultRevision=value;},pending:value=>{pendingItems=value;},completed:value=>{completedItems=value;},acknowledgements:value=>{acknowledgementItems=value;},consoleReplies:value=>{consoleReplies=value;},
+    resultHistory:value=>{resultRevision=value;},pending:value=>{pendingItems=value;},completed:value=>{completedItems=value;},acknowledgements:value=>{acknowledgementItems=value;},consoleReplies:value=>{consoleReplies=value;},unconfirmed:value=>{unconfirmedItems=value;},
     showResult(visible=true){observer.callback([...observer.nodes].map(target=>({
       target,isIntersecting:visible,intersectionRatio:visible?1:0
     })));},
     holdHistory(){let release;held=new Promise(resolve=>{release=resolve;});return release;}};
 }
-(async()=>{
+// The rendered order of one selected topic for a session-view payload, as
+// [role, text, kind, status, shown time] rows. tests/gateway_client_conformance_topic_io.py
+// renders the real reader's payload through it.
+async function renderOrder(payload){
+  const view=boot({portableDeliveryText:(phase,declined)=>phase?`delivery:${phase}${declined?':declined':''}`:undefined});
+  view.completed(payload.items);view.pending(payload.pending_items);view.consoleReplies(payload.console_replies);
+  view.unconfirmed(payload.unconfirmed_items);view.acknowledgements(payload.handoff_acknowledgements);
+  await view.control.refresh('binding');view.byText('Busy work').click();await tick();
+  const log=view.all().find(node=>node.className==='session-messages');
+  return log.children.map(box=>[box.dataset.role,box.children[1].textContent,
+    box.dataset.pending?'pending':box.dataset.unconfirmed?'unconfirmed':box.dataset.consoleReply?'console':'turn',
+    box.children.find(child=>child.className==='reply-status')?.textContent||null,
+    box.children.some(child=>child.tag==='time')]);
+}
+module.exports={boot,tick,renderOrder};
+if(require.main===module)(async()=>{
+  // A Claude topic: turn pairs, console replies published between them (one
+  // with an estimated time), an original whose failed turn left delivery
+  // unconfirmed and was answered in the console, and one truly waiting original.
+  const thread=await renderOrder({
+    items:[
+      {kind:'message',role:'user',id:'q1',text:'First question',position:2,next_position:3,timestamp:'2026-12-07T06:14:48.000067213+00:00'},
+      {kind:'message',role:'assistant',id:'a1',text:'First answer',position:3,next_position:4,timestamp:'2026-12-07T06:15:08.150161441+00:00'},
+      {kind:'message',role:'user',id:'q2',text:'Second question',position:4,next_position:5,timestamp:'2026-12-07T09:00:00.000000000+00:00'},
+      {kind:'message',role:'assistant',id:'a2',text:'Second answer',position:5,next_position:6,timestamp:'2026-12-07T09:00:30.000000000+00:00'}],
+    console_replies:[
+      {id:'console-reply:g:3',kind:'message',role:'assistant',text:'Earlier console reply',timestamp:'2026-12-07T06:40:00Z',timestamp_estimated:true},
+      {id:'console-reply:g:4',kind:'message',role:'assistant',text:'Console reply at seven',timestamp:'2026-12-07T07:00:00.000+00:00'},
+      {id:'console-reply:g:5',kind:'message',role:'assistant',text:'Console answer to the old question',timestamp:'2026-12-07T08:05:00.000+00:00'}],
+    unconfirmed_items:[{id:'old',kind:'message',role:'user',text:'Old question in a failed turn',timestamp:'2026-12-07T08:00:00Z',input_id:'telegram:60',portable_phase:'uncertain',pending:false}],
+    pending_items:[{id:'waiting',kind:'message',role:'user',text:'Waiting question',timestamp:'2026-12-07T09:10:00Z',input_id:'telegram:61',portable_phase:'queued',pending:true}],
+    handoff_acknowledgements:[]});
+  assert.deepEqual(thread.map(row=>row[1]),['First question','First answer','Earlier console reply','Console reply at seven',
+    'Old question in a failed turn','Console answer to the old question','Second question','Second answer','Waiting question'],
+    'Human originals and daimon replies interleave in time order; only a truly waiting original stays last');
+  assert.deepEqual(thread[4],['user','Old question in a failed turn','unconfirmed','delivery:uncertain',true]);
+  assert.equal(thread[2][4],false,'An estimated time orders the reply but is not shown');
+  assert.equal(thread[3][4],true,'A recorded publication time is shown');
+  assert.deepEqual(thread.at(-1).slice(2,4),['pending','delivery:queued']);
+  const tie=await renderOrder({items:[],pending_items:[],handoff_acknowledgements:[],
+    console_replies:[{id:'console-reply:g:9',kind:'message',role:'assistant',text:'Answer',timestamp:'2026-12-07T08:00:00Z'}],
+    unconfirmed_items:[{id:'same',kind:'message',role:'user',text:'Question',timestamp:'2026-12-07T08:00:00.000+00:00',portable_phase:'uncertain',pending:false}]});
+  assert.deepEqual(tie.map(row=>row[1]),['Question','Answer'],'A human original sorts before an answer at the same time');
   const narrow=boot();
   const narrowLog=narrow.all().find(node=>node.className==='session-messages');
   narrowLog.getBoundingClientRect=()=>({top:100,bottom:200});

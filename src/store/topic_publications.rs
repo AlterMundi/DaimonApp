@@ -1101,6 +1101,17 @@ impl Store {
             CREATE TABLE IF NOT EXISTS topic_publications(id INTEGER PRIMARY KEY AUTOINCREMENT,local_turn INTEGER NOT NULL REFERENCES turns(id),session_id INTEGER NOT NULL REFERENCES sessions(id),human_id INTEGER NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,instance_id TEXT NOT NULL,UNIQUE(kind,source,session_id));
             CREATE INDEX IF NOT EXISTS topic_publications_pending ON topic_publications(session_id,phase,id);
             CREATE TABLE IF NOT EXISTS topic_publication_parts(publication INTEGER NOT NULL REFERENCES topic_publications(id),part INTEGER NOT NULL,body TEXT NOT NULL,phase TEXT NOT NULL,message_id INTEGER,PRIMARY KEY(publication,part));")?;
+        // When the publication was created (RFC 3339, UTC). Readers order replies
+        // published outside a turn by it: `local_turn` is only the anchor turn.
+        // One trigger covers every writer of the journal, including INSERT ...
+        // SELECT forms; rows written before this column existed keep NULL.
+        super::add_column_if_missing(&conn, "topic_publications", "created_at", "TEXT")?;
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS topic_publication_created_at AFTER INSERT ON topic_publications
+             WHEN NEW.created_at IS NULL BEGIN
+               UPDATE topic_publications SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id=NEW.id;
+             END;",
+        )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS interaction_handoff_acknowledgement_audience (
                 publication INTEGER PRIMARY KEY REFERENCES topic_publications(id) ON DELETE CASCADE,
@@ -2030,6 +2041,59 @@ mod tests {
             )
             .unwrap();
         assert!(!s.topic_publication_reserve(p.id, 0).unwrap());
+    }
+
+    #[test]
+    fn console_output_publication_records_when_it_was_created() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = store(file.path());
+        let (local, key) = execution(&s);
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET execution_harness='claude',execution_generation=
+                  (SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+                 WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+        let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+        assert!(
+            s.topic_console_output(key, 100, "timed", "Published outside a turn")
+                .unwrap()
+        );
+        let after = chrono::Utc::now() + chrono::Duration::seconds(1);
+        let created: String = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT created_at FROM topic_publications WHERE kind='notice' AND source='console:timed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let created = chrono::DateTime::parse_from_rfc3339(&created).unwrap();
+        assert_eq!(created.offset().local_minus_utc(), 0);
+        assert!(before <= created && created <= after, "{created}");
+        // A retried console output keeps its original creation time.
+        s.topic_console_output(key, 100, "timed", "Published outside a turn")
+            .unwrap();
+        let again: String = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT created_at FROM topic_publications WHERE kind='notice' AND source='console:timed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&again).unwrap(),
+            created
+        );
     }
 
     #[test]

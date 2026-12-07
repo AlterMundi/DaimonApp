@@ -44,6 +44,7 @@ def public_page(page):
         "items": page["items"],
         "pending_items": page.get("pending_items", []),
         "console_replies": page.get("console_replies", []),
+        "unconfirmed_items": page.get("unconfirmed_items", []),
         "earlier": cursor(page, "before") if page["has_earlier"] else None,
         "resume": cursor(page, "after"),
         "more": page["more"],
