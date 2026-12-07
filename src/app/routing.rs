@@ -2736,13 +2736,59 @@ pub(super) fn native_started(app: &App, key: SessionKey, local: i64, native: &st
 }
 
 /// Whether the topic's writer is running a turn for another input.
-pub(super) fn busy_with_other(shared: &AppShared, key: SessionKey, id: &str) -> bool {
+/// What a topic's writer is executing instead of one waiting original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunningWork {
+    /// An earlier message of the paired human.
+    HumanOriginal,
+    /// A helper session's result returning to its original.
+    HelperResult,
+    /// A consultation another session delegated to this one.
+    Delegation,
+    /// A round of the topic's goal.
+    GoalRound,
+    /// An internal return or other automatic work outside routing.
+    Other,
+}
+
+/// The work that holds this topic's writer while 'id' waits, if any: the
+/// routed execution of another original, or a running turn of the session
+/// other than the original's own.
+pub(super) fn running_work(
+    shared: &AppShared,
+    key: SessionKey,
+    id: &str,
+    own_turn: Option<i64>,
+) -> Option<RunningWork> {
+    let root = {
+        let runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+        match runs.get(&key) {
+            // This original's own execution (being prepared or running).
+            Some(run) if run.root == id => return None,
+            Some(run) if run.active.is_some() => Some(run.root.clone()),
+            _ => None,
+        }
+    };
+    if let Some(root) = root {
+        let human = shared.config.interaction.as_ref().map(|c| c.human_id)?;
+        let channel = shared
+            .store
+            .interaction_source(&root, human)
+            .map(|source| source.channel)
+            .unwrap_or_default();
+        return Some(match channel.as_str() {
+            c if crate::store::human_channel(c) => RunningWork::HumanOriginal,
+            "local-session-result" => RunningWork::HelperResult,
+            "local-session" => RunningWork::Delegation,
+            crate::store::GOAL_CHANNEL => RunningWork::GoalRound,
+            _ => RunningWork::Other,
+        });
+    }
     shared
-        .routing_runs
-        .lock()
-        .expect("routing mutex poisoned")
-        .get(&key)
-        .is_some_and(|run| run.active.is_some() && run.root != id)
+        .store
+        .session_turn_running_besides(key, own_turn)
+        .unwrap_or(false)
+        .then_some(RunningWork::Other)
 }
 
 pub(super) fn finish_execution(

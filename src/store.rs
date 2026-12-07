@@ -59,6 +59,7 @@ mod interaction;
 mod interactions;
 mod late_originals;
 mod silence;
+pub(crate) use gateway_goals::GOAL_CHANNEL;
 pub(crate) use silence::{CircuitIncident, CircuitOutcome, CircuitPolicy, human_channel};
 mod live_context;
 mod live_tasks;
@@ -102,7 +103,9 @@ mod routing;
 mod session_requests;
 mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
-pub(crate) use session_requests::{MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit};
+pub(crate) use session_requests::{
+    MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
+};
 mod workflows;
 pub(crate) use workflows::{
     ReturnDispatch, WORKFLOW_CAPACITY_ERROR, WorkflowReturnSuperseded,
@@ -2286,6 +2289,22 @@ impl Store {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a turn of this session other than 'own' is running.
+    pub(crate) fn session_turn_running_besides(
+        &self,
+        key: SessionKey,
+        own: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+               WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running'
+                 AND (?3 IS NULL OR t.id<>?3))",
+            params![key.chat_id, key.thread_id, own],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn owned_topic_turn_running(

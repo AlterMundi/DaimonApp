@@ -25,7 +25,15 @@ struct SendArgs {
     reason: Option<String>,
     /// Arbiter topics only: the evidence the arbiter should weigh.
     evidence: Option<Vec<String>>,
+    /// What to do with the result when it returns. Saving it lets the caller
+    /// end its turn now; the result brings it back once with the original.
+    continuation: Option<String>,
 }
+
+/// What a caller does after a nonblocking delegation. The integrating
+/// conversation must stay free for the human while helpers, CI or long work
+/// run: it yields its turn instead of waiting inside it.
+pub(super) const YIELD_GUIDANCE: &str = "Nonblocking admission. If the dependency will outlast this step, save what you will do with its result in continuation (same request_id) and end this turn now: do not wait, sleep or poll inside the turn. The result returns once to this original as session-authored context with your saved continuation, and newer human messages are served first.";
 
 fn arbiter_capability() -> Value {
     json!({"description":"Consult-only arbiter topics (targets with arbiter limits) accept a session_request with reason and evidence. Each request receives exactly one answer, bounded by the topic's answer token cap, and is always visible in both topics. Over the caller's daily or weekly quota the request is held until its next window, not dropped. Goal and loop control on an arbiter topic are refused. A follow-up needs a new human original.",
@@ -515,6 +523,12 @@ pub(super) fn tool_call(
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
+                    if args.continuation.as_deref().is_some_and(|text| {
+                        text.trim().is_empty() || text.trim().len() > crate::store::MAX_CONTINUATION_BYTES
+                    }) {
+                        return Ok(json!({"kind":"session_request_rejected","admitted":false,
+                            "reason":format!("A continuation has 1-{} bytes.", crate::store::MAX_CONTINUATION_BYTES)}));
+                    }
                     if args.report_to_topic == Some(true)
                         && !cfg.supports_visible_handoff(targets[0])
                     {
@@ -556,6 +570,16 @@ pub(super) fn tool_call(
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
+                    // Save the continuation before any dispatch, so a fast
+                    // helper result can never return without it.
+                    let continuation_saved = args.continuation.as_deref().is_some_and(|text| {
+                        app.shared.store.session_request_continuation(
+                            human, key, &args.parent_instruction, &call.id, text).unwrap_or(false)
+                    });
+                    let mut call = call;
+                    if continuation_saved {
+                        call.continuation = args.continuation.as_deref().map(|t| t.trim().to_owned());
+                    }
                     let error=if fresh && call.hold.is_none() {super::routing::dispatch(&app,&i.id,human).await.err().map(|_|"Dispatch unconfirmed; inspect retained instruction without replay")}else{None};
                     let current=app.shared.store.interaction_instruction(&i.id,human)?;
                     let waiting_for=current.as_ref().and_then(|input|super::routing::handoff_wait_reason(&app.shared,input));
@@ -569,7 +593,7 @@ pub(super) fn tool_call(
                         "id":current.id,"target":current.target,"phase":current.phase,"local_turn":current.local_turn,
                         "native_thread":current.native_thread,"native_turn":current.native_turn
                     }));
-                    let mut response=json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting_for":waiting_for,"waiting":"Nonblocking admission. Continue other work or finish this turn with the dependency deferred. Its canonical progress and completed results return as session-authored context; do not poll."});
+                    let mut response=json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting_for":waiting_for,"continuation_saved":continuation_saved,"waiting":YIELD_GUIDANCE});
                     if arbiter.is_some() {
                         response["arbiter"]=json!({"single_answer":true,
                             "quota_held_until":call.hold.as_ref().filter(|hold|hold.automatic).and_then(|hold| match &hold.spec.start {

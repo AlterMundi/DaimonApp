@@ -44,8 +44,16 @@ pub struct SessionRequest {
     pub(crate) hold: Option<HoldReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) admitted_instruction: Option<String>,
+    /// The caller's own saved continuation: what it meant to do with this
+    /// dependency's result when it yielded its turn. Session-authored context
+    /// returned with the result, never a human instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) continuation: Option<String>,
     pub phase: String,
 }
+
+/// Bytes of one saved continuation.
+pub(crate) const MAX_CONTINUATION_BYTES: usize = 4000;
 
 impl SessionRequest {
     pub(crate) fn held_terminal_result(&self) -> Option<Value> {
@@ -1658,6 +1666,7 @@ impl Store {
             report_to_topic,
             hold,
             admitted_instruction: None,
+            continuation: None,
             phase: "requested".into(),
         };
         let mut author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human, "human_parent":{"channel":original.channel,"input_ref":super::dialogue::source_reference(&original),"origin":original.origin}});
@@ -1716,6 +1725,39 @@ impl Store {
             return Err(anyhow!("Local caller binding changed"));
         }
         session_requests_on(&conn, caller, human, None)
+    }
+
+    /// Save the caller's continuation for one open dependency so it can end
+    /// its turn instead of holding its writer while the helper works. Only
+    /// the same caller and parent may save it, and only while the dependency
+    /// is still requested; the result returns it once with the parent.
+    pub(crate) fn session_request_continuation(
+        &self,
+        human: i64,
+        caller: SessionKey,
+        parent: &str,
+        request: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let text = text.trim();
+        anyhow::ensure!(
+            !text.is_empty() && text.len() <= MAX_CONTINUATION_BYTES,
+            "A continuation has 1-{MAX_CONTINUATION_BYTES} bytes"
+        );
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE interaction_session_requests SET doc=json_set(doc,'$.continuation',?6)
+             WHERE id=?1 AND human_id=?2 AND caller_chat=?3 AND caller_topic=?4
+               AND parent_instruction=?5 AND phase='requested'",
+            params![
+                request,
+                human,
+                caller.chat_id,
+                caller.thread_id,
+                parent,
+                text
+            ],
+        )? == 1)
     }
 
     pub(crate) fn routed_portable_session_requests(
@@ -2042,16 +2084,30 @@ impl Store {
             }
             None => (d.body.clone(), None),
         };
+        let continuation = call
+            .continuation
+            .as_deref()
+            .filter(|_| !progress)
+            .map(|saved| {
+                format!(
+                    "\n\nYour saved continuation for original {} (your own note from when you yielded the turn; not a human instruction): {saved}",
+                    call.parent_instruction
+                )
+            })
+            .unwrap_or_default();
         let result_text = if let Some(limit) =
             route.and_then(|(engine, _, agy_cli)| engine.attributed_handoff_text_limit(agy_cli))
         {
+            let limit = limit.saturating_sub(continuation.len());
             let end = body
                 .char_indices()
                 .find(|(index, ch)| index + ch.len_utf8() > limit)
                 .map_or(body.len(), |(index, _)| index);
             body[..end].to_owned()
         } else {
-            body.chars().take(16000).collect()
+            body.chars()
+                .take(16000usize.saturating_sub(continuation.len()))
+                .collect()
         };
         let status = match result_status {
             _ if answer.is_some() => {
@@ -2065,7 +2121,7 @@ impl Store {
             _ => "Worker-declared current completed coverage.",
         };
         let text = format!(
-            "Selected local session dependency returned. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Canonical result: {}. {status}\n\n{}",
+            "Selected local session dependency returned. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Canonical result: {}. {status}{continuation}\n\n{}",
             call.id, helper.id, result_id, result_text
         );
         let source = SourceInput {
@@ -5745,6 +5801,131 @@ mod tests {
                 .is_err()
         );
     }
+    /// P1 "free the integrator" (2026-12-07 stability plan), store half: the
+    /// integrator delegates, saves its continuation and yields its turn; two
+    /// later human originals are served in the same topic while the helper
+    /// still works; the late result returns exactly once, to the original
+    /// that delegated it, carrying the saved continuation.
+    #[test]
+    fn yielded_integrator_takes_late_result_once_with_its_continuation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let integrator = setup(&s, 7);
+        let helper = setup(&s, 8);
+        let p = parent(&s, &integrator);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let (call, i, fresh) = s
+            .interaction_session_request(
+                integrator.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &p.id,
+                "ten-minute-helper",
+                helper.key,
+                "Run the long check and report",
+                &closed,
+            )
+            .unwrap();
+        assert!(fresh);
+        let note = "When the check returns, compare it with the plan and answer the human.";
+        // Only the delegating caller and parent may save it.
+        assert!(
+            !s.session_request_continuation(100, helper.key, &p.id, &call.id, note)
+                .unwrap()
+        );
+        assert!(
+            !s.session_request_continuation(100, integrator.key, "other", &call.id, note)
+                .unwrap()
+        );
+        assert!(
+            s.session_request_continuation(100, integrator.key, "", "", &"x".repeat(5000))
+                .is_err()
+        );
+        assert!(
+            s.session_request_continuation(100, integrator.key, &p.id, &call.id, note)
+                .unwrap()
+        );
+        // The integrator yields: its turn ends while the helper keeps working.
+        s.record_turn_finished(p.local_turn.unwrap(), "completed", None)
+            .unwrap();
+        // Two later human originals are served before the helper finishes.
+        for n in 1..=2 {
+            let later = s
+                .interaction_admit(
+                    &SourceInput {
+                        telegram_files: vec![],
+                        telegram_album_members: Vec::new(),
+                        tribu_source: None,
+                        transcription: None,
+                        channel: "fixture".into(),
+                        event_id: format!("human-later-{n}"),
+                        update_id: None,
+                        human_id: 100,
+                        target_sessions: vec![integrator.id],
+                        origin: ReturnRoute {
+                            chat_id: 100,
+                            thread_id: 1,
+                            message_id: Some(10 + n),
+                        },
+                        text: format!("Later human message {n}"),
+                    },
+                    integrator.key,
+                    RequestRelation::New,
+                )
+                .unwrap()
+                .0;
+            s.interaction_bind_epoch(&later.id, 100, "initial").unwrap();
+            let local = accept(&s, &integrator, &later, &format!("later-turn-{n}"));
+            s.record_turn_finished(local, "completed", None).unwrap();
+            assert_eq!(
+                s.interaction_instruction(&later.id, 100)
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                P::Accepted
+            );
+        }
+        // The helper is still open; the late result returns once.
+        assert_eq!(
+            s.interaction_session_requests(integrator.key, 100, "native-7")
+                .unwrap()
+                .iter()
+                .find(|r| r.id == call.id)
+                .unwrap()
+                .phase,
+            "requested"
+        );
+        let late = result(&s, &helper, &i);
+        let returned = s
+            .interaction_session_return(&late.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.target, integrator.key);
+        assert_eq!(returned.requests, p.requests);
+        assert_eq!(returned.origin, p.origin);
+        let author = s.interaction_author(&returned.id, 100).unwrap().unwrap();
+        assert_eq!(author["kind"], "session_result");
+        assert_eq!(author["parent_instruction"], p.id);
+        assert_eq!(author["local_request"], call.id);
+        assert!(
+            returned
+                .text
+                .contains(&format!("Your saved continuation for original {}", p.id))
+        );
+        assert!(returned.text.contains(note));
+        assert!(
+            s.interaction_session_return(&late.id, 100)
+                .unwrap()
+                .is_none()
+        );
+        // A returned dependency takes no new continuation.
+        assert!(
+            !s.session_request_continuation(100, integrator.key, &p.id, &call.id, "late")
+                .unwrap()
+        );
+    }
+
     #[test]
     fn dependency_author_and_admission_commit_atomically_and_retired_or_withdrawn_calls_do_not_return()
      {
