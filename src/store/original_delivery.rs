@@ -259,6 +259,10 @@ impl Store {
                AND coalesce(json_extract(i.doc,'$.preparation_failure'),'')<>'claude_resume_session_missing'
                AND coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=0
                AND json_type(i.doc,'$.native_muse_command_id') IS NULL
+               -- An open topic circuit withholds automatic redelivery; the
+               -- original stays retained and returns after the circuit closes.
+               AND NOT EXISTS(SELECT 1 FROM turn_circuit_incidents c WHERE c.chat_id=t.chat_id
+                   AND c.thread_id=t.thread_id AND c.resolved_at IS NULL)
                AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
                -- An armed rollout fence deferred this original; the successor's
@@ -473,6 +477,9 @@ impl Store {
             "collector_recovery": reattach_on(&conn, id)?,
         });
         drop(conn);
+        if let Some((kind, at)) = self.original_status(id)? {
+            status["supervision"] = json!({"status": kind, "shown_at": at});
+        }
         // An original delivered in a late packet reports that receipt.
         if let Some(late) = self.late_context_status(id)? {
             status["late_context"] = late;

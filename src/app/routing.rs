@@ -980,7 +980,17 @@ fn notice_when(
                 })
                 .await
             {
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    // A reply to the human's own message is visible status.
+                    if let Some(message) = origin.message_id {
+                        let _ = shared.store.original_status_by_origin(
+                            origin.chat_id,
+                            message,
+                            "notice",
+                            Utc::now().timestamp(),
+                        );
+                    }
+                }
                 Ok(None) => break,
                 Err(_) => {
                     tracing::warn!("Interaction notice could not be confirmed");
@@ -2062,7 +2072,21 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         tracing::info!(instruction = %i.id, "New turn held by the Gateway rollout window");
         return Ok(());
     }
-    let report_wait = !direct_portable_topic(&i)
+    if super::silence::automatic_input_held(&app.shared, &i) {
+        // Retained queued: the topic's circuit is open. It is dispatched by
+        // the ordinary queue recovery once a completed turn closes it.
+        tracing::info!(instruction = %i.id, "Automatic round withheld by the topic circuit");
+        return Ok(());
+    }
+    // The silence supervisor owns the waiting status when it is enabled.
+    let supervised = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| cfg.supervision.enabled);
+    let report_wait = !supervised
+        && !direct_portable_topic(&i)
         && !matches!(
             app.shared
                 .store
@@ -2711,6 +2735,16 @@ pub(super) fn native_started(app: &App, key: SessionKey, local: i64, native: &st
     Ok(())
 }
 
+/// Whether the topic's writer is running a turn for another input.
+pub(super) fn busy_with_other(shared: &AppShared, key: SessionKey, id: &str) -> bool {
+    shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .get(&key)
+        .is_some_and(|run| run.active.is_some() && run.root != id)
+}
+
 pub(super) fn finish_execution(
     app: &App,
     key: SessionKey,
@@ -2719,6 +2753,31 @@ pub(super) fn finish_execution(
     error: Option<&str>,
     sender: &mpsc::UnboundedSender<QueuedTurn>,
 ) {
+    {
+        // The supervisor counts each native attempt once: a portable route
+        // already reported its outcome under the same local turn.
+        let turn = app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .get(&key)
+            .filter(|r| r.root == root)
+            .and_then(|r| r.active.as_ref().map(|a| a.turn_id));
+        let attempt = turn.map_or_else(|| format!("input:{root}"), |t| format!("turn:{t}"));
+        match error {
+            Some(error) => {
+                super::silence::observe(&app.shared, key, root, human, &attempt, Some(error))
+            }
+            None if turn.is_some_and(|t| {
+                app.shared.store.turn_status(t).ok().flatten().as_deref() == Some("completed")
+            }) =>
+            {
+                super::silence::observe(&app.shared, key, root, human, &attempt, None)
+            }
+            None => {}
+        }
+    }
     let run = {
         let mut runs = app
             .shared

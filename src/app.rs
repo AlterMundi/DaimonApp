@@ -80,6 +80,7 @@ mod routing;
 mod scoped_maintenance;
 mod session_goal;
 mod session_requests;
+mod silence;
 mod steer_modes;
 mod stopping;
 mod support;
@@ -657,6 +658,10 @@ impl App {
         let delivery_app = self.clone();
         tokio::spawn(async move {
             original_delivery::run(delivery_app).await;
+        });
+        let supervision_app = self.clone();
+        tokio::spawn(async move {
+            silence::run(supervision_app).await;
         });
         let restart_app = self.clone();
         tokio::spawn(async move {

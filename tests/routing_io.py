@@ -535,9 +535,10 @@ def preparation_wait_is_visible(binary):
         j.block_binding = True
         original = j.admit('#Alpha Work after native preparation', topic=1)
         j.wait(j.binding_held.is_set)
-        j.wait(lambda: j.has('native submission has not started', 1), 15)
+        # The silence supervisor shows the wait within seconds.
+        j.wait(lambda: j.has('the session has not confirmed it yet', 1), 15)
         assert j.instructions(7)[0][1] == 'queued'
-        waiting = next((m,p) for m,p in j.messages if 'native submission has not started' in m['text'])
+        waiting = next((m,p) for m,p in j.messages if 'the session has not confirmed it yet' in m['text'])
         assert waiting[1]['reply_parameters']['message_id'] == original
         assert not j.runs, 'A preparation notice must not submit native work'
         j.admit('/interaction', topic=1)

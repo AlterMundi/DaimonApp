@@ -77,6 +77,59 @@ fn original_delivery_interval() -> u64 {
     15
 }
 
+/// Per-topic silence supervision and failure-storm circuit. See
+/// docs/silence-supervision.md.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisionConfig {
+    #[serde(default = "original_delivery_enabled")]
+    pub enabled: bool,
+    /// Supervisor pass cadence.
+    #[serde(default = "supervision_interval")]
+    pub interval_seconds: u64,
+    /// A human original not incorporated after this long gets a visible status.
+    #[serde(default = "supervision_status_after")]
+    pub status_after_seconds: u64,
+    /// Consecutive same-cause failures that open a topic's circuit ...
+    #[serde(default = "supervision_threshold")]
+    pub failure_threshold: usize,
+    /// ... when they all fall within this window.
+    #[serde(default = "supervision_window")]
+    pub failure_window_seconds: u64,
+    /// Owner-only text-free projection read by an independent observer.
+    #[serde(default)]
+    pub projection: Option<std::path::PathBuf>,
+}
+
+fn supervision_interval() -> u64 {
+    2
+}
+
+fn supervision_status_after() -> u64 {
+    5
+}
+
+fn supervision_threshold() -> usize {
+    3
+}
+
+fn supervision_window() -> u64 {
+    60
+}
+
+impl Default for SupervisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: original_delivery_enabled(),
+            interval_seconds: supervision_interval(),
+            status_after_seconds: supervision_status_after(),
+            failure_threshold: supervision_threshold(),
+            failure_window_seconds: supervision_window(),
+            projection: None,
+        }
+    }
+}
+
 /// Answer through the other harness while a topic's provider is exhausted.
 /// See docs/provider-fallback.md.
 #[derive(Debug, Clone, Deserialize)]
@@ -204,6 +257,9 @@ pub struct InteractionConfig {
     /// Gateway's own delivery of retained paired human originals.
     #[serde(default)]
     pub original_delivery: OriginalDeliveryConfig,
+    /// Silence supervision and failure-storm circuit.
+    #[serde(default)]
+    pub supervision: SupervisionConfig,
     /// Retired. Accepted so existing profiles still load, and ignored: every
     /// handoff starts its work in the receiving topic's first turn.
     #[serde(default, rename = "handoff_acknowledgement_topics")]
@@ -1886,6 +1942,7 @@ mod tests {
             claude_quota_resume_topics: Default::default(),
             muse_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
+            supervision: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             provider_fallback: Default::default(),
             fallback_routes: Default::default(),

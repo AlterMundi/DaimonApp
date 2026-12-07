@@ -83,6 +83,11 @@ pub(super) async fn deliver(
             "label": routing::label(&app.shared, session.target), "title": session.title,
             "originals": session.originals, "first_captured_at": session.first,
             "last_captured_at": session.last});
+        if mode == "automatic" && super::silence::automatic_held(&app.shared, session.target) {
+            entry["outcome"] = json!("circuit_open");
+            report.push(entry);
+            continue;
+        }
         if !routing::enrolled(&app.shared, session.target) {
             entry["outcome"] = json!("target_not_enrolled");
             report.push(entry);
@@ -144,6 +149,9 @@ pub(super) async fn deliver(
 pub(super) async fn retry(app: &App, human: i64) -> Result<()> {
     let store = &app.shared.store;
     for (id, key) in store.late_packets_unsent(human)? {
+        if super::silence::automatic_held(&app.shared, key) {
+            continue;
+        }
         if !routing::enrolled(&app.shared, key) {
             store.original_delivery_attempt(&id, "target_not_enrolled")?;
             continue;

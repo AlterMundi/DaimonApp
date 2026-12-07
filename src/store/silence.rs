@@ -1,0 +1,810 @@
+//! Per-topic silence supervision and failure-storm circuit (P0 of the
+//! 2026-12-07 stability plan). Durable facts only: a failure streak per topic,
+//! at most one open incident per topic, and which human originals already
+//! received a visible status. The circuit never discards, replays or
+//! cancels an input: it only withholds new automatic rounds while open.
+use super::*;
+use serde_json::{Value, json};
+
+/// Human ingress channels. Every other channel is an automatic producer.
+pub(crate) fn human_channel(channel: &str) -> bool {
+    channel == "conversation" || channel == "telegram" || channel.starts_with("telegram:")
+}
+
+/// A failure cause comparable across attempts: identifiers, numbers and
+/// whitespace never make two otherwise equal failures distinct.
+pub(crate) fn normalize_cause(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(160));
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        let digits = token.chars().filter(|c| c.is_ascii_digit()).count();
+        let hex = token.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if digits > 0 && (hex || digits * 2 >= token.len()) {
+            out.push('#');
+        } else {
+            out.push_str(&token.to_lowercase());
+        }
+        token.clear();
+    };
+    for c in raw.chars() {
+        if c.is_alphanumeric() || c == '_' || c == '-' {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out);
+            if c.is_whitespace() {
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        if out.len() >= 160 {
+            break;
+        }
+    }
+    flush(&mut token, &mut out);
+    let trimmed = out.trim();
+    let mut end = trimmed.len().min(160);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    if trimmed.is_empty() {
+        "unspecified".to_owned()
+    } else {
+        trimmed[..end].to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CircuitIncident {
+    pub id: String,
+    pub chat_id: i64,
+    pub thread_id: i64,
+    pub producer: String,
+    pub cause: String,
+    pub opened_at: i64,
+    pub last_failure_at: i64,
+    pub failures: i64,
+    pub resolved_at: Option<i64>,
+    pub resolution: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CircuitOutcome {
+    /// Nothing changed (success without an open circuit, or a repeated attempt).
+    Quiet,
+    /// A failure counted toward a streak that has not reached the threshold.
+    Counting(i64),
+    /// This failure opened a new durable incident.
+    Opened(CircuitIncident),
+    /// The circuit was already open; the same incident counted another failure.
+    Held(CircuitIncident),
+    /// A completed turn proved the failing segment works again.
+    Closed(CircuitIncident),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CircuitPolicy {
+    pub threshold: usize,
+    pub window_seconds: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SilentOriginal {
+    pub id: String,
+    pub human_id: i64,
+    pub target: SessionKey,
+    pub phase: String,
+    pub captured_at: String,
+    pub origin_message: Option<i64>,
+}
+
+const CUTOFF_KEY: &str = "silence_supervision:activated_at";
+
+fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CircuitIncident> {
+    Ok(CircuitIncident {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        thread_id: r.get(2)?,
+        producer: r.get(3)?,
+        cause: r.get(4)?,
+        opened_at: r.get(5)?,
+        last_failure_at: r.get(6)?,
+        failures: r.get(7)?,
+        resolved_at: r.get(8)?,
+        resolution: r.get(9)?,
+    })
+}
+
+const INCIDENT_COLUMNS: &str =
+    "id,chat_id,thread_id,producer,cause,opened_at,last_failure_at,failures,resolved_at,resolution";
+
+fn open_incident_on(conn: &Connection, key: SessionKey) -> Result<Option<CircuitIncident>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {INCIDENT_COLUMNS} FROM turn_circuit_incidents WHERE chat_id=?1 AND thread_id=?2 AND resolved_at IS NULL"),
+            params![key.chat_id, key.thread_id],
+            incident_row,
+        )
+        .optional()?)
+}
+
+impl Store {
+    pub(super) fn init_silence_supervision(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("store mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS turn_failure_streaks(
+                    chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,cause TEXT NOT NULL,
+                    times TEXT NOT NULL,last_attempt TEXT,PRIMARY KEY(chat_id,thread_id));
+                 CREATE TABLE IF NOT EXISTS turn_circuit_incidents(
+                    id TEXT PRIMARY KEY,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
+                    producer TEXT NOT NULL,cause TEXT NOT NULL,opened_at INTEGER NOT NULL,
+                    last_failure_at INTEGER NOT NULL,failures INTEGER NOT NULL,
+                    announced_at INTEGER,resolved_at INTEGER,resolution TEXT,last_attempt TEXT);
+                 CREATE UNIQUE INDEX IF NOT EXISTS turn_circuit_one_open
+                    ON turn_circuit_incidents(chat_id,thread_id) WHERE resolved_at IS NULL;
+                 CREATE TABLE IF NOT EXISTS original_supervision_status(
+                    instruction TEXT PRIMARY KEY,human_id INTEGER NOT NULL,kind TEXT NOT NULL,
+                    at INTEGER NOT NULL);",
+            )?;
+        Ok(())
+    }
+
+    /// Record one finished attempt in a topic. 'attempt' identifies the
+    /// native attempt so two observers of the same turn count it once.
+    pub(crate) fn circuit_record(
+        &self,
+        key: SessionKey,
+        producer: &str,
+        attempt: &str,
+        failure: Option<&str>,
+        now: i64,
+        policy: CircuitPolicy,
+    ) -> Result<CircuitOutcome> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let open = open_incident_on(&tx, key)?;
+        let Some(raw) = failure else {
+            tx.execute(
+                "DELETE FROM turn_failure_streaks WHERE chat_id=?1 AND thread_id=?2",
+                params![key.chat_id, key.thread_id],
+            )?;
+            let outcome = if let Some(mut incident) = open {
+                tx.execute(
+                    "UPDATE turn_circuit_incidents SET resolved_at=?2,resolution='turn_completed' WHERE id=?1",
+                    params![incident.id, now],
+                )?;
+                incident.resolved_at = Some(now);
+                incident.resolution = Some("turn_completed".into());
+                CircuitOutcome::Closed(incident)
+            } else {
+                CircuitOutcome::Quiet
+            };
+            tx.commit()?;
+            return Ok(outcome);
+        };
+        let cause = normalize_cause(raw);
+        if let Some(mut incident) = open {
+            let repeated: Option<String> = tx.query_row(
+                "SELECT last_attempt FROM turn_circuit_incidents WHERE id=?1",
+                [&incident.id],
+                |r| r.get(0),
+            )?;
+            if repeated.as_deref() == Some(attempt) {
+                tx.commit()?;
+                return Ok(CircuitOutcome::Quiet);
+            }
+            tx.execute(
+                "UPDATE turn_circuit_incidents SET failures=failures+1,last_failure_at=?2,last_attempt=?3 WHERE id=?1",
+                params![incident.id, now, attempt],
+            )?;
+            incident.failures += 1;
+            incident.last_failure_at = now;
+            tx.commit()?;
+            return Ok(CircuitOutcome::Held(incident));
+        }
+        let prior: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT cause,times,last_attempt FROM turn_failure_streaks WHERE chat_id=?1 AND thread_id=?2",
+                params![key.chat_id, key.thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if prior.as_ref().and_then(|p| p.2.as_deref()) == Some(attempt) {
+            tx.commit()?;
+            return Ok(CircuitOutcome::Quiet);
+        }
+        let mut times: Vec<i64> = match &prior {
+            Some((previous, times, _)) if *previous == cause => {
+                serde_json::from_str(times).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        times.push(now);
+        // Consecutive same-cause failures whose span fits the window.
+        times.retain(|at| now - at <= policy.window_seconds);
+        let keep = policy.threshold.max(1);
+        if times.len() > keep {
+            times.drain(..times.len() - keep);
+        }
+        let outcome = if times.len() >= keep {
+            let incident = CircuitIncident {
+                id: Uuid::now_v7().to_string(),
+                chat_id: key.chat_id,
+                thread_id: key.thread_id,
+                producer: producer.to_owned(),
+                cause: cause.clone(),
+                opened_at: now,
+                last_failure_at: now,
+                failures: times.len() as i64,
+                resolved_at: None,
+                resolution: None,
+            };
+            tx.execute(
+                "INSERT INTO turn_circuit_incidents(id,chat_id,thread_id,producer,cause,opened_at,last_failure_at,failures,last_attempt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![incident.id, key.chat_id, key.thread_id, producer, cause, now, now, incident.failures, attempt],
+            )?;
+            tx.execute(
+                "DELETE FROM turn_failure_streaks WHERE chat_id=?1 AND thread_id=?2",
+                params![key.chat_id, key.thread_id],
+            )?;
+            CircuitOutcome::Opened(incident)
+        } else {
+            tx.execute(
+                "INSERT INTO turn_failure_streaks(chat_id,thread_id,cause,times,last_attempt) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(chat_id,thread_id) DO UPDATE SET cause=excluded.cause,times=excluded.times,last_attempt=excluded.last_attempt",
+                params![key.chat_id, key.thread_id, cause, serde_json::to_string(&times)?, attempt],
+            )?;
+            CircuitOutcome::Counting(times.len() as i64)
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn circuit_open(&self, key: SessionKey) -> Result<Option<CircuitIncident>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        open_incident_on(&conn, key)
+    }
+
+    pub(crate) fn circuits(&self, include_resolved: bool) -> Result<Vec<CircuitIncident>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(&format!(
+            "SELECT {INCIDENT_COLUMNS} FROM turn_circuit_incidents WHERE resolved_at IS NULL OR ?1 ORDER BY opened_at DESC LIMIT 64"
+        ))?;
+        let rows = q
+            .query_map([include_resolved], incident_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Owner close after an explicit check; the incident keeps its history.
+    pub(crate) fn circuit_close(
+        &self,
+        key: SessionKey,
+        resolution: &str,
+        now: i64,
+    ) -> Result<Option<CircuitIncident>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(mut incident) = open_incident_on(&tx, key)? else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE turn_circuit_incidents SET resolved_at=?2,resolution=?3 WHERE id=?1",
+            params![incident.id, now, resolution],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_failure_streaks WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id],
+        )?;
+        tx.commit()?;
+        incident.resolved_at = Some(now);
+        incident.resolution = Some(resolution.to_owned());
+        Ok(Some(incident))
+    }
+
+    /// First supervision start. Originals captured before it are history and
+    /// never receive a late status from this supervisor.
+    pub(crate) fn supervision_cutoff(&self) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO bot_state(key,value) VALUES(?1,?2)",
+            params![CUTOFF_KEY, Utc::now().to_rfc3339()],
+        )?;
+        Ok(conn.query_row(
+            "SELECT value FROM bot_state WHERE key=?1",
+            [CUTOFF_KEY],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Human originals that are neither incorporated nor given a visible status.
+    pub(crate) fn silent_originals(
+        &self,
+        human: i64,
+        captured_since: &str,
+        captured_before: &str,
+        limit: usize,
+    ) -> Result<Vec<SilentOriginal>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT i.id,i.phase,s.created_at,s.origin_message,json_extract(i.doc,'$.target.chat_id'),
+                    json_extract(i.doc,'$.target.thread_id'),s.channel
+             FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
+             WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2)
+               AND julianday(s.created_at)<=julianday(?3)
+               AND i.phase IN ('queued','submitting','steering','retained_unsent','uncertain','rejected')
+               AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
+               AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
+             ORDER BY s.created_at,i.rowid LIMIT ?4",
+        )?;
+        let rows = q
+            .query_map(
+                params![human, captured_since, captured_before, limit as i64 * 4],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| human_channel(&row.6))
+            .filter_map(
+                |(id, phase, captured_at, origin_message, chat, thread, _)| {
+                    Some(SilentOriginal {
+                        id,
+                        human_id: human,
+                        target: SessionKey::new(chat?, thread),
+                        phase,
+                        captured_at,
+                        origin_message,
+                    })
+                },
+            )
+            .take(limit)
+            .collect())
+    }
+
+    /// Durable claim that one original's status is (being) made visible.
+    pub(crate) fn original_status_claim(
+        &self,
+        instruction: &str,
+        human: i64,
+        kind: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at) VALUES(?1,?2,?3,?4)",
+            params![instruction, human, kind, now],
+        )? == 1)
+    }
+
+    /// A reply notice to the human's own message is visible status for every
+    /// original captured from that message.
+    pub(crate) fn original_status_by_origin(
+        &self,
+        chat: i64,
+        message: i64,
+        kind: &str,
+        now: i64,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
+             SELECT i.id,s.human_id,?3,?4 FROM interaction_sources s
+             JOIN interaction_instructions i ON i.input_id=s.id
+             WHERE s.origin_chat=?1 AND s.origin_message=?2",
+            params![chat, message, kind, now],
+        )?)
+    }
+
+    pub(crate) fn original_status(&self, instruction: &str) -> Result<Option<(String, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT kind,at FROM original_supervision_status WHERE instruction=?1",
+                [instruction],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Owner-only, text-free projection for an independent observer.
+    pub(crate) fn supervision_projection(
+        &self,
+        human: i64,
+        captured_since: &str,
+        silent_before: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let open = self.circuits(false)?;
+        let silent = self.silent_originals(human, captured_since, silent_before, 64)?;
+        let oldest = silent
+            .first()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s.captured_at).ok())
+            .map(|at| now - at.timestamp());
+        Ok(json!({
+            "schema": "telecodex.gateway-supervision/v1",
+            "observed_at": now,
+            "open_circuits": open.iter().map(|c| json!({
+                "incident": c.id, "topic": c.thread_id, "producer": c.producer,
+                "opened_at": c.opened_at, "last_failure_at": c.last_failure_at,
+                "failures": c.failures,
+            })).collect::<Vec<_>>(),
+            "silent_originals": silent.len(),
+            "oldest_silent_seconds": oldest,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POLICY: CircuitPolicy = CircuitPolicy {
+        threshold: 3,
+        window_seconds: 60,
+    };
+
+    #[test]
+    fn causes_ignore_identifiers_and_numbers() {
+        assert_eq!(
+            normalize_cause(
+                "console_native_continued_after_quota for 7894a564-34e5-5f7b-acfd-c8017fa4c5f9 turn 12794"
+            ),
+            normalize_cause(
+                "console_native_continued_after_quota for b06dd61d-9969-5c58-8769-2b446e281ede turn 12809"
+            ),
+        );
+        assert_ne!(
+            normalize_cause("quota exhausted"),
+            normalize_cause("worker unavailable")
+        );
+        assert_eq!(normalize_cause("   "), "unspecified");
+    }
+
+    #[test]
+    fn three_same_cause_failures_within_window_open_once() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        assert_eq!(
+            store
+                .circuit_record(key, "a", "t1", Some("boom"), 0, POLICY)
+                .unwrap(),
+            CircuitOutcome::Counting(1)
+        );
+        // A different cause restarts the streak.
+        assert_eq!(
+            store
+                .circuit_record(key, "a", "t2", Some("other"), 1, POLICY)
+                .unwrap(),
+            CircuitOutcome::Counting(1)
+        );
+        assert_eq!(
+            store
+                .circuit_record(key, "a", "t3", Some("other"), 2, POLICY)
+                .unwrap(),
+            CircuitOutcome::Counting(2)
+        );
+        // The same attempt observed twice counts once.
+        assert_eq!(
+            store
+                .circuit_record(key, "a", "t3", Some("other"), 2, POLICY)
+                .unwrap(),
+            CircuitOutcome::Quiet
+        );
+        // Failures farther apart than the window do not accumulate.
+        assert_eq!(
+            store
+                .circuit_record(key, "a", "t4", Some("other"), 100, POLICY)
+                .unwrap(),
+            CircuitOutcome::Counting(1)
+        );
+        assert_eq!(
+            store
+                .circuit_record(key, "a", "t5", Some("other"), 130, POLICY)
+                .unwrap(),
+            CircuitOutcome::Counting(2)
+        );
+        let CircuitOutcome::Opened(opened) = store
+            .circuit_record(key, "a", "t6", Some("other"), 150, POLICY)
+            .unwrap()
+        else {
+            panic!("third same-cause failure within 60 s opens");
+        };
+        let CircuitOutcome::Held(held) = store
+            .circuit_record(key, "b", "t7", Some("new"), 151, POLICY)
+            .unwrap()
+        else {
+            panic!("an open circuit keeps its single incident");
+        };
+        assert_eq!((held.id.as_str(), held.failures), (opened.id.as_str(), 4));
+        let CircuitOutcome::Closed(closed) = store
+            .circuit_record(key, "human", "t8", None, 160, POLICY)
+            .unwrap()
+        else {
+            panic!("a completed turn closes the circuit");
+        };
+        assert_eq!(closed.id, opened.id);
+        assert!(store.circuit_open(key).unwrap().is_none());
+        assert_eq!(store.circuits(true).unwrap().len(), 1);
+    }
+
+    /// Acceptance (stability plan P0 "Detectar silencio y cortar tormentas"):
+    /// 176 failures every two seconds, two human originals and a supervisor
+    /// restart. The circuit opens at the third failure, stays open across the
+    /// restart, both originals have a status and there is a single incident.
+    #[test]
+    fn storm_of_176_failures_opens_one_durable_circuit_and_both_originals_get_status() -> Result<()>
+    {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute, SourceInput};
+        use crate::models::TurnRequest;
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let key = SessionKey::new(100, Some(7));
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Game","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        assert!(cfg.supervision.enabled);
+        assert_eq!(
+            (
+                cfg.supervision.failure_threshold,
+                cfg.supervision.failure_window_seconds
+            ),
+            (3, 60)
+        );
+        let policy = CircuitPolicy {
+            threshold: 3,
+            window_seconds: 60,
+        };
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let (first, second, delivery_cutoff, supervision_cutoff, session_id) = {
+            let store = Store::open(file.path(), &[100], &defaults)?;
+            let session = store.ensure_session(key, 100, &defaults)?;
+            store.conn.lock().unwrap().execute(
+                "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )?;
+            let delivery_cutoff = store.original_delivery_cutoff(None)?;
+            let supervision_cutoff = store.supervision_cutoff()?;
+            let admit = |update: i64| -> Result<crate::interaction::Instruction> {
+                let source = SourceInput {
+                    channel: "telegram:123".into(),
+                    event_id: update.to_string(),
+                    update_id: Some(update),
+                    human_id: 100,
+                    target_sessions: vec![session.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: Some(update),
+                    },
+                    text: format!("Human original {update}"),
+                    telegram_files: vec![],
+                    telegram_album_members: vec![],
+                    tribu_source: None,
+                    transcription: None,
+                };
+                let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                    "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                    "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                    [format!("stop_input_epoch:{update}")],
+                )?;
+                conn.execute(
+                    "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at) VALUES(?1,?2,'processing',?3,?4)",
+                    params![update, raw.to_string(), store.instance_id, now_string()],
+                )?;
+                drop(conn);
+                Ok(store
+                    .interaction_admit_portable_topic(
+                        &source,
+                        key,
+                        (ForegroundEngine::Claude, &worker.transport.source, false),
+                        None,
+                    )?
+                    .0)
+            };
+            let request = |prompt: &str| TurnRequest {
+                session_key: key,
+                from_user_id: 100,
+                prompt: prompt.into(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            // Both human originals were refused before any native work.
+            let first = admit(41)?;
+            let second = admit(42)?;
+            for input in [&first, &second] {
+                let (local, _) = store
+                    .begin_routed_portable(input, &request(&input.text))?
+                    .unwrap();
+                store.finish_routed_portable(
+                    input,
+                    local,
+                    &json!({"phase":"not_submitted","reason":"console_native_continued_after_quota"}),
+                    None,
+                    None,
+                )?;
+            }
+            assert_eq!(
+                store
+                    .original_delivery_candidates(100, &delivery_cutoff, None, 16)?
+                    .len(),
+                2
+            );
+            (
+                first,
+                second,
+                delivery_cutoff,
+                supervision_cutoff,
+                session.id,
+            )
+        };
+        let base = Utc::now().timestamp();
+        // The merged topic turn-failure guard owns the Alerts incident of a
+        // storm; it runs on the same settled turns.
+        let alerts = crate::config::GoalRecoveryAlerts {
+            command: vec!["synthetic-adapter".into()],
+            human_id: 100,
+            producer_id: "test-topic-turns".into(),
+            receiving_scope: "fictional-human".into(),
+            resource_ref: "fictional-gateway".into(),
+            after_seconds: 600,
+        };
+        let settle = |s: &Store, status: &str, at: i64| -> Result<()> {
+            let text = chrono::DateTime::from_timestamp(at, 0)
+                .unwrap()
+                .to_rfc3339();
+            s.conn.lock().unwrap().execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,completed_at) VALUES(?1,100,'round',?2,?3,?3)",
+                params![session_id, status, text],
+            )?;
+            s.turn_failure_guard_prepare(100, Some(&alerts), at)?;
+            Ok(())
+        };
+        let alert_incidents = |s: &Store| -> Result<(i64, i64)> {
+            Ok(s.conn.lock().unwrap().query_row(
+                "SELECT COUNT(DISTINCT incident),COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='test-topic-turns'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
+        let mut opened = None;
+        let mut store = Some(Store::open(file.path(), &[100], &defaults)?);
+        for n in 1..=176_i64 {
+            if n == 90 {
+                // Supervisor restart in the middle of the storm.
+                drop(store.take());
+                store = Some(Store::open(file.path(), &[100], &defaults)?);
+            }
+            let s = store.as_ref().unwrap();
+            let at = base + 2 * (n - 1);
+            settle(s, "failed", at)?;
+            let cause = format!(
+                "not_submitted console_native_continued_after_quota turn {}",
+                12_000 + n
+            );
+            match s.circuit_record(
+                key,
+                "local-late-originals",
+                &format!("turn:{n}"),
+                Some(&cause),
+                at,
+                policy,
+            )? {
+                CircuitOutcome::Counting(count) => assert!(n < 3 && count == n),
+                CircuitOutcome::Opened(incident) => {
+                    assert_eq!(n, 3, "the circuit opens at the third failure");
+                    opened = Some(incident);
+                }
+                CircuitOutcome::Held(incident) => {
+                    assert!(n > 3);
+                    assert_eq!(incident.id, opened.as_ref().unwrap().id, "single incident");
+                    assert_eq!(incident.failures, n);
+                }
+                other => panic!("unexpected outcome {other:?} at failure {n}"),
+            }
+            if n == 4 {
+                // Within seconds both originals become visible with a status.
+                let silent =
+                    s.silent_originals(100, &supervision_cutoff, &Utc::now().to_rfc3339(), 16)?;
+                assert_eq!(
+                    silent.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                    [first.id.as_str(), second.id.as_str()]
+                );
+                assert!(
+                    silent
+                        .iter()
+                        .all(|o| o.target == key && o.phase == "retained_unsent")
+                );
+                for original in &silent {
+                    assert!(s.original_status_claim(&original.id, 100, "circuit_open", at)?);
+                }
+            }
+        }
+        let store = store.unwrap();
+        let opened = opened.unwrap();
+        // Still open after the restart, one incident with every failure counted.
+        let current = store.circuit_open(key)?.expect("circuit stays open");
+        assert_eq!(current.id, opened.id);
+        assert_eq!(current.failures, 176);
+        assert_eq!(store.circuits(true)?.len(), 1);
+        // One Alerts incident for the whole storm, across the restart.
+        assert_eq!(alert_incidents(&store)?, (1, 1));
+        // Both originals keep their status across the restart; none is silent.
+        assert!(
+            store
+                .silent_originals(100, &supervision_cutoff, &Utc::now().to_rfc3339(), 16)?
+                .is_empty()
+        );
+        for original in [&first, &second] {
+            assert_eq!(
+                store.original_status(&original.id)?.unwrap().0,
+                "circuit_open"
+            );
+            assert_eq!(
+                store.original_delivery_status(&original.id, 100)?["supervision"]["status"],
+                "circuit_open"
+            );
+        }
+        // Automatic redelivery is withheld while open; the originals stay retained.
+        assert!(
+            store
+                .original_delivery_candidates(100, &delivery_cutoff, None, 16)?
+                .is_empty()
+        );
+        let projection = store.supervision_projection(
+            100,
+            &supervision_cutoff,
+            &Utc::now().to_rfc3339(),
+            base + 400,
+        )?;
+        assert_eq!(projection["open_circuits"].as_array().unwrap().len(), 1);
+        assert_eq!(projection["open_circuits"][0]["failures"], 176);
+        assert_eq!(projection["silent_originals"], 0);
+        // One completed turn (the human's safe probe) closes it and redelivery resumes.
+        settle(&store, "completed", base + 420)?;
+        assert_eq!(
+            alert_incidents(&store)?,
+            (1, 2),
+            "resolution revises the same incident"
+        );
+        assert!(matches!(
+            store.circuit_record(key, "human", "turn:probe", None, base + 420, policy)?,
+            CircuitOutcome::Closed(_)
+        ));
+        assert_eq!(
+            store
+                .original_delivery_candidates(100, &delivery_cutoff, None, 16)?
+                .len(),
+            2
+        );
+        Ok(())
+    }
+}
