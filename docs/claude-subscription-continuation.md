@@ -18,7 +18,14 @@ The Gateway due-work driver can continue explicitly selected direct Claude
 work topics after an independently observed reset. Selection defaults to empty.
 Set `claude_quota_resume_topics` under `[interaction]` to a list of chosen
 existing topics, or to `"all"` for every Claude-routed work topic of the
-profile. The integrating entry is never selected, even with `"all"`. This uses
+profile. A list never selects the integrating entry. With `"all"`, a
+Claude-served general conversation (`general_harness = "claude"`) gets the
+same continuation: its newest original refused before any work in a five-hour
+or weekly window is readmitted once, on the same native session at the quota
+boundary, after a model-free observation shows room again (at most four, five
+minutes apart, within a day of the reset). A later original, a second refusal
+or uncertain work is never continued. Pool failover before the reset is not
+offered there yet. This uses
 the existing recovery driver and interval. Codex goal
 recovery keeps its independent `goal_recovery.enabled` setting.
 The first route requires the adapter's exact no-work terminal receipt, a pinned

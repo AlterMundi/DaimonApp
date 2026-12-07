@@ -4749,6 +4749,184 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     }
 }
 
+/// The Claude-served general conversation gets the quota continuation other
+/// Claude topics have: an original Claude refused for its 5-hour window
+/// before any work is readmitted once, on the same session, after the reset,
+/// and answered; it is never continued twice.
+#[cfg(unix)]
+#[tokio::test]
+async fn general_claude_original_refused_by_quota_continues_once_after_reset() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("general.sqlite");
+    let log = root.path().join("starts.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    std::fs::write(&worker, r#"
+import json, os, sys, time
+log = sys.argv[1]
+refused = log + ".refused"
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(log, "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack == dict(ids, type="submission_decision", committed=True)
+if "QUOTA" in first["text"] and not os.path.exists(refused):
+    open(refused, "w").close()
+    outcome = dict(phase="subscription_limited", sessionId=native, workObserved=False,
+                   terminalObserved=True,
+                   limit=dict(window="five_hour", resets_at=int(time.time()) - 60))
+else:
+    outcome = dict(phase="completed", sessionId=native, text="Done: " + first["text"][:40])
+print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
+"#).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = uuid::Uuid::now_v7().to_string();
+    stopping::command(
+        &app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":binding,"id":id,"text":"QUOTA bound task"})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let phase = |app: App, id: String| async move {
+        stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap()["phase"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for _ in 0..400 {
+        if phase(app.clone(), id.clone()).await == "claude_rejected" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(phase(app.clone(), id.clone()).await, "claude_rejected");
+    let store = &app.shared.store;
+    let now = chrono::Utc::now().timestamp();
+    let (due, window, reset, _) = store
+        .due_general_claude_quota(entry, 100, now)
+        .unwrap()
+        .expect("the refused original is due after its reset");
+    assert_eq!((due.as_str(), window.as_str()), (id.as_str(), "five_hour"));
+    // Not before its reset.
+    assert!(
+        store
+            .due_general_claude_quota(entry, 100, reset - 1)
+            .unwrap()
+            .is_none()
+    );
+    // Observations are bounded: one now, the next only five minutes later.
+    assert!(store.note_general_quota_observation(&id, now).unwrap());
+    assert!(
+        store
+            .due_general_claude_quota(entry, 100, now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!store.note_general_quota_observation(&id, now + 10).unwrap());
+    assert!(
+        store
+            .due_general_claude_quota(entry, 100, now + 300)
+            .unwrap()
+            .is_some()
+    );
+    let input = store
+        .requeue_general_claude_quota(&id, 100, reset, now)
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .requeue_general_claude_quota(&id, 100, reset, now)
+            .unwrap()
+            .is_none(),
+        "one continuation per original"
+    );
+    conversation_inputs::resume_portable(&app, &input)
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if phase(app.clone(), id.clone()).await == "claude_replied" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let status = stopping::command(&app, 100, &format!("input status {id}"), None)
+        .await
+        .unwrap();
+    assert_eq!(status["phase"], "claude_replied", "{status}");
+    let starts: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(starts.iter().all(|s| s["humanOriginal"] == true));
+    // Same native session, resumed at its quota boundary.
+    assert_eq!(
+        starts[1]["resume"]["sessionId"], starts[0]["freshNativeSessionId"],
+        "{}",
+        starts[1]
+    );
+    assert!(
+        store
+            .due_general_claude_quota(entry, 100, chrono::Utc::now().timestamp())
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn human_first_moves_a_human_only_past_internal_returns() {
     use std::collections::VecDeque;

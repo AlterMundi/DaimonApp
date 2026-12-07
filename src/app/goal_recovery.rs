@@ -346,6 +346,69 @@ pub(super) async fn owner_continue_claude_arm(
     Ok(json!({"instruction":next.id, "topic":key.thread_id, "admitted":true}))
 }
 
+/// The Claude-served general conversation (the integrator) gets the same
+/// verified reset continuation as other Claude topics when every topic is
+/// selected ("all"): its newest original refused before work is readmitted
+/// once, on the same session, after the provider shows room again.
+async fn recover_general_claude_quota(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+) -> Result<()> {
+    let entry = cfg.entry();
+    let Some(worker) = cfg.general_claude(entry) else {
+        return Ok(());
+    };
+    if !cfg.claude_quota_resume_topics.all
+        || app
+            .shared
+            .routing_runs
+            .lock()
+            .expect("routing mutex poisoned")
+            .contains_key(&entry)
+        || app.shared.store.session_turn_running_besides(entry, None)?
+    {
+        return Ok(());
+    }
+    let store = &app.shared.store;
+    let now = Utc::now().timestamp();
+    let Some((id, window, reset, native)) =
+        store.due_general_claude_quota(entry, cfg.human_id, now)?
+    else {
+        return Ok(());
+    };
+    let command = &worker.worker_command;
+    let Some(profiles) = super::execution_status::claude_quota_profiles(command) else {
+        return Ok(());
+    };
+    if !store.note_general_quota_observation(&id, now)? {
+        return Ok(());
+    }
+    let mut available = false;
+    for profile in &profiles {
+        available = tokio::select! {
+            biased;
+            _ = app.shared.shutdown.cancelled() => return Ok(()),
+            available = super::execution_status::claude_reset_available(
+                command, entry.thread_id, native.as_deref(), profile, &window, reset) => available,
+        };
+        if available {
+            break;
+        }
+    }
+    if !available {
+        return Ok(());
+    }
+    let Some(input) = store.requeue_general_claude_quota(&id, cfg.human_id, reset, now)? else {
+        return Ok(());
+    };
+    tracing::info!(
+        input = %input.id,
+        window,
+        "General conversation original continues after its Claude quota reset"
+    );
+    super::conversation_inputs::resume_portable(app, &input).await
+}
+
 async fn recover_claude_quota(app: &App) -> Result<()> {
     use crate::interaction::ForegroundEngine;
     let Some(base) = app.shared.config.interaction.as_ref() else {
@@ -355,6 +418,9 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
         return Ok(());
     }
     let cfg = app.shared.store.interaction_profile(base)?;
+    if let Err(error) = recover_general_claude_quota(app, &cfg).await {
+        tracing::warn!(%error, "General conversation quota continuation retained for the next pass");
+    }
     for topic in cfg.claude_quota_resume_candidates() {
         if app.shared.shutdown.is_cancelled() {
             break;
