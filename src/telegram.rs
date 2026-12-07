@@ -46,6 +46,18 @@ impl fmt::Display for PublicationRetired {
 }
 impl Error for PublicationRetired {}
 
+/// The Bot API request never left this host: the connection to Telegram
+/// could not be opened, so no part of the request was written. Unlike a
+/// lost response, this proves the operation was not performed.
+#[derive(Debug)]
+pub struct NotSubmitted;
+impl fmt::Display for NotSubmitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Telegram request was not submitted (no connection)")
+    }
+}
+impl Error for NotSubmitted {}
+
 #[cfg(unix)]
 pub(crate) fn open_local_file(
     root: &std::path::Path,
@@ -1016,11 +1028,21 @@ impl TelegramClient {
         }
 
         self.check_publication()?;
-        let response = request
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("telegram {method} request failed"))?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                // A connect failure (refused, unreachable, DNS, TLS handshake)
+                // happens before the request is written.
+                let not_submitted = error.is_connect();
+                let error = anyhow::Error::new(error.without_url())
+                    .context(format!("telegram {method} request failed"));
+                return Err(if not_submitted {
+                    error.context(NotSubmitted)
+                } else {
+                    error
+                });
+            }
+        };
         let status = response.status();
         let body = response
             .text()

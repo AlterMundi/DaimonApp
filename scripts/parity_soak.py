@@ -122,9 +122,24 @@ def emit(frame):
     print(json.dumps(dict(ids, **frame)), flush=True)
 
 
+# A native session remembers what it was asked. A Gateway recovery prompt
+# (no soak key of its own) resumes the session and answers the original that
+# session already holds, as a real native session would. It is a continuation,
+# not a second commit of that original.
+continuation = False
+if key == 'unkeyed' and engine == 'claude' and packet.get('resume'):
+    memory = events / ('native-' + packet['resume']['sessionId'] + '.json')
+    if memory.exists():
+        key = json.loads(memory.read_text())['key']
+        log = events / (key + '.jsonl')
+        continuation = True
+        try:
+            plan = json.loads(plan_path.read_text()).get(key, {})
+        except (OSError, ValueError):
+            plan = {}
 previous = sum(1 for line in log.read_text().splitlines() if '"received"' in line) if log.exists() else 0
-event('received', engine=engine, attempt=previous + 1)
-steps = plan.get('steps') or ['ok']
+event('continuation_received' if continuation else 'received', engine=engine, attempt=previous + 1)
+steps = ['ok'] if continuation else (plan.get('steps') or ['ok'])
 step = steps[min(previous, len(steps) - 1)]
 if step not in ('ok', 'crash_after_commit', 'acp_reconnect', 'hold'):
     outcome = {'phase': 'not_submitted', 'reason': step}
@@ -148,7 +163,9 @@ decision = json.loads(sys.stdin.readline())
 if not decision.get('committed'):
     event('not_committed')
     sys.exit(0)
-event('committed', native=native)
+event('continued' if continuation else 'committed', native=native)
+if engine == 'claude' and not continuation:
+    (events / ('native-' + native + '.json')).write_text(json.dumps({'key': key}))
 if decision.get('observeAcceptance'):
     emit({'type': 'input_accepted', 'nativeSessionId': native})
 style = plan.get('style', 'sdk')
@@ -290,8 +307,9 @@ def build_journey_class():
             self.telegram_methods = Counting()
             self.before_poll_reply = soak.on_poll
             self.before_send_message_reply = soak.on_send
-            # Production keeps a crashed instance's lease for 120 s; the soak
-            # shortens it (reported) so a SIGKILL restart fits a short run.
+            # The lease of a live but silent instance (production: 120 s). A
+            # Gateway that takes over from a holder whose process exited does
+            # not wait for it; the default keeps the production value.
             self.extra_env = {'TELECODEX_INSTANCE_STALE_SECONDS': str(int(soak.args.instance_stale))}
 
         def observed_draft(self, payload):
@@ -589,9 +607,10 @@ class Soak:
 
     def canary_config(self, python):
         worker = ROOT / 'deploy' / 'daimon-deploy' / 'canary_worker.py'
-        return (f'[[interaction.targets]]\nname="Canary"\ntopic_id={CANARY_TOPIC}\nharness="minimax"\n'
-                f'[interaction.minimax_foreground]\nworker_command={json.dumps([python, "-B", str(worker)])}\n'
-                f'interaction_direct=true\n[interaction.minimax_foreground.transport]\n'
+        slot = self.args.canary_slot
+        return (f'[[interaction.targets]]\nname="Canary"\ntopic_id={CANARY_TOPIC}\nharness="{slot}"\n'
+                f'[interaction.{slot}_foreground]\nworker_command={json.dumps([python, "-B", str(worker)])}\n'
+                f'interaction_direct=true\n[interaction.{slot}_foreground.transport]\n'
                 f'command={json.dumps([python, str(self.root / "soak-body.py")])}\n'
                 f'source={{kind="body",being_ref="{BEING}",embodiment_id="{BODY}"}}\ntimeout_seconds=5\n')
 
@@ -930,7 +949,9 @@ class Soak:
                                         'ms': {k: round(v * 1000, 1) for k, v in self.latencies(original).items()}})
         for original in originals + [follow]:
             (self.events / (original.key + '.jsonl')).unlink(missing_ok=True)
-        record['invariants_held'] = all(not o['violations'] for o in record['originals']) and 'injection_error' not in record
+        record['invariants_held'] = all(not o['violations'] for o in record['originals']) \
+            and 'injection_error' not in record and record.get('takeover_within_budget', True) \
+            and record['topic_serves_after']
         self.faults.append(record)
         self.note('fault end', kind=kind, held=record['invariants_held'], serves_after=record['topic_serves_after'])
         return True
@@ -975,7 +996,12 @@ class Soak:
         originals.append(original)
         record['steps'].append({'turn_active': self.wait_event(original, 'holding')})
         try:
-            record['steps'].append(self.restart_gateway(signal.SIGKILL))
+            restarted = self.restart_gateway(signal.SIGKILL)
+            record['steps'].append(restarted)
+            # A successor must take the journal from a SIGKILLed owner at once,
+            # not after its lease (production: 120 s) runs out.
+            record['takeover_budget_s'] = self.args.restart_budget
+            record['takeover_within_budget'] = restarted['serving_after_s'] <= self.args.restart_budget
         finally:
             release.write_text('go')
 
@@ -1271,9 +1297,13 @@ def parse(argv=None):
     parser.add_argument('--permit-window', type=float, default=6.0)
     parser.add_argument('--recover-settle', type=float, default=45.0,
                         help="cut_recovery's wait for the new Gateway's own recovery (deploy default 45)")
-    parser.add_argument('--instance-stale', type=float, default=10.0,
-                        help='TELECODEX_INSTANCE_STALE_SECONDS for the isolated Gateway (production default 120)')
+    parser.add_argument('--instance-stale', type=float, default=120.0,
+                        help='TELECODEX_INSTANCE_STALE_SECONDS for the isolated Gateway (default: the production 120)')
     parser.add_argument('--budget-ms', type=float, default=BUDGET_MS)
+    parser.add_argument('--restart-budget', type=float, default=10.0,
+                        help='seconds a Gateway restarted after SIGKILL may take to serve again')
+    parser.add_argument('--canary-slot', choices=('minimax', 'goose'), default='minimax',
+                        help="the unused harness slot that serves the zero-quota canary route (default minimax)")
     parser.add_argument('--no-canary', dest='canary', action='store_false',
                         help="skip the zero-quota deploy canary route (daimon-deploy's canary is checked by default)")
     parser.add_argument('--state-parent', help='parent of the private temporary state directory')
