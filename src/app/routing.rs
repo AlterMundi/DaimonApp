@@ -2837,6 +2837,10 @@ pub(super) fn release_unstarted(
     }
 }
 
+/// A reservation that keeps an idle topic's queued original waiting this long
+/// is stale.
+const STALE_RESERVATION_SECONDS: i64 = 600;
+
 /// Watchdog: an original queued for more than two minutes in an idle topic is
 /// stalled. Drop any reservation that waits on a non-queued head or on no turn,
 /// then dispatch the oldest original again. Logs an error so it is never silent.
@@ -2848,22 +2852,46 @@ pub(super) async fn recover_stalled_queue(app: &App) {
         let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human) else {
             continue;
         };
-        tracing::error!(instruction = %id, ?i.target, "Queued original stalled in an idle topic; dispatching it again");
+        // The topic is idle in the store (no running turn, not busy). Log the
+        // stall once per escalation instead of on every pass.
+        let seen_key = format!("stalled_queue_seen:{id}");
+        let now = Utc::now().timestamp();
+        let first_seen = app
+            .shared
+            .store
+            .bot_state_value(&seen_key)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<i64>().ok());
+        let overdue = first_seen.is_some_and(|seen| now - seen >= STALE_RESERVATION_SECONDS);
+        if first_seen.is_none() {
+            let _ = app.shared.store.save_bot_state(&seen_key, &now.to_string());
+            tracing::error!(instruction = %id, ?i.target, "Queued original stalled in an idle topic; dispatching it again");
+        }
         {
             let mut runs = app
                 .shared
                 .routing_runs
                 .lock()
                 .expect("routing mutex poisoned");
-            // A reservation headed by this same input is a legitimate wait
-            // (for example worker capacity); leave it. One headed by another
-            // input with no running turn is the stale case.
+            // A reservation headed by this same input, or one whose active
+            // steer handle outlived its turn, is first treated as a
+            // legitimate wait (for example worker capacity). In an idle topic
+            // it becomes stale after a bounded time: release it and dispatch
+            // again. The input was never exposed (still queued), and a worker
+            // only starts an input that is still queued, so this cannot run
+            // it twice.
             match runs.get(&i.target) {
-                Some(r) if r.root == id => continue,
-                Some(r) if r.active.is_none() => {
+                Some(r) if r.root != id && r.active.is_none() => {
                     runs.remove(&i.target);
                 }
-                Some(_) => continue,
+                Some(_) if !overdue => continue,
+                Some(r) => {
+                    tracing::error!(instruction = %id, root = %r.root, active = r.active.is_some(), ?i.target,
+                        "Released a stale reservation of an idle topic; dispatching the stalled original again");
+                    runs.remove(&i.target);
+                    let _ = app.shared.store.save_bot_state(&seen_key, &now.to_string());
+                }
                 None => {}
             }
         }
