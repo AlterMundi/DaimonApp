@@ -1,0 +1,561 @@
+//! A topic whose turns keep failing must not fail silently. Consecutive failed
+//! turns open one durable Alerts incident per episode (through the existing
+//! goal-recovery outbox and adapter) and one visible notice for the paired
+//! human in that topic. A later completed turn resolves the incident. The
+//! guard only observes settled turns: it starts, retries or replays no work.
+use super::*;
+use crate::config::GoalRecoveryAlerts;
+use serde_json::{Value, json};
+
+/// Failed turns in a row (with no completed turn between them) that open an episode.
+pub(crate) const FAILURE_STREAK: usize = 3;
+/// The streak must fall within this window and be recent when first observed.
+pub(crate) const FAILURE_WINDOW_SECONDS: i64 = 3600;
+/// Only recent turns are scanned for new episodes; open episodes are always checked.
+const RECENT_TURNS: i64 = 4000;
+
+/// A bounded, path- and text-free class for a worker outcome: its reason code
+/// when it is a plain identifier, else its phase, else `unclassified`.
+pub(super) fn reason_class(outcome: &Value) -> String {
+    let plain = |v: &Value| {
+        v.as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+            .map(str::to_owned)
+    };
+    plain(&outcome["reason"])
+        .or_else(|| plain(&outcome["phase"]))
+        .unwrap_or_else(|| "unclassified".into())
+}
+
+/// Keep the failure reason of a settled turn so an incident can name it.
+pub(super) fn retain_failure_reason_on(
+    conn: &Connection,
+    local: i64,
+    outcome: &Value,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO turn_failure_reasons(turn_id,reason) VALUES(?1,?2)",
+        params![local, reason_class(outcome)],
+    )?;
+    Ok(())
+}
+
+fn problem_code(reason: &str) -> &'static str {
+    if reason.contains("quota") || reason.contains("limited") || reason.contains("exhausted") {
+        "quota_exhausted"
+    } else {
+        "dispatch_unresolved"
+    }
+}
+
+pub(crate) fn notice_text(reason: &str, incident: bool) -> String {
+    let filed = if incident {
+        "Ya abrí un incidente"
+    } else {
+        "Quedó registrado para revisión"
+    };
+    format!(
+        "No pude procesar tus últimos mensajes en este tema: los turnos están fallando (motivo: {reason}). {filed}; tus mensajes quedan retenidos, no se perdieron."
+    )
+}
+
+fn parse(at: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+impl Store {
+    pub(super) fn init_turn_failure_guard(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("store mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS turn_failure_reasons(
+                   turn_id INTEGER PRIMARY KEY,reason TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS turn_failure_incidents(
+                   incident TEXT PRIMARY KEY,session_id INTEGER NOT NULL,human_id INTEGER NOT NULL,
+                   first_turn INTEGER NOT NULL,last_turn INTEGER NOT NULL,reason TEXT NOT NULL,
+                   opened_at INTEGER NOT NULL,resolved_at INTEGER);
+                 CREATE INDEX IF NOT EXISTS turn_failure_incidents_open
+                   ON turn_failure_incidents(session_id) WHERE resolved_at IS NULL;",
+            )?;
+        Ok(())
+    }
+
+    /// Open, refresh or resolve failure episodes for the human's topics.
+    /// Returns the topics that received a new visible notice.
+    pub(crate) fn turn_failure_guard_prepare(
+        &self,
+        human: i64,
+        alerts: Option<&GoalRecoveryAlerts>,
+        now: i64,
+    ) -> Result<Vec<SessionKey>> {
+        let alerts = alerts.filter(|a| a.human_id == human);
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let sessions: Vec<i64> = {
+            let mut q = tx.prepare(
+                "SELECT session_id FROM turn_failure_incidents WHERE human_id=?1 AND resolved_at IS NULL
+                 UNION
+                 SELECT DISTINCT t.session_id FROM turns t JOIN sessions s ON s.id=t.session_id
+                 WHERE t.id>=(SELECT COALESCE(MAX(id),0)-?2 FROM turns)
+                   AND t.status='failed' AND s.creator_user_id=?1 AND t.from_user_id=?1",
+            )?;
+            q.query_map(params![human, RECENT_TURNS], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut noticed = Vec::new();
+        for session in sessions {
+            let open: Option<(String, i64, i64, String)> = tx
+                .query_row(
+                    "SELECT incident,first_turn,opened_at,reason FROM turn_failure_incidents
+                     WHERE session_id=?1 AND human_id=?2 AND resolved_at IS NULL",
+                    params![session, human],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((incident, first, opened, reason)) = open {
+                let completed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id>=?2 AND status='completed')",
+                    params![session, first],
+                    |r| r.get(0),
+                )?;
+                if completed {
+                    tx.execute(
+                        "UPDATE turn_failure_incidents SET resolved_at=?2 WHERE incident=?1",
+                        params![incident, now],
+                    )?;
+                    if let Some(settings) = alerts {
+                        let mut payload = open_payload(settings, &incident, &reason, opened, now);
+                        payload["revision"] = json!(2);
+                        payload["processing_state"] = json!("resolved");
+                        payload["summary"] = json!(
+                            "A later turn in the Gateway topic completed; the run of failed turns has ended."
+                        );
+                        payload["action"] =
+                            json!("No action is needed. This notice started no work.");
+                        insert_outbox(&tx, settings, &incident, &payload)?;
+                    }
+                } else {
+                    // Refresh the retained episode locally; Alerts keeps one open revision.
+                    tx.execute(
+                        "UPDATE turn_failure_incidents SET
+                           last_turn=COALESCE((SELECT MAX(id) FROM turns WHERE session_id=?2 AND status='failed'),last_turn),
+                           reason=COALESCE((SELECT r.reason FROM turns t JOIN turn_failure_reasons r ON r.turn_id=t.id
+                             WHERE t.session_id=?2 AND t.status='failed' ORDER BY t.id DESC LIMIT 1),reason)
+                         WHERE incident=?1",
+                        params![incident, session],
+                    )?;
+                }
+                continue;
+            }
+            let latest: Vec<(i64, String, Option<String>, Option<String>)> = {
+                let mut q = tx.prepare(
+                    "SELECT t.id,t.status,t.completed_at,r.reason FROM turns t
+                     LEFT JOIN turn_failure_reasons r ON r.turn_id=t.id
+                     WHERE t.session_id=?1 AND t.status IN ('completed','failed')
+                     ORDER BY t.id DESC LIMIT ?2",
+                )?;
+                q.query_map(params![session, FAILURE_STREAK as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            if latest.len() < FAILURE_STREAK
+                || latest.iter().any(|(_, status, _, _)| status != "failed")
+            {
+                continue;
+            }
+            let (Some(newest), Some(oldest)) = (
+                latest[0].2.as_deref().and_then(parse),
+                latest[FAILURE_STREAK - 1].2.as_deref().and_then(parse),
+            ) else {
+                continue;
+            };
+            if now - newest > FAILURE_WINDOW_SECONDS || newest - oldest > FAILURE_WINDOW_SECONDS {
+                continue;
+            }
+            let first = latest[FAILURE_STREAK - 1].0;
+            let last = latest[0].0;
+            let reason = latest[0].3.clone().unwrap_or_else(|| "unclassified".into());
+            let incident = format!("turn-failures-{session}-{first}");
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO turn_failure_incidents
+                   (incident,session_id,human_id,first_turn,last_turn,reason,opened_at,resolved_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,NULL)",
+                params![incident, session, human, first, last, reason, oldest],
+            )?;
+            if inserted == 0 {
+                continue;
+            }
+            if let Some(settings) = alerts {
+                let payload = open_payload(settings, &incident, &reason, oldest, now);
+                insert_outbox(&tx, settings, &incident, &payload)?;
+            }
+            // One notice per episode, anchored to the newest failed turn.
+            let notice = tx.execute(
+                "INSERT OR IGNORE INTO topic_publications
+                   (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                 SELECT t.id,s.id,?3,'turn_failure_notice',?4,?5,'ready',''
+                 FROM turns t JOIN sessions s ON s.id=t.session_id
+                 JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                 WHERE t.id=?1 AND s.id=?2 AND s.creator_user_id=?3 AND t.from_user_id=?3",
+                params![
+                    last,
+                    session,
+                    human,
+                    incident,
+                    notice_text(&reason, alerts.is_some())
+                ],
+            )?;
+            if notice > 0 {
+                let key: (i64, i64) = tx.query_row(
+                    "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
+                    [session],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                noticed.push(SessionKey::new(key.0, Some(key.1)));
+            }
+        }
+        // Reasons only matter for recent turns.
+        tx.execute(
+            "DELETE FROM turn_failure_reasons WHERE turn_id<(SELECT COALESCE(MAX(id),0)-?1 FROM turns)",
+            [RECENT_TURNS],
+        )?;
+        tx.commit()?;
+        Ok(noticed)
+    }
+}
+
+fn open_payload(
+    settings: &GoalRecoveryAlerts,
+    incident: &str,
+    reason: &str,
+    source: i64,
+    now: i64,
+) -> Value {
+    json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
+        "incident_id":incident,"operation_id":incident,"revision":1,
+        "receiving_scope":settings.receiving_scope,"phase":"topic_turns",
+        "resource_ref":settings.resource_ref,"severity":"error","problem_code":problem_code(reason),
+        "summary":format!("Turns in one Gateway topic keep failing ({FAILURE_STREAK} or more in a row, no completed turn between them). Reason class: {reason}. The paired human was told in that topic."),
+        "action":"Inspect the topic's worker outcome and the queued originals. The human's messages are retained; this notice starts no work.",
+        "source_at":source,"updated_at":now,"processing_state":"open","work_preserved":true})
+}
+
+fn insert_outbox(
+    conn: &Connection,
+    settings: &GoalRecoveryAlerts,
+    incident: &str,
+    payload: &Value,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO goal_recovery_alert_outbox VALUES(?1,?2,?3,?4,NULL)",
+        params![
+            settings.producer_id,
+            incident,
+            payload["revision"].as_i64(),
+            payload.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> GoalRecoveryAlerts {
+        GoalRecoveryAlerts {
+            command: vec!["synthetic-adapter".into()],
+            human_id: 100,
+            producer_id: "test-gateway".into(),
+            receiving_scope: "fictional-human".into(),
+            resource_ref: "fictional-topics".into(),
+            after_seconds: 600,
+        }
+    }
+
+    fn fixture() -> (tempfile::NamedTempFile, Store, i64) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let session = store
+            .ensure_session(
+                SessionKey::new(100, Some(7)),
+                100,
+                &super::super::tests::defaults(),
+            )
+            .unwrap();
+        (file, store, session.id)
+    }
+
+    fn turn(store: &Store, session: i64, status: &str, reason: Option<&str>) -> i64 {
+        let request = TurnRequest {
+            session_key: SessionKey::new(100, Some(7)),
+            from_user_id: 100,
+            prompt: "synthetic".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let id = store.record_turn_started(session, &request).unwrap();
+        store.record_turn_finished(id, status, None).unwrap();
+        if let Some(reason) = reason {
+            let conn = store.conn.lock().unwrap();
+            retain_failure_reason_on(&conn, id, &json!({"phase":"not_submitted","reason":reason}))
+                .unwrap();
+        }
+        id
+    }
+
+    fn count(store: &Store, sql: &str) -> i64 {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn reason_class_keeps_only_plain_codes() {
+        assert_eq!(
+            reason_class(
+                &json!({"phase":"not_submitted","reason":"console_native_continued_after_quota"})
+            ),
+            "console_native_continued_after_quota"
+        );
+        assert_eq!(
+            reason_class(&json!({"phase":"not_submitted","reason":"/private/path failed"})),
+            "not_submitted"
+        );
+        assert_eq!(reason_class(&Value::Null), "unclassified");
+    }
+
+    #[test]
+    fn failing_topic_opens_one_incident_and_one_notice_until_a_turn_completes() {
+        let (_file, store, session) = fixture();
+        let alerts = settings();
+        let now = Utc::now().timestamp();
+        let reason = "console_native_continued_after_quota";
+        turn(&store, session, "completed", None);
+        turn(&store, session, "failed", Some(reason));
+        turn(&store, session, "failed", Some(reason));
+        assert!(
+            store
+                .turn_failure_guard_prepare(100, Some(&alerts), now)
+                .unwrap()
+                .is_empty(),
+            "Two failures do not open an episode"
+        );
+        turn(&store, session, "failed", Some(reason));
+        let noticed = store
+            .turn_failure_guard_prepare(100, Some(&alerts), now)
+            .unwrap();
+        assert_eq!(noticed, vec![SessionKey::new(100, Some(7))]);
+        for _ in 0..3 {
+            turn(&store, session, "failed", Some(reason));
+            assert!(
+                store
+                    .turn_failure_guard_prepare(100, Some(&alerts), now)
+                    .unwrap()
+                    .is_empty(),
+                "Retries must not repeat the notice"
+            );
+        }
+        let due = store.goal_recovery_alerts_due(&alerts).unwrap();
+        assert_eq!(due.len(), 1);
+        let open = &due[0];
+        assert_eq!(open["revision"], 1);
+        assert_eq!(open["phase"], "topic_turns");
+        assert_eq!(open["problem_code"], "quota_exhausted");
+        assert!(open["summary"].as_str().unwrap().contains(reason));
+        assert!(open["summary"].as_str().unwrap().chars().count() <= 280);
+        assert!(!open.to_string().contains("synthetic"), "No message text");
+        let body: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT body FROM topic_publications WHERE kind='turn_failure_notice'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(body, notice_text(reason, true));
+        assert!(body.contains("Ya abrí un incidente"));
+        let receipt = json!({"schema":"daimon-alerts/v1","producer_id":alerts.producer_id,
+            "incident_id":open["incident_id"],"revision":1});
+        store.goal_recovery_alert_accepted(open, &receipt).unwrap();
+
+        turn(&store, session, "completed", None);
+        store
+            .turn_failure_guard_prepare(100, Some(&alerts), now)
+            .unwrap();
+        let resolved = store.goal_recovery_alerts_due(&alerts).unwrap().remove(0);
+        assert_eq!(resolved["revision"], 2);
+        assert_eq!(resolved["processing_state"], "resolved");
+        for field in [
+            "incident_id",
+            "source_at",
+            "phase",
+            "resource_ref",
+            "producer_id",
+        ] {
+            assert_eq!(
+                resolved[field], open[field],
+                "Immutable provenance: {field}"
+            );
+        }
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM turn_failure_incidents WHERE resolved_at IS NULL"
+            ),
+            0
+        );
+
+        // A later run of failures is a new episode with its own notice.
+        for _ in 0..3 {
+            turn(&store, session, "failed", None);
+        }
+        assert_eq!(
+            store
+                .turn_failure_guard_prepare(100, Some(&alerts), now)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM topic_publications WHERE kind='turn_failure_notice'"
+            ),
+            2
+        );
+        let last: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT reason FROM turn_failure_incidents WHERE resolved_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(last, "unclassified");
+    }
+
+    #[test]
+    fn stale_or_spread_failures_open_nothing_and_alerts_are_optional() {
+        let (_file, store, session) = fixture();
+        let now = Utc::now().timestamp();
+        for _ in 0..3 {
+            turn(&store, session, "failed", Some("console_writer_busy"));
+        }
+        assert!(
+            store
+                .turn_failure_guard_prepare(100, None, now + FAILURE_WINDOW_SECONDS + 60)
+                .unwrap()
+                .is_empty(),
+            "An old streak is not announced as current"
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET completed_at=?1 WHERE id=(SELECT MIN(id) FROM turns)",
+                [
+                    chrono::DateTime::from_timestamp(now - 2 * FAILURE_WINDOW_SECONDS, 0)
+                        .unwrap()
+                        .to_rfc3339(),
+                ],
+            )
+            .unwrap();
+        assert!(
+            store
+                .turn_failure_guard_prepare(100, None, now)
+                .unwrap()
+                .is_empty(),
+            "Failures spread beyond the window are not one streak"
+        );
+        turn(&store, session, "failed", Some("console_writer_busy"));
+        assert_eq!(
+            store
+                .turn_failure_guard_prepare(100, None, now)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) FROM goal_recovery_alert_outbox"),
+            0,
+            "No Alerts projection without configured Alerts"
+        );
+        let body: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM topic_publications", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, notice_text("console_writer_busy", false));
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) FROM incoming_updates"),
+            0,
+            "The guard starts no work"
+        );
+        // Another human's topics are not observed.
+        assert!(
+            store
+                .turn_failure_guard_prepare(200, None, now)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn notice_is_claimed_directly_while_open_and_retired_after_resolution() {
+        let (_file, store, session) = fixture();
+        let key = SessionKey::new(100, Some(7));
+        let now = Utc::now().timestamp();
+        for _ in 0..3 {
+            turn(&store, session, "failed", Some("console_writer_busy"));
+        }
+        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        let claimed = store.topic_publication_claim(key, 100).unwrap().unwrap();
+        assert_eq!(claimed.kind, "turn_failure_notice");
+        assert!(
+            claimed.direct,
+            "Sent to the topic without a projection opt-in"
+        );
+        store.topic_publication_finish(claimed.id).unwrap();
+
+        for _ in 0..3 {
+            turn(&store, session, "failed", None);
+        }
+        // Still the same open episode: no second notice.
+        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
+
+        turn(&store, session, "completed", None);
+        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        for _ in 0..3 {
+            turn(&store, session, "failed", None);
+        }
+        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        turn(&store, session, "completed", None);
+        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        assert!(
+            store.topic_publication_claim(key, 100).unwrap().is_none(),
+            "An unsent notice of a resolved episode is retired"
+        );
+    }
+}

@@ -4944,6 +4944,9 @@ impl Store {
               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)",
             params![if reply.is_some() {"completed"} else {"failed"},reply,now_string(),local,missing_scope,self.instance_id,missing_session,missing_body,if recovery.is_some() {"failed"} else {"running"}])?==1,
             "Routed result writer changed");
+        if reply.is_none() {
+            super::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+        }
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
             [input.target_session],
