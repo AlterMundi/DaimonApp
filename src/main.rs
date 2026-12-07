@@ -1,6 +1,7 @@
 mod app;
 mod ascii;
 mod backend;
+mod client_surface;
 mod codex;
 mod codex_history;
 mod commands;

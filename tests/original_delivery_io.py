@@ -42,6 +42,10 @@ with log.with_suffix(".packets").open("a") as output:
 packet = json.loads(raw)
 ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
 text = packet["text"]
+# Gateway puts the client surface line ("From: Telegram") above the human's text.
+surface = None
+if text.startswith("From: ") and "\n" in text:
+    surface, text = text.split("\n", 1)
 plan = json.loads(plan_path.read_text())
 attempts = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 # A voice original reaches the worker inside its transcription envelope.
@@ -51,7 +55,7 @@ steps = plan.get(key, ["ok"])
 step = steps[min(attempt, len(steps) - 1)]
 resume = packet.get("resume")
 native = resume["sessionId"] if resume else packet.get("freshNativeSessionId", packet["sessionId"])
-entry = {"input": packet["inputId"], "key": key, "step": step, "native": native}
+entry = {"input": packet["inputId"], "key": key, "step": step, "native": native, "surface": surface}
 with log.open("a") as output:
     output.write(json.dumps(entry) + "\n")
 if step not in ("ok", "hold", "long", "vanish"):
@@ -193,6 +197,8 @@ timeout_seconds=5
             assert phase == "accepted", (label, phase)
             seen = entries(text)
             assert [e["step"] for e in seen] == steps + ["committed"], (label, seen)
+            # The Claude worker is told where the human wrote from, on every attempt.
+            assert {e.get("surface") for e in seen if e["step"] != "committed"} == {"From: Telegram"}, seen
             # One original, one native submission: the refused attempts never reached Claude.
             assert sum(e["step"] == "committed" for e in seen) == 1
             assert len({e["input"] for e in seen}) == 1

@@ -415,7 +415,7 @@ window.VoiceInput = (() => {
       }
       if(pending!==frozen||frozen.binding!==getBinding()||active.signal.aborted)return;
       originalAttempt(frozen);
-      const value=await api(window.GatewayClientV1.submit(),{binding:frozen.binding,id:frozen.id,text:d.text,files:[...(frozen.files||[]),d.audio,d.transcript],...(frozen.reply?{reply:frozen.reply}:{}),...(frozen.visual?{visual:frozen.visual}:{}),...(frozen.playback?{playback:frozen.playback}:{})});
+      const value=await api(window.GatewayClientV1.submit(),{client:window.GatewayClientV1.client('voice'),binding:frozen.binding,id:frozen.id,text:d.text,files:[...(frozen.files||[]),d.audio,d.transcript],...(frozen.reply?{reply:frozen.reply}:{}),...(frozen.visual?{visual:frozen.visual}:{}),...(frozen.playback?{playback:frozen.playback}:{})});
       await confirmed(value,frozen);
     }
     async function upload(automatic=false) {

@@ -341,6 +341,32 @@ impl Store {
         original_order_on(&conn, source)
     }
 
+    /// The client surface of a routed human original (Telegram, DaimonApp
+    /// web, Holodeck or voice); none for session- or Gateway-authored inputs.
+    pub fn interaction_client_surface(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<Option<crate::client_surface::ClientSurface>> {
+        let source = self.interaction_source(id, human)?;
+        if source.tribu_source.is_some() {
+            return Ok(None);
+        }
+        if source.channel != "conversation" {
+            return Ok(crate::client_surface::ClientSurface::of_original(
+                &source.channel,
+                None,
+                false,
+            ));
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(
+            super::conversation_inputs::read_on(&conn, &source.event_id, human)
+                .ok()
+                .and_then(|original| original.client_surface()),
+        )
+    }
+
     pub fn interaction_original_provenance(
         &self,
         id: &str,

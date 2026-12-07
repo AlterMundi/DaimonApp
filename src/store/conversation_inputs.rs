@@ -137,6 +137,9 @@ pub struct ConversationInput {
     pub routing: Option<ConversationRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_limit: Option<crate::interaction::SubscriptionLimit>,
+    /// Client surface and device class reported by the client at capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::client_surface::ClientSurface>,
     pub phase: String,
     pub local_turn: Option<i64>,
     pub retired: bool,
@@ -252,7 +255,28 @@ impl ConversationInput {
             serde_json::to_string(value).expect("typed foreground delegation")))
     }
 
+    /// Where the human wrote this original from, if it is a human original.
+    pub fn client_surface(&self) -> Option<crate::client_surface::ClientSurface> {
+        if self.tribu_source.is_some() || self.private_matrix_origin.is_some() {
+            return None;
+        }
+        crate::client_surface::ClientSurface::of_original(
+            "conversation",
+            self.client,
+            self.voice.is_some(),
+        )
+    }
+
+    /// The model-visible text of a portable (directly served) original.
+    pub fn portable_prompt(&self) -> String {
+        crate::client_surface::prefixed(self.client_surface(), &self.text)
+    }
+
     pub fn rendered(&self) -> String {
+        crate::client_surface::after_header(self.client_surface(), &self.rendered_body())
+    }
+
+    fn rendered_body(&self) -> String {
         let text = format!(
             "{}{}{}{}",
             self.tribu_source
@@ -1681,6 +1705,7 @@ impl Store {
             playback,
             focus,
             routing: None,
+            client: None,
             phase: if foreground_dialogue.is_some() && voice.is_none() {
                 "foreground"
             } else if tribu_paused
@@ -2371,6 +2396,26 @@ impl Store {
         Ok(input.phase == "awaiting_target" && eligible_on(&conn, &input).is_ok())
     }
 
+    /// Record the client surface of a freshly captured original once, before
+    /// it is delivered. A retry never replaces what the first capture recorded.
+    pub fn conversation_input_record_client(
+        &self,
+        input: &mut ConversationInput,
+        client: Option<crate::client_surface::ClientSurface>,
+    ) -> Result<()> {
+        let Some(client) = client else {
+            return Ok(());
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.client',json(?3))
+             WHERE id=?1 AND human_id=?2 AND json_type(doc,'$.client') IS NULL",
+            params![input.id, input.human, serde_json::to_string(&client)?],
+        )?;
+        input.client = read_on(&conn, &input.id, input.human)?.client;
+        Ok(())
+    }
+
     pub fn conversation_input_finish(&self, human: i64, id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute("UPDATE conversation_inputs SET phase=CASE WHEN phase IN ('retained','queued') THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase IN ('retained','queued','sending','steering')",params![id,human,self.instance_id])?;
@@ -3025,6 +3070,71 @@ mod tests {
             .unwrap()
             .to_string();
         (file, store, key, binding)
+    }
+
+    /// Acceptance: every original carries its client surface end to end and
+    /// the harness prompt shows it as one tiny line.
+    #[test]
+    fn an_original_carries_its_client_surface_into_the_prompt_as_one_line() {
+        use crate::client_surface::{ClientSurface, Device, Surface};
+        let (_file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let (mut input, fresh) = store
+            .conversation_input_capture(100, key, &binding, &id, "Te hablo desde la app")
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(input.client_surface(), None);
+        let web = ClientSurface {
+            surface: Surface::DaimonappWeb,
+            device: Some(Device::Phone),
+        };
+        store
+            .conversation_input_record_client(&mut input, Some(web))
+            .unwrap();
+        let read = store.conversation_input_read(100, key, &id).unwrap();
+        assert_eq!(read.client, Some(web));
+        let rendered = read.rendered();
+        assert!(
+            rendered.starts_with("[Original conversation input]\nFrom: DaimonApp web (phone)\n"),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches("From:").count(), 1);
+        assert_eq!(
+            read.portable_prompt(),
+            "From: DaimonApp web (phone)\nTe hablo desde la app"
+        );
+        // A retry from another client never replaces the first capture.
+        let holodeck = ClientSurface {
+            surface: Surface::Holodeck,
+            device: None,
+        };
+        let (mut retry, fresh) = store
+            .conversation_input_capture(100, key, &binding, &id, "Te hablo desde la app")
+            .unwrap();
+        assert!(!fresh);
+        store
+            .conversation_input_record_client(&mut retry, Some(holodeck))
+            .unwrap();
+        assert_eq!(retry.client, Some(web));
+        // A spoken original is voice, keeping the reported device.
+        let mut spoken = read.clone();
+        spoken.voice = Some(ConversationVoice {
+            transcription_profile: None,
+            avatar_interrupt: None,
+            preserve_original: None,
+            audio_sha256: "a".repeat(64),
+            mime: "audio/webm".into(),
+            capture_stop: None,
+            transcription: None,
+        });
+        assert_eq!(
+            spoken.client_surface().unwrap().line(),
+            "From: voice (phone)"
+        );
+        // A slash command keeps its native meaning.
+        let mut command = read.clone();
+        command.text = "/goal ship it".into();
+        assert_eq!(command.portable_prompt(), "/goal ship it");
     }
 
     #[test]

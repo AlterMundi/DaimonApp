@@ -1218,8 +1218,9 @@ class Provider:
         return value
 
     def conversation_input_submit(self, body, *, private_host_access=False):
-        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target'}:
+        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target','client'}:
             raise ValueError('Select the conversation and provide one original message')
+        self.check_client(body.get('client'))
         if 'target' in body and (body['target'] != 'claude'
                 or set(body) & {'reply', 'visual', 'playback', 'files'}):
             raise ValueError('Claude currently accepts plain text')
@@ -1238,6 +1239,18 @@ class Provider:
         # The Rust journal owns idempotency and exact-source checks. No retry.
         prefix = 'input submit-human ' if private_host_access is True else 'input submit '
         return self.decorate_input(self.presentation(prefix + json.dumps(body, ensure_ascii=False)))
+
+    CLIENT_SURFACES = ('telegram', 'daimonapp-web', 'holodeck', 'voice')
+    CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
+
+    def check_client(self, value):
+        """Client surface and device class reported with an original (context, not authority)."""
+        if value is None:
+            return
+        if (not isinstance(value, dict) or not {'surface'} <= set(value) or set(value) - {'surface', 'device'}
+                or value['surface'] not in self.CLIENT_SURFACES
+                or 'device' in value and value['device'] not in self.CLIENT_DEVICES):
+            raise ValueError('Unsupported client surface')
 
     def check_visual_original(self,value,ident):
         if value is None:return
