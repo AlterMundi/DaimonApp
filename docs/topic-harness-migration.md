@@ -57,12 +57,18 @@ last activity, open turns and uncertain inputs.
      `[Gateway continuity block`, `[end Gateway continuity block]`) is
      rewritten as `[quoted …`. A retry keeps the first seed.
    - `staged`: writes the Code Mode console profile (same workspace, `codeMode`
-     true, selected pool slot) and the `interaction.targets` entry to adopt.
+     true, selected pool slot, `forward` naming the Gateway chat and this
+     topic) and the `interaction.targets` entry to adopt. The console worker
+     needs both chat and thread in `forward`; the shared console default
+     template names neither, so the tool sets them.
 3. `activate --execute --gateway-bin BIN` first stages the seed in Gateway
    through the owner control operation (`seed_staged`), then installs the
    staged profile and its `topics.json` selection, keyed by the Gateway
    session ID. The target entry is adopted through receiving maintenance, since
-   the Gateway reads it at startup.
+   the Gateway reads it at startup. Activate right before the deploy that
+   adopts the targets: its admission pause holds new originals, while a Codex
+   turn completed between activation and adoption is missing from the staged
+   seed.
 4. `verify` records `verified` once a Claude turn in that session completed
    after activation, Gateway reports the seed `consumed`, and the Codex goal
    still has its recorded status.
