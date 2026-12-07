@@ -69,7 +69,6 @@ pub(crate) struct CircuitIncident {
     pub opened_at: i64,
     pub last_failure_at: i64,
     pub failures: i64,
-    pub announced_at: Option<i64>,
     pub resolved_at: Option<i64>,
     pub resolution: Option<String>,
 }
@@ -116,13 +115,13 @@ fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CircuitIncident> {
         opened_at: r.get(5)?,
         last_failure_at: r.get(6)?,
         failures: r.get(7)?,
-        announced_at: r.get(8)?,
-        resolved_at: r.get(9)?,
-        resolution: r.get(10)?,
+        resolved_at: r.get(8)?,
+        resolution: r.get(9)?,
     })
 }
 
-const INCIDENT_COLUMNS: &str = "id,chat_id,thread_id,producer,cause,opened_at,last_failure_at,failures,announced_at,resolved_at,resolution";
+const INCIDENT_COLUMNS: &str =
+    "id,chat_id,thread_id,producer,cause,opened_at,last_failure_at,failures,resolved_at,resolution";
 
 fn open_incident_on(conn: &Connection, key: SessionKey) -> Result<Option<CircuitIncident>> {
     Ok(conn
@@ -244,7 +243,6 @@ impl Store {
                 opened_at: now,
                 last_failure_at: now,
                 failures: times.len() as i64,
-                announced_at: None,
                 resolved_at: None,
                 resolution: None,
             };
@@ -309,15 +307,6 @@ impl Store {
         incident.resolved_at = Some(now);
         incident.resolution = Some(resolution.to_owned());
         Ok(Some(incident))
-    }
-
-    /// Claim the one human-visible announcement of an incident.
-    pub(crate) fn circuit_claim_announcement(&self, id: &str, now: i64) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.execute(
-            "UPDATE turn_circuit_incidents SET announced_at=?2 WHERE id=?1 AND announced_at IS NULL",
-            params![id, now],
-        )? == 1)
     }
 
     /// First supervision start. Originals captured before it are history and
@@ -455,7 +444,7 @@ impl Store {
             "open_circuits": open.iter().map(|c| json!({
                 "incident": c.id, "topic": c.thread_id, "producer": c.producer,
                 "opened_at": c.opened_at, "last_failure_at": c.last_failure_at,
-                "failures": c.failures, "announced": c.announced_at.is_some(),
+                "failures": c.failures,
             })).collect::<Vec<_>>(),
             "silent_originals": silent.len(),
             "oldest_silent_seconds": oldest,
@@ -546,8 +535,6 @@ mod tests {
             panic!("an open circuit keeps its single incident");
         };
         assert_eq!((held.id.as_str(), held.failures), (opened.id.as_str(), 4));
-        assert!(store.circuit_claim_announcement(&opened.id, 152).unwrap());
-        assert!(!store.circuit_claim_announcement(&opened.id, 153).unwrap());
         let CircuitOutcome::Closed(closed) = store
             .circuit_record(key, "human", "t8", None, 160, POLICY)
             .unwrap()
@@ -592,7 +579,7 @@ mod tests {
             window_seconds: 60,
         };
         let (_, worker) = cfg.portable_route(key).unwrap();
-        let (first, second, delivery_cutoff, supervision_cutoff) = {
+        let (first, second, delivery_cutoff, supervision_cutoff, session_id) = {
             let store = Store::open(file.path(), &[100], &defaults)?;
             let session = store.ensure_session(key, 100, &defaults)?;
             store.conn.lock().unwrap().execute(
@@ -671,9 +658,43 @@ mod tests {
                     .len(),
                 2
             );
-            (first, second, delivery_cutoff, supervision_cutoff)
+            (
+                first,
+                second,
+                delivery_cutoff,
+                supervision_cutoff,
+                session.id,
+            )
         };
         let base = Utc::now().timestamp();
+        // The merged topic turn-failure guard owns the Alerts incident of a
+        // storm; it runs on the same settled turns.
+        let alerts = crate::config::GoalRecoveryAlerts {
+            command: vec!["synthetic-adapter".into()],
+            human_id: 100,
+            producer_id: "test-topic-turns".into(),
+            receiving_scope: "fictional-human".into(),
+            resource_ref: "fictional-gateway".into(),
+            after_seconds: 600,
+        };
+        let settle = |s: &Store, status: &str, at: i64| -> Result<()> {
+            let text = chrono::DateTime::from_timestamp(at, 0)
+                .unwrap()
+                .to_rfc3339();
+            s.conn.lock().unwrap().execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,completed_at) VALUES(?1,100,'round',?2,?3,?3)",
+                params![session_id, status, text],
+            )?;
+            s.turn_failure_guard_prepare(100, Some(&alerts), at)?;
+            Ok(())
+        };
+        let alert_incidents = |s: &Store| -> Result<(i64, i64)> {
+            Ok(s.conn.lock().unwrap().query_row(
+                "SELECT COUNT(DISTINCT incident),COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='test-topic-turns'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
         let mut opened = None;
         let mut store = Some(Store::open(file.path(), &[100], &defaults)?);
         for n in 1..=176_i64 {
@@ -684,6 +705,7 @@ mod tests {
             }
             let s = store.as_ref().unwrap();
             let at = base + 2 * (n - 1);
+            settle(s, "failed", at)?;
             let cause = format!(
                 "not_submitted console_native_continued_after_quota turn {}",
                 12_000 + n
@@ -699,7 +721,6 @@ mod tests {
                 CircuitOutcome::Counting(count) => assert!(n < 3 && count == n),
                 CircuitOutcome::Opened(incident) => {
                     assert_eq!(n, 3, "the circuit opens at the third failure");
-                    assert!(s.circuit_claim_announcement(&incident.id, at)?);
                     opened = Some(incident);
                 }
                 CircuitOutcome::Held(incident) => {
@@ -733,12 +754,9 @@ mod tests {
         let current = store.circuit_open(key)?.expect("circuit stays open");
         assert_eq!(current.id, opened.id);
         assert_eq!(current.failures, 176);
-        assert!(current.announced_at.is_some());
-        assert!(
-            !store.circuit_claim_announcement(&opened.id, base + 400)?,
-            "announced once"
-        );
         assert_eq!(store.circuits(true)?.len(), 1);
+        // One Alerts incident for the whole storm, across the restart.
+        assert_eq!(alert_incidents(&store)?, (1, 1));
         // Both originals keep their status across the restart; none is silent.
         assert!(
             store
@@ -771,6 +789,12 @@ mod tests {
         assert_eq!(projection["open_circuits"][0]["failures"], 176);
         assert_eq!(projection["silent_originals"], 0);
         // One completed turn (the human's safe probe) closes it and redelivery resumes.
+        settle(&store, "completed", base + 420)?;
+        assert_eq!(
+            alert_incidents(&store)?,
+            (1, 2),
+            "resolution revises the same incident"
+        );
         assert!(matches!(
             store.circuit_record(key, "human", "turn:probe", None, base + 420, policy)?,
             CircuitOutcome::Closed(_)

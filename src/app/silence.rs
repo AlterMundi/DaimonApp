@@ -97,7 +97,6 @@ pub(super) fn observe(
                 cause = incident.cause,
                 "Failure storm: topic circuit opened; automatic rounds withheld"
             );
-            announce_open(shared.clone(), incident);
         }
         Ok(CircuitOutcome::Closed(incident)) => {
             tracing::info!(
@@ -106,7 +105,6 @@ pub(super) fn observe(
                 failures = incident.failures,
                 "Topic circuit closed by a completed turn"
             );
-            announce_closed(shared.clone(), incident);
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "Circuit observation unavailable"),
@@ -167,77 +165,6 @@ fn category(cause: &str, spanish: bool) -> &'static str {
         (_, _, _, true) => "el mismo error del arnés",
         (_, _, _, false) => "the same harness error",
     }
-}
-
-fn open_text(shared: &AppShared, incident: &CircuitIncident) -> String {
-    let label = routing::label(
-        shared,
-        SessionKey::new(incident.chat_id, Some(incident.thread_id)),
-    );
-    let es = spanish(shared);
-    let why = category(&incident.cause, es);
-    if es {
-        format!(
-            "#{label}: paré los reintentos automáticos de esta sesión. Falló {} veces seguidas en menos de un minuto por la misma causa ({why}). Nada se perdió: tus mensajes siguen entrando y quedan guardados. Cuando me escribas lo intento una vez; si ese turno termina bien, retomo solo lo pendiente.",
-            incident.failures
-        )
-    } else {
-        format!(
-            "#{label}: I stopped this session's automatic retries. It failed {} times in a row within a minute for the same cause ({why}). Nothing is lost: your messages still arrive and stay saved. When you write I try once; if that turn completes, I resume what is pending.",
-            incident.failures
-        )
-    }
-}
-
-fn topic_message(shared: Arc<AppShared>, key: SessionKey, text: String) {
-    tokio::spawn(async move {
-        let msg = SendMessage::html(
-            key.chat_id,
-            Some(key.thread_id).filter(|id| *id != 0),
-            render_markdown_to_html(&text),
-        );
-        if shared
-            .telegram
-            .send_message_checked(key.chat_id, || Ok(Some((msg, ()))))
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                topic = key.thread_id,
-                "Supervision notice could not be confirmed"
-            );
-        }
-    });
-}
-
-fn announce_open(shared: Arc<AppShared>, incident: CircuitIncident) {
-    if !shared
-        .store
-        .circuit_claim_announcement(&incident.id, Utc::now().timestamp())
-        .unwrap_or(false)
-    {
-        return;
-    }
-    let text = open_text(&shared, &incident);
-    topic_message(
-        shared,
-        SessionKey::new(incident.chat_id, Some(incident.thread_id)),
-        text,
-    );
-}
-
-fn announce_closed(shared: Arc<AppShared>, incident: CircuitIncident) {
-    if incident.announced_at.is_none() {
-        return;
-    }
-    let key = SessionKey::new(incident.chat_id, Some(incident.thread_id));
-    let label = routing::label(&shared, key);
-    let text = if spanish(&shared) {
-        format!("#{label}: la sesión volvió a responder; reanudé los reintentos automáticos.")
-    } else {
-        format!("#{label}: the session answers again; automatic retries resumed.")
-    };
-    topic_message(shared, key, text);
 }
 
 fn status_text(
@@ -304,12 +231,6 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     };
     let store = &app.shared.store;
     let now = Utc::now();
-    // An incident opened before a restart is still announced exactly once.
-    for incident in store.circuits(false)? {
-        if incident.announced_at.is_none() {
-            announce_open(app.shared.clone(), incident);
-        }
-    }
     let after = settings.status_after_seconds.clamp(1, 120) as i64;
     let mut shown = 0;
     for original in store.silent_originals(human, cutoff, &now.to_rfc3339(), 16)? {
@@ -410,9 +331,6 @@ pub(super) fn command(app: &App, args: &str) -> Result<Value> {
                 app.shared
                     .store
                     .circuit_close(key, "owner_closed", Utc::now().timestamp())?;
-            if let Some(incident) = closed.clone() {
-                announce_closed(app.shared.clone(), incident);
-            }
             Ok(serde_json::json!({"kind": "topic_circuit_closed", "incident": closed}))
         }
         _ => bail!("Use input circuit list|close TOPIC"),

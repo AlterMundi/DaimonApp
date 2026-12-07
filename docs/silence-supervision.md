@@ -24,10 +24,12 @@ part of `input delivery ID` (`supervision`).
 Each finished routed attempt is recorded once per topic, keyed by its native
 turn: a completed turn resets the streak; a failure adds to it with a
 normalized cause (identifiers and numbers removed). Three consecutive
-same-cause failures within 60 seconds open the topic's circuit and persist one
-incident. Later failures count on the same incident; a restart keeps it open.
-The topic then gets one plain message saying that automatic retries are
-stopped, and every pending original in it gets a status immediately.
+same-cause failures within 60 seconds open the topic's circuit and persist it.
+Later failures count on the same circuit; a restart keeps it open. Every
+pending original in that topic gets a status immediately. The topic notice and
+the one Alerts incident of the storm come from the topic turn-failure guard
+(`src/store/turn_failure_guard.rs`), which reads the same settled turns, so a
+storm is never reported twice.
 
 While a circuit is open:
 
@@ -39,8 +41,7 @@ While a circuit is open:
   message, it is a single safe probe.
 - human ingress and status stay available. A new human message is dispatched
   as the one safe probe; when a turn in that topic completes, the circuit
-  closes, the topic is told, and the retained work resumes through the
-  ordinary recovery paths.
+  closes and the retained work resumes through the ordinary recovery paths.
 
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
@@ -62,9 +63,10 @@ circuits with counts, number of originals still silent).
 
 Daimon Alerts reads that projection from outside the Gateway with its
 `gateway_supervision` target (`scripts/gateway_supervision_probe.py` in
-daimon-alerts). One target is one incident: `turn_circuit_open`,
-`original_silent`, or `gateway_supervision_stale` when the Gateway stops
-writing for 30 seconds (down or hung). Bodies and operator permits keep their
+daimon-alerts). One target is one incident: `original_silent` when the
+supervisor could not make a status visible, or `gateway_supervision_stale` when
+the Gateway stops writing for 30 seconds (down or hung), which is exactly when
+the in-process guard cannot report. Bodies and operator permits keep their
 own targets in the same observer, which runs every 30 seconds.
 
 ## Acceptance
@@ -72,8 +74,9 @@ own targets in the same observer, which runs every 30 seconds.
 `store::silence::tests::storm_of_176_failures_opens_one_durable_circuit_and_both_originals_get_status`
 simulates 176 failures two seconds apart with two human originals and a
 restart in the middle: the circuit opens at the third failure, stays open
-after the restart, both originals have a durable status, there is one
-incident, automatic redelivery is withheld, and one completed turn closes it.
+after the restart, both originals have a durable status, the turn-failure
+guard keeps one Alerts incident for the whole storm, automatic redelivery is
+withheld, and one completed turn closes the circuit and resolves the incident.
 daimon-alerts `tests/gateway_supervision_io.py` covers the observer side: one
-incident across an observer restart, a stale Gateway, and an unreachable body
-reported on its first observation.
+incident across an observer restart while the Gateway is stale, and an
+unreachable body reported on its first observation.
