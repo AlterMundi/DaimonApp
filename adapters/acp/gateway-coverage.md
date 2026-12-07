@@ -29,6 +29,32 @@ A signed receiving body, a provider turn outside
 Gateway, an isolated cross-surface fixture and a live cross-surface topic
 each establish different stages of readiness.
 
+### Stability parity with Claude and Codex (2026-12-07)
+
+The stability work for Claude and Codex (#1368, #1370, #1371, #1374, #1376)
+was checked against the Antigravity (agy over ACP) and Muse (MSP) adapters.
+Rows are read from code. "Gateway" means the shared path that serves every
+harness. Live evidence is listed separately.
+
+| Capability | Antigravity | Muse |
+|---|---|---|
+| Native acceptance receipt | yes (`input_accepted` at first work) | yes, since #1380 (first native item other than the user message; never on a refusal before work) |
+| Silence supervisor and failure circuit | yes (Gateway: original rows and settled routed turns) | yes (Gateway) |
+| Per-original delivery truth | yes (Gateway) | yes (Gateway). An original whose MSP command is journaled is never resent automatically. |
+| Collector reattach after a lost turn | Resident broker reattach across Gateway restarts. The #1371 console reattach does not apply: the native turn runs inside the worker and ends with it. `session/load` replays the final text without a message ID or turn terminal, so it cannot tell a finished turn from a running one. Fallback: the original stays uncertain with its status. | Resident broker reattach. The native turn runs inside the worker's `muse serve` host and ends with it. Fallback as for Antigravity. |
+| Quota classification | yes, since #1381 (only agy's exact quota sentence; the original stays uncertain, never replayed) | yes (#1360, bound to the run's durable log) |
+| Continuation after the reset | No. `agy usage --json` documents quota and reset times but is not yet qualified as a capacity read. Fallback: the provider quota notice asks the human to write again. | yes (#1360) |
+| Lean resume | not offered | yes (#1360) |
+| Humans before returns; yield with continuation | yes (Gateway writer; agy has the controller) | Writer ordering: yes. Muse has no outbound controller, so it cannot delegate or yield. |
+| Later original into the running turn | No. agy 1.5.22 declares no steer over ACP. A second `session/prompt` returns the first one at once with `end_turn` and no text, so it is not used. Fallback: the busy status ("Guardé tu mensaje …") and the next turn. | yes, since #1380 (MSP `turn/steer` with `expectedTurnId`; Muse's accepted answer is the receipt) |
+| Standing identity | Attested at session open (`systemPrompt.append`). No native readback. | Durable readback per run |
+| Home publisher | yes, since #1380 (topic in the start frame; MCP server while the grant is current) | Yes, since #1380, as a host setting (`-c mcpServers.home_publisher`). Muse refuses per-session MCP. |
+| Workspace per topic | yes | yes |
+
+Live evidence: gateway-2026.12.07.12 serves #1380. No Home publisher selection
+is configured on ITACA for any harness, so that row is inactive until the
+owner enrolls grants.
+
 ### Turn continuity and scheduled handoffs
 
 Updated on 2026-11-30. The installed Claude, Codex, Antigravity, Muse, Qwen
