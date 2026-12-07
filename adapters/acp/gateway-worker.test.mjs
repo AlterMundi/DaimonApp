@@ -706,3 +706,57 @@ test('the agy and ACP MCP server exposes session_goal beside the controller', as
     call: { operation: 'session_goal', arguments: { action: 'set', condition: 'Keep the fixture green' } } }]);
   assert.ok(results[2].isError);
 });
+
+
+test('an agy topic registers its scoped Home publisher only with a current grant', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-home-publisher-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const profile = join(root, 'profile.json');
+  const binary = join(root, 'agy-fixture.cjs');
+  const receipts = join(root, 'requests.jsonl');
+  const grants = join(root, 'grants');
+  await mkdir(grants, { mode: 0o700 });
+  await writeFile(join(grants, '42.json'), JSON.stringify({ schema: 'daimon.home-topic-publisher/v1',
+    topic: 'a'.repeat(24), authorization: 'fixture', expires: Math.floor(Date.now() / 1000) + 3600 }), { mode: 0o600 });
+  await writeFile(binary, String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify({ method, params }) + '\n');
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { loadSession: true } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId: '00000000-0000-4000-8000-0000000000aa', configOptions: [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+      { id: 'thought', category: 'thought_level', currentValue: 'medium' },
+    ] } });
+  }
+});
+`, { mode: 0o700 });
+  const homePublisher = { command: ['/usr/bin/python3', '/opt/fixture/home_publisher_mcp.py'],
+    base: 'https://home.example', grants };
+  await writeFile(profile, JSON.stringify({
+    adapter: 'agy', binary, cwd: root, home: root, model: 'gemini-4-neon', effort: 'medium', body,
+    matrixStatusCommand: await fixtureObservation(root), homePublisher,
+  }), { mode: 0o600 });
+  const opened = async topicId => {
+    await rm(receipts, { force: true });
+    const result = await runWorker(t, profile, 'Keep this fixture unsent.', () => false, {
+      workspace: root, resumeNativeSessionId: null, topicId,
+    });
+    assert.deepEqual(result.outcome, { phase: 'not_submitted', reason: 'gateway_submission_not_recorded' });
+    return (await readFile(receipts, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      .find(row => row.method === 'session/new').params.mcpServers;
+  };
+  const granted = await opened('42');
+  assert.deepEqual(granted.map(server => server.name), ['matrix', 'home_publisher']);
+  const home = granted[1];
+  assert.equal(home.command, '/usr/bin/env');
+  assert.deepEqual(home.args.slice(-6), ['/usr/bin/python3', '/opt/fixture/home_publisher_mcp.py',
+    '--base', 'https://home.example', '--credential', join(grants, '42.json')]);
+  // No grant for this topic: nothing registered, nothing else changes.
+  assert.deepEqual((await opened('43')).map(server => server.name), ['matrix']);
+});
