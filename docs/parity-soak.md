@@ -53,6 +53,13 @@ For every original the soak records, on the host's monotonic clock:
 - **native terminal → complete reply visible**: the worker emits its outcome →
   the Bot API message that carries the whole final reply.
 
+Ordinary traffic sends one original per route every `--interval` seconds
+(default 20, human-paced), at most one in flight per topic. All topics share
+one fixture chat, which is private: the Gateway paces its Telegram writes at
+1 s per chat there (3.5 s in a forum group), and drafts are debounced by the
+same interval. A low `--interval` therefore measures saturation of that pacing
+rather than the Gateway's own overhead.
+
 Results are p50/p95/p99 per route, split into **cold** (the first original of
 a route after each Gateway start) and **warm**. Originals affected by a fault are
 reported with their fault and kept out of these distributions.
@@ -97,7 +104,9 @@ Checked for every original:
 - `partial_marked_complete`: the delivery status reports `published` with
   nothing left to do while the complete reply never became visible;
 - `no_visible_status_or_reply`: neither the reply nor any status message reached
-  the human surface by the deadline;
+  the human surface by the deadline (`--steady-seconds`, `--settle-seconds`); a
+  reply that arrives later is reported as outcome `complete_late`, and the
+  violation stays;
 - `reply_without_native_terminal`: a "complete" reply that the native side never
   produced.
 

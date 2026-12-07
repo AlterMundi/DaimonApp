@@ -1080,7 +1080,15 @@ class Soak:
             self.log_bytes = tree_bytes(self.logs)
             self.disk_free_end = shutil.disk_usage(self.root).free
 
+    def final_view(self):
+        """A reply that arrived after its deadline is kept as complete_late; the
+        deadline violation stays, since nothing was visible within it."""
+        for original in self.done:
+            if original.complete_visible is not None and original.outcome in ('nothing_visible', 'status_only'):
+                original.outcome = 'complete_late'
+
     def report(self):
+        self.final_view()
         routes = {}
         totals = {'lost_original': 0, 'unsafe_replay': 0, 'partial_marked_complete': 0,
                   'no_visible_status_or_reply': 0, 'reply_without_native_terminal': 0}
@@ -1106,7 +1114,8 @@ class Soak:
             routes[route] = {
                 'harness': spec['harness'], 'mode': spec['style'], 'topic': spec['topic'],
                 'originals': len(mine), 'fault_originals': len(mine) - len(clean),
-                'outcomes': {k: sum(1 for o in mine if o.outcome == k) for k in ('complete', 'status_only', 'nothing_visible')},
+                'outcomes': {k: sum(1 for o in mine if o.outcome == k)
+                             for k in ('complete', 'complete_late', 'status_only', 'nothing_visible')},
                 'gateway': measures, 'direct_native': baseline,
                 'added_first_text_p95_ms': added,
                 'first_text_budget_ms': self.args.budget_ms,
@@ -1133,6 +1142,9 @@ class Soak:
                        'steady_seconds': self.args.steady_seconds, 'settle_seconds': self.args.settle_seconds,
                        'follow_seconds': self.args.follow_seconds,
                        'disk_floor': {'percent': self.args.disk_floor_percent, 'gb': self.args.disk_floor_gb}},
+            'load': {'interval_per_route_s': self.args.interval, 'routes': len(ROUTES),
+                     'note': 'the fixture chat is private: the Gateway paces Telegram writes at 1 s per chat '
+                             '(a forum group at 3.5 s)'},
             'invariants': {**totals, 'held': held},
             'steady_state_invariants': {**steady, 'held': steady_held},
             'routes': routes,
@@ -1227,7 +1239,9 @@ def parse(argv=None):
     parser.add_argument('binary', help='Gateway binary to qualify (an isolated copy is started; nothing live is touched)')
     parser.add_argument('--smoke', action='store_true', help='tiny bounded run for CI: a few originals per route and each fault once')
     parser.add_argument('--hours', type=float, default=0.25, help='hard maximum duration (default 0.25)')
-    parser.add_argument('--interval', type=float, default=4.0, help='seconds between originals per route (default 4)')
+    parser.add_argument('--interval', type=float, default=20.0,
+                        help='seconds between originals per route (default 20: human-paced; lower values load the '
+                             "Gateway's per-chat Telegram pacing and measure saturation)")
     parser.add_argument('--fault-pool', type=int, default=150, help='fresh topics prepared for faults (one per fault)')
     parser.add_argument('--fault-every', type=float, default=180.0, help='seconds between faults, one at a time (default 180)')
     parser.add_argument('--faults', default=','.join(FAULTS), help='comma-separated faults (default: all)')
