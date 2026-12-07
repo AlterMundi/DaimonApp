@@ -360,7 +360,7 @@ timeout_seconds=5
         journey.row("INSERT INTO provider_exhaustion(harness,until,reason,observed_at) VALUES('claude',?,"
                     "'claude_account_limited',?) ON CONFLICT(harness) DO UPDATE SET until=excluded.until",
                     (int(time.time()) + 3600, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-        journey.usage_limited[alone] = (sessions / "rollout-limits.jsonl", int(time.time()) + RESET)
+        journey.usage_limited[alone] = (sessions / "rollout-limits.jsonl", int(time.time()) + 8)
         journey.admit(alone, topic=1)
         waiting = lambda: [t for t in topic_texts(1) if t.startswith("Codex agotó su cuota")]
         wait(lambda: len(waiting()) == 1)
