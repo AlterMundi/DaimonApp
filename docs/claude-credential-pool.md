@@ -249,11 +249,16 @@ ExecStart=/usr/bin/python3 -B <release>/adapters/claude/pool-call.py serve <conf
 Restart=on-failure
 ```
 
-A local caller connects to its socket directly. A guest gets only its own
-socket through an incus proxy device, for example
+A local caller connects to its socket directly. A container guest gets only
+its own socket through an incus proxy device, for example
 `incus config device add <guest> pool-call proxy bind=instance
 listen=unix:<guest path> connect=unix:<host socket> uid=<guest uid> gid=<guest gid>
-mode=0600`. The service selects a slot with
+mode=0600`. Incus proxy devices on virtual machines support only NAT mode, so a
+VM guest is configured as a vsock caller instead:
+`{"vsock": {"cid": <volatile.vsock_id of the VM>, "port": <port>}, "dailyCap": N}`.
+The guest connects to host context ID 2 on that port. The service closes
+connections from any other context ID before reading them; incus assigns the
+ID, and the guest cannot choose it. The service selects a slot with
 `account-pool.py select-call` (headroom ranking, no pin), records the
 call's usage windows for that slot, and moves to a second slot only when the
 first was refused before any work (quota) or is logged out. `pool-call.py call

@@ -189,6 +189,54 @@ class PoolCallTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_vsock_callers_are_validated_and_bound_to_their_context_id(self):
+        base = {"pool": "/p.json", "state": "/s"}
+        def config(caller):
+            path = self.root / "vsock-config.json"
+            path.write_text(json.dumps({**base, "callers": {"guest": {**caller, "dailyCap": 5}}}))
+            return path
+        self.assertIn("vsock", caller.load_config(config({"vsock": {"cid": 3120302192, "port": 41271}}))["callers"]["guest"])
+        for bad in ({"vsock": {"cid": 2, "port": 41271}}, {"vsock": {"cid": 9, "port": 80}},
+                    {"vsock": {"cid": 9, "port": 41271, "x": 1}}, {"vsock": {"cid": 9, "port": 41271}, "socket": "/a"}):
+            with self.assertRaises(ValueError):
+                caller.load_config(config(bad))
+        server = caller.VsockServer.__new__(caller.VsockServer)
+        server.expected_cid = 77
+        self.assertTrue(server.verify_request(None, (77, 5000)))
+        self.assertFalse(server.verify_request(None, (78, 5000)))
+        self.assertFalse(server.verify_request(None, None))
+
+    def test_vsock_listener_serves_only_its_context_id(self):
+        if caller.VsockServer.address_family is None:
+            self.skipTest("no AF_VSOCK")
+        import socket
+        LOCAL_CID = 1  # VMADDR_CID_LOCAL; not every Python names it
+        def serve(cid):
+            class Handler(caller.socketserver.StreamRequestHandler):
+                def handle(self):
+                    self.wfile.write(b"served\n")
+            try:
+                server = caller.VsockServer(getattr(socket, "VMADDR_PORT_ANY", 0xFFFFFFFF), cid, Handler)
+            except OSError:
+                self.skipTest("vsock unavailable")
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            return server
+        def ask(server):
+            with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as conn:
+                conn.settimeout(5)
+                try:
+                    conn.connect((LOCAL_CID, server.server_address[1]))
+                except OSError:
+                    self.skipTest("vsock loopback unavailable")
+                return conn.recv(16)
+        for cid, expected in ((LOCAL_CID, b"served\n"), (99, b"")):
+            server = serve(cid)
+            try:
+                self.assertEqual(ask(server), expected)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
