@@ -2314,9 +2314,11 @@ pub(super) async fn run_portable_turn(
         )
         .await
     }
-    .await
-    .ok();
-    let outcome = outcome.unwrap_or(Value::Null);
+    .await;
+    let outcome = outcome.unwrap_or_else(|error| {
+        tracing::warn!(local_turn=local, cause=%error, "Portable turn failed inside Gateway");
+        crate::interaction::delivery_failure::outcome("portable_turn", &error)
+    });
     log_topic_continuation_failure(local, engine, &outcome);
     let deliveries = store.finish_portable_turn(input, local, &outcome)?;
     super::topic_publications::wake(app.shared.clone(), input.entry);
@@ -3988,8 +3990,15 @@ pub(super) async fn run_routed_portable(
             }
             Ok(outcome)
         }
-    }.await.unwrap_or(Value::Null);
-    if let Some(obj) = outcome.as_object_mut() {
+    }.await.unwrap_or_else(|error| {
+        // Gateway's own account replaces the former null outcome: the store
+        // derives stage and certainty from the retained exposure receipt.
+        tracing::warn!(local_turn=local, harness=engine.harness().name(), cause=%error, "Routed portable turn failed inside Gateway");
+        crate::interaction::delivery_failure::outcome("routed_turn", &error)
+    });
+    if !crate::interaction::delivery_failure::failed(&outcome)
+        && let Some(obj) = outcome.as_object_mut()
+    {
         obj.remove("gatewayQuotaRecoveryProfile");
         obj.remove("gatewayHandoffQuotaProfile");
         if let Some(profile) = handoff_quota_profile
@@ -4073,7 +4082,7 @@ pub(super) async fn run_routed_portable(
         && !forwarded
         && !super::routing::relayed(input)
         && !input.text.trim_start().starts_with('/')
-        && outcome.is_null()
+        && crate::interaction::delivery_failure::failed(&outcome)
         && deliveries.is_empty()
         && !cancel.is_cancelled()
         && !app.shared.shutdown.is_cancelled()
@@ -4225,6 +4234,13 @@ fn notice_routed_outcome(
             } else {
                 super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
             }
+        } else if human_authored
+            && instruction.local_turn == Some(local)
+            && let Some(record) = store.original_delivery_failure(&input.id, input.human_id)?
+            && record["local_turn"] == local
+        {
+            // Gateway's own failure: say what happened and what happens next.
+            super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
         }
     }
     Ok(())

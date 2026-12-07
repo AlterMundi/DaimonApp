@@ -121,7 +121,47 @@ pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         };
         store.original_delivery_attempt(&candidate.id, &outcome)?;
     }
+    #[cfg(target_os = "linux")]
+    {
+        delivered += reattach(app, human, cutoff).await?;
+    }
     Ok(delivered)
+}
+
+/// The session accepted the original but Gateway lost its turn (its own
+/// failure record says so). Reattach the collector: read the exact native
+/// terminal receipt of that original and publish its reply. This reads only;
+/// the original is never submitted again, and an original without a receipt
+/// stays uncertain and visible with its own retry schedule.
+#[cfg(target_os = "linux")]
+async fn reattach(app: &App, human: i64, cutoff: &str) -> Result<usize> {
+    let store = &app.shared.store;
+    let mut recovered = 0;
+    for (id, target) in store.original_reattach_candidates(human, cutoff, 8)? {
+        if !routing::enrolled(&app.shared, target) {
+            store.original_reattach_attempt(&id, "target_not_enrolled")?;
+            continue;
+        }
+        let outcome = match foreground::recover_claude_console(
+            app,
+            human,
+            &id,
+            "--console-terminal-receipt",
+        )
+        .await
+        {
+            Ok(_) => {
+                recovered += 1;
+                "reply_recovered".to_owned()
+            }
+            Err(error) => {
+                tracing::debug!(%error, instruction = id, "No exact native terminal receipt yet");
+                "no_terminal_receipt".to_owned()
+            }
+        };
+        store.original_reattach_attempt(&id, &outcome)?;
+    }
+    Ok(recovered)
 }
 
 async fn recover_conversation(app: &App, human: i64, id: &str) -> Result<(bool, String)> {

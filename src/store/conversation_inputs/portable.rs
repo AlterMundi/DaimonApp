@@ -490,6 +490,29 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
+        if let Some(failure) = outcome.get(crate::interaction::delivery_failure::OUTCOME_KEY) {
+            let exposure = if current.phase == "sending" {
+                crate::interaction::TransportPhase::Submitting
+            } else {
+                crate::interaction::TransportPhase::Queued
+            };
+            let record = crate::interaction::delivery_failure::record(
+                if current.phase == "sending" {
+                    "native_turn"
+                } else {
+                    "preparation"
+                },
+                failure["cause"].as_str(),
+                failure["detail"].as_str().unwrap_or_default(),
+                exposure,
+                false,
+                Some(local),
+            );
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
+                params![input.id, record.to_string()],
+            )?;
+        }
         if phase == "claude_replied" {
             let author = if current.voice.is_some() {
                 "Your voice transcript"

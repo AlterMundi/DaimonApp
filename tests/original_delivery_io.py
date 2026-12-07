@@ -54,7 +54,7 @@ native = resume["sessionId"] if resume else packet.get("freshNativeSessionId", p
 entry = {"input": packet["inputId"], "key": key, "step": step, "native": native}
 with log.open("a") as output:
     output.write(json.dumps(entry) + "\n")
-if step != "ok" and step != "hold":
+if step not in ("ok", "hold", "long", "vanish"):
     outcome = {"phase": "not_submitted", "reason": step}
     if step == "claude_account_limited":
         outcome["nextAccountReset"] = int(time.time() * 1000) + 1000
@@ -73,8 +73,14 @@ if step == "hold":
     deadline = time.monotonic() + 30
     while not release.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
+if step == "vanish":
+    # The native write happened; the worker dies before its outcome.
+    sys.exit(0)
+reply = "Reply to: " + text
+if step == "long":
+    reply += "".join(f"\n\nParagraph {index}: " + "y" * 600 for index in range(16))
 print(json.dumps(dict(ids, type="outcome", outcome={
-    "phase": "completed", "sessionId": native, "text": "Reply to: " + text})), flush=True)
+    "phase": "completed", "sessionId": native, "text": reply})), flush=True)
 """
 
 
@@ -259,6 +265,64 @@ timeout_seconds=5
         assert journey.row("SELECT count(*) FROM interaction_deliveries WHERE phase='reserved'") == [(0,)]
         assert [e["step"] for e in entries(limited)] == ["ok", "committed"]
         print("PASS reply publication: a definite 429 was projected again once, without re-running the turn")
+        journey.before_send_message_reply = lambda payload: None
+
+        # A multipart reply whose second part's acknowledgement is lost: the
+        # visible part is not repeated and the delivery is not marked complete.
+        multipart = "Answer in several parts."
+        plan.write_text(json.dumps({**json.loads(plan.read_text()), multipart: ["long"]}))
+        lost = []
+
+        def lose_second(payload):
+            text = payload.get("text", "")
+            if "Paragraph" in text and not text.startswith("Reply to: ") and not lost:
+                lost.append(payload)
+                return False
+            return None
+
+        journey.before_send_message_reply = lose_second
+        update = journey.admit(multipart, topic=7)
+        journey.wait(lambda: lost, seconds=60)
+        ident, _ = instruction(update)
+
+        def publication():
+            return journey.read("input", "delivery", ident)["result"]
+
+        journey.wait(lambda: publication()["publication"]["state"] == "uncertain", seconds=30)
+        time.sleep(6)
+        status = publication()
+        assert status["publication"]["state"] == "uncertain", status
+        assert status["next_action"] == "publication_uncertain_not_repeated", status
+        lost_text = lost[0]["text"]
+        assert sum(1 for m, _ in journey.messages if m.get("text") == lost_text) == 1, "the uncertain part is never repeated"
+        heads = [m for m, _ in journey.messages if m.get("text", "").startswith("Reply to: " + multipart)]
+        assert len(heads) == 1, heads
+        assert [e["step"] for e in entries(multipart)] == ["long", "committed"]
+        journey.before_send_message_reply = lambda payload: None
+        print("PASS multipart reply: a lost acknowledgement leaves the delivery uncertain, never complete or repeated")
+
+        # The worker dies after the native write, before its outcome. Gateway
+        # keeps the original, says what happened and never replays it.
+        vanished = "Answer even if the worker dies."
+        plan.write_text(json.dumps({**json.loads(plan.read_text()), vanished: ["vanish", "ok"]}))
+        update = journey.admit(vanished, topic=7)
+        journey.wait(lambda: instruction(update)[1] == "uncertain", seconds=60)
+        ident, _ = instruction(update)
+        status = journey.read("input", "delivery", ident)["result"]
+        assert status["failure"]["certainty"] in ("accepted", "possibly_submitted"), status
+        assert status["failure"]["stage"] in ("native_turn", "native_submission"), status
+        assert status["next_action"] in ("recover_native_reply_without_replay", "kept_uncertain_never_replayed"), status
+        try:
+            journey.wait(lambda: any("No lo reenv" in m.get("text", "") or "not resent" in m.get("text", "")
+                                     for m, _ in journey.messages if m.get("message_thread_id") == 7), seconds=30)
+        except AssertionError:
+            diagnose(update)
+            raise
+        bubbles = [m.get("text") for m, _ in journey.messages if "/interaction" in m.get("text", "")]
+        assert not bubbles, bubbles
+        time.sleep(12)
+        assert [e["step"] for e in entries(vanished)] == ["vanish", "committed"], entries(vanished)
+        print("PASS lost worker outcome: retained, explained once with its certainty, never replayed")
     finally:
         journey.close()
 

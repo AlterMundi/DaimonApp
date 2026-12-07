@@ -27,15 +27,49 @@ pub(crate) struct OriginalDeliveryCandidate {
     pub attempts: i64,
 }
 
-fn attempt_on(conn: &Connection, id: &str) -> Result<Option<Value>> {
+/// Collector reattachment receipts for accepted originals whose turn
+/// Gateway lost: read-only reconciliation, never a resubmission.
+const REATTACH_PREFIX: &str = "original_reattach:";
+
+fn receipt_on(conn: &Connection, key: &str) -> Result<Option<Value>> {
     let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM bot_state WHERE key=?1",
-            [format!("{ATTEMPT_PREFIX}{id}")],
-            |row| row.get(0),
-        )
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
         .optional()?;
     raw.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
+}
+
+fn attempt_on(conn: &Connection, id: &str) -> Result<Option<Value>> {
+    receipt_on(conn, &format!("{ATTEMPT_PREFIX}{id}"))
+}
+
+fn reattach_on(conn: &Connection, id: &str) -> Result<Option<Value>> {
+    receipt_on(conn, &format!("{REATTACH_PREFIX}{id}"))
+}
+
+fn schedule_on(conn: &Connection, key: &str, outcome: &str) -> Result<Value> {
+    let previous = receipt_on(conn, key)?;
+    let attempts = previous
+        .as_ref()
+        .and_then(|value| value["attempts"].as_i64())
+        .unwrap_or(0)
+        + 1;
+    let now = Utc::now();
+    let receipt = json!({
+        "attempts": attempts,
+        "first_at": previous.as_ref().and_then(|value| value["first_at"].as_str())
+            .map(str::to_owned).unwrap_or_else(|| now.to_rfc3339()),
+        "last_at": now.to_rfc3339(),
+        "outcome": outcome,
+        "next_at": (now + Duration::seconds(retry_delay(attempts))).to_rfc3339(),
+    });
+    conn.execute(
+        "INSERT INTO bot_state(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, receipt.to_string()],
+    )?;
+    Ok(receipt)
 }
 
 pub(crate) fn retry_delay(attempts: i64) -> i64 {
@@ -43,6 +77,132 @@ pub(crate) fn retry_delay(attempts: i64) -> i64 {
     FIRST_DELAY_SECONDS
         .saturating_mul(1_i64 << exponent)
         .min(MAX_DELAY_SECONDS)
+}
+
+/// Answer kinds that can prove a reply. Echoes of the input, notices, quota
+/// and control messages are receipts too, but never an answer.
+const ANSWER_KINDS: &[&str] = &[
+    "native",
+    "portable_topic_exchange",
+    "portable_entry_exchange",
+    "portable_general_exchange",
+    "portable_report",
+];
+
+fn self_late_marker(instruction: &Value) -> bool {
+    instruction
+        .get("late_context")
+        .is_some_and(|late| !late.is_null())
+}
+
+/// Publication receipts that belong to this original. A reply counts only
+/// through a request this original carries (and, when the result names what
+/// it covered, only if it names this original); a topic answer counts only
+/// for this original's native turn. Every row says whether all its parts
+/// were acknowledged.
+fn publication_receipts_on(
+    conn: &Connection,
+    id: &str,
+    local: Option<i64>,
+    instruction: &Value,
+) -> Result<Vec<Value>> {
+    const REQUESTS: &str = "WITH req(id) AS (
+            SELECT request_id FROM interaction_request_links WHERE instruction_id=?1
+            UNION SELECT j.value FROM interaction_instructions i, json_each(i.doc,'$.requests') j WHERE i.id=?1
+            UNION SELECT q.id FROM interaction_requests q WHERE q.id=?1)";
+    let mut receipts = Vec::new();
+    let mut stmt = conn.prepare(&format!(
+        "{REQUESTS}
+         SELECT d.id,d.phase,d.message_id,r.local_turn,
+           (SELECT count(*) FROM interaction_delivery_parts p WHERE p.delivery_id=d.id),
+           (SELECT count(*) FROM interaction_delivery_parts p WHERE p.delivery_id=d.id AND p.message_id IS NOT NULL)
+         FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
+         WHERE (d.request_id IN (SELECT id FROM req)
+                OR EXISTS(SELECT 1 FROM interaction_delivery_requests m
+                          WHERE m.delivery_id=d.id AND m.request_id IN (SELECT id FROM req)))
+           AND (?2 IS NULL OR r.local_turn>=?2)
+           AND (r.claim IS NULL OR json_type(r.claim,'$.covered') IS NULL
+                OR EXISTS(SELECT 1 FROM json_each(r.claim,'$.covered') c WHERE c.value=?1))
+         ORDER BY d.rowid"
+    ))?;
+    for row in stmt.query_map(params![id, local], |row| {
+        let phase: String = row.get(1)?;
+        let parts: i64 = row.get(4)?;
+        let acknowledged: i64 = row.get(5)?;
+        Ok(
+            json!({"surface":"reply","delivery":row.get::<_, String>(0)?,"phase":phase,
+            "message_id":row.get::<_, Option<i64>>(2)?,"local_turn":row.get::<_, i64>(3)?,
+            "parts":parts,"acknowledged_parts":acknowledged,"answer":true,
+            "complete":phase == "delivered",
+            "uncertain":phase == "uncertain"}),
+        )
+    })? {
+        receipts.push(row?);
+    }
+    let Some(local) = local else {
+        return Ok(receipts);
+    };
+    let native_turn = instruction["native_turn"].as_str();
+    let mut stmt = conn.prepare(&format!(
+        "{REQUESTS}
+         SELECT p.id,p.kind,p.phase,
+           (SELECT count(*) FROM topic_publication_parts x WHERE x.publication=p.id),
+           (SELECT count(*) FROM topic_publication_parts x WHERE x.publication=p.id AND x.phase='sent'),
+           (SELECT count(*) FROM topic_publication_parts x WHERE x.publication=p.id AND x.phase IN ('sending','uncertain')),
+           CASE
+             WHEN p.kind='native' THEN (?3 IS NULL OR (json_valid(p.source) AND json_extract(p.source,'$[1]')=?3))
+             WHEN p.kind IN ('portable_topic_exchange','portable_entry_exchange','portable_report') THEN
+               EXISTS(SELECT 1 FROM interaction_deliveries d WHERE d.result_id=p.source
+                 AND (d.request_id IN (SELECT id FROM req) OR EXISTS(SELECT 1 FROM interaction_delivery_requests m
+                      WHERE m.delivery_id=d.id AND m.request_id IN (SELECT id FROM req))))
+             WHEN p.kind='portable_general_exchange' THEN 1
+             ELSE 0 END
+         FROM topic_publications p WHERE p.local_turn=?2 ORDER BY p.id"
+    ))?;
+    for row in stmt.query_map(params![id, local, native_turn], |row| {
+        let kind: String = row.get(1)?;
+        let phase: String = row.get(2)?;
+        let parts: i64 = row.get(3)?;
+        let sent: i64 = row.get(4)?;
+        let unsure: i64 = row.get(5)?;
+        let bound: bool = row.get(6)?;
+        let answer = bound && ANSWER_KINDS.contains(&kind.as_str());
+        Ok(
+            json!({"surface":"topic","publication":row.get::<_, i64>(0)?,"kind":kind,
+            "phase":phase,"parts":parts,"sent_parts":sent,"answer":answer,
+            "complete":phase == "sent" && parts > 0 && sent == parts,
+            "uncertain":phase == "uncertain" || unsure > 0}),
+        )
+    })? {
+        receipts.push(row?);
+    }
+    Ok(receipts)
+}
+
+/// `published` only when an answer to this original has every part
+/// acknowledged at its destination. A partial or uncertain answer stays open.
+fn publication_state(receipts: &[Value], accepted: bool) -> &'static str {
+    let answers = || receipts.iter().filter(|r| r["answer"] == true);
+    let acknowledged = |r: &Value| {
+        r["acknowledged_parts"]
+            .as_i64()
+            .or(r["sent_parts"].as_i64())
+            .unwrap_or(0)
+            > 0
+    };
+    if answers().any(|r| r["complete"] == true) {
+        "published"
+    } else if answers().any(|r| r["uncertain"] == true) {
+        "uncertain"
+    } else if answers().any(|r| r["phase"] == "withheld") {
+        "withheld"
+    } else if answers().any(acknowledged) {
+        "partial"
+    } else if accepted {
+        "pending"
+    } else {
+        "not_started"
+    }
 }
 
 impl Store {
@@ -164,27 +324,104 @@ impl Store {
     /// receipt is advisory: the instruction phase remains authoritative.
     pub(crate) fn original_delivery_attempt(&self, id: &str, outcome: &str) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let previous = attempt_on(&conn, id)?;
-        let attempts = previous
-            .as_ref()
-            .and_then(|value| value["attempts"].as_i64())
-            .unwrap_or(0)
-            + 1;
-        let now = Utc::now();
-        let receipt = json!({
-            "attempts": attempts,
-            "first_at": previous.as_ref().and_then(|value| value["first_at"].as_str())
-                .map(str::to_owned).unwrap_or_else(|| now.to_rfc3339()),
-            "last_at": now.to_rfc3339(),
-            "outcome": outcome,
-            "next_at": (now + Duration::seconds(retry_delay(attempts))).to_rfc3339(),
-        });
-        conn.execute(
-            "INSERT INTO bot_state(key,value) VALUES(?1,?2)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![format!("{ATTEMPT_PREFIX}{id}"), receipt.to_string()],
+        schedule_on(&conn, &format!("{ATTEMPT_PREFIX}{id}"), outcome)
+    }
+
+    /// Accepted paired originals whose turn Gateway lost (its own failure
+    /// record says the session took the original) and whose reply is not
+    /// settled. Reattaching the collector reads the native receipt; it never
+    /// submits the original again.
+    pub(crate) fn original_reattach_candidates(
+        &self,
+        human: i64,
+        captured_since: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, SessionKey)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT i.id,t.chat_id,t.thread_id
+             FROM interaction_instructions i
+             JOIN sessions t ON t.id=i.session_id AND t.creator_user_id=?2
+             {sources}
+             LEFT JOIN bot_state b ON b.key='{REATTACH_PREFIX}'||i.id
+             WHERE i.phase='uncertain' AND {paired}
+               AND (s.channel LIKE 'telegram:%' OR s.channel='conversation')
+               AND julianday(s.created_at)>=julianday(?1)
+               AND json_extract(i.doc,'$.target_execution.harness')='claude'
+               AND coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=1
+               AND json_extract(i.doc,'$.gateway_failure.certainty')='accepted'
+               AND json_extract(i.doc,'$.gateway_failure.local_turn')=json_extract(i.doc,'$.local_turn')
+               AND NOT EXISTS(SELECT 1 FROM turns r WHERE r.session_id=i.session_id AND r.status='running')
+               AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
+             ORDER BY i.session_id,i.sequence LIMIT ?4",
+            sources = super::routing::PAIRED_ORIGINAL_SOURCES,
+            paired = super::routing::PAIRED_ORIGINAL,
+        ))?;
+        let rows = stmt.query_map(
+            params![captured_since, human, now_string(), limit as i64],
+            |row| Ok((row.get(0)?, SessionKey::new(row.get(1)?, Some(row.get(2)?)))),
         )?;
-        Ok(receipt)
+        rows.map(|row| row.map_err(Into::into)).collect()
+    }
+
+    pub(crate) fn original_reattach_attempt(&self, id: &str, outcome: &str) -> Result<Value> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        schedule_on(&conn, &format!("{REATTACH_PREFIX}{id}"), outcome)
+    }
+
+    /// Gateway's retained account of the last failure of this original.
+    pub(crate) fn original_delivery_failure(&self, id: &str, human: i64) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(i.doc,'$.gateway_failure') FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+                 WHERE i.id=?1 AND json_type(i.doc,'$.gateway_failure')='object'",
+                params![id, human],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
+    }
+
+    /// Record a failure Gateway observed outside a worker outcome (dispatch,
+    /// queue or continuation). Certainty comes from the receipts read here.
+    pub(crate) fn original_delivery_record_failure(
+        &self,
+        id: &str,
+        human: i64,
+        stage: &str,
+        detail: &str,
+    ) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<(String, bool, Option<i64>)> = conn
+            .query_row(
+                "SELECT i.phase,coalesce(json_extract(i.doc,'$.native_input_accepted'),0),
+                        json_extract(i.doc,'$.local_turn')
+                 FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2 WHERE i.id=?1",
+                params![id, human],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((phase, accepted, local)) = row else {
+            return Ok(None);
+        };
+        let phase: crate::interaction::TransportPhase =
+            serde_json::from_value(Value::String(phase))?;
+        let record = crate::interaction::delivery_failure::record(
+            stage,
+            crate::interaction::delivery_failure::classify(detail),
+            detail,
+            phase,
+            accepted,
+            local,
+        );
+        conn.execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
+            params![id, record.to_string()],
+        )?;
+        Ok(Some(record))
     }
 
     /// Reception, incorporation and publication receipts of one original.
@@ -214,46 +451,26 @@ impl Store {
                 _ => "pending",
             }
         };
-        let mut publications = Vec::new();
-        if let Some(local) = local {
-            let mut stmt = conn.prepare(
-                "SELECT d.phase,d.message_id FROM interaction_deliveries d
-                 JOIN interaction_results r ON r.id=d.result_id
-                 WHERE r.local_turn=?1 ORDER BY d.rowid",
-            )?;
-            for row in stmt.query_map([local], |row| {
-                Ok(json!({"surface":"reply","phase":row.get::<_, String>(0)?,
-                    "message_id":row.get::<_, Option<i64>>(1)?}))
-            })? {
-                publications.push(row?);
-            }
-            let mut stmt = conn.prepare(
-                "SELECT p.kind,p.phase,(SELECT count(*) FROM topic_publication_parts x
-                    WHERE x.publication=p.id AND x.phase='sent')
-                 FROM topic_publications p WHERE p.local_turn=?1 ORDER BY p.id",
-            )?;
-            for row in stmt.query_map([local], |row| {
-                Ok(json!({"surface":"topic","kind":row.get::<_, String>(0)?,
-                    "phase":row.get::<_, String>(1)?,"sent_parts":row.get::<_, i64>(2)?}))
-            })? {
-                publications.push(row?);
-            }
-        }
-        let published = publications.iter().any(|p| {
-            matches!(
-                p["phase"].as_str(),
-                Some("delivered" | "sent" | "published")
-            ) || p["message_id"].is_i64()
-                || p["sent_parts"].as_i64().is_some_and(|n| n > 0)
-        });
+        let publications = publication_receipts_on(&conn, id, local, &instruction)?;
+        let publication = publication_state(&publications, accepted);
+        let late = self_late_marker(&instruction);
+        let next = crate::interaction::delivery_failure::next_action(
+            &phase,
+            accepted,
+            instruction["preparation_failure"].as_str(),
+            late,
+            publication,
+        );
         let mut status = json!({
             "instruction": id,
             "reception": {"retained": true, "captured_at": captured, "channel": channel},
             "incorporation": {"state": incorporation, "phase": phase, "local_turn": local,
                 "native_session": instruction["native_thread"], "native_turn": instruction["native_turn"]},
-            "publication": {"state": if published {"published"} else if accepted {"pending"} else {"not_started"},
-                "receipts": publications},
+            "publication": {"state": publication, "receipts": publications},
+            "failure": instruction.get("gateway_failure").cloned().unwrap_or(Value::Null),
+            "next_action": next,
             "gateway_recovery": attempt_on(&conn, id)?,
+            "collector_recovery": reattach_on(&conn, id)?,
         });
         drop(conn);
         // An original delivered in a late packet reports that receipt.
@@ -453,6 +670,330 @@ mod tests {
 
         // A conversation requeue never selects a Telegram original.
         assert!(!store.original_delivery_requeue_conversation(&first.id, 100)?);
+        Ok(())
+    }
+
+    fn fixture_store() -> Result<(tempfile::NamedTempFile, Store, SessionKey, i64)> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?.id;
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+            [json!({"id":123}).to_string()],
+        )?;
+        Ok((file, store, key, session))
+    }
+
+    /// Admit a paired Telegram original and open its routed attempt.
+    fn routed_original(
+        store: &Store,
+        key: SessionKey,
+        session: i64,
+        update: i64,
+    ) -> Result<(crate::interaction::Instruction, i64)> {
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let source = SourceInput {
+            channel: "telegram:123".into(),
+            event_id: update.to_string(),
+            update_id: Some(update),
+            human_id: 100,
+            target_sessions: vec![session],
+            origin: ReturnRoute {
+                chat_id: 100,
+                thread_id: 7,
+                message_id: Some(update),
+            },
+            text: format!("Source {update}"),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+            "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                [format!("stop_input_epoch:{update}")],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )?;
+        }
+        let input = store
+            .interaction_admit_portable_topic(
+                &source,
+                key,
+                (ForegroundEngine::Claude, &worker.transport.source, false),
+                None,
+            )?
+            .0;
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: input.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store.begin_routed_portable(&input, &request)?.unwrap();
+        let input = store.interaction_instruction(&input.id, 100)?.unwrap();
+        Ok((input, local))
+    }
+
+    /// Fault injection at the native write: Gateway fails before the write,
+    /// after a possible write with its acknowledgement lost, and after an
+    /// observed acceptance. Each keeps the original, never replays an
+    /// exposed one, and only the repairable cases enter automatic recovery.
+    #[test]
+    fn gateway_failure_before_and_after_the_native_write_keeps_certainty_and_recovery() -> Result<()>
+    {
+        use crate::interaction::delivery_failure;
+        let (_file, store, key, session) = fixture_store()?;
+        let cutoff = store.original_delivery_cutoff(None)?;
+        let failed = |input: &crate::interaction::Instruction, local: i64| -> Result<()> {
+            let error = anyhow!("Claude worker process exited before its outcome");
+            store.finish_routed_portable(
+                input,
+                local,
+                &delivery_failure::outcome("routed_turn", &error),
+                None,
+                None,
+            )?;
+            Ok(())
+        };
+        let expose = |id: &str, accepted: bool| -> Result<()> {
+            store.conn.lock().unwrap().execute(
+                "UPDATE interaction_instructions SET phase='submitting',
+                   doc=json_set(doc,'$.native_input_accepted',json(?2),'$.native_thread','native-1')
+                 WHERE id=?1",
+                params![id, if accepted { "true" } else { "false" }],
+            )?;
+            Ok(())
+        };
+
+        // Before the native write: known unsent, redelivered automatically.
+        let (before, local) = routed_original(&store, key, session, 51)?;
+        failed(&before, local)?;
+        let status = store.original_delivery_status(&before.id, 100)?;
+        assert_eq!(status["incorporation"]["phase"], "retained_unsent");
+        assert_eq!(status["failure"]["stage"], "preparation");
+        assert_eq!(status["failure"]["certainty"], "not_submitted");
+        assert_eq!(status["failure"]["cause"], "worker_process");
+        assert_eq!(status["failure"]["local_turn"], local);
+        assert_eq!(status["next_action"], "gateway_redelivers_automatically");
+        assert!(
+            store
+                .original_delivery_candidates(100, &cutoff, None, 16)?
+                .iter()
+                .any(|c| c.id == before.id)
+        );
+
+        // After a possible write whose acknowledgement was lost: uncertain,
+        // never selected for redelivery or for collector reattachment.
+        let (lost, local) = routed_original(&store, key, session, 52)?;
+        expose(&lost.id, false)?;
+        let lost = store.interaction_instruction(&lost.id, 100)?.unwrap();
+        failed(&lost, local)?;
+        let status = store.original_delivery_status(&lost.id, 100)?;
+        assert_eq!(status["incorporation"]["phase"], "uncertain");
+        assert_eq!(status["failure"]["stage"], "native_submission");
+        assert_eq!(status["failure"]["certainty"], "possibly_submitted");
+        assert_eq!(status["next_action"], "kept_uncertain_never_replayed");
+        assert_eq!(status["publication"]["state"], "not_started");
+
+        // After an observed acceptance: the collector is reattached by
+        // reading the native receipt, on its own retry schedule.
+        let (taken, local) = routed_original(&store, key, session, 53)?;
+        expose(&taken.id, true)?;
+        let taken = store.interaction_instruction(&taken.id, 100)?.unwrap();
+        failed(&taken, local)?;
+        let status = store.original_delivery_status(&taken.id, 100)?;
+        assert_eq!(status["failure"]["stage"], "native_turn");
+        assert_eq!(status["failure"]["certainty"], "accepted");
+        assert_eq!(status["next_action"], "recover_native_reply_without_replay");
+        assert_eq!(status["publication"]["state"], "pending");
+
+        let due = store.original_delivery_candidates(100, &cutoff, None, 16)?;
+        assert!(due.iter().all(|c| c.id != lost.id && c.id != taken.id));
+        let reattach = store.original_reattach_candidates(100, &cutoff, 16)?;
+        assert_eq!(
+            reattach
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [taken.id.as_str()]
+        );
+        let receipt = store.original_reattach_attempt(&taken.id, "no_terminal_receipt")?;
+        assert_eq!(receipt["attempts"], 1);
+        assert!(
+            store
+                .original_reattach_candidates(100, &cutoff, 16)?
+                .is_empty()
+        );
+        assert_eq!(
+            store.original_delivery_status(&taken.id, 100)?["collector_recovery"]["outcome"],
+            "no_terminal_receipt"
+        );
+
+        // A failure observed outside a worker outcome reads the same receipts.
+        let record = store
+            .original_delivery_record_failure(
+                &lost.id,
+                100,
+                "dispatch",
+                "continuation unavailable",
+            )?
+            .unwrap();
+        assert_eq!(record["certainty"], "possibly_submitted");
+        assert_eq!(record["stage"], "dispatch");
+        Ok(())
+    }
+
+    /// Publication proof belongs to one original and needs every part: an
+    /// echo, a notice, another original's reply, a different native turn, a
+    /// partial answer or a lost acknowledgement never close the delivery.
+    #[test]
+    fn publication_proof_is_per_original_and_needs_every_acknowledged_part() -> Result<()> {
+        let (_file, store, key, session) = fixture_store()?;
+        let (first, local) = routed_original(&store, key, session, 61)?;
+        let (other, _) = routed_original(&store, key, session, 62)?;
+        let conn = || store.conn.lock().unwrap();
+        conn().execute(
+            "UPDATE interaction_instructions SET phase='accepted',
+               doc=json_set(doc,'$.native_input_accepted',json('true'),'$.native_thread','native-1','$.native_turn','turn-1')
+             WHERE id=?1",
+            [&first.id],
+        )?;
+        let state = || -> Result<String> {
+            Ok(
+                store.original_delivery_status(&first.id, 100)?["publication"]["state"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(state()?, "pending");
+        let publication = |kind: &str, source: &str, phase: &str, parts: &[&str]| -> Result<i64> {
+            let conn = conn();
+            conn.execute(
+                "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                 VALUES(?1,?2,100,?3,?4,'body',?5,'')",
+                params![local, session, kind, source, phase],
+            )?;
+            let id = conn.last_insert_rowid();
+            for (part, phase) in parts.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO topic_publication_parts VALUES(?1,?2,'part',?3,?4)",
+                    params![
+                        id,
+                        part as i64,
+                        phase,
+                        (*phase == "sent").then_some(900 + part as i64)
+                    ],
+                )?;
+            }
+            Ok(id)
+        };
+        // The echoed input and a notice are receipts, not an answer.
+        publication("input", &first.id, "sent", &["sent"])?;
+        publication("notice", "collector:1", "sent", &["sent"])?;
+        // Another original's reply in the same local turn.
+        conn().execute(
+            "INSERT INTO interaction_results(id,local_turn,native_thread,native_turn,item_id,body,claim)
+             VALUES('result-other',?1,'native-1','turn-1','item-other','other answer',NULL)",
+            [local],
+        )?;
+        conn().execute(
+            "INSERT INTO interaction_deliveries(id,result_id,request_id,human_id,phase,doc,message_id,instance_id)
+             VALUES('delivery-other','result-other',?1,100,'delivered','{}',700,'')",
+            [&other.id],
+        )?;
+        assert_eq!(state()?, "pending");
+
+        // A multipart answer with only its first part acknowledged.
+        let native = json!(["native-1", "turn-1", "item-1"]).to_string();
+        let answer = publication("native", &native, "ready", &["sent", "ready"])?;
+        assert_eq!(state()?, "partial");
+        // The second part's acknowledgement is lost.
+        conn().execute(
+            "UPDATE topic_publication_parts SET phase='uncertain' WHERE publication=?1 AND part=1",
+            [answer],
+        )?;
+        conn().execute(
+            "UPDATE topic_publications SET phase='uncertain' WHERE id=?1",
+            [answer],
+        )?;
+        let status = store.original_delivery_status(&first.id, 100)?;
+        assert_eq!(status["publication"]["state"], "uncertain");
+        assert_eq!(status["next_action"], "publication_uncertain_not_repeated");
+        // A complete answer of another native turn proves nothing here.
+        let elsewhere = json!(["native-1", "turn-2", "item-9"]).to_string();
+        publication("native", &elsewhere, "sent", &["sent", "sent"])?;
+        assert_eq!(state()?, "uncertain");
+
+        // This original's own reply with every part acknowledged.
+        conn().execute(
+            "INSERT INTO interaction_results(id,local_turn,native_thread,native_turn,item_id,body,claim)
+             VALUES('result-first',?1,'native-1','turn-1','item-first','answer',NULL)",
+            [local],
+        )?;
+        conn().execute(
+            "INSERT INTO interaction_deliveries(id,result_id,request_id,human_id,phase,doc,message_id,instance_id)
+             VALUES('delivery-first','result-first',?1,100,'uncertain','{}',NULL,'')",
+            [&first.id],
+        )?;
+        conn().execute(
+            "INSERT INTO interaction_delivery_parts VALUES('delivery-first',0,'a',801),('delivery-first',1,'b',NULL)",
+            [],
+        )?;
+        assert_eq!(state()?, "uncertain");
+        conn().execute(
+            "UPDATE interaction_delivery_parts SET message_id=802 WHERE delivery_id='delivery-first' AND part=1",
+            [],
+        )?;
+        conn().execute(
+            "UPDATE interaction_deliveries SET phase='delivered',message_id=802 WHERE id='delivery-first'",
+            [],
+        )?;
+        let status = store.original_delivery_status(&first.id, 100)?;
+        assert_eq!(status["publication"]["state"], "published", "{status}");
+        assert_eq!(status["next_action"], "none");
+        let reply = status["publication"]["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["surface"] == "reply")
+            .unwrap()
+            .clone();
+        assert_eq!(reply["delivery"], "delivery-first");
+        assert_eq!(
+            (
+                reply["parts"].as_i64(),
+                reply["acknowledged_parts"].as_i64()
+            ),
+            (Some(2), Some(2))
+        );
+        // The other original is not proven by the first one's reply either.
+        assert_ne!(
+            store.original_delivery_status(&other.id, 100)?["publication"]["state"],
+            "published"
+        );
         Ok(())
     }
 

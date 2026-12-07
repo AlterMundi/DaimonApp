@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::SessionKey;
 
 pub(crate) mod arbiter;
+pub(crate) mod delivery_failure;
 pub(crate) mod session_hold;
 
 /// Keep one entry plus local destinations within the existing 128-session reader.

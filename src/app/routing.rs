@@ -2837,6 +2837,10 @@ pub(super) fn release_unstarted(
     }
 }
 
+/// A reservation that keeps an idle topic's queued original waiting this long
+/// is stale.
+const STALE_RESERVATION_SECONDS: i64 = 600;
+
 /// Watchdog: an original queued for more than two minutes in an idle topic is
 /// stalled. Drop any reservation that waits on a non-queued head or on no turn,
 /// then dispatch the oldest original again. Logs an error so it is never silent.
@@ -2848,22 +2852,46 @@ pub(super) async fn recover_stalled_queue(app: &App) {
         let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human) else {
             continue;
         };
-        tracing::error!(instruction = %id, ?i.target, "Queued original stalled in an idle topic; dispatching it again");
+        // The topic is idle in the store (no running turn, not busy). Log the
+        // stall once per escalation instead of on every pass.
+        let seen_key = format!("stalled_queue_seen:{id}");
+        let now = Utc::now().timestamp();
+        let first_seen = app
+            .shared
+            .store
+            .bot_state_value(&seen_key)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<i64>().ok());
+        let overdue = first_seen.is_some_and(|seen| now - seen >= STALE_RESERVATION_SECONDS);
+        if first_seen.is_none() {
+            let _ = app.shared.store.save_bot_state(&seen_key, &now.to_string());
+            tracing::error!(instruction = %id, ?i.target, "Queued original stalled in an idle topic; dispatching it again");
+        }
         {
             let mut runs = app
                 .shared
                 .routing_runs
                 .lock()
                 .expect("routing mutex poisoned");
-            // A reservation headed by this same input is a legitimate wait
-            // (for example worker capacity); leave it. One headed by another
-            // input with no running turn is the stale case.
+            // A reservation headed by this same input, or one whose active
+            // steer handle outlived its turn, is first treated as a
+            // legitimate wait (for example worker capacity). In an idle topic
+            // it becomes stale after a bounded time: release it and dispatch
+            // again. The input was never exposed (still queued), and a worker
+            // only starts an input that is still queued, so this cannot run
+            // it twice.
             match runs.get(&i.target) {
-                Some(r) if r.root == id => continue,
-                Some(r) if r.active.is_none() => {
+                Some(r) if r.root != id && r.active.is_none() => {
                     runs.remove(&i.target);
                 }
-                Some(_) => continue,
+                Some(_) if !overdue => continue,
+                Some(r) => {
+                    tracing::error!(instruction = %id, root = %r.root, active = r.active.is_some(), ?i.target,
+                        "Released a stale reservation of an idle topic; dispatching the stalled original again");
+                    runs.remove(&i.target);
+                    let _ = app.shared.store.save_bot_state(&seen_key, &now.to_string());
+                }
                 None => {}
             }
         }
@@ -2891,22 +2919,84 @@ pub(super) fn finished(shared: &Arc<AppShared>, key: SessionKey, root: &str, hum
 pub(super) fn failure(shared: Arc<AppShared>, root: &str, human: i64, error: &str) {
     if let Ok(Some(i)) = shared.store.interaction_instruction(root, human) {
         let _ = shared.store.interaction_unfinished(root, human);
+        // The account is retained for every original, also session-authored
+        // ones; only a human original gets the visible notice.
+        let record = shared
+            .store
+            .original_delivery_record_failure(root, human, "dispatch", error)
+            .ok()
+            .flatten();
         if !matches!(shared.store.interaction_author(root, human), Ok(None)) {
             return;
         }
-        let message = if error.contains("cancelled") {
-            format!(
-                "#{}: turn interrupted. Completed effects remain; goal/child state is separate.",
-                label(&shared, i.target)
-            )
-        } else {
-            format!(
-                "#{} could not finish. The input and any uncertain outcome are retained. Use /interaction to inspect it.",
-                label(&shared, i.target)
-            )
+        if error.contains("cancelled") {
+            notice(
+                shared.clone(),
+                i.origin,
+                format!(
+                    "#{}: turn interrupted. Completed effects remain; goal/child state is separate.",
+                    label(&shared, i.target)
+                ),
+            );
+            return;
+        }
+        let Some(record) = record else {
+            return;
         };
-        notice(shared, i.origin, message);
+        let current = shared
+            .store
+            .interaction_instruction(root, human)
+            .ok()
+            .flatten()
+            .unwrap_or(i);
+        notice_delivery_failure(shared, &current, &record);
     }
+}
+
+/// Tell the human, once per original and certainty, what happened to a turn
+/// Gateway could not finish and what it does next. Replaces the generic
+/// bubble that sent the human to /interaction.
+pub(super) fn notice_delivery_failure(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    record: &serde_json::Value,
+) {
+    let certainty = record["certainty"].as_str().unwrap_or("possibly_submitted");
+    let key = format!("delivery_failure_notice:{}:{certainty}", input.id);
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let spanish = matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    );
+    let redelivers = shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|cfg| cfg.original_delivery.enabled);
+    let text = crate::interaction::delivery_failure::human_text(
+        spanish,
+        &label(&shared, input.target),
+        certainty,
+        record["cause"].as_str(),
+        redelivers,
+    );
+    notice_when(
+        shared,
+        input.origin.clone(),
+        text,
+        Some(ExpectedNotice {
+            instruction: input.id.clone(),
+            human: input.human_id,
+            phase: input.phase,
+            failure: None,
+        }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3157,10 +3247,18 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
             notice(
                 shared.clone(),
                 d.origin,
-                format!(
-                    "#{} result transmission is unconfirmed. The original answer and transmission history are retained. Inspect with /interaction result {}. It was not replayed.",
-                    name, d.id
-                ),
+                if matches!(
+                    shared.config.telegram.human_request_language,
+                    crate::config::HumanRequestLanguage::Es
+                ) {
+                    format!(
+                        "#{name}: Telegram no confirmó una parte de la respuesta, así que puede estar incompleta. No la repito para no duplicarla; la respuesta completa quedó guardada en la sesión."
+                    )
+                } else {
+                    format!(
+                        "#{name}: Telegram did not confirm part of the reply, so it may be incomplete. It is not repeated, to avoid a duplicate; the complete reply is kept in the session."
+                    )
+                },
             );
         }
     });
