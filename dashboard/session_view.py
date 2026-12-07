@@ -9,6 +9,7 @@ import os
 import re
 import stat
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 WINDOW=1024*1024
@@ -17,6 +18,7 @@ MAX_ITEMS=80
 TEXT_PART=16000
 MAX_RESPONSE=512*1024
 PORTABLE_START=1 << 46
+TIMESTAMP = re.compile(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|z|[+-]\d\d:\d\d)')
 ROUTED_INSTRUCTION = re.compile(r'^Current instruction: ([a-f0-9-]{36})$', re.MULTILINE)
 
 
@@ -307,25 +309,90 @@ def read_handoff_acknowledgements(db, session, human):
     ]
 
 
-def read_console_replies(db, session, human, generation):
-    rows = db.execute("""SELECT p.id, substr(p.body,1,4000)
+def _instant(value):
+    """A comparable UTC instant from an RFC 3339 journal time, else None."""
+    if not isinstance(value, str):
+        return None
+    match = TIMESTAMP.fullmatch(value.strip())
+    if match is None:
+        return None
+    fraction = '.' + (match[2] + '000000')[:6] if match[2] else ''
+    zone = '+00:00' if match[3] in ('Z', 'z') else match[3]
+    try:
+        return datetime.fromisoformat(match[1] + fraction + zone).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _latest(*values):
+    known = [(_instant(value), value) for value in values]
+    known = [pair for pair in known if pair[0] is not None]
+    return max(known, key=lambda pair: pair[0])[1] if known else None
+
+
+def _columns(db, table):
+    return {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+
+
+def _estimated_publication_time(db, session, human, chat, publication, anchor_started,
+                                message, timed):
+    """Latest known time not after a publication written before created_at existed.
+
+    Lower bounds only: the anchor turn existed when it was published; the latest
+    earlier publication of the same session with a known time; and the latest
+    capture of a Telegram original in the same chat with a smaller message id
+    (Telegram message ids grow monotonically within a chat)."""
+    known = f"""(e.kind IN ('portable_topic_original','portable_topic_exchange')
+        {'OR e.created_at IS NOT NULL' if timed else ''})"""
+    created = 'e.created_at' if timed else 'NULL'
+    earlier = db.execute(f"""SELECT {created}, e.kind, t.started_at, t.completed_at
+        FROM topic_publications e JOIN turns t ON t.id=e.local_turn
+        WHERE +e.session_id=? AND e.id<? AND e.id>=?-4096 AND {known}
+        ORDER BY e.id DESC LIMIT 4""", (session, publication, publication)).fetchall()
+    bounds = [anchor_started]
+    for created_at, kind, started, completed in earlier:
+        bounds.append(created_at or (completed or started if kind == 'portable_topic_exchange' else started))
+    if message is not None and chat is not None:
+        bounds.append(db.execute("""SELECT max(created_at) FROM interaction_sources
+            WHERE human_id=? AND origin_chat=? AND origin_message<? AND channel LIKE 'telegram:%'""",
+            (human, chat, message)).fetchone()[0])
+    return _latest(*bounds)
+
+
+def read_console_replies(db, session, human, generation, chat=None):
+    timed = 'created_at' in _columns(db, 'topic_publications')
+    parts = db.execute("""SELECT 1 FROM sqlite_schema
+        WHERE type='table' AND name='topic_publication_parts'""").fetchone() is not None
+    message = ("""(SELECT min(x.message_id) FROM topic_publication_parts x
+        WHERE x.publication=p.id AND x.message_id IS NOT NULL)""" if parts else 'NULL')
+    rows = db.execute(f"""SELECT p.id, substr(p.body,1,4000), {'p.created_at' if timed else 'NULL'},
+            t.started_at, {message}
         FROM topic_publications p JOIN turns t ON t.id=p.local_turn
-        WHERE p.session_id=? AND p.human_id=? AND p.kind='notice' AND p.source LIKE 'console:%'
+        WHERE p.session_id=?1 AND p.human_id=?2 AND p.kind='notice' AND p.source LIKE 'console:%'
           AND p.phase IN ('ready','publishing','sent','not_selected','uncertain')
           AND t.session_id=p.session_id AND t.from_user_id=p.human_id
-          AND t.execution_harness='claude' AND t.execution_generation=?
+          AND t.execution_harness='claude' AND t.execution_generation=?3
+          -- The latest native thread of this generation, read once.
           AND t.native_thread_id=(SELECT latest.native_thread_id FROM turns latest
-            WHERE latest.session_id=t.session_id AND latest.execution_harness='claude'
-              AND latest.execution_generation=t.execution_generation AND latest.native_thread_id IS NOT NULL
+            WHERE latest.session_id=?1 AND latest.execution_harness='claude'
+              AND latest.execution_generation=?3 AND latest.native_thread_id IS NOT NULL
             ORDER BY latest.id DESC LIMIT 1)
           AND length(trim(p.body))>0
         ORDER BY p.id DESC LIMIT 16""", (session, human, generation)).fetchall()
     items = []
-    for ident, body in reversed(rows):
+    for ident, body, created, started, message in reversed(rows):
         text = _conversation_answer(body)
         if text.strip():
-            items.append({'id':f'console-reply:{generation}:{ident}', 'kind':'message',
-                          'role':'assistant', 'text':text})
+            item = {'id':f'console-reply:{generation}:{ident}', 'kind':'message',
+                    'role':'assistant', 'text':text}
+            if _instant(created) is not None:
+                item['timestamp'] = created
+            else:
+                estimate = _estimated_publication_time(db, session, human, chat, ident,
+                                                       started, message, timed)
+                if estimate is not None:
+                    item.update(timestamp=estimate, timestamp_estimated=True)
+            items.append(item)
     return items
 
 
@@ -388,6 +455,7 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     # Keep outstanding originals separate from the append-only result cursor.
     # A final result can arrive out of order and still has its own position.
     pending_items = []
+    unconfirmed_items = []
     original_id = """CASE WHEN s.channel='conversation' THEN s.event_id
         WHEN s.channel LIKE 'telegram:%' THEN 'telegram:'||s.update_id END"""
     start = PORTABLE_START if codex_predecessor else 0
@@ -441,7 +509,7 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
                 substr(json_extract(s.doc,'$.text'),1,1001),{original_id},
                 CASE WHEN {native_receipt} AND {running_here} THEN 'accepted' ELSE i.phase END,
                 coalesce(json_extract(i.doc,'$.native_tool_declined'),0),
-                json_extract(i.doc,'$.subscription_limit')
+                json_extract(i.doc,'$.subscription_limit'),t.status
             FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
             LEFT JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
             WHERE i.session_id=?1 AND s.human_id=?2 AND {human_original}
@@ -464,16 +532,23 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
                       AND t.status='failed' AND t.session_id=i.session_id
                       AND t.from_user_id=s.human_id AND t.execution_harness=?3
                       AND t.execution_generation=?4))))
-            ORDER BY i.sequence DESC LIMIT 8""", (*scope[:4], dispatch_binding, chat, topic))
-        for instruction, started, text, input_id, phase, tool_declined, limit in reversed(pending.fetchall()):
+            ORDER BY i.sequence DESC LIMIT 16""", (*scope[:4], dispatch_binding, chat, topic))
+        for instruction, started, text, input_id, phase, tool_declined, limit, status in reversed(pending.fetchall()):
             if isinstance(text, str) and text.strip():
                 if len(text)>1000:text=text[:1000]+'…'
-                item_id = hashlib.sha256(f'{identity}:pending:{instruction}'.encode()).hexdigest()[:32]
-                pending_items.append({'id':item_id,'kind':'message','role':'user','text':text,
-                                      'timestamp':started,'pending':True,'portable_phase':phase})
-                if input_id:pending_items[-1]['input_id']=input_id
-                if tool_declined:pending_items[-1]['native_tool_declined']=True
-                if limit:pending_items[-1]['subscription_limit']=json.loads(limit)
+                # An uncertain original whose turn has ended waits for nothing:
+                # it keeps its capture time and delivery label in the history.
+                waiting = phase != 'uncertain' or status == 'running'
+                kind = 'pending' if waiting else 'unconfirmed'
+                item_id = hashlib.sha256(f'{identity}:{kind}:{instruction}'.encode()).hexdigest()[:32]
+                item = {'id':item_id,'kind':'message','role':'user','text':text,
+                        'timestamp':started,'pending':waiting,'portable_phase':phase}
+                if input_id:item['input_id']=input_id
+                if tool_declined:item['native_tool_declined']=True
+                if limit:item['subscription_limit']=json.loads(limit)
+                (pending_items if waiting else unconfirmed_items).append(item)
+        pending_items = pending_items[-8:]
+        unconfirmed_items = unconfirmed_items[-8:]
         has_early_view = db.execute("""SELECT 1 FROM sqlite_schema
             WHERE type='view' AND name='visible_portable_handoff_inputs'""").fetchone()
         if has_early_view:
@@ -537,12 +612,28 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
                  items[-1]['next_position'] if items else 0)
     earlier = db.execute(f'SELECT 1 FROM ({history}) WHERE sequence*2<? LIMIT 1', (*scope, first)).fetchone()
     newer = db.execute(f'SELECT 1 FROM ({history}) WHERE sequence*2+1>=? LIMIT 1', (*scope, following)).fetchone()
+    console_replies = []
+    if harness == 'claude' and event is None and before is None:
+        console_replies = read_console_replies(
+            db, session, human, generation,
+            db.execute('SELECT chat_id FROM sessions WHERE id=?', (session,)).fetchone()[0])
+    if earlier:
+        # Older pages are read later by position. A reply or original earlier
+        # than this page would land out of order, so it waits for no page.
+        times = [_instant(item['timestamp']) for item in items]
+        times = [value for value in times if value is not None]
+        if times:
+            earliest = min(times)
+            def within(item):
+                value = _instant(item.get('timestamp'))
+                return value is not None and value >= earliest
+            console_replies = [item for item in console_replies if within(item)]
+            unconfirmed_items = [item for item in unconfirmed_items if within(item)]
     return {'schema':'daimon.session-view/v1', 'revision':identity, 'technical':technical,
-            'items':list(items), 'pending_items':pending_items,
+            'items':list(items), 'pending_items':pending_items, 'unconfirmed_items':unconfirmed_items,
             'handoff_acknowledgements':read_handoff_acknowledgements(db, session, human)
                 if event is None and before is None else [],
-            'console_replies':read_console_replies(db, session, human, generation)
-                if harness=='claude' and event is None and before is None else [],
+            'console_replies':console_replies,
             'links_input_ids':not technical, 'before':first, 'after':following, 'has_earlier':bool(earlier),
             'more':bool(newer), 'before_scan':False, 'after_scan':False, 'skipped_records':0,
             'role_meaning':'Human originals, selected attributed handoffs and retained assistant responses.',
