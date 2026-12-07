@@ -604,8 +604,8 @@ if '--observe-runtime' in sys.argv:
 MARK = Path(__file__).resolve().parent
 first = json.loads(sys.stdin.readline())
 # Gateway puts the client surface line ("From: Telegram") above the human's text.
-if first.get('text', '').startswith('From: ') and '\n' in first['text']:
-    first['surface'], first['text'] = first['text'].split('\n', 1)
+if first.get('text', '').startswith('From: ') and '\\n' in first['text']:
+    first['surface'], first['text'] = first['text'].split('\\n', 1)
 correlation = {key: first[key] for key in ('schema', 'inputId', 'sessionId')}
 harness, completion = sys.argv[2:4]
 resume_key = 'resumeNativeSessionId' if harness == 'antigravity' else 'resume'
