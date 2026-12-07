@@ -1320,6 +1320,23 @@ async fn apply_route(
     submit(app.clone(), input).await
 }
 
+/// Queue a retained portable original on its writer again (the Claude-served
+/// general's quota continuation). Same path as its first admission.
+pub(super) async fn resume_portable(app: &App, input: &ConversationInput) -> Result<()> {
+    let store = &app.shared.store;
+    if !store.queue_portable_turn(input)? {
+        return Ok(());
+    }
+    let scheduled = app
+        .worker_for(input.entry)
+        .await
+        .and_then(|worker| enqueue(app, input, worker.sender));
+    if scheduled.is_err() {
+        store.conversation_input_finish(input.human, &input.id)?;
+    }
+    scheduled
+}
+
 const STEER_BATCH: usize = 8;
 
 async fn submit(app: App, input: ConversationInput) -> Result<()> {

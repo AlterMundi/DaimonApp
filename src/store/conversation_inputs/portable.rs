@@ -14,6 +14,10 @@ pub(crate) struct Selection {
     binding: String,
 }
 
+/// A due general quota continuation: (original, window, resets_at, native
+/// session of the refused attempt).
+pub(crate) type DueGeneralQuota = (String, String, i64, Option<String>);
+
 struct PreviousExecution {
     input_row: i64,
     status: String,
@@ -257,6 +261,87 @@ impl Store {
         )
     }
 
+    /// The newest original of a Claude-served general that Claude refused for
+    /// a subscription window before any work, whose reset has passed within
+    /// the last day, that was not continued yet and that no later original
+    /// followed: (id, window, resets_at, native session of the refused try).
+    pub(crate) fn due_general_claude_quota(
+        &self,
+        entry: SessionKey,
+        human: i64,
+        now: i64,
+    ) -> Result<Option<DueGeneralQuota>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT c.id,json_extract(c.doc,'$.subscription_limit.window'),
+                        json_extract(c.doc,'$.subscription_limit.resets_at'),t.native_thread_id
+                 FROM conversation_inputs c JOIN sessions s ON s.id=c.session_id
+                 LEFT JOIN turns t ON t.id=c.local_turn
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND c.human_id=?3 AND c.instance_id=?5
+                   AND c.retired=0 AND c.phase='claude_rejected'
+                   AND json_type(c.doc,'$.portable')='object'
+                   AND json_extract(c.doc,'$.subscription_limit.window') IN ('five_hour','seven_day')
+                   AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4-86400 AND ?4
+                   AND json_type(c.doc,'$.quota_continuation') IS NULL
+                   AND COALESCE(json_extract(c.doc,'$.quota_observations.count'),0) < 4
+                   AND COALESCE(json_extract(c.doc,'$.quota_observations.last'),0) <= ?4-300
+                   AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
+                       WHERE later.session_id=c.session_id AND later.rowid>c.rowid
+                         AND json_type(later.doc,'$.portable')='object')
+                 ORDER BY c.rowid DESC LIMIT 1",
+                params![entry.chat_id, entry.thread_id, human, now, self.instance_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    }
+
+    /// Count one model-free capacity observation for a due general original:
+    /// at most four, five minutes apart, as for other Claude topics.
+    pub(crate) fn note_general_quota_observation(&self, id: &str, now: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.quota_observations',
+                json_object('count',COALESCE(json_extract(doc,'$.quota_observations.count'),0)+1,'last',?2))
+             WHERE id=?1 AND phase='claude_rejected'
+               AND COALESCE(json_extract(doc,'$.quota_observations.count'),0) < 4
+               AND COALESCE(json_extract(doc,'$.quota_observations.last'),0) <= ?2-300",
+            params![id, now],
+        )? == 1)
+    }
+
+    /// Readmit a refused-before-work general original once after its quota
+    /// window reset. The refused attempt did no work, so the same original
+    /// goes back to retained; its failed turn stays in the journal and is
+    /// recorded in `quota_continuation`. A second refusal is not continued.
+    pub(crate) fn requeue_general_claude_quota(
+        &self,
+        id: &str,
+        human: i64,
+        resets_at: i64,
+        now: i64,
+    ) -> Result<Option<ConversationInput>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE conversation_inputs SET phase='retained',local_turn=NULL,
+                doc=json_remove(json_set(doc,'$.quota_continuation',
+                    json_object('refused_turn',local_turn,'resets_at',?4,'at',?5)),
+                    '$.queue_start_claimed')
+             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND retired=0
+               AND phase='claude_rejected'
+               AND json_extract(doc,'$.subscription_limit.resets_at')=?4
+               AND json_type(doc,'$.quota_continuation') IS NULL",
+            params![id, human, self.instance_id, resets_at, now],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let input = read_on(&tx, id, human)?;
+        tx.commit()?;
+        Ok(Some(input))
+    }
+
     pub(crate) fn queue_portable_turn(&self, input: &ConversationInput) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -333,6 +418,29 @@ impl Store {
              ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name(),cutoff],
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
                 scope:r.get(3)?,body:r.get(4)?})).optional()?;
+        // A quota continuation resumes the exact native session its refused
+        // attempt exposed, at the quota boundary, like other Claude topics.
+        let refused: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT t.native_thread_id,t.execution_native_scope,t.execution_body
+                 FROM conversation_inputs c
+                 JOIN turns t ON t.id=json_extract(c.doc,'$.quota_continuation.refused_turn')
+                 WHERE c.id=?1 AND t.session_id=c.session_id AND t.execution_harness=?2
+                   AND t.native_thread_id IS NOT NULL AND t.execution_native_scope IS NOT NULL
+                   AND t.execution_body IS NOT NULL",
+                params![input.id, target.harness.name()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((session_id, scope, identity)) = refused {
+            return Ok((valid_claude_scope(&scope)
+                && serde_json::from_str::<Value>(&identity)? == *body)
+                .then_some(ClaudeContinuation {
+                    session_id,
+                    scope,
+                    quota_boundary: true,
+                }));
+        }
         let after = prior.as_ref().map_or(0, |prior| prior.input_row);
         // A Claude-served general also carries attributed deliveries in the
         // same native session. Resume the newest of either, never fork it.
