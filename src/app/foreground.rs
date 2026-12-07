@@ -24,6 +24,9 @@ pub(super) struct AcpTopicTurn<'a> {
     store_id: Option<&'a str>,
     /// Muse: the owner's context threshold and the seed for a fresh session.
     lean_resume: Option<&'a Value>,
+    /// agy and Muse: the topic, so the worker can register its scoped Home
+    /// publisher (the grant file is named after it).
+    topic_id: Option<i64>,
 }
 
 pub(in crate::app) struct WorkerTurn<'a, 's> {
@@ -834,6 +837,9 @@ pub(in crate::app) async fn execute_worker(
                 && topic.native_session_id.is_some()
             {
                 start["leanResume"] = lean.clone();
+            }
+            if let Some(id) = topic.topic_id {
+                start["topicId"] = json!(id.to_string());
             }
         }
         if let Some(profile) = selected_profile {
@@ -2035,7 +2041,9 @@ fn submitted_worker_outcome_matches(
                         outcome["workObserved"].is_boolean()
                             && outcome["terminalObserved"].is_boolean()
                     }
-                    ForegroundEngine::Qwen => {
+                    // An ACP session/prompt refusal: the terminal is observed,
+                    // and work is either seen or not reported, never denied.
+                    ForegroundEngine::Qwen | ForegroundEngine::Antigravity => {
                         outcome["terminalObserved"] == true
                             && (outcome["workObserved"].is_null()
                                 || outcome["workObserved"] == true)
@@ -2071,6 +2079,62 @@ fn submitted_worker_outcome_matches(
         },
         _ => false,
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn antigravity_quota_refusal_is_a_submitted_outcome_like_qwen() {
+    let native = "0a767c53-7740-4b98-8bab-f00b473602bb";
+    let limited = |extra: Value| {
+        let mut outcome = json!({"phase":"subscription_limited","sessionId":native,
+            "terminalObserved":true,"limit":{"window":"provider_tier"}});
+        outcome
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        outcome
+    };
+    for engine in [ForegroundEngine::Antigravity, ForegroundEngine::Qwen] {
+        let matches = |outcome: &Value| {
+            submitted_worker_outcome_matches(engine, Some(native), None, false, true, outcome)
+        };
+        assert!(matches(&limited(json!({}))), "{}", engine.name());
+        assert!(
+            matches(&limited(json!({"workObserved":true}))),
+            "{}",
+            engine.name()
+        );
+        // Neither a denied work observation nor an unobserved terminal,
+        // another session or a missing limit qualifies.
+        assert!(
+            !matches(&limited(json!({"workObserved":false}))),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(json!({"terminalObserved":false}))),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(json!({"sessionId":"other"}))),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(json!({"limit":null}))),
+            "{}",
+            engine.name()
+        );
+    }
+    assert!(!submitted_worker_outcome_matches(
+        ForegroundEngine::Goose,
+        Some(native),
+        None,
+        false,
+        true,
+        &limited(json!({}))
+    ));
 }
 
 fn publish_live_claude_correction(
@@ -3068,7 +3132,10 @@ pub(super) async fn recover_resident_turn(
                     steer_ready = true;
                 }
             }
-            Some("steer_accepted") if steering && engine == ForegroundEngine::Claude => {
+            Some("steer_accepted")
+                if steering
+                    && matches!(engine, ForegroundEngine::Claude | ForegroundEngine::Muse) =>
+            {
                 let ids = frame["ids"]
                     .as_array()
                     .filter(|ids| {
@@ -3577,8 +3644,10 @@ pub(super) async fn run_routed_portable(
         && (attributed_steer_root
             || (engine == ForegroundEngine::Claude
                 && (human_authored || quota_context.is_some() || own_root))
-            || (matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax)
-                && human_authored)))
+            || (matches!(
+                engine,
+                ForegroundEngine::Qwen | ForegroundEngine::MiniMax | ForegroundEngine::Muse
+            ) && human_authored)))
         .then(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             WorkerSteering {
@@ -3586,11 +3655,7 @@ pub(super) async fn run_routed_portable(
                 root: input,
                 workspace: session.cwd.as_path(),
                 active: super::ActiveTurnSteerHandle {
-                    harness: match engine {
-                        ForegroundEngine::Qwen => Harness::Qwen,
-                        ForegroundEngine::MiniMax => Harness::MiniMax,
-                        _ => Harness::Claude,
-                    },
+                    harness: engine.harness(),
                     turn_id: local,
                     attributed_root: attributed_steer_root,
                     claude_goal_clear: Default::default(),
@@ -3937,6 +4002,8 @@ pub(super) async fn run_routed_portable(
                         native_session_id: acp_resume.as_deref(),
                         store_id: goose_store,
                         lean_resume: lean_resume.as_ref(),
+                        topic_id: (engine == ForegroundEngine::Muse || config.agy_cli)
+                            .then_some(session.id),
                     }),
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
@@ -3980,8 +4047,10 @@ pub(super) async fn run_routed_portable(
                         && app.shared.config.telegram.enabled
                         && app.shared.config.telegram.use_message_drafts)
                         .then(|| WorkerProgress::telegram(&app.shared, input.target, local)),
-                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp)
-                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp) && paired_work)))
+                    acceptance: ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp
+                        || engine == ForegroundEngine::Muse)
+                        && ((routed_host_access && (human_authored || quota_context.is_some() || ((config.agy_cli || bounded_acp
+                            || engine == ForegroundEngine::Muse) && paired_work)))
                             || author.as_ref().is_some_and(|a| a["report_to_topic"] == true)))
                     .then_some(WorkerAcceptance {
                         shared: &app.shared, input, local_turn: local, require_work: human_authored || quota_context.is_some(),
@@ -4308,6 +4377,21 @@ fn notice_routed_outcome(
                 )?)
         {
             if input
+                .target_execution
+                .as_ref()
+                .is_some_and(|selected| selected.harness == Harness::Antigravity)
+            {
+                // agy exposes no verified reset or capacity read over ACP:
+                // the saved original is never continued by itself, and the
+                // human is told to write again once it is available.
+                super::routing::notice_provider_quota(
+                    app.shared.clone(),
+                    &instruction,
+                    Harness::Antigravity,
+                    &limit,
+                    false,
+                );
+            } else if input
                 .target_execution
                 .as_ref()
                 .is_some_and(|selected| selected.harness == Harness::Muse)

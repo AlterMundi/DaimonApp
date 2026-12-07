@@ -2311,7 +2311,10 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         crate::execution::Harness::Claude
             | crate::execution::Harness::Qwen
             | crate::execution::Harness::MiniMax
+            | crate::execution::Harness::Muse
     );
+    // A direct Muse topic takes the human's own text, as its first turn did.
+    let muse = active.harness == crate::execution::Harness::Muse;
     let source = app.shared.store.interaction_source(&i.id, i.human_id)?;
     let attributed = app
         .shared
@@ -2418,7 +2421,10 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         prompt
     } else if live_claude_goal_clear {
         i.text.clone()
-    } else if claude && source.update_id.is_some() && !relayed(&i) {
+    } else if (claude || (muse && direct_portable_topic(&i)))
+        && source.update_id.is_some()
+        && !relayed(&i)
+    {
         crate::client_surface::prefixed(
             app.shared
                 .store

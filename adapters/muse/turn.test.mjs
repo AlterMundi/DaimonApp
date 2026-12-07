@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   lastPromptTokens, museCommandId, observeMuseCapacity, quotaRunEvidence, readSystemPromptAppend, runMuseTurn,
-  validLeanResume,
+  validLeanResume, validMuseMcpServers,
 } from './turn.mjs';
 
 const exec = promisify(execFile);
@@ -337,6 +337,9 @@ const crypto = require('node:crypto');
 const readline = require('node:readline');
 const dir = ${JSON.stringify(dir)};
 fs.appendFileSync(path.join(dir, 'hosts'), 'host\\n');
+fs.appendFileSync(path.join(dir, 'argv'), JSON.stringify(process.argv.slice(2)) + '\\n');
+let running;
+let steers = 0;
 const respond = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
 const send = (method, params) => console.log(JSON.stringify({jsonrpc:'2.0', method, params}));
 const record = (log, value) => fs.appendFileSync(log, JSON.stringify(value) + '\\n');
@@ -357,6 +360,24 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       fs.writeFileSync(path.join(dir, id + '.jsonl'), '');
       return respond(request.id, {session:session(id)});
     }
+    case 'turn/steer': {
+      fs.appendFileSync(path.join(dir, 'steers'), JSON.stringify(request.params) + '\\n');
+      const text = request.params.input[0].text;
+      if (!running || request.params.expectedTurnId !== running.turnId || text.includes('REFUSE')) {
+        console.log(JSON.stringify({jsonrpc:'2.0', id:request.id, error:{code:-32030,
+          message:'turn is not running', data:{kind:'commandRejected'}}}));
+      } else {
+        respond(request.id, {commandId:request.params.commandId, status:'accepted', turnId:running.turnId});
+        send('item/completed', {...running, item:{kind:'userMessage', turnId:running.turnId, text}});
+      }
+      if (++steers === 2) {
+        send('item/completed', {...running, item:{kind:'agentMessage', messagePhase:'finalAnswer',
+          turnId:running.turnId, text:'Fixture reply with the correction.'}});
+        send('turn/completed', {...running, terminal:'completed'});
+        running = undefined;
+      }
+      return;
+    }
     case 'turn/start': {
       const turnId = request.params.commandId;
       const log = path.join(dir, request.params.sessionId + '.jsonl');
@@ -372,6 +393,11 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         run({kind:'terminal', terminal:'failed'});
         return send('turn/completed', {...params, terminal:'failed', error:{kind:'modelError',
           message:'API error 429 [request_id=fixture]: Subscription quota exhausted. Your usage window resets at 2026-12-07T00:00:00Z. (rate_limit_error)'}});
+      }
+      if (process.env.MUSE_TEST_MODE === 'steer') {
+        // Work starts, then the turn waits for two corrections.
+        running = params;
+        return send('item/started', {...params, item:{kind:'reasoning', turnId}});
       }
       run({kind:'model_completed', usage:{input_tokens:Number(process.env.MUSE_TEST_TOKENS ?? 1000)}});
       run({kind:'terminal', terminal:'completed'});
@@ -450,6 +476,97 @@ test('Muse starts a fresh seeded session when the retained context exceeds the t
 
     await assert.rejects(runMuseTurn({ ...options, env: {}, commandId: museCommandId(), text: 'No session to slim',
       leanResume }), TypeError);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('Muse reports native work as acceptance and steers later originals into the running turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'muse-steer-'));
+  try {
+    const binary = await fixtureHost(dir);
+    const accepted = [];
+    const receipts = [];
+    const ready = [];
+    const commandId = museCommandId();
+    const [first, refused] = [randomUUID(), randomUUID()];
+    const outcome = await runMuseTurn({
+      binary, cwd: dir, provider: 'meta', model: 'muse-wonder-1.0-contributor', timeoutMs: 5000,
+      env: { MUSE_TEST_MODE: 'steer' }, commandId, text: 'Root original', beforeSubmit: () => true,
+      onInputAccepted(sessionId) { accepted.push(sessionId); },
+      steers: {
+        listen(submit) {
+          ready.push(true);
+          void (async () => {
+            await submit({ id: first, text: 'Also check the bridge' });
+            await submit({ id: refused, text: 'REFUSE this one' });
+          })();
+          return () => ready.push(false);
+        },
+        onAccepted(id) { receipts.push(id); },
+      },
+    });
+    assert.equal(outcome.phase, 'completed', outcome.reason);
+    assert.equal(outcome.text, 'Fixture reply with the correction.');
+    // One acceptance, at the first native work, for the exact session.
+    assert.deepEqual(accepted, [outcome.sessionId]);
+    // The absorbed correction has its native receipt; the refused one is known unsent.
+    assert.deepEqual(receipts, [first]);
+    assert.deepEqual(outcome.steerSubmitted, [first]);
+    assert.deepEqual(ready, [true, false]);
+    const sent = (await readFile(join(dir, 'steers'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(sent.length, 2);
+    for (const steer of sent) {
+      assert.equal(steer.expectedTurnId, commandId);
+      assert.equal(steer.sessionId, outcome.sessionId);
+      assert.notEqual(steer.commandId, commandId);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Muse never reports a quota refusal before work as an accepted original', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'muse-quota-accept-'));
+  try {
+    const binary = await fixtureHost(dir);
+    const options = { binary, cwd: dir, provider: 'meta', model: 'muse-wonder-1.0-contributor', timeoutMs: 5000,
+      beforeSubmit: () => true };
+    const first = await runMuseTurn({ ...options, env: {}, commandId: museCommandId(), text: 'Create history' });
+    const accepted = [];
+    const limited = await runMuseTurn({ ...options, env: { MUSE_TEST_MODE: 'quota' }, commandId: museCommandId(),
+      nativeSessionId: first.sessionId, text: 'Refused original', onInputAccepted: id => accepted.push(id),
+      steers: { listen: () => undefined, onAccepted() {} } });
+    assert.equal(limited.phase, 'subscription_limited');
+    assert.equal(limited.quotaResumeBound, true);
+    assert.deepEqual(limited.steerSubmitted, []);
+    assert.deepEqual(accepted, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Muse serves the topic Home publisher as a host MCP setting', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'muse-home-publisher-'));
+  try {
+    const binary = await fixtureHost(dir);
+    const home_publisher = { command: '/usr/bin/env', args: ['-i', 'PATH=/usr/bin:/bin', '/opt/publisher', '--credential', '/grants/7.json'] };
+    const outcome = await runMuseTurn({ binary, cwd: dir, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+      timeoutMs: 5000, env: {}, commandId: museCommandId(), text: 'Publish the page', beforeSubmit: () => true,
+      mcpServers: { home_publisher } });
+    assert.equal(outcome.phase, 'completed', outcome.reason);
+    const argv = JSON.parse((await readFile(join(dir, 'argv'), 'utf8')).trim().split('\n').at(-1));
+    const index = argv.indexOf('mcpServers.home_publisher=' + JSON.stringify(home_publisher));
+    assert.ok(index > 0 && argv[index - 1] === '-c', JSON.stringify(argv));
+    // The trusted workspace that lets Muse connect it.
+    assert.ok(argv.includes('--trust-workspace'));
+    assert.ok(!validMuseMcpServers({ home_publisher: { command: 'relative', args: [] } }));
+    assert.ok(!validMuseMcpServers({ 'Bad-Name': home_publisher }));
+    assert.ok(!validMuseMcpServers({ home_publisher: { ...home_publisher, env: {} } }));
+    await assert.rejects(runMuseTurn({ binary, cwd: dir, provider: 'meta', model: 'muse-wonder-1.0-contributor',
+      env: {}, commandId: museCommandId(), text: 'x', beforeSubmit: () => true,
+      mcpServers: { home_publisher: { command: 'env', args: [] } } }), TypeError);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

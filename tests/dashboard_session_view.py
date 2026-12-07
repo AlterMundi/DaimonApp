@@ -281,11 +281,15 @@ class PortableHistory(unittest.TestCase):
                        (json.dumps(declined),))
             ended = read_portable(db,20,10,'claude')
             self.assertEqual(ended['items'],page['items'])
-            saved = next(row for row in ended['pending_items'] if row['input_id']=='input25')
+            # Its turn has ended, so it waits for nothing: it is shown at its
+            # capture time with its delivery label, not as pending.
+            self.assertNotIn('input25',[row['input_id'] for row in ended['pending_items']])
+            saved = next(row for row in ended['unconfirmed_items'] if row['input_id']=='input25')
             self.assertTrue(saved['native_tool_declined'])
             self.assertEqual(saved['portable_phase'],'uncertain')
+            self.assertIs(saved['pending'],False)
             db.execute("UPDATE turns SET execution_generation='old' WHERE id=25")
-            self.assertNotIn('input25',[row['input_id'] for row in read_portable(db,20,10,'claude')['pending_items']])
+            self.assertNotIn('input25',[row['input_id'] for row in read_portable(db,20,10,'claude')['unconfirmed_items']])
             limit = {'window':'five_hour','resets_at':1795874400}
             doc = {'target_execution':{'harness':'claude','revision':binding},
                    'subscription_limit':limit}

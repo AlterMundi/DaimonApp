@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { frames, writeFrame } from '../worker-pipes.mjs';
-import { runAntigravityTurn } from './antigravity-turn.mjs';
+import { antigravityPromptQuota, runAntigravityTurn } from './antigravity-turn.mjs';
 
 const binary = process.env.AGY_TEST_AUTHENTICATED_BINARY;
 
@@ -127,6 +127,77 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   }
 });
 
+
+test('agy classifies only its exact quota refusal as a provider quota limit', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-quota-refusal-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const server = join(cwd, 'agent.cjs');
+  const sessionId = randomUUID();
+  // The refusal's ACP shape is unobserved; the sentence is the installed
+  // agy 1.5.22 user-facing text for an exhausted model quota.
+  await writeFile(server, String.raw`#!${process.execPath}
+const readline = require('node:readline');
+const sessionId = ${JSON.stringify(sessionId)};
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId, configOptions: [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+      { id: 'thought', category: 'thought_level', currentValue: 'medium' },
+    ] } });
+  } else if (method === 'session/prompt') {
+    if (process.env.FIXTURE_WORK === 'tool') {
+      send({ method: 'session/update', params: { sessionId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'fixture', title: 'Read', status: 'completed' } } });
+    }
+    send({ id, error: JSON.parse(process.env.FIXTURE_ERROR) });
+  }
+});
+`, { mode: 0o700 });
+  const sentence = 'You have exhausted your quota on this model.';
+  const reset = Date.UTC(2027, 0, 2, 5, 30, 0) / 1000;
+  const scenarios = [
+    [{ code: -32603, message: sentence }, undefined,
+      { phase: 'subscription_limited', sessionId, terminalObserved: true, limit: { window: 'provider_tier' } }],
+    [{ code: -32603, message: `${sentence} Quota resets at 2027-01-02T05:30:00Z.` }, undefined,
+      { phase: 'subscription_limited', sessionId, terminalObserved: true,
+        limit: { window: 'provider_tier', resets_at: reset } }],
+    [{ code: -32603, message: sentence }, 'tool',
+      { phase: 'subscription_limited', sessionId, terminalObserved: true, workObserved: true,
+        limit: { window: 'provider_tier' } }],
+    [{ code: 429, message: 'RESOURCE_EXHAUSTED: rate limit exceeded' }, undefined,
+      { phase: 'uncertain', reason: 'native_result_unconfirmed', sessionId }],
+    [{ code: -32603, message: 'Internal error' }, 'tool',
+      { phase: 'uncertain', reason: 'native_result_unconfirmed', sessionId }],
+    [{ code: -32603, message: sentence + ' '.repeat(2048) }, undefined,
+      { phase: 'uncertain', reason: 'native_result_unconfirmed', sessionId }],
+  ];
+  for (const [error, work, expected] of scenarios) {
+    const outcome = await runAntigravityTurn({
+      binary: server, cwd, model: 'gemini-4-neon', effort: 'medium',
+      env: { ...process.env, FIXTURE_ERROR: JSON.stringify(error), FIXTURE_WORK: work ?? '' },
+      text: 'A synthetic prompt refused for quota.', beforeSubmit: async () => true,
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.deepEqual(outcome, expected, error.message.slice(0, 80));
+  }
+  // A reset is reported only for one valid UTC instant.
+  for (const message of [
+    `${sentence} Resets at 2027-01-02T05:30:00+02:00.`,
+    `${sentence} Resets at 2027-01-02T05:30:00Z or 2027-01-03T05:30:00Z.`,
+    `${sentence} Resets at 2027-02-30T05:30:00Z.`,
+    `${sentence} Resets at 2027-01-02 05:30:00.`,
+  ]) assert.deepEqual(antigravityPromptQuota({ message }), { window: 'provider_tier' }, message);
+  assert.deepEqual(antigravityPromptQuota({ message: `${sentence} 2027-01-02T05:30:00.250Z` }),
+    { window: 'provider_tier', resets_at: reset });
+  for (const error of [undefined, {}, { message: 42 }, { message: 'You have exhausted your quota.' },
+    { message: 'you have exhausted your quota on this model.' }, { data: { message: sentence } }]) {
+    assert.equal(antigravityPromptQuota(error), undefined);
+  }
+});
 
 test('agy opens and reloads the session with the standing identity at the system prompt rank', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'agy-standing-identity-'));

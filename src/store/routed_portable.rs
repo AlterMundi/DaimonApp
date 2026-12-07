@@ -3487,7 +3487,16 @@ impl Store {
                 && active.native_thread.is_some(),
             "Claude steering writer changed"
         );
-        let anchor = format!("gateway:claude:{}", root.id);
+        // The root's own anchor: its reply covers every correction it took.
+        let harness = active
+            .target_execution
+            .as_ref()
+            .map_or(Harness::Claude, |binding| binding.harness);
+        anyhow::ensure!(
+            matches!(harness, Harness::Claude | Harness::Muse),
+            "Native steering receipt from an unsupported harness"
+        );
+        let anchor = format!("gateway:{}:{}", harness.name(), root.id);
         for id in ids {
             let next = super::interaction::instruction_on(&tx, id, root.human_id)?
                 .context("Claude steer input missing")?;
@@ -4492,7 +4501,7 @@ impl Store {
                 .as_ref()
                 .is_some_and(|binding| match binding.harness {
                     Harness::Claude => true,
-                    Harness::Qwen => {
+                    Harness::Qwen | Harness::Antigravity => {
                         outcome["terminalObserved"] == true
                             && (outcome["workObserved"].is_null()
                                 || outcome["workObserved"] == true)
@@ -5343,6 +5352,147 @@ mod tests {
     }
 
     #[test]
+    fn muse_steer_receipt_takes_a_later_original_into_the_running_root() {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Muse","harness":"muse"}],
+            "muse_foreground":{"interaction_direct":true,"worker_command":["/fixture/muse"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "018f0000-0000-7000-8000-00000000a001";
+        let command = "018f0000-0000-7000-8000-0000000c0001";
+        let workspace = session.cwd.to_str().unwrap().to_owned();
+        let admit = |update: i64, text: &str| {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update + 1),
+                },
+                text: text.into(),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update + 1,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                [update],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+            drop(conn);
+            store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Muse, &worker.transport.source, false),
+                    None,
+                )
+                .unwrap()
+                .0
+        };
+        let root = admit(41, "Finish the guitar round.");
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: root.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store
+            .begin_routed_portable(&root, &request)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .expose_routed_portable(
+                    &root,
+                    local,
+                    &owner,
+                    &json!({"native_session_id":native,"adapter":"msp","workspace":workspace,
+                        "native_command_id":command}),
+                    false,
+                    Default::default()
+                )
+                .unwrap()
+        );
+        // The human writes again while the Muse turn runs.
+        let later = admit(45, "Also report the interference overlaps.");
+        store
+            .interaction_transport(&later.id, 100, local, Phase::Steering, None)
+            .unwrap();
+        assert!(
+            store
+                .routed_worker_steer_allowed(&root, local, &later.id, &session.cwd, false)
+                .unwrap()
+        );
+        // Muse's accepted turn/steer answer is the native receipt.
+        store
+            .acknowledge_claude_steer(&root, local, &[&later.id], None, false)
+            .unwrap();
+        let anchor = format!("gateway:muse:{}", root.id);
+        let taken = store
+            .interaction_instruction(&later.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken.phase, Phase::Accepted);
+        assert_eq!(taken.native_turn.as_deref(), Some(anchor.as_str()));
+        // The root's one reply covers both originals under the same anchor.
+        store
+            .finish_routed_portable(
+                &root,
+                local,
+                &json!({"phase":"completed","sessionId":native,"commandId":command,
+                    "nativeTurn":command,"text":"Both handled.","steerSubmitted":[later.id]}),
+                None,
+                None,
+            )
+            .unwrap();
+        let settled = store
+            .interaction_instruction(&root.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.phase, Phase::Accepted);
+        assert_eq!(settled.native_turn.as_deref(), Some(anchor.as_str()));
+    }
+
+    #[test]
     fn muse_quota_refusal_before_work_is_continued_once_with_every_refused_original() {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -6167,6 +6317,164 @@ mod tests {
             .unwrap();
         store.topic_publication_finish(notice.id).unwrap();
         assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn antigravity_quota_refusal_is_retained_uncertain_with_its_limit() {
+        // agy refused the submitted original for its model quota. Gateway
+        // records it as quota-limited and uncertain (never replayed); a
+        // refusal that denies work is not a qualified agy outcome.
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"antigravity"},
+                       {"topic_id":8,"name":"Notes","harness":"antigravity"},
+                       {"topic_id":9,"name":"Plans","harness":"antigravity"}],
+            "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
+                "worker_command":["/fixture/agy"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let (_, worker) = cfg.portable_route(SessionKey::new(100, Some(7))).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let admit = |update: i64, thread: i64, text: &str| {
+            let key = SessionKey::new(100, Some(thread));
+            let session = store.ensure_session(key, 100, &defaults).unwrap();
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: thread,
+                    message_id: Some(update + 1),
+                },
+                text: text.into(),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update + 1,"message_thread_id":thread,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                [update],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+            drop(conn);
+            let (input, _) = store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (
+                        ForegroundEngine::Antigravity,
+                        &worker.transport.source,
+                        false,
+                    ),
+                    None,
+                )
+                .unwrap();
+            let request = TurnRequest {
+                session_key: key,
+                from_user_id: 100,
+                prompt: text.into(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            let (local, _) = store
+                .begin_routed_portable(&input, &request)
+                .unwrap()
+                .unwrap();
+            (input, local)
+        };
+        for (update, thread, native, work, retained) in [
+            (
+                41,
+                7,
+                "0a767c53-7740-4b98-8bab-f00b473602bb",
+                json!(null),
+                true,
+            ),
+            (
+                45,
+                8,
+                "1b878d64-8851-4c09-9cbc-0a1c584713cc",
+                json!(true),
+                true,
+            ),
+            (
+                49,
+                9,
+                "2c989e75-9962-4d1a-adcd-1b2d695824dd",
+                json!(false),
+                false,
+            ),
+        ] {
+            let (input, local) = admit(update, thread, "Keep building the itinerary.");
+            assert!(
+                store
+                    .expose_routed_portable(
+                        &input,
+                        local,
+                        &owner,
+                        &json!({"native_session_id":native}),
+                        false,
+                        Default::default()
+                    )
+                    .unwrap(),
+                "{update}"
+            );
+            let mut outcome = json!({"phase":"subscription_limited","sessionId":native,
+                "terminalObserved":true,"limit":{"window":"provider_tier"}});
+            if !work.is_null() {
+                outcome["workObserved"] = work;
+            }
+            store
+                .finish_routed_portable(&input, local, &outcome, None, None)
+                .unwrap();
+            let settled = store
+                .interaction_instruction(&input.id, 100)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                settled.phase,
+                Phase::Uncertain,
+                "an agy quota refusal is never replayed"
+            );
+            assert_eq!(
+                settled
+                    .subscription_limit
+                    .map(|limit| (limit.window, limit.resets_at)),
+                retained.then(|| (Some("provider_tier".to_owned()), None)),
+                "{outcome}"
+            );
+        }
     }
 
     #[test]

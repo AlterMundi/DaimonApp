@@ -180,8 +180,16 @@ profile = "pinned"
         p = self.plan()
         self.run_apply(p)
         profile = json.loads((self.dirs['staging'] / p['migration_id'] / 'console-profile.json').read_text())
-        self.assertEqual(profile['forward'], {'chat': '7', 'thread': '3', 'gateway': '/bin/gateway-control', 'config': '-'})
+        self.assertEqual(profile['forward'], {'chat': str(CHAT), 'thread': '3', 'gateway': '/bin/gateway-control', 'config': '-'})
         self.assertEqual(self.template['forward']['thread'], '409000')
+
+    def test_staged_console_forward_names_the_gateway_chat_when_the_template_has_none(self):
+        # The shared console default template carries gateway and config only.
+        self.template['forward'] = {'gateway': '/bin/gateway-control', 'config': '-'}
+        p = self.plan()
+        self.run_apply(p)
+        profile = json.loads((self.dirs['staging'] / p['migration_id'] / 'console-profile.json').read_text())
+        self.assertEqual(profile['forward'], {'chat': str(CHAT), 'thread': '3', 'gateway': '/bin/gateway-control', 'config': '-'})
 
     def test_claude_sdk_topic_moves_to_a_new_console_without_a_gateway_target(self):
         p = self.plan(7)
