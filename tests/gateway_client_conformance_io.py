@@ -195,6 +195,16 @@ def qualify(binary, checkout):
         assert [i['text'] for i in updates['items']] == ['Reply to the web original'], updates
         assert len(j.packets) == 1 and originals() == 1
         print('PASS web: original.submit admitted once; identical retry new_input=false; receipt/list/trace/updates')
+        # The integrating stream recorded the web original at ingest, once, in
+        # the integrating conversation's own session, read with stream.events.
+        stream = web('raw', method='GET', route=web('routes')['body']['stream.events'][1])
+        assert stream['status'] == 200 and stream['body']['schema'] == 'daimon.gateway-stream/v1', stream
+        recorded = [i for i in stream['body']['items'] if i['key'] == w['id'] and i['kind'] == 'original']
+        assert len(recorded) == 1 and recorded[0]['text'] == w['text'], stream['body']
+        assert recorded[0]['source'] == 'conversation_inputs' and recorded[0]['doc']['role'] == 'human', recorded
+        seqs = [i['seq'] for i in stream['body']['items']]
+        assert seqs == sorted(seqs) and stream['body']['after'] == seqs[-1], seqs
+        print('PASS stream: the web original is recorded once in the integrator stream at ingest')
 
         # (b) Holodeck: NativeBridge over LocalClient on the same Gateway's provider.
         pair = {'schema': 'dm.human-endpoint/v1', 'home_ref': 'home:' + 'c' * 32, 'owner_being_ref': BEING,
@@ -290,7 +300,7 @@ def qualify(binary, checkout):
         device = json.loads(output.read_text())
         web('use', authorization=device['authorization'], csrf=device['csrf'])
         described = web('descriptor')['body']
-        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS
+        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events'}
         assert web('receipt', id=w['id'])['body']['text'] == w['text']
         grants.revoke(enrolled['grant_id'])
         assert web('descriptor')['status'] == 401 and web('list')['status'] == 401

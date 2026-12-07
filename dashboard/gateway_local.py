@@ -60,7 +60,7 @@ class LocalClient:
     """Owner-local binding of Gateway client API v1: same operations and result objects as the HTTP routes, for owner-local adapters that already hold the paired owner's authority."""
 
     OPERATIONS = ("original.list", "original.submit", "original.receipt", "original.lookup",
-                  "original.trace", "original.updates", "topic.history")
+                  "original.trace", "original.updates", "topic.history", "stream.events")
 
     def __init__(self, provider):
         self.provider = provider
@@ -101,6 +101,14 @@ class LocalClient:
         if row[0] != self.provider.human:
             raise Refusal(409, "original_foreign")
         return self.receipt(original)
+
+    def stream(self, after=0):
+        """stream.events: the paired owner's integrator stream after a sequence.
+
+        Every original, reply and status of every topic, recorded by Gateway at
+        ingest time, oldest first; resume with the returned after.
+        """
+        return self.provider.integrator_stream(after)
 
     def trace(self, original):
         """original.trace: the saved routing observation of one original."""

@@ -55,6 +55,8 @@ tokio::task_local! {
     /// runs a controller operation; it may select its own active original.
     pub(crate) static PORTABLE_ORIGINAL_TURN: Option<i64>;
 }
+mod integrator_stream;
+pub(crate) use integrator_stream::PAGE_BOUND as INTEGRATOR_STREAM_PAGE;
 mod interaction;
 mod interactions;
 mod late_originals;
@@ -476,6 +478,8 @@ impl Store {
         store.init_provider_fallbacks()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
+        // Last: every source table exists before its stream triggers.
+        store.init_integrator_stream()?;
         // A restarted process cannot continue a previous command's activity lease.
         store.conn.lock().expect("store mutex poisoned").execute(
             "DELETE FROM bot_state WHERE key LIKE 'command_activity:%' OR key LIKE 'interaction-response-draft:%'",

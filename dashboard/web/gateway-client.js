@@ -19,6 +19,7 @@
     "original.updates": Object.freeze(["GET", ORIGINALS + "/{original}/updates"]),
     "topic.history": Object.freeze(["GET", "gateway/v1/topics/{topic}/history"]),
     "topic.events": Object.freeze(["GET", "gateway/v1/topics/{topic}/events"]),
+    "stream.events": Object.freeze(["GET", "gateway/v1/stream"]),
   });
   return Object.freeze({
     api: 1,
@@ -32,5 +33,7 @@
     receipt: original,
     trace: (id) => original(id) + "/trace",
     updates: (id) => original(id) + "/updates",
+    // stream.events: the owner's integrator stream after a sequence.
+    stream: (after) => "gateway/v1/stream" + (after ? `?after=${Number(after)}` : ""),
   });
 });
