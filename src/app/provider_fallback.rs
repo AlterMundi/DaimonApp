@@ -549,6 +549,19 @@ pub(crate) fn quota_wait_text(
 #[cfg(test)]
 #[test]
 fn quota_wait_text_names_the_reset_in_the_human_language() {
+    // Every non-Claude provider names itself, never Claude Code.
+    for harness in [Harness::Qwen, Harness::MiniMax, Harness::Antigravity] {
+        for language in [
+            crate::config::HumanRequestLanguage::Es,
+            crate::config::HumanRequestLanguage::En,
+        ] {
+            let text = quota_wait_text(language, harness, None, false);
+            assert!(
+                text.starts_with(display_name(harness)) && !text.contains("Claude"),
+                "{text}"
+            );
+        }
+    }
     use crate::config::HumanRequestLanguage::{En, Es};
     let reset = (Utc::now() + chrono::Duration::days(2)).timestamp();
     let when = chrono::DateTime::from_timestamp(reset, 0).unwrap();

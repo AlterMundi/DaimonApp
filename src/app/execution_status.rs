@@ -105,12 +105,17 @@ async fn observe_claude(
     observed
 }
 
+/// A model-free capacity observation of a portable worker's own
+/// subscription (`--observe-capacity <profile>`): Muse's Contributor
+/// subscription, or the agy account's model-group quota (`agy usage`).
 #[derive(Default)]
-pub(super) struct MuseCapacityCache {
+pub(super) struct WorkerCapacityCache {
     observed: Option<([u8; 32], Instant, Option<i64>)>,
 }
 
-impl MuseCapacityCache {
+pub(super) type MuseCapacityCache = WorkerCapacityCache;
+
+impl WorkerCapacityCache {
     pub(super) async fn available(&mut self, command: &[String]) -> bool {
         let Some(index) = command.windows(2).position(|args| {
             args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute()
@@ -255,15 +260,27 @@ pub(super) fn claude_quota_profile(command: &[String]) -> Option<String> {
     Some(current)
 }
 
-/// The exact Muse worker command and profile a quota continuation is pinned to.
-pub(super) fn muse_quota_profile(command: &[String]) -> Option<String> {
+/// The exact portable worker command and profile a quota continuation is
+/// pinned to: Muse's, or the agy CLI worker's.
+pub(super) fn portable_quota_profile(
+    engine: crate::interaction::ForegroundEngine,
+    command: &[String],
+) -> Option<String> {
+    match engine {
+        crate::interaction::ForegroundEngine::Muse => worker_quota_profile("muse", command),
+        crate::interaction::ForegroundEngine::Antigravity => worker_quota_profile("agy", command),
+        _ => None,
+    }
+}
+
+fn worker_quota_profile(prefix: &str, command: &[String]) -> Option<String> {
     let index = command
         .windows(2)
         .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())?;
     let bytes = profile_bytes(&command[index + 1])?;
     let key = fingerprint(command, &bytes);
     Some(format!(
-        "muse:{:x}",
+        "{prefix}:{:x}",
         sha2::digest::Output::<Sha256>::from(key)
     ))
 }

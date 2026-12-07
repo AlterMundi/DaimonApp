@@ -11,23 +11,25 @@ pub(super) async fn run(app: App) {
         .interaction
         .as_ref()
         .is_some_and(|cfg| cfg.claude_quota_resume_enabled());
-    let muse_enabled = app
-        .shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|cfg| cfg.muse_quota_resume_enabled());
+    let muse_enabled = app.shared.config.interaction.as_ref().is_some_and(|cfg| {
+        cfg.provider_quota_resume_enabled(crate::interaction::ForegroundEngine::Muse)
+    });
+    let agy_enabled = app.shared.config.interaction.as_ref().is_some_and(|cfg| {
+        cfg.provider_quota_resume_enabled(crate::interaction::ForegroundEngine::Antigravity)
+    });
     let session_holds = app
         .shared
         .config
         .interaction
         .as_ref()
         .map(|cfg| cfg.human_id);
-    if !codex_enabled && !claude_enabled && !muse_enabled && session_holds.is_none() {
+    if !codex_enabled && !claude_enabled && !muse_enabled && !agy_enabled && session_holds.is_none()
+    {
         return;
     }
     let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
-    let mut muse_capacity = super::execution_status::MuseCapacityCache::default();
+    let mut muse_capacity = super::execution_status::WorkerCapacityCache::default();
+    let mut agy_capacity = super::execution_status::WorkerCapacityCache::default();
     let mut interval = tokio::time::interval(Duration::from_secs(settings.interval_seconds));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -71,8 +73,27 @@ pub(super) async fn run(app: App) {
         if claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }
-        if muse_enabled && recover_muse_quota(&app, &mut muse_capacity).await.is_err() {
+        if muse_enabled
+            && recover_portable_quota(
+                &app,
+                crate::interaction::ForegroundEngine::Muse,
+                &mut muse_capacity,
+            )
+            .await
+            .is_err()
+        {
             tracing::warn!("Muse quota continuation remains pending; no original replayed");
+        }
+        if agy_enabled
+            && recover_portable_quota(
+                &app,
+                crate::interaction::ForegroundEngine::Antigravity,
+                &mut agy_capacity,
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("Antigravity quota continuation remains pending; no original replayed");
         }
         if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
@@ -575,18 +596,19 @@ async fn recover_claude_quota(app: &App) -> Result<()> {
     Ok(())
 }
 
-/// Continue a bound Muse quota refusal once, after its reset, when the
-/// selected subscription reports available allowance again.
-async fn recover_muse_quota(
+/// Continue a bound quota refusal before work of a portable provider (Muse,
+/// or Antigravity through the agy CLI) once, after its reset, when the
+/// selected worker's model-free capacity read reports allowance again.
+async fn recover_portable_quota(
     app: &App,
-    capacity: &mut super::execution_status::MuseCapacityCache,
+    engine: crate::interaction::ForegroundEngine,
+    capacity: &mut super::execution_status::WorkerCapacityCache,
 ) -> Result<()> {
-    use crate::interaction::ForegroundEngine;
     let Some(base) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
     let cfg = app.shared.store.interaction_profile(base)?;
-    for topic in cfg.muse_quota_resume_candidates() {
+    for topic in cfg.provider_quota_resume_candidates(engine) {
         if app.shared.shutdown.is_cancelled() {
             break;
         }
@@ -601,17 +623,21 @@ async fn recover_muse_quota(
         {
             continue;
         }
-        let Some((ForegroundEngine::Muse, worker)) = cfg.portable_route(key) else {
+        let Some((routed, worker)) = cfg.portable_route(key) else {
             continue;
         };
-        let Some(profile) = super::execution_status::muse_quota_profile(&worker.worker_command)
+        if routed != engine {
+            continue;
+        }
+        let Some(profile) =
+            super::execution_status::portable_quota_profile(engine, &worker.worker_command)
         else {
             continue;
         };
         let Some((id, reset, _, _)) =
             app.shared
                 .store
-                .due_muse_quota(key, cfg.human_id, &profile)?
+                .due_portable_quota(key, cfg.human_id, &profile, engine.harness())?
         else {
             continue;
         };
@@ -630,7 +656,7 @@ async fn recover_muse_quota(
             && let Some(next) = app
                 .shared
                 .store
-                .claim_muse_quota(&cfg, key, &id, &profile, reset)?
+                .claim_portable_quota(&cfg, key, &id, &profile, reset, engine)?
         {
             super::routing::dispatch(app, &next.id, cfg.human_id).await?;
         }

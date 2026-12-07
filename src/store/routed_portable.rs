@@ -158,7 +158,7 @@ pub(super) fn quota_continuation_allowed_on(
          JOIN conversation_entry_generations g ON g.session_id=cut.session_id
            AND cut.execution_generation=g.generation
          WHERE prior.id=?1 AND prior.session_id=?2 AND prior.phase IN ('rejected','uncertain')
-           AND cut.status='failed' AND cut.execution_harness IN ('claude','muse')
+           AND cut.status='failed' AND cut.execution_harness IN ('claude','muse','antigravity')
            AND json_extract(prior.doc,'$.quota_recovery.claim')=?4
            AND (CASE WHEN json_type(prior.doc,'$.quota_recovery.arm')='object'
               THEN EXISTS(SELECT 1 FROM turns pin
@@ -690,16 +690,18 @@ impl Store {
         Ok(Some(next))
     }
 
-    /// The latest bound Muse quota refusal of this topic whose reset has
+    /// The latest bound quota refusal before work of a portable provider
+    /// (Muse, or Antigravity through the agy CLI) in this topic whose reset has
     /// passed, for one model-free capacity observation: four observations
     /// five minutes apart, then hourly, at most 24 within a day after the
     /// reset. A subscription that stays exhausted longer keeps the original
     /// retained and continues nothing.
-    pub(crate) fn due_muse_quota(
+    pub(crate) fn due_portable_quota(
         &self,
         key: SessionKey,
         human: i64,
         profile: &str,
+        harness: Harness,
     ) -> Result<Option<DueMuseQuota>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -714,7 +716,7 @@ impl Store {
              JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=s.id
              JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
-               AND i.phase='rejected' AND t.status='failed' AND t.execution_harness='muse'
+               AND i.phase='rejected' AND t.status='failed' AND t.execution_harness=?6
                AND t.native_thread_id IS NOT NULL
                AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
                AND json_extract(i.doc,'$.quota_recovery.profile')=?4
@@ -730,7 +732,7 @@ impl Store {
                    WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
                      AND (x.channel='conversation' OR x.channel LIKE 'telegram:%'))
              ORDER BY i.sequence DESC LIMIT 1",
-                params![key.chat_id, key.thread_id, human, profile, now],
+                params![key.chat_id, key.thread_id, human, profile, now, harness.name()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -749,18 +751,19 @@ impl Store {
         Ok(candidate)
     }
 
-    /// Claim the one continuation of a bound Muse quota refusal after its
+    /// Claim the one continuation of a bound portable quota refusal after its
     /// reset and a verified capacity observation. Earlier refusals of the same
     /// window that nothing accepted since are carried in the same turn, oldest
     /// first, and claimed with it. Nothing is replayed: the continuation is a
     /// new attributed turn that quotes the retained originals as history.
-    pub(crate) fn claim_muse_quota(
+    pub(crate) fn claim_portable_quota(
         &self,
         cfg: &crate::interaction::InteractionConfig,
         key: SessionKey,
         id: &str,
         profile: &str,
         reset: i64,
+        selected: crate::interaction::ForegroundEngine,
     ) -> Result<Option<Instruction>> {
         const ORIGINAL_BYTES: usize = 3 * 1024;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -773,12 +776,13 @@ impl Store {
         };
         let Some((engine, worker)) = cfg
             .portable_route(key)
-            .filter(|(engine, _)| *engine == crate::interaction::ForegroundEngine::Muse)
+            .filter(|(engine, _)| *engine == selected)
         else {
             return Ok(None);
         };
+        let harness = selected.harness();
         if prior.target != key
-            || !cfg.muse_quota_resume(key.thread_id)
+            || !cfg.provider_quota_resume(selected, key.thread_id)
             || super::stopping::fenced_on(&tx, key)?
             || super::maintenance_writer_held_on(&tx, key)?
             || newer_quota_original_on(&tx, id)?
@@ -792,7 +796,7 @@ impl Store {
              JOIN sessions s ON s.id=i.session_id AND t.session_id=s.id
              JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
              WHERE i.id=?1 AND i.phase='rejected' AND t.status='failed'
-               AND t.execution_harness='muse' AND t.native_thread_id=?3 AND s.busy=0
+               AND t.execution_harness=?7 AND t.native_thread_id=?3 AND s.busy=0
                AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
                AND json_extract(i.doc,'$.quota_recovery.profile')=?4
                AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30
@@ -802,7 +806,7 @@ impl Store {
                    JOIN interaction_sources x ON x.id=newer.input_id
                    WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
                      AND (x.channel='conversation' OR x.channel LIKE 'telegram:%')))",
-            params![id, prior.local_turn, native, profile, reset, now],
+            params![id, prior.local_turn, native, profile, reset, now, harness.name()],
             |r| r.get::<_, bool>(0),
         )?;
         if !eligible || !(now - 86400..=now).contains(&reset) {
@@ -813,7 +817,7 @@ impl Store {
                 "SELECT i.id FROM interaction_instructions i
                  JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=i.session_id
                  WHERE i.session_id=?1 AND i.sequence<?2 AND i.phase='rejected'
-                   AND t.status='failed' AND t.execution_harness='muse'
+                   AND t.status='failed' AND t.execution_harness=?5
                    AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
                    AND json_extract(i.doc,'$.quota_recovery.profile')=?3
                    AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
@@ -825,7 +829,13 @@ impl Store {
             )?;
             let mut ids = query
                 .query_map(
-                    params![prior.target_session, prior.sequence, profile, reset],
+                    params![
+                        prior.target_session,
+                        prior.sequence,
+                        profile,
+                        reset,
+                        harness.name()
+                    ],
                     |r| r.get::<_, String>(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -856,9 +866,13 @@ impl Store {
             }
             listed
         };
+        let quota = match selected {
+            crate::interaction::ForegroundEngine::Muse => "Muse subscription quota",
+            _ => "Antigravity model quota",
+        };
         let text = format!(
-            "The Muse subscription quota reset has been verified. Continue the exact retained task \
-             below in this topic. The prior turn ended on the subscription quota before any native work. \
+            "The {quota} reset has been verified. Continue the exact retained task \
+             below in this topic. The prior turn ended on the {quota} before any native work. \
              {retained}"
         );
         let origin = super::routing::source_on(&tx, id, cfg.human_id)?.origin;
@@ -866,7 +880,7 @@ impl Store {
             channel: "local-quota-recovery".into(),
             event_id: Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
-                format!("muse-quota:{id}:{reset}").as_bytes(),
+                format!("{}-quota:{id}:{reset}", harness.name()).as_bytes(),
             )
             .to_string(),
             update_id: None,
@@ -881,7 +895,7 @@ impl Store {
         };
         let author = json!({"kind":"quota_recovery","authorized_human":cfg.human_id,
             "original_instruction":id,"pinned_native_session":native,"profile":profile,
-            "observed_reset":reset,"harness":"muse","carried_instructions":earlier});
+            "observed_reset":reset,"harness":harness.name(),"carried_instructions":earlier});
         let (next, fresh) = super::interaction::admit_local_session_on(
             &tx,
             &source,
@@ -4549,10 +4563,23 @@ impl Store {
                 .as_ref()
                 .is_some_and(|binding| match binding.harness {
                     Harness::Claude => true,
-                    Harness::Qwen | Harness::Antigravity => {
+                    Harness::Qwen => {
                         outcome["terminalObserved"] == true
                             && (outcome["workObserved"].is_null()
                                 || outcome["workObserved"] == true)
+                    }
+                    // agy reports a refusal before work only when the prompt
+                    // carried no native activity at all; it is bound for one
+                    // continuation and has no submitted correction.
+                    Harness::Antigravity => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true
+                                || (outcome["workObserved"] == false
+                                    && outcome["quotaResumeBound"] == true
+                                    && outcome["steerSubmitted"]
+                                        .as_array()
+                                        .is_some_and(Vec::is_empty)))
                     }
                     Harness::Muse => {
                         let command = outcome["commandId"]
@@ -4870,14 +4897,13 @@ impl Store {
                          SET doc=json_set(doc,'$.native_claude_quota_resume_observed',json_object('native',?2,'turn',?3)) WHERE id=?1",
                         params![input.id, native, local],
                     )?;
-                    let muse = current
-                        .target_execution
-                        .as_ref()
-                        .is_some_and(|binding| binding.harness == Harness::Muse);
+                    let portable = current.target_execution.as_ref().is_some_and(|binding| {
+                        matches!(binding.harness, Harness::Muse | Harness::Antigravity)
+                    });
                     if before_work
                         && let Some(profile) = outcome["gatewayQuotaRecoveryProfile"].as_str()
                         && (matches!(limit.window.as_deref(), Some("five_hour" | "seven_day"))
-                            || (muse && limit.window.as_deref() == Some("provider_tier")))
+                            || (portable && limit.window.as_deref() == Some("provider_tier")))
                         && limit
                             .resets_at
                             .is_some_and(|reset| reset > Utc::now().timestamp())
@@ -5694,7 +5720,7 @@ mod tests {
         // Nothing is due before the reset.
         assert!(
             store
-                .due_muse_quota(key, 100, "muse:fixture")
+                .due_portable_quota(key, 100, "muse:fixture", Harness::Muse)
                 .unwrap()
                 .is_none()
         );
@@ -5711,12 +5737,12 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .due_muse_quota(key, 100, "another-profile")
+                .due_portable_quota(key, 100, "another-profile", Harness::Muse)
                 .unwrap()
                 .is_none()
         );
         let (due, due_reset, _, pinned) = store
-            .due_muse_quota(key, 100, "muse:fixture")
+            .due_portable_quota(key, 100, "muse:fixture", Harness::Muse)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -5726,12 +5752,19 @@ mod tests {
         // The next observation waits five minutes.
         assert!(
             store
-                .due_muse_quota(key, 100, "muse:fixture")
+                .due_portable_quota(key, 100, "muse:fixture", Harness::Muse)
                 .unwrap()
                 .is_none()
         );
         let next = store
-            .claim_muse_quota(&cfg, key, &due, "muse:fixture", passed)
+            .claim_portable_quota(
+                &cfg,
+                key,
+                &due,
+                "muse:fixture",
+                passed,
+                ForegroundEngine::Muse,
+            )
             .unwrap()
             .unwrap();
         assert!(
@@ -5767,13 +5800,20 @@ mod tests {
         // One continuation per quota event.
         assert!(
             store
-                .claim_muse_quota(&cfg, key, &due, "muse:fixture", passed)
+                .claim_portable_quota(
+                    &cfg,
+                    key,
+                    &due,
+                    "muse:fixture",
+                    passed,
+                    ForegroundEngine::Muse
+                )
                 .unwrap()
                 .is_none()
         );
         assert!(
             store
-                .due_muse_quota(key, 100, "muse:fixture")
+                .due_portable_quota(key, 100, "muse:fixture", Harness::Muse)
                 .unwrap()
                 .is_none()
         );
@@ -6523,6 +6563,254 @@ mod tests {
                 "{outcome}"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_quota_refusal_before_work_is_continued_once_after_its_reset() {
+        // agy refused a prompt that carried no native activity at all. In a
+        // topic the owner selected, the original is rejected (not uncertain),
+        // bound to the worker profile, and continued once after the reset by
+        // one attributed turn that quotes it as history. Nothing is replayed.
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let config = |topics: Value| {
+            serde_json::from_value::<InteractionConfig>(json!({
+                "human_id":100,"chat_id":100,"topic_id":1,"antigravity_quota_resume_topics":topics,
+                "targets":[{"topic_id":7,"name":"Design","harness":"antigravity"},
+                           {"topic_id":9,"name":"Notes","harness":"codex"}],
+                "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
+                    "worker_command":["/fixture/agy"],
+                    "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                        "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+            }))
+            .unwrap()
+        };
+        let cfg = config(json!([7]));
+        cfg.validate().unwrap();
+        assert!(cfg.provider_quota_resume(ForegroundEngine::Antigravity, 7));
+        assert!(!cfg.provider_quota_resume(ForegroundEngine::Muse, 7));
+        assert!(!cfg.provider_quota_resume(ForegroundEngine::Antigravity, 1));
+        assert_eq!(
+            config(json!("all")).provider_quota_resume_candidates(ForegroundEngine::Antigravity),
+            vec![7]
+        );
+        assert!(
+            config(json!([9])).validate().is_err(),
+            "only agy-routed work topics are selected"
+        );
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "0a767c53-7740-4b98-8bab-f00b473602bb";
+        let text = "Keep building the itinerary.";
+        let source = SourceInput {
+            channel: "telegram:123".into(),
+            event_id: "41".into(),
+            update_id: Some(41),
+            human_id: 100,
+            target_sessions: vec![session.id],
+            origin: ReturnRoute {
+                chat_id: 100,
+                thread_id: 7,
+                message_id: Some(42),
+            },
+            text: text.into(),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let raw = json!({"update_id":41,"direct_human_text":true,"message":{
+            "date":0,"message_id":42,"message_thread_id":7,
+            "from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "chat":{"id":100,"type":"supergroup"},"text":text}});
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:41','initial')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(41,?1,'processing',?2,?3)",
+                params![raw.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+        }
+        let (input, _) = store
+            .interaction_admit_portable_topic(
+                &source,
+                key,
+                (
+                    ForegroundEngine::Antigravity,
+                    &worker.transport.source,
+                    true,
+                ),
+                None,
+            )
+            .unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: text.into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store
+            .begin_routed_portable(&input, &request)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .expose_routed_portable(
+                    &input,
+                    local,
+                    &owner,
+                    &json!({"native_session_id":native}),
+                    false,
+                    Default::default()
+                )
+                .unwrap()
+        );
+        let reset = Utc::now().timestamp() + 3600;
+        store
+            .finish_routed_portable(
+                &input,
+                local,
+                &json!({"phase":"subscription_limited","sessionId":native,
+                    "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
+                    "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"agy:fixture",
+                    "limit":{"window":"provider_tier","resets_at":reset}}),
+                None,
+                None,
+            )
+            .unwrap();
+        let (phase, profile): (String, Option<String>) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT phase,json_extract(doc,'$.quota_recovery.profile')
+                 FROM interaction_instructions WHERE id=?1",
+                [&input.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (phase.as_str(), profile.as_deref()),
+            ("rejected", Some("agy:fixture"))
+        );
+        assert!(store.quota_continuation_bound(&input.id).unwrap());
+        // Nothing is due before the reset, nor for another harness or profile.
+        let due = |profile: &str, harness: Harness| {
+            store
+                .due_portable_quota(key, 100, profile, harness)
+                .unwrap()
+        };
+        assert!(due("agy:fixture", Harness::Antigravity).is_none());
+        let passed = Utc::now().timestamp() - 60;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit.resets_at',?1)
+                 WHERE id=?2",
+                params![passed, input.id],
+            )
+            .unwrap();
+        assert!(due("agy:fixture", Harness::Muse).is_none());
+        assert!(due("muse:fixture", Harness::Antigravity).is_none());
+        let (id, due_reset, _, pinned) = due("agy:fixture", Harness::Antigravity).unwrap();
+        assert_eq!(
+            (id.as_str(), due_reset, pinned.as_str()),
+            (input.id.as_str(), passed, native)
+        );
+        assert!(
+            store
+                .claim_portable_quota(
+                    &cfg,
+                    key,
+                    &id,
+                    "agy:fixture",
+                    passed,
+                    ForegroundEngine::Muse
+                )
+                .unwrap()
+                .is_none(),
+            "a Muse continuation never claims an agy refusal"
+        );
+        let next = store
+            .claim_portable_quota(
+                &cfg,
+                key,
+                &id,
+                "agy:fixture",
+                passed,
+                ForegroundEngine::Antigravity,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            next.text
+                .starts_with("The Antigravity model quota reset has been verified."),
+            "{}",
+            next.text
+        );
+        assert!(next.text.ends_with(text), "{}", next.text);
+        assert!(
+            super::super::session_requests::session_input_allowed_on(
+                &store.conn.lock().unwrap(),
+                &next.id,
+                100
+            )
+            .unwrap()
+        );
+        let author = store.interaction_author(&next.id, 100).unwrap().unwrap();
+        assert_eq!(
+            (
+                author["kind"].as_str(),
+                author["harness"].as_str(),
+                author["pinned_native_session"].as_str()
+            ),
+            (Some("quota_recovery"), Some("antigravity"), Some(native))
+        );
+        // One continuation per quota event; the original itself stays rejected.
+        assert!(
+            store
+                .claim_portable_quota(
+                    &cfg,
+                    key,
+                    &id,
+                    "agy:fixture",
+                    passed,
+                    ForegroundEngine::Antigravity
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(due("agy:fixture", Harness::Antigravity).is_none());
+        assert_eq!(
+            store
+                .interaction_instruction(&input.id, 100)
+                .unwrap()
+                .unwrap()
+                .phase,
+            Phase::Rejected
+        );
     }
 
     #[test]
