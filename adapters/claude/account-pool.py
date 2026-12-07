@@ -480,6 +480,30 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
         return result
 
 
+def select_call(pool, *, now=None, exclude=()):
+    """Choose a slot for one session-free call: the best ranked slot, no pin.
+
+    Used by pool-call for bounded model requests that never resume. The cursor
+    advances like a new session so calls spread across slots. Slots in
+    `exclude` (by slot name) were already tried for this call.
+    """
+    now = int(time.time()) if now is None else now
+    named(pool)
+    skip = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
+    with Transaction(pool) as db:
+        candidates, resets = ranked(db, pool, now, exclude=skip)
+        for account in candidates:
+            if account["configurationDirectory"] is None:
+                continue
+            db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
+                       (account["email"],))
+            return account_result(account, pool["binary"])
+    result = {"reason": "claude_subscription_pool_unavailable"}
+    if resets:
+        result["resetsAt"] = min(resets)
+    return result
+
+
 def console_handoff_matches(pool, native, profile_scope, previous_scope, account):
     with closing(database(pool)) as db:
         return db.execute("""
@@ -1097,6 +1121,9 @@ def main(argv):
         record_usage(pool, request["native"], request.get("observations"))
     elif operation == "session":
         print(json.dumps(session_status(pool, request["native"], request.get("email"))))
+    elif operation == "select-call":
+        selected = select_call(pool, exclude=request.get("exclude", ()))
+        print(json.dumps({k: v for k, v in selected.items() if k != "email"}))
     elif operation == "capacity":
         print(json.dumps(capacity_status(pool, **request)))
     elif operation == "config":

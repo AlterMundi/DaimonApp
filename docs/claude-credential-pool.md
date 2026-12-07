@@ -223,6 +223,42 @@ To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 move at their next turn. Do not delete a slot directory while sessions are
 pinned to it.
 
+## Session-free calls (pool-call)
+
+`adapters/claude/pool-call.py` lets owner components that are not
+conversations use the pool for one bounded model call, without reading or
+copying any credential: it runs the supported Claude Code client with the
+selected slot's configuration directory. Today the only request shape is
+`daimon.pool-call.predicates/v1` (evidence plus named predicate questions,
+answered as probabilities or refusals) and the only model is
+`claude-haiku-5-5`. DMK's sleep triage uses it in place of the earlier
+Decisions API key.
+
+The host runs one user service from a release directory, with a private
+configuration naming the pool file, a private state directory and one socket
+and daily cap per caller:
+
+```json
+{"pool": "<private pool file>", "state": "<private state dir>",
+ "callers": {"<being>": {"socket": "<runtime dir>/pool-call/<being>.sock", "dailyCap": 200}}}
+```
+
+```ini
+[Service]
+ExecStart=/usr/bin/python3 -B <release>/adapters/claude/pool-call.py serve <config>
+Restart=on-failure
+```
+
+A local caller connects to its socket directly. A guest gets only its own
+socket through an incus proxy device, for example
+`incus config device add <guest> pool-call proxy bind=instance
+listen=unix:<guest path> connect=unix:<host socket> uid=<guest uid> gid=<guest gid>
+mode=0600`. The service selects a slot with
+`account-pool.py select-call` (headroom ranking, no pin), records the
+call's usage windows for that slot, and moves to a second slot only when the
+first was refused before any work (quota) or is logged out. `pool-call.py call
+<socket> < request.json` sends one request by hand.
+
 ## Inventory (ITACA, 2026-12-05)
 
 Checked with `claude auth status` per directory. Only the login state and

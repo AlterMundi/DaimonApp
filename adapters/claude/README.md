@@ -479,6 +479,19 @@ pool's canonical `enabledPlugins` in its `--settings` and switches off any
 other plugin the slot enables; `account-pool.py sync-profile` keeps every
 slot's settings and plugins identical (see the runbook).
 
+`pool-call.py` serves small session-free model calls from the same pool, for
+owner components that are not conversations (DMK sleep triage's Decisions).
+One request carries JSON evidence and up to 64 named predicate questions; the
+service runs one Claude Code print call (`claude-haiku-5-5`, structured output,
+no tools, no MCP, no setting sources, no session persistence, an empty private
+home and working directory) on the slot `account-pool.py select-call` ranks
+best, and records the call's `rate_limit_event` usage for that slot. A slot
+the provider refuses before any work, or that is logged out, is replaced by
+the next ranked slot once; a timeout, an error or an invalid answer is
+reported and never sent again. Each caller has its own unix socket and daily
+cap; the socket is the caller's identity. See the runbook for the host unit
+and the guest proxy device.
+
 Log in to each isolated account as the worker user:
 
 ```sh
