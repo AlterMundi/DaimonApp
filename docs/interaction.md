@@ -14,6 +14,16 @@ uses the retained topic publications and checks the current conversation
 generation and native thread. Console replies may appear without a message
 time because their publication record only identifies the anchoring turn.
 
+When an owned topic moves from Codex to a portable harness, its topic history
+includes completed exchanges bound to the selected Codex predecessor. The
+previous exchanges retain their harness provenance and page before the current
+harness's replies. The reader uses the retained human original and confirmed
+turn result, with the topic, owner, and native thread checked together.
+
+When saved messages waiting for delivery would fill the first screen, opening
+a topic positions the history at its latest retained answer. The pending
+messages are still below it.
+
 ### Discover commands in Conversation
 
 Enter `/commands` in the message composer to read the command catalog for the

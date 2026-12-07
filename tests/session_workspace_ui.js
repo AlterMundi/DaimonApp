@@ -3,6 +3,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 class Element{
   constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.attrs={};this.events={};this.hidden=false;this.disabled=false;this._text='';this.scrollTop=0;this.scrollHeight=100;this.clientHeight=100;}
   set textContent(text){this._text=String(text);this.children=[];}get textContent(){return this._text+this.children.map(c=>c.textContent).join('');}
+  get lastElementChild(){return this.children.at(-1);}
   setAttribute(key,value){this.attrs[key]=String(value);}addEventListener(key,fn){this.events[key]=fn;}
   append(...children){for(const child of children){child.remove();child.parentNode=this;this.children.push(child);}}
   insertBefore(child,before){child.remove();child.parentNode=this;const at=this.children.indexOf(before);this.children.splice(at<0?this.children.length:at,0,child);}
@@ -57,6 +58,20 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     holdHistory(){let release;held=new Promise(resolve=>{release=resolve;});return release;}};
 }
 (async()=>{
+  const narrow=boot();
+  const narrowLog=narrow.all().find(node=>node.className==='session-messages');
+  narrowLog.getBoundingClientRect=()=>({top:100,bottom:200});
+  const appendNarrow=narrowLog.insertBefore.bind(narrowLog);
+  narrowLog.insertBefore=(child,before)=>{
+    child.getBoundingClientRect=()=>({bottom:80});
+    appendNarrow(child,before);
+  };
+  narrowLog.scrollHeight=300;
+  narrow.pending([{id:'saved-last',kind:'message',role:'user',text:'Still waiting',pending:true}]);
+  await narrow.control.refresh('binding');
+  narrow.byText('Busy work').click();await tick();
+  assert.equal(narrowLog.scrollTop,180,'A pending tail must not hide the last retained reply on open');
+  assert.equal(narrowLog.lastElementChild.dataset.event,'saved-last');
   const readOnly=boot(),portableId='7'.repeat(24);
   readOnly.setSessions(readOnly.getSessions().map(row=>row.id==='b'?{
     ...row,id:portableId,title:'Portable work',destination:null,latest_reply:null,

@@ -513,13 +513,15 @@ class Provider:
             from .session_view import portable_binding, read_portable
             with closing(readonly(self.receiver['db_path'])) as db:
                 db.execute('BEGIN')
-                value=read_portable(db,selected['id'],self.human,portable,**window)
+                value=read_portable(db,selected['id'],self.human,portable,
+                    codex_predecessor=selected.get('codex_thread_id'),**window)
             self.assert_binding()
             current=next((r for r in self.bindings() if self.identity(r)==ident),None)
             if current is None or self.portable_session_runtime(current)!=portable or not self.authorized(self.human):
                 raise ProviderUnavailable('Selected portable conversation changed')
             with closing(readonly(self.receiver['db_path'])) as db:
-                _, revision=portable_binding(db,current['id'],self.human,portable)
+                _, revision=portable_binding(db,current['id'],self.human,portable,
+                    codex_predecessor=current.get('codex_thread_id'))
             if revision!=value['revision']:
                 raise ProviderUnavailable('Selected portable conversation generation changed')
             return {**value,'session':ident,'title':current.get('session_title') or 'Untitled session'}

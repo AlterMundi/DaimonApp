@@ -473,6 +473,7 @@ jobs:
         env:
           DAIMON_HOME_SOURCE: .home-core
       - run: python -B tests/dashboard_gateway_client_io.py
+      - run: python -B tests/gateway_client_conformance_topic_io.py
       - run: python -B tests/dashboard_alerts_io.py
         env:
           ALERTS_CORE_SOURCE: .alerts-core

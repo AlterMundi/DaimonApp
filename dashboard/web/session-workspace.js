@@ -388,6 +388,7 @@
       const ordinary=!technical&&item.kind==='message';
       const messageStyle=ordinary?'session-message reply'+(item.role==='user'?' human-message':''):'session-message';
       const box=el('article',undefined,messageStyle);box.dataset.event=item.id;box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);
+      if(ordinary&&item.role==='assistant'&&!item.pending)box.dataset.sessionAnswer="true";
       if(item.pending)box.dataset.pending="true";
       if(item.handoff_acknowledgement)box.dataset.handoffAcknowledgement="true";
       if(consoleReply)box.dataset.consoleReply="true";
@@ -518,7 +519,16 @@
         }
         historyStatus.textContent=result.skipped_records?'Some content could not be previewed.':entries.children.length?'':'No messages yet.';
         if(direction==='before')entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
-        else if(!direction || direction==='after'&&nearEnd)entries.scrollTop=entries.scrollHeight;
+        else if(!direction || direction==='after'&&nearEnd){
+          entries.scrollTop=entries.scrollHeight;
+          if(!direction&&entries.lastElementChild?.dataset.pending){
+            const answer=Array.from(entries.children).findLast(box=>box.dataset.sessionAnswer);
+            if(answer){
+              const bottom=answer.getBoundingClientRect().bottom,viewport=entries.getBoundingClientRect();
+              if(bottom<=viewport.top)entries.scrollTop+=bottom-viewport.bottom;
+            }
+          }
+        }
         historyScrollTop=entries.scrollTop;
         onReady(true);
       }catch(error){
