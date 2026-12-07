@@ -25,7 +25,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const reference=(n,revision='a')=>({source:`session:${n}`,revision:revision.repeat(64)});
   const observedAt=Date.now()/1000;
   const row=(id,title,n)=>({id,title,audio_key:`100:${n}`,destination:reference(n),latest_reply:{...reference(n),source:`session:${n}/42`},fresh:true,execution:'idle',goal_state:'absent',last_activity_at:observedAt});
-  let pendingItems, completedItems, acknowledgementItems, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
+  let pendingItems, completedItems, acknowledgementItems, consoleReplies, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
   const timers=new Map();let timerId=0;const noticePanel=noticeHost?new Element('aside'):undefined;if(noticePanel)root.append(noticePanel);
   const reads=[],targets=[],replies=[],focuses=[],audioCalls=[],mutes=new Set(),solos=new Set();
   async function api(route){
@@ -37,7 +37,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     if(held){const hold=held;held=undefined;return hold;}
     if(historyFailures.length)throw Object.assign(Error('Synthetic replaced history'),{status:historyFailures.shift()});
     if(failHistory)throw Object.assign(Error('Synthetic history connection lost'),{status:typeof failHistory==='number'?failHistory:undefined});
-    return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,handoff_acknowledgements:acknowledgementItems,links_input_ids:true};
+    return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,handoff_acknowledgements:acknowledgementItems,console_replies:consoleReplies,links_input_ids:true};
   }
   vm.runInNewContext(fs.readFileSync('dashboard/web/reply-listen.js','utf8'),{window,document,Object});
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
@@ -50,7 +50,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const rows=()=>all().filter(n=>n.className==='session-row');
   return {storage,root,timeline,control,noticePanel,reads,targets,replies,focuses,audioCalls,rows,all,byText,byLabel,reference,
     failHistory:value=>{failHistory=value;},failOnce:status=>historyFailures.push(status),advance:ms=>{now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}},scanPage:value=>{scanPage=value;},failWorkspace:value=>{failWorkspace=value;},setSessions:value=>{sessions=value;},setTruncated:value=>{truncated=value;},getSessions:()=>sessions,deny:()=>{deny=true;},
-    resultHistory:value=>{resultRevision=value;},pending:value=>{pendingItems=value;},completed:value=>{completedItems=value;},acknowledgements:value=>{acknowledgementItems=value;},
+    resultHistory:value=>{resultRevision=value;},pending:value=>{pendingItems=value;},completed:value=>{completedItems=value;},acknowledgements:value=>{acknowledgementItems=value;},consoleReplies:value=>{consoleReplies=value;},
     showResult(visible=true){observer.callback([...observer.nodes].map(target=>({
       target,isIntersecting:visible,intersectionRatio:visible?1:0
     })));},
@@ -387,11 +387,15 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     {kind:'message',role:'assistant',id:longId,text:'Long part. '.repeat(1454)+'Lo',position:30,next_position:40,timestamp:'2026-11-05T00:02:00Z',next:16000,characters:40000,more:true}]);
   topicView.pending([{kind:'message',role:'user',id:'pending-input',text:'Still sending',pending:true}]);
   topicView.acknowledgements([{id:'handoff-ack:1:2',kind:'message',role:'assistant',text:'On it.',timestamp:'2026-11-05T00:00:30Z',handoff_acknowledgement:true}]);
+  topicView.consoleReplies([{id:'console-reply:1:3',kind:'message',role:'assistant',text:'Finished in the console.'}]);
   await topicView.control.refresh('binding');
   topicView.byText('Busy work').click();await tick();
   const listens=()=>topicView.all().filter(node=>node.className==='session-message-listen');
   assert.equal(listens().length,2,'Only retained daimon replies offer Listen');
   const boxOf=id=>topicView.all().find(node=>node.dataset.event===id);
+  assert.equal(boxOf('console-reply:1:3').children[1].textContent,'Finished in the console.');
+  assert.equal(boxOf('console-reply:1:3').parentNode.children.at(-2).dataset.event,'console-reply:1:3');
+  assert.equal(boxOf('console-reply:1:3').parentNode.children.at(-1).dataset.event,'pending-input');
   const controlOf=id=>boxOf(id).children.flatMap(child=>child.children).find(node=>node.className==='session-message-listen');
   assert(controlOf(telegramId)&&controlOf(longId));
   assert.equal(controlOf(longId).textContent,'Listen');assert.equal(controlOf(longId).attrs['aria-label'],'Listen Busy work');

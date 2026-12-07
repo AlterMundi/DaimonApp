@@ -203,7 +203,7 @@ class PortableHistory(unittest.TestCase):
                 CREATE TABLE interaction_session_authors(input_id);
                 CREATE TABLE interaction_results(id,local_turn,native_thread,native_turn,item_id,body);
                 CREATE TABLE interaction_native_messages(native_thread,native_turn,item_id,observed_at);
-                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body);
+                CREATE TABLE topic_publications(id,kind,source,session_id,human_id,local_turn,body,phase);
                 CREATE TABLE turns(id, session_id, from_user_id, execution_harness,
                   execution_generation, status, assistant_text, started_at, completed_at, native_thread_id);
                 INSERT INTO users VALUES(10,1);
@@ -228,6 +228,16 @@ class PortableHistory(unittest.TestCase):
             exchange(7,'Unfinished',status='running')
             exchange(8,'Private running',status='running')
             db.execute('INSERT INTO interaction_session_authors VALUES(8)')
+            db.executemany("INSERT INTO topic_publications VALUES(?,?,?,?,?,?,?,?)", [
+                (20,'notice','console:owned',20,10,5,'Console answer','not_selected'),
+                (21,'notice','console:old-generation',20,10,3,'Old console answer','sent'),
+                (22,'notice','console:foreign',20,11,5,'Foreign console answer','sent'),
+                (23,'notice','collector:owned',20,10,5,'Operational notice','sent'),
+                (24,'notice','console:retired',20,10,5,'Retired answer','retired'),
+            ])
+            self.assertEqual(
+                [item['text'] for item in read_portable(db,20,10,'claude')['console_replies']],
+                ['Console answer'])
             page=read_portable(db,20,10,'claude')
             self.assertEqual([item['text'] for item in page['items']],
                              ['Human 1','First','Human 5','Last'])
@@ -287,8 +297,8 @@ class PortableHistory(unittest.TestCase):
             self.assertEqual(saved['subscription_limit'],limit)
             self.assertEqual(saved['portable_phase'],'rejected')
             db.execute('DELETE FROM interaction_instructions WHERE sequence>=20')
-            db.execute("INSERT INTO topic_publications VALUES(4,'portable_handoff_input','instruction8',20,10,8,'Handoff from #Design')")
-            db.execute("INSERT INTO topic_publications VALUES(5,'portable_handoff_input','foreign',20,11,8,'Foreign handoff')")
+            db.execute("INSERT INTO topic_publications VALUES(4,'portable_handoff_input','instruction8',20,10,8,'Handoff from #Design','sent')")
+            db.execute("INSERT INTO topic_publications VALUES(5,'portable_handoff_input','foreign',20,11,8,'Foreign handoff','sent')")
             db.execute("CREATE VIEW visible_portable_handoff_inputs AS SELECT * FROM topic_publications WHERE id IN (4,5)")
             early = read_portable(db,20,10,'claude')
             self.assertEqual(early['items'],page['items'])
@@ -302,13 +312,13 @@ class PortableHistory(unittest.TestCase):
             revision=page['revision']
             self.assertEqual(read_portable(db,20,10,'claude',after=end,revision=revision)['items'],[])
             self.assertEqual(read_portable(db,20,10,'claude',before=10,revision=revision)['after'],4)
-            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2,'Private result')")
+            db.execute("INSERT INTO topic_publications VALUES(1,'portable_report',2,20,10,2,'Private result','sent')")
             report=read_portable(db,20,10,'claude')
             self.assertEqual([item['text'] for item in report['items']],
                              ['Human 1','First','Private result','Human 5','Last'])
-            db.execute("INSERT INTO topic_publications VALUES(2,'portable_report_request',2,20,10,2,?)",
+            db.execute("INSERT INTO topic_publications VALUES(2,'portable_report_request',2,20,10,2,?,'sent')",
                        ('Handoff from #Design\n\nInspect the rig.',))
-            db.execute("INSERT INTO topic_publications VALUES(3,'portable_report_request',2,20,11,2,'Foreign handoff')")
+            db.execute("INSERT INTO topic_publications VALUES(3,'portable_report_request',2,20,11,2,'Foreign handoff','sent')")
             self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
                              ['Human 1','First','Human 5','Last'])
             db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id IN (2,3)")

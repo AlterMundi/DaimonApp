@@ -303,6 +303,28 @@ def read_handoff_acknowledgements(db, session, human):
     ]
 
 
+def read_console_replies(db, session, human, generation):
+    rows = db.execute("""SELECT p.id, substr(p.body,1,4000)
+        FROM topic_publications p JOIN turns t ON t.id=p.local_turn
+        WHERE p.session_id=? AND p.human_id=? AND p.kind='notice' AND p.source LIKE 'console:%'
+          AND p.phase IN ('ready','publishing','sent','not_selected','uncertain')
+          AND t.session_id=p.session_id AND t.from_user_id=p.human_id
+          AND t.execution_harness='claude' AND t.execution_generation=?
+          AND t.native_thread_id=(SELECT latest.native_thread_id FROM turns latest
+            WHERE latest.session_id=t.session_id AND latest.execution_harness='claude'
+              AND latest.execution_generation=t.execution_generation AND latest.native_thread_id IS NOT NULL
+            ORDER BY latest.id DESC LIMIT 1)
+          AND length(trim(p.body))>0
+        ORDER BY p.id DESC LIMIT 16""", (session, human, generation)).fetchall()
+    items = []
+    for ident, body in reversed(rows):
+        text = _conversation_answer(body)
+        if text.strip():
+            items.append({'id':f'console-reply:{generation}:{ident}', 'kind':'message',
+                          'role':'assistant', 'text':text})
+    return items
+
+
 def read_portable(db, session, human, harness, *, technical=False, revision=None,
                   before=None, after=None, event=None, text_offset=0, scan=False):
     """Project accepted human exchanges from the owning Gateway journal."""
@@ -474,6 +496,8 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
             'items':list(items), 'pending_items':pending_items,
             'handoff_acknowledgements':read_handoff_acknowledgements(db, session, human)
                 if event is None and before is None else [],
+            'console_replies':read_console_replies(db, session, human, generation)
+                if harness=='claude' and event is None and before is None else [],
             'links_input_ids':not technical, 'before':first, 'after':following, 'has_earlier':bool(earlier),
             'more':bool(newer), 'before_scan':False, 'after_scan':False, 'skipped_records':0,
             'role_meaning':'Human originals, selected attributed handoffs and retained assistant responses.',

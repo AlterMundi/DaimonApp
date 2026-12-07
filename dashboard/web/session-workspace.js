@@ -375,7 +375,7 @@
       item.status=state;
       if(box)box.children[2].textContent=state;
     }
-    function appendItem(item,prepend=false){
+    function appendItem(item,prepend=false,consoleReply=false){
       const found=[...entries.children].find(box=>box.dataset.event===item.id);
       const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
       if(found){
@@ -390,6 +390,7 @@
       const box=el('article',undefined,messageStyle);box.dataset.event=item.id;box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);
       if(item.pending)box.dataset.pending="true";
       if(item.handoff_acknowledgement)box.dataset.handoffAcknowledgement="true";
+      if(consoleReply)box.dataset.consoleReply="true";
       if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
       const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
@@ -425,7 +426,7 @@
         listenButtons.set(listenButton,{source,box});
         const actions=el('div',undefined,'reply-actions');actions.append(listenButton);box.append(actions);
       }
-      if(item.timestamp){
+      if(item.timestamp&&!consoleReply){
         const time=el('time');time.dateTime=item.timestamp;
         const stamp=new Date(item.timestamp);
         time.textContent=ordinary&&Number.isFinite(stamp.valueOf())
@@ -450,8 +451,9 @@
       if(prepend)entries.insertBefore(box,entries.children[0]||null);
       else if(item.pending)entries.append(box);
       else entries.insertBefore(box,[...entries.children].find(value=>value.dataset.pending ||
+        (!consoleReply && value.dataset.consoleReply) ||
         (item.timestamp && value.dataset.timestamp > item.timestamp &&
-         (item.handoff_acknowledgement || value.dataset.handoffAcknowledgement)))||null);
+         (consoleReply || item.handoff_acknowledgement || value.dataset.consoleReply || value.dataset.handoffAcknowledgement)))||null);
       if(ordinary&&resultId(item.result_revision)){
         box.dataset.resultRevision=item.result_revision;
         resultObserver?.observe(box);
@@ -459,7 +461,7 @@
     }
     function trimHistory(backward,keep){
       const size=box=>Math.max(box.textContent.length,Number(box.dataset.characters)||0);
-      const messages=[...entries.children].filter(box=>!box.dataset.pending&&!box.dataset.handoffAcknowledgement);
+      const messages=[...entries.children].filter(box=>!box.dataset.pending&&!box.dataset.handoffAcknowledgement&&!box.dataset.consoleReply);
       let characters=messages.reduce((sum,box)=>sum+size(box),0);
       while(messages.length>240 || characters>4*1024*1024){
         const box=backward?messages.pop():messages.shift();
@@ -492,6 +494,11 @@
         // history and can be read again with its existing cursors.
         trimHistory(direction==='before');
         if(direction!=='before'&&!technical){
+          const consoleReplies=Array.isArray(result.console_replies)?result.console_replies.slice(0,16)
+            .filter(item=>item?.kind==='message'&&item.role==='assistant'&&typeof item.text==='string'):[];
+          const consoleIds=new Set(consoleReplies.map(item=>item.id));
+          for(const box of [...entries.children])if(box.dataset.consoleReply&&!consoleIds.has(box.dataset.event))box.remove();
+          for(const item of consoleReplies)appendItem(item,false,true);
           if(Array.isArray(result.handoff_acknowledgements)){
             const messages=result.handoff_acknowledgements.slice(0,16)
               .filter(item=>item.kind==='message'&&item.role==='assistant'&&item.handoff_acknowledgement===true);

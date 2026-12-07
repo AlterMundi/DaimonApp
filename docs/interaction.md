@@ -8,6 +8,12 @@ the human resending, asking or restarting anything. See
 [Human original delivery](human-original-delivery.md).
 Current execution: [DaimonApp issues](https://github.com/AlterMundi/DaimonApp/issues) and the [DaimonGateway milestone](https://github.com/AlterMundi/daimon-matrix/milestone/8).
 
+The selected topic shows recent replies that a persistent Claude console
+published outside a Gateway turn, as well as ordinary turn responses. The reader
+uses the retained topic publications and checks the current conversation
+generation and native thread. Console replies may appear without a message
+time because their publication record only identifies the anchoring turn.
+
 ### Discover commands in Conversation
 
 Enter `/commands` in the message composer to read the command catalog for the

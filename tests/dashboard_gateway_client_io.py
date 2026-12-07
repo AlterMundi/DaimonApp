@@ -262,12 +262,15 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_local_topic_history_is_the_http_page(self):
         page = {'revision': 'c' * 64, 'items': [{'id': 'm', 'text': 'Retained'}], 'before': 4, 'before_scan': False,
-                'after': 9, 'after_scan': True, 'has_earlier': True, 'more': False}
+                'after': 9, 'after_scan': True, 'has_earlier': True, 'more': False,
+                'console_replies': [{'id': 'console-reply:1:3', 'role': 'assistant',
+                                     'kind': 'message', 'text': 'Console reply'}]}
         rows = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
         with patch.object(self.provider, 'session_view', return_value=page) as view:
             http = self.client.get('/api/gateway/v1/topics/' + rows[2] + '/history', headers=self.owner).json()
             local = self.local.topic_history(rows[2])
             self.assertEqual(valid('historyPage', local), http)
+            self.assertEqual(http['console_replies'], page['console_replies'])
             self.local.topic_history(rows[2], before=http['earlier'])
             self.assertEqual(view.call_args.kwargs, {'revision': 'c' * 64, 'before': 4, 'scan': False})
         with self.assertRaises(ValueError):
