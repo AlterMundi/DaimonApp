@@ -3244,6 +3244,18 @@ pub(super) async fn recover_resident_turn(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    if !cancel.is_cancelled()
+        && let Some(failure) = super::silence::portable_failure(&outcome)
+    {
+        super::silence::observe(
+            &app.shared,
+            input.target,
+            &input.id,
+            input.human_id,
+            &format!("turn:{local}"),
+            failure.as_deref(),
+        );
+    }
     // A visible handoff may have settled with a non-success state.
     let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     if worker_exited {
@@ -4058,6 +4070,18 @@ pub(super) async fn run_routed_portable(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    if !cancel.is_cancelled()
+        && let Some(failure) = super::silence::portable_failure(&outcome)
+    {
+        super::silence::observe(
+            &app.shared,
+            input.target,
+            &input.id,
+            input.human_id,
+            &format!("turn:{local}"),
+            failure.as_deref(),
+        );
+    }
     // A visible handoff may have settled with a non-success state.
     let _ = super::topic_publications::recover_handoffs(app.shared.clone());
     if artifact_job.is_some() && super::artifact_outputs::recover(app.shared.clone()).is_err() {

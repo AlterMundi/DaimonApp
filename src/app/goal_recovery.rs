@@ -184,6 +184,11 @@ async fn tick(app: &App, batch: usize) -> Result<()> {
         if app.shared.shutdown.is_cancelled() {
             return Ok(());
         }
+        if super::silence::automatic_held(&app.shared, job.target) {
+            // Native goal boundary: no new automatic round while the topic's
+            // circuit is open. The job keeps its no-replay fence.
+            continue;
+        }
         if let Err(_error) = recover(app, &job).await {
             // One target's unresolved control must not starve unrelated jobs.
             // Retain its existing no-replay fence and back off observation.

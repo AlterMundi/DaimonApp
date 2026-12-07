@@ -58,6 +58,8 @@ tokio::task_local! {
 mod interaction;
 mod interactions;
 mod late_originals;
+mod silence;
+pub(crate) use silence::{CircuitIncident, CircuitOutcome, CircuitPolicy, human_channel};
 mod live_context;
 mod live_tasks;
 pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow};
@@ -463,6 +465,7 @@ impl Store {
         store.init_goal_recovery()?;
         store.init_goal_alerts()?;
         store.init_turn_failure_guard()?;
+        store.init_silence_supervision()?;
         store.init_observer_cards()?;
         store.init_project_checkpoints()?;
         store.init_workspace_migrations()?;

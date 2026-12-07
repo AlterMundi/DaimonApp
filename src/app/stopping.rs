@@ -36,6 +36,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input reconcile-claude-terminated-writer ")
         || args.starts_with("input delivery ")
         || args.starts_with("input late-originals ")
+        || args.starts_with("input circuit ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
         || args.starts_with("input reconcile-claude-sdk-quota ")
         || args.starts_with("input reconcile-claude-console-quota ")
@@ -500,6 +501,9 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("input late-originals ") {
         return super::late_originals::command(app, human, selected).await;
+    }
+    if let Some(selected) = args.strip_prefix("input circuit ") {
+        return super::silence::command(app, selected);
     }
     if let Some(selected) = args.strip_prefix("input delivery ") {
         let id = Uuid::parse_str(selected)?.to_string();
