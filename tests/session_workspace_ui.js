@@ -63,14 +63,15 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   narrowLog.getBoundingClientRect=()=>({top:100,bottom:200});
   const appendNarrow=narrowLog.insertBefore.bind(narrowLog);
   narrowLog.insertBefore=(child,before)=>{
-    child.getBoundingClientRect=()=>({bottom:80});
+    child.getBoundingClientRect=()=>({bottom:child.dataset.consoleReply?90:80});
     appendNarrow(child,before);
   };
   narrowLog.scrollHeight=300;
   narrow.pending([{id:'saved-last',kind:'message',role:'user',text:'Still waiting',pending:true}]);
+  narrow.consoleReplies([{id:'console-reply:g:1',kind:'message',role:'assistant',text:'Console progress'}]);
   await narrow.control.refresh('binding');
   narrow.byText('Busy work').click();await tick();
-  assert.equal(narrowLog.scrollTop,180,'A pending tail must not hide the last retained reply on open');
+  assert.equal(narrowLog.scrollTop,180,'A pending tail must not hide the last retained turn reply on open');
   assert.equal(narrowLog.lastElementChild.dataset.event,'saved-last');
   const readOnly=boot(),portableId='7'.repeat(24);
   readOnly.setSessions(readOnly.getSessions().map(row=>row.id==='b'?{

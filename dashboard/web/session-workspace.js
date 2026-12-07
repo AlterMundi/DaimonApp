@@ -522,7 +522,10 @@
         else if(!direction || direction==='after'&&nearEnd){
           entries.scrollTop=entries.scrollHeight;
           if(!direction&&entries.lastElementChild?.dataset.pending){
-            const answer=Array.from(entries.children).findLast(box=>box.dataset.sessionAnswer);
+            // Console replies carry no turn position and follow the turn replies,
+            // so prefer the latest turn reply when there is one.
+            const answers=Array.from(entries.children).filter(box=>box.dataset.sessionAnswer);
+            const answer=answers.findLast(box=>!box.dataset.consoleReply)||answers.at(-1);
             if(answer){
               const bottom=answer.getBoundingClientRect().bottom,viewport=entries.getBoundingClientRect();
               if(bottom<=viewport.top)entries.scrollTop+=bottom-viewport.bottom;
