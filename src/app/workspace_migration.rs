@@ -4,7 +4,10 @@
 //! migration ID and changes no execution state; commit switches the topic
 //! directory at one SQLite boundary while keeping the same native session.
 
-use super::creation::{topic_workspace_pinned, workspace_for_topic, workspace_migration_plan};
+use super::creation::{
+    topic_workspace_fixed_worker, topic_workspace_pinned, workspace_for_topic,
+    workspace_migration_plan,
+};
 use super::*;
 use crate::store::WorkspaceMigration;
 use serde_json::{Value, json};
@@ -183,15 +186,34 @@ fn ensure_continuity(folder: &Path, title: &str, migration: &WorkspaceMigration)
     }
 }
 
-fn relocatable_harness(app: &App, key: SessionKey, human: i64, plan: &Value) -> Result<String> {
+fn relocatable_harness(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    plan: &Value,
+    projectless: bool,
+) -> Result<String> {
     let cfg = super::routing::profile(&app.shared)?;
-    anyhow::ensure!(
-        !topic_workspace_pinned(&app.shared.store, &cfg, key, human)?,
-        "The selected worker requires a per-topic profile transition"
-    );
     let harness = plan["harness"]
         .as_str()
         .context("Topic harness is unknown")?;
+    // A Claude topic created empty is pinned to its worker's configured
+    // directory, and the Claude route already accepts exactly its permanent
+    // folder instead. A projectless migration targets that folder, so it is
+    // the per-topic transition for such a topic. Fixed workers stay refused.
+    let pinned_claude_to_own_folder = projectless
+        && harness == "claude"
+        && !topic_workspace_fixed_worker(&cfg, key)
+        && app
+            .shared
+            .store
+            .empty_topic_profile(key, human)?
+            .is_some_and(|profile| profile.harness == crate::execution::Harness::Claude);
+    anyhow::ensure!(
+        pinned_claude_to_own_folder
+            || !topic_workspace_pinned(&app.shared.store, &cfg, key, human)?,
+        "The selected worker requires a per-topic profile transition"
+    );
     anyhow::ensure!(
         matches!(harness, "claude" | "codex"),
         "This harness has no qualified workspace relocation"
@@ -224,7 +246,7 @@ pub(super) fn prepare(
         plan["active"] == false && plan["writer_held"] == false,
         "Topic is active or held"
     );
-    let harness = relocatable_harness(app, key, human, &plan)?;
+    let harness = relocatable_harness(app, key, human, &plan, repository.is_none())?;
     let root = PathBuf::from(
         plan["workspace_root"]
             .as_str()
@@ -323,7 +345,8 @@ pub(super) fn commit(
             "Topic is active or held"
         );
         anyhow::ensure!(
-            relocatable_harness(app, key, human, &plan)? == migration.harness,
+            relocatable_harness(app, key, human, &plan, migration.repository.is_none())?
+                == migration.harness,
             "Topic harness changed after preparation"
         );
         let adopted = workspace_for_topic(app, key, human, None)?;
