@@ -385,7 +385,7 @@
       "additionalProperties": false
     },
     "streamPage": {
-      "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
+      "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after; a read with before (0: the newest) returns the latest events before that sequence, still oldest first, with before and earlier. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
       "type": "object",
       "properties": {
         "schema": {
@@ -466,6 +466,15 @@
           "minimum": 0
         },
         "more": {
+          "type": "boolean"
+        },
+        "before": {
+          "description": "Additive: present on a read with before; the page's first sequence.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "earlier": {
+          "description": "Additive: present on a read with before; older events exist.",
           "type": "boolean"
         }
       },

@@ -51,7 +51,7 @@ jobs:
           previous = subprocess.check_output(['git','show',base+':.github/workflows/ci.yml'], text=True) if base and set(base) != {'0'} else ''
           header_changed = current.split('jobs:',1)[0] != previous.split('jobs:',1)[0]
           text_ci_changed = header_changed or workflow_job(current,'text') != workflow_job(previous,'text')
-          text = common or text_ci_changed or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith('src/') or p.startswith('tests/') and p not in native_handoff and p not in model_migration and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/session_workspace_ui.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
+          text = common or text_ci_changed or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith('src/') or p.startswith('tests/') and p not in native_handoff and p not in model_migration and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/session_workspace_ui.js','tests/session_workspace_stream_ui.js','tests/session_workspace_stream_browser.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
           def matrix_host_only(paths):
               owned = {'scripts/matrix_execution.py', 'scripts/matrix_operator.py',
                        'tests/matrix_execution.py', 'tests/matrix_conversation_http_io.py'}
@@ -344,6 +344,7 @@ jobs:
       - run: python3 -B tests/conversation_cold_entry_http_io.py target/release/telecodex
       - run: python3 -B tests/native_voice_first_entry_io.py target/release/telecodex
       - run: python3 -B tests/session_workspace_http_io.py target/release/telecodex
+      - run: python3 -B tests/integrator_stream_topic_io.py target/release/telecodex
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-matrix
@@ -541,6 +542,8 @@ jobs:
       - run: python -B tests/dashboard_sonic.py
       - run: python -B tests/dashboard_session_view.py
       - run: node tests/session_workspace_ui.js
+      - run: node --check dashboard/web/integrator-stream.js
+      - run: node tests/session_workspace_stream_ui.js
       - run: python -B tests/presentation_io.py
       - run: node --check dashboard/web/app.js
       - run: node --check dashboard/web/requests.js

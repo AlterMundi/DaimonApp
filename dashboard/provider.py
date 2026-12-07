@@ -846,7 +846,7 @@ class Provider:
     STREAM = 'daimon.gateway-stream/v1'
     STREAM_PAGE = 256
 
-    def integrator_stream(self, after=0, limit=STREAM_PAGE):
+    def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None):
         """stream.events: the paired owner's integrator stream after a sequence.
 
         Gateway records every original, reply and status of every topic in one
@@ -854,8 +854,15 @@ class Provider:
         This read is read-only and returns only the paired owner's own events,
         oldest first; topic is the owner's topic identity when the event's
         session is one of the owner's bindings.
+
+        With before (additive), the page is the latest events with a smaller
+        sequence (before=0: the newest events), still oldest first; its
+        before is the page's first sequence and earlier tells whether older
+        events exist. after and more keep their meaning for following.
         """
         if type(after) is not int or not 0 <= after <= 2**63 - 1:
+            raise ValueError('Invalid stream cursor')
+        if before is not None and (type(before) is not int or not 0 <= before <= 2**63 - 1 or after):
             raise ValueError('Invalid stream cursor')
         if type(limit) is not int or not 1 <= limit <= self.STREAM_PAGE:
             raise ValueError('Invalid stream page')
@@ -864,9 +871,19 @@ class Provider:
         topics = {row['id']: self.identity(row) for row in self.bindings()}
         with closing(readonly(self.receiver['db_path'])) as db:
             try:
-                rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
-                    FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
-                    (self.human, after, limit + 1)).fetchall()
+                if before is None:
+                    rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                        FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
+                        (self.human, after, limit + 1)).fetchall()
+                else:
+                    rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                        FROM integrator_stream WHERE human_id=? AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?''',
+                        (self.human, before, before, limit + 1)).fetchall()
+                    earlier = len(rows) > limit
+                    rows = rows[:limit][::-1]
+                    newest = rows[-1]['seq'] if rows else max(before - 1, 0)
+                    later = db.execute('SELECT 1 FROM integrator_stream WHERE human_id=? AND seq>? LIMIT 1',
+                                       (self.human, newest)).fetchone() is not None
             except sqlite3.OperationalError:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
@@ -879,6 +896,9 @@ class Provider:
                           'session_id': row['session_id'], 'kind': row['kind'], 'source': row['source'],
                           'key': row['source_key'], 'at': row['at'], 'text': row['text'],
                           'doc': doc if isinstance(doc, dict) else None})
+        if before is not None:
+            return {'schema': self.STREAM, 'items': items, 'after': newest, 'more': later,
+                    'before': items[0]['seq'] if items else before, 'earlier': earlier}
         return {'schema': self.STREAM, 'items': items, 'after': items[-1]['seq'] if items else after,
                 'more': len(rows) > limit}
 

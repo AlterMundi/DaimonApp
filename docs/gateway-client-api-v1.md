@@ -204,7 +204,9 @@ original, reply and status that reaches any topic of the paired human, by any
 path (Telegram topic message, web, Holodeck, voice, topic-native turn, goal
 round, console reply, session request or result), in one per-human stream at
 the moment it is stored. Per-topic stores keep working unchanged; they are the
-sources the stream is derived from, and no reader is switched yet.
+sources the stream is derived from. The web Sessions topic view reads the
+stream (see [Topic view](#topic-view-a-filter-over-the-stream)); the other
+readers are not switched yet.
 
 - **One writer.** The `integrator_stream` table is written only by SQLite
   triggers on the source tables (`src/store/integrator_stream.rs`). No Rust
@@ -246,9 +248,64 @@ sources the stream is derived from, and no reader is switched yet.
 `stream.events` (`GET /api/gateway/v1/stream?after=SEQ`, `LocalClient.stream`)
 returns `daimon.gateway-stream/v1` (`streamPage` in the schema): at most 256 of
 the paired owner's events after `SEQ`, oldest first, with `after` to resume
-and `more`. `topic` is the owner's topic identity when the event's session is
-one of the owner's bindings. It has the permission of `original.list` and reads
-the journal read-only. The owner socket also serves `input stream SEQ`.
+and `more`. Additively, `?before=SEQ` (`LocalClient.stream(before=SEQ)`,
+`GatewayClientV1.streamBefore`) returns the latest 256 events with a smaller
+sequence (`before=0`: the newest events), still oldest first, with `before`
+(the page's first sequence) and `earlier` (older events exist); `after` and
+`more` keep their meaning, so a client follows from that page's `after`.
+`before` and a non-zero `after` together are refused. `topic` is the owner's
+topic identity when the event's session is one of the owner's bindings. It has
+the permission of `original.list` and reads the journal read-only. The owner
+socket also serves `input stream SEQ` (forward only).
+
+### Topic view: a filter over the stream
+
+The topic-selected view of the web Conversation is a client-side filter over
+the integrating conversation's stream; selecting a topic makes no network read.
+
+- **Delivered once, then incrementally.** `dashboard/web/integrator-stream.js`
+  (`window.IntegratorStream`) reads the newest page with `before=0` when the
+  Sessions workspace first loads, then earlier pages one at a time until the
+  start of the stream or a memory bound (131,072 events; older pages are read
+  when the reader scrolls past them). It follows with `after=` on the
+  Conversation's existing refresh and after a submission to the selected topic.
+  No timer, poller or service is added. Events are kept in memory, indexed by
+  `topic` (the workspace session identity).
+- **The topic view.** Selecting a topic renders synchronously from that index:
+  human and peer originals and replies in capture order (`seq`), a turn's reply
+  after the originals of that turn (a steer recorded after the reply still
+  precedes it), statuses not as bubbles but as the original's existing
+  delivery label (an instruction's phase, linked through `input_id` and
+  `local_turn`; a turn's status decides whether an accepted original still
+  waits), and only originals that still wait last. An original whose ended
+  turn left delivery uncertain keeps its place and label; an unsent original
+  followed by a later reply was carried as late context and waits for nothing.
+  Authored originals (goal rounds, session returns), other topics and the
+  integrating conversation's own items are hidden. A trailing Coverage
+  declaration is metadata, as in the per-topic reader. At most 60 messages
+  are put in the DOM on selection; scrolling shows earlier ones from memory
+  (at most 240 in the DOM).
+- **Exact events on demand.** Listen, Continue reading (an event keeps 4000
+  characters) and the reply to the latest request question resolve the
+  message in the per-topic history (`interaction/sessions/{id}`) only when
+  pressed, and then use its existing part reads and Listen source.
+- **Compatibility.** The Raw view, and every topic view when `stream.events` is
+  unavailable (an older Gateway or dashboard, a refused or invalid page),
+  keep the per-topic history reads. The composer's "To <topic>" destination
+  is unchanged.
+
+`tests/session_workspace_stream_ui.js` renders the actual workspace module on
+a synthetic stream (order, follow, preview settlement, Listen and Continue
+reading resolution, history fallback) and measures the topic switch with about
+50,000 events, 5,000 in the selected topic (under 100 ms; no read on
+selection). `tests/integrator_stream_topic_io.py BINARY` lets the release
+binary create the journal and its triggers, writes a Claude topic's rows to the
+real source tables, and checks that every original and reply the per-topic
+reader shows is in `stream.events` filtered by that topic and vice versa, and
+that the workspace renders both in the same order.
+`tests/session_workspace_stream_browser.js` is the local Chromium
+qualification of the same switch at 390x844 (not run in CI, like the other
+Chromium checks).
 
 ## Scoped Home publisher
 

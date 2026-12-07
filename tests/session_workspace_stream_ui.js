@@ -1,0 +1,201 @@
+// The selected topic is a filter over the integrating conversation's stream
+// (stream.events), rendered by the actual Sessions workspace module from
+// memory. Synthetic stream only; no providers, models or browser.
+const assert=require('node:assert/strict');
+const {performance}=require('node:perf_hooks');
+const {boot,tick}=require('./session_workspace_ui.js');
+const IntegratorStream=require('../dashboard/web/integrator-stream.js');
+
+// A stream as Gateway's triggers record it, one event per source row change.
+function journal(){
+  const events=[];let seq=0;
+  const add=(topic,kind,source,key,text,doc)=>{
+    seq++;events.push({seq,topic,session_id:{b:2,a:3,entry:1}[topic]??null,kind,source,key,
+      at:new Date(Date.UTC(2026,11,7,6,0,0)+seq*1000).toISOString(),text:text??null,doc:doc??null});
+    return seq;
+  };
+  return {events,add,
+    original:(topic,input,text,{channel='telegram:9',role='human',update}={})=>add(topic,'original','interaction_sources',input,text,
+      {channel,role,input_id:input,update_id:update??null,event_id:channel==='conversation'?input:String(update??input)}),
+    instruction:(topic,input,phase,turn)=>add(topic,'status','interaction_instructions',`i-${input}:${phase}`,null,
+      {input_id:input,instruction:'i-'+input,phase,local_turn:turn??null}),
+    turn:(topic,turn,status)=>add(topic,'status','turns',`${turn}:${status}`,null,{local_turn:turn,status,harness:'claude'}),
+    reply:(topic,turn,text,item=`item-${turn}`)=>add(topic,'reply','interaction_native_messages',`thread:${turn}:${item}`,text,
+      {local_turn:turn,native_thread:'thread',native_turn:String(turn),item,internal:false}),
+    console:(topic,turn,text,publication)=>add(topic,'reply','topic_publications',String(publication),text,
+      {publication,kind:'notice',source:'console:'+publication,local_turn:turn,console:true}),
+  };
+}
+
+// stream.events over HTTP: after (oldest first, more) and the additive
+// before (latest page before a sequence, 0: newest; before and earlier).
+function server(events,reads=[]){
+  return route=>{
+    reads.push(route);
+    const query=new URL(route,'https://fixture.invalid').searchParams;
+    const page=256;
+    if(query.has('before')){
+      const before=Number(query.get('before'));
+      const older=events.filter(event=>before===0||event.seq<before);
+      const items=older.slice(-page);
+      const newest=items.at(-1)?.seq??Math.max(before-1,0);
+      return {schema:'daimon.gateway-stream/v1',items,after:newest,more:events.some(event=>event.seq>newest),
+        before:items[0]?.seq??before,earlier:older.length>items.length};
+    }
+    const after=Number(query.get('after')||0),newer=events.filter(event=>event.seq>after);
+    const items=newer.slice(0,page);
+    return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??after,more:newer.length>items.length};
+  };
+}
+
+const settle=async(n=40)=>{for(let i=0;i<n;i++)await tick();};
+const log=view=>view.all().find(node=>node.className==='session-messages');
+const rendered=view=>log(view).children.map(box=>[box.dataset.role,box.children[1].textContent,
+  box.dataset.pending?'pending':box.dataset.unconfirmed?'unconfirmed':'history',
+  box.children.find(child=>child.className==='reply-status')?.textContent||null]);
+const label=(phase,declined)=>phase?`delivery:${phase}${declined?':declined':''}`:undefined;
+
+// The rendered order of the topic 'b' ('Busy work') from stream events, as
+// [role, text, kind, status] rows; tests/integrator_stream_topic_io.py renders
+// the actual Gateway stream through it.
+async function streamOrder(events){
+  const view=boot({portableDeliveryText:label,streamPages:server(events)});
+  await view.control.refresh('binding');await settle();
+  const reads=view.reads.length;
+  view.byText('Busy work').click();
+  assert.equal(view.reads.length,reads,'Selecting a topic reads nothing');
+  return rendered(view);
+}
+module.exports={journal,server,streamOrder};
+
+if(require.main===module)(async()=>{
+  // 1. Order: interleaved topics and integrator items, a steer recorded after
+  // its turn's reply, console replies, an unconfirmed original answered in the
+  // console, an authored goal round, an original carried as late context and
+  // a truly pending original.
+  const j=journal();
+  j.original('b','in-1','First question',{update:1});j.instruction('b','in-1','queued');
+  j.instruction('b','in-1','accepted',11);j.turn('b',11,'running');
+  j.original('a','in-a','Other topic question',{update:2});j.instruction('a','in-a','accepted',21);j.reply('a',21,'Other topic answer');
+  j.add('entry','original','conversation_inputs','web-1','Integrator note',{channel:'conversation',role:'human',input_id:'web-1'});
+  j.add('entry','reply','interaction_native_messages','entry:1:x','Integrator answer',{local_turn:1});
+  j.reply('b',11,'First answer');
+  // The steer's original was recorded after the reply of the turn it joined.
+  j.original('b','in-2','Also check the tests',{update:3});j.instruction('b','in-2','steering');j.instruction('b','in-2','accepted',11);
+  j.turn('b',11,'completed');
+  j.console('b',11,'Console progress',101);
+  j.original('b','in-3','Old question in a failed turn',{update:4});j.instruction('b','in-3','accepted',12);j.turn('b',12,'running');
+  j.instruction('b','in-3','uncertain',12);j.turn('b',12,'failed');
+  j.console('b',12,'Console answer to the old question',102);
+  j.original('b','in-4','Waiting question',{update:5});j.instruction('b','in-4','queued');
+  j.original('b','in-g','[Gateway goal, round 1] Continue',{channel:'local-gateway-goal',role:'authored'});
+  j.original('b','in-5','Are you there?',{update:6});j.instruction('b','in-5','retained_unsent');
+  j.original('b','web-2','Second question',{channel:'conversation'});j.instruction('b','web-2','accepted',14);j.turn('b',14,'running');
+  j.reply('b',14,'Second answer\n<daimon-result>{"requests":[],"covered":[]}</daimon-result>');j.turn('b',14,'completed');
+  j.original('a','in-a2','Later other topic',{update:7});
+  const reads=[];
+  const view=boot({portableDeliveryText:label,streamPages:server(j.events,reads)});
+  await view.control.refresh('binding');await settle();
+  assert(reads.some(route=>route==='gateway/v1/stream?before=0'),'The stream is read once when the workspace loads');
+  const before=view.reads.length;
+  view.byText('Busy work').click();
+  // Rendered synchronously by the click, with no network read.
+  assert.equal(view.reads.length,before,'Selecting a topic reads nothing');
+  assert.deepEqual(rendered(view).map(row=>row[1]),['First question','Also check the tests','First answer','Console progress',
+    'Old question in a failed turn','Console answer to the old question','Are you there?','Second question','Second answer','Waiting question'],
+    'Capture order, each original before its reply, other topics and integrator items hidden, only the waiting original last');
+  const thread=rendered(view);
+  assert.deepEqual(thread[4],['user','Old question in a failed turn','unconfirmed','delivery:uncertain']);
+  assert.deepEqual(thread.at(-1),['user','Waiting question','pending','delivery:queued']);
+  assert.deepEqual(thread[6],['user','Are you there?','history',null],'An original carried into a later turn waits for nothing');
+  assert.equal(thread[8][1],'Second answer','The Coverage declaration is metadata');
+  assert.equal(view.byLabel('Selected session messages').children.filter(box=>box.dataset.sessionAnswer).length,4);
+  // Another topic is the same filter; the composer follows the selection.
+  view.byLabel('Back to the conversation').click();
+  view.byText('Earlier work').click();
+  assert.equal(view.reads.length,before);
+  assert.deepEqual(rendered(view).map(row=>row[1]),['Other topic question','Other topic answer','Later other topic']);
+  assert.equal(view.control.capture().reference.source,'session:8');
+  view.byLabel('Back to the conversation').click();
+  view.byText('Busy work').click();
+  assert.equal(view.reads.length,before);
+  // Followed incrementally on the Conversation's existing refresh: the waiting
+  // original is answered and leaves the pending tail.
+  j.instruction('b','in-4','accepted',15);j.turn('b',15,'running');j.reply('b',15,'Answer to the waiting question');
+  const followed=reads.length;
+  await view.control.refresh('binding');await settle();
+  assert(reads.slice(followed).every(route=>route.startsWith('gateway/v1/stream?after=')),reads.slice(followed));
+  assert.deepEqual(rendered(view).map(row=>row.slice(1,3)).slice(6),[['Waiting question','history'],['Are you there?','history'],
+    ['Second question','history'],['Second answer','history'],['Answer to the waiting question','history']],
+    'Once answered, the original keeps its capture place and its reply follows it');
+  // A submission routed here shows at once and is settled by its stream original.
+  view.control.previewSubmission(view.reference(7),'web-3','Sent from the web');
+  assert.deepEqual(rendered(view).at(-1).slice(1,3),['Sent from the web','pending']);
+  j.original('b','web-3','Sent from the web',{channel:'conversation'});j.instruction('b','web-3','queued');
+  view.control.observeSubmission(view.reference(7));await settle();
+  assert.equal(rendered(view).filter(row=>row[1]==='Sent from the web').length,1);
+  assert.deepEqual(rendered(view).at(-1),['user','Sent from the web','pending','delivery:queued']);
+
+  // Listen and Continue reading resolve a stream reply in the selected
+  // history only when pressed.
+  const long='Long answer. '.repeat(400).slice(0,4000);
+  const k=journal();
+  k.original('b','in-1','Question',{update:1});k.instruction('b','in-1','accepted',11);k.reply('b',11,long);
+  const started=[];
+  const listened=boot({portableDeliveryText:label,streamPages:server(k.events),
+    listen:{allowed:()=>true,state:()=>'listen',start:source=>started.push(source)}});
+  listened.completed([{kind:'message',role:'user',id:'1'.repeat(32),position:2,next_position:3,text:'Question',input_id:'telegram:1',offset:0,next:8,more:false},
+    {kind:'message',role:'assistant',id:'2'.repeat(32),position:3,next_position:4,text:long+' The rest.',offset:0,next:4010,more:false}]);
+  await listened.control.refresh('binding');await settle();
+  const quiet=listened.reads.length;
+  listened.byText('Busy work').click();
+  assert.equal(listened.reads.length,quiet);
+  const listenButton=listened.all().find(node=>node.className?.includes?.('session-message-listen'));
+  assert(listenButton,'A turn reply has Listen');
+  await listenButton.click();await settle();
+  assert.equal(started.at(-1).id,'session-message:b:3:'+'2'.repeat(32));
+  assert.equal(started.at(-1).revision,'f'.repeat(64));
+  listened.byText('Continue reading').click();await settle();
+  assert(log(listened).children.at(-1).children[1].textContent.endsWith('The rest.'));
+
+  // An older Gateway without stream.events keeps the per-topic history read.
+  const older=boot({portableDeliveryText:label,streamPages:()=>{throw Object.assign(Error('Not found'),{status:404});}});
+  await older.control.refresh('binding');await settle();
+  older.byText('Busy work').click();await settle();
+  assert(older.reads.some(route=>route.startsWith('interaction/sessions/b?')),'History fallback');
+  assert.deepEqual(rendered(older).map(row=>row[1]),['Retained answer']);
+
+  // 3. Switch latency with the live history size: about 50,000 events, 5,000
+  // of them in the selected topic, read through the stream pages.
+  const big=journal();
+  for(let n=0;big.events.length<50000;n++){
+    // The busiest topic holds a tenth; the rest is the integrating
+    // conversation, another selectable topic and eight more topics.
+    const topic=n%10===0?'b':n%10===1?'a':n%10<5?'entry':'t'+(n%10),turn=1000+n;
+    big.original(topic,'in-'+n,`Question ${n} `+'with some words '.repeat(6),{update:n});
+    big.instruction(topic,'in-'+n,'accepted',turn);
+    big.reply(topic,turn,`Answer ${n}\n\n`+'A paragraph of reply text. '.repeat(12));
+    big.turn(topic,turn,'completed');
+  }
+  const total=big.events.length,inTopic=big.events.filter(event=>event.topic==='b').length;
+  const live=boot({portableDeliveryText:label,streamPages:server(big.events)});
+  await live.control.refresh('binding');await settle(4000);
+  const readsBefore=live.reads.length;
+  const switches=[];
+  for(const title of ['Busy work','Earlier work','Busy work','Earlier work','Busy work']){
+    live.byLabel('Back to the conversation')?.click();
+    const start=performance.now();
+    live.byText(title).click();
+    switches.push(performance.now()-start);
+    assert(log(live).children.length>0);
+  }
+  assert.equal(live.reads.length,readsBefore,'No network read on selection');
+  const filter=[];
+  for(let n=0;n<5;n++){const start=performance.now();IntegratorStream.thread(big.events.filter(event=>event.topic==='b'));filter.push(performance.now()-start);}
+  assert.equal(rendered(live).at(-1)[1].split('\n')[0],`Answer ${Math.floor((total/4-1)/10)*10}`);
+  assert.equal(log(live).children.length,60,'A bounded window of the latest messages is in the DOM');
+  console.log(JSON.stringify({events:total,selected_topic_events:inTopic,switch_ms:switches.map(ms=>+ms.toFixed(2)),
+    uncached_filter_ms:filter.map(ms=>+ms.toFixed(2))}));
+  assert(Math.max(...switches)<100,`Topic switch rendered in ${Math.max(...switches)} ms`);
+  console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
+})().catch(error=>{console.error(error);process.exit(1);});

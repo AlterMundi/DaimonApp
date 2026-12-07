@@ -35,5 +35,7 @@
     updates: (id) => original(id) + "/updates",
     // stream.events: the owner's integrator stream after a sequence.
     stream: (after) => "gateway/v1/stream" + (after ? `?after=${Number(after)}` : ""),
+    // stream.events, additive: the latest events before a sequence (0: newest).
+    streamBefore: (before) => `gateway/v1/stream?before=${Number(before) || 0}`,
   });
 });

@@ -12,9 +12,10 @@ class Element{
   remove(){if(this.parentNode){const at=this.parentNode.children.indexOf(this);if(at>=0)this.parentNode.children.splice(at,1);this.parentNode=undefined;}}
   click(){if(!this.disabled)return this.events.click?.();}
   focus(){this.focused=true;}
+  getBoundingClientRect(){return {top:0,bottom:0};}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows}={}){
   const document={createElement:tag=>new Element(tag)},window={localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
@@ -34,6 +35,9 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     if(deny)throw Object.assign(Error('No workspace'),{status:403});
     if(route==='interaction/sessions'&&failWorkspace)throw Object.assign(Error('Synthetic metadata outage'),{status:503});
     if(route==='interaction/sessions')return {schema:'daimon.session-workspace/v1',sessions,truncated,default_filter:defaultFilter};
+    // The integrator stream (stream.events) when a fixture serves it; an
+    // older Gateway without it is the session-view fallback below.
+    if(streamPages&&route.startsWith('gateway/v1/stream'))return streamPages(route);
     const url=new URL(route,'https://fixture.invalid');
     if(held){const hold=held;held=undefined;return hold;}
     if(historyFailures.length)throw Object.assign(Error('Synthetic replaced history'),{status:historyFailures.shift()});
@@ -41,6 +45,8 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,unconfirmed_items:unconfirmedItems,handoff_acknowledgements:acknowledgementItems,console_replies:consoleReplies,links_input_ids:true};
   }
   vm.runInNewContext(fs.readFileSync('dashboard/web/reply-listen.js','utf8'),{window,document,Object});
+  if(streamPages)vm.runInNewContext(fs.readFileSync('dashboard/web/integrator-stream.js','utf8'),{window,Promise,Map,Set,JSON,Number,Error,Object,Math,Array,String});
+  if(sessionRows)sessions=sessionRows(row);
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
   const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
