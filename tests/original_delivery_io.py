@@ -42,6 +42,9 @@ with log.with_suffix(".packets").open("a") as output:
 packet = json.loads(raw)
 ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
 text = packet["text"]
+# Gateway puts the client surface line ("From: Telegram") above the human's text.
+if text.startswith("From: ") and "\n" in text:
+    text = text.split("\n", 1)[1]
 plan = json.loads(plan_path.read_text())
 attempts = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 # A voice original reaches the worker inside its transcription envelope.
