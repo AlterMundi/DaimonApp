@@ -2048,10 +2048,23 @@ fn submitted_worker_outcome_matches(
                     }
                     // An ACP session/prompt refusal: the terminal is observed,
                     // and work is either seen or not reported, never denied.
-                    ForegroundEngine::Qwen | ForegroundEngine::Antigravity => {
+                    ForegroundEngine::Qwen => {
                         outcome["terminalObserved"] == true
                             && (outcome["workObserved"].is_null()
                                 || outcome["workObserved"] == true)
+                    }
+                    // agy denies work only for a prompt that carried no native
+                    // activity at all, bound for one continuation and with no
+                    // submitted correction.
+                    ForegroundEngine::Antigravity => {
+                        outcome["terminalObserved"] == true
+                            && (outcome["workObserved"].is_null()
+                                || outcome["workObserved"] == true
+                                || (outcome["workObserved"] == false
+                                    && outcome["quotaResumeBound"] == true
+                                    && outcome["steerSubmitted"]
+                                        .as_array()
+                                        .is_some_and(Vec::is_empty)))
                     }
                     ForegroundEngine::Muse => {
                         outcome["terminalObserved"] == true
@@ -2128,6 +2141,31 @@ fn antigravity_quota_refusal_is_a_submitted_outcome_like_qwen() {
         );
         assert!(
             !matches(&limited(json!({"limit":null}))),
+            "{}",
+            engine.name()
+        );
+        // A refusal before work counts only for agy, bound for one
+        // continuation and with no submitted correction.
+        let bound = limited(json!({"workObserved":false,"quotaResumeBound":true,
+            "steerSubmitted":[]}));
+        assert_eq!(
+            matches(&bound),
+            engine == ForegroundEngine::Antigravity,
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(
+                json!({"workObserved":false,"quotaResumeBound":true,
+                "steerSubmitted":["x"]})
+            )),
+            "{}",
+            engine.name()
+        );
+        assert!(
+            !matches(&limited(
+                json!({"workObserved":false,"quotaResumeBound":true})
+            )),
             "{}",
             engine.name()
         );
@@ -3589,14 +3627,18 @@ pub(super) async fn run_routed_portable(
         .then(|| super::execution_status::claude_quota_profile(&config.worker_command))
         .flatten()
         .or_else(|| {
-            (engine == ForegroundEngine::Muse
-                && direct_original
-                && cfg.muse_quota_resume(input.target.thread_id)
+            (matches!(
+                engine,
+                ForegroundEngine::Muse | ForegroundEngine::Antigravity
+            ) && direct_original
+                && cfg.provider_quota_resume(engine, input.target.thread_id)
                 && !transcribed_original
                 && request.attachments.is_empty()
                 && !input.text.trim_start().starts_with('/')
                 && input.text.len() <= 8000)
-                .then(|| super::execution_status::muse_quota_profile(&config.worker_command))
+                .then(|| {
+                    super::execution_status::portable_quota_profile(engine, &config.worker_command)
+                })
                 .flatten()
         });
     let handoff_quota_profile = (engine == ForegroundEngine::Claude
@@ -3794,14 +3836,16 @@ pub(super) async fn run_routed_portable(
             );
         }
         // The continuation is pinned to the exact worker profile it was
-        // claimed for: Claude's subscription profile, or Muse's command and
-        // profile fingerprint.
-        let quota_profile_matches = |profile: Option<&str>| match engine {
-            ForegroundEngine::Muse => profile.is_some()
-                && super::execution_status::muse_quota_profile(&config.worker_command).as_deref() == profile,
-            _ => super::execution_status::claude_quota_profile_matches(&config.worker_command, profile),
+        // claimed for: Claude's subscription profile, or the Muse or agy
+        // worker's command and profile fingerprint.
+        let portable_quota = matches!(engine, ForegroundEngine::Muse | ForegroundEngine::Antigravity);
+        let quota_profile_matches = |profile: Option<&str>| if portable_quota {
+            profile.is_some()
+                && super::execution_status::portable_quota_profile(engine, &config.worker_command).as_deref() == profile
+        } else {
+            super::execution_status::claude_quota_profile_matches(&config.worker_command, profile)
         };
-        if let Some(quota)=quota_pin && engine != ForegroundEngine::Muse {
+        if let Some(quota)=quota_pin && !portable_quota {
             let pinned=quota["pinned_native_session"].as_str();
             anyhow::ensure!(
                 (quota_context.is_none() || (cfg.claude_quota_resume(input.target.thread_id)
@@ -3824,14 +3868,14 @@ pub(super) async fn run_routed_portable(
         let acp_resume = acp_workspace
             .map(|workspace| store.routed_acp_session(local, engine.harness(), &body, workspace, goose_store))
             .transpose()?.flatten();
-        if let Some(quota) = quota_pin && engine == ForegroundEngine::Muse {
+        if let Some(quota) = quota_pin && portable_quota {
             anyhow::ensure!(
                 quota_context.is_some()
-                    && cfg.muse_quota_resume(input.target.thread_id)
+                    && cfg.provider_quota_resume(engine, input.target.thread_id)
                     && quota_profile_matches(quota["profile"].as_str())
                     && acp_resume.is_some()
                     && acp_resume.as_deref() == quota["pinned_native_session"].as_str(),
-                "Muse quota continuation no longer matches the selected native session or worker profile");
+                "Portable quota continuation no longer matches the selected native session or worker profile");
         }
         if acp_workspace.is_some()
             && let Some((pinned, _)) = &acknowledgement_work_pin
@@ -4193,8 +4237,9 @@ pub(super) async fn run_routed_portable(
 
         if let Some(profile) = quota_profile
             && match engine {
-                ForegroundEngine::Muse => {
-                    super::execution_status::muse_quota_profile(&config.worker_command).as_deref()
+                ForegroundEngine::Muse | ForegroundEngine::Antigravity => {
+                    super::execution_status::portable_quota_profile(engine, &config.worker_command)
+                        .as_deref()
                         == Some(profile.as_str())
                 }
                 _ => super::execution_status::claude_quota_profile_matches(
@@ -4423,45 +4468,46 @@ fn notice_routed_outcome(
                     &limit,
                 )?)
         {
-            if input
+            match input
                 .target_execution
                 .as_ref()
-                .is_some_and(|selected| selected.harness == Harness::Antigravity)
+                .map(|selected| selected.harness)
             {
-                // agy exposes no verified reset or capacity read over ACP:
-                // the saved original is never continued by itself, and the
-                // human is told to write again once it is available.
-                super::routing::notice_provider_quota(
-                    app.shared.clone(),
-                    &instruction,
-                    Harness::Antigravity,
-                    &limit,
-                    false,
-                );
-            } else if input
-                .target_execution
-                .as_ref()
-                .is_some_and(|selected| selected.harness == Harness::Muse)
-            {
-                // Continued by itself only after a bound refusal before work
-                // in a topic the owner selected for Muse quota recovery.
-                let resumes = instruction.phase == crate::interaction::TransportPhase::Rejected
-                    && store.quota_continuation_bound(&instruction.id)?
-                    && app
-                        .shared
-                        .config
-                        .interaction
-                        .as_ref()
-                        .is_some_and(|cfg| cfg.muse_quota_resume(input.target.thread_id));
-                super::routing::notice_provider_quota(
-                    app.shared.clone(),
-                    &instruction,
-                    Harness::Muse,
-                    &limit,
-                    resumes,
-                );
-            } else {
-                super::routing::notice(app.shared.clone(), input.origin.clone(), limit.message());
+                // Claude keeps its own subscription notice.
+                None | Some(Harness::Claude) => {
+                    super::routing::notice(
+                        app.shared.clone(),
+                        input.origin.clone(),
+                        limit.message(),
+                    );
+                }
+                // Every other provider names itself in the human's language.
+                // Muse and agy continue by themselves only after a bound
+                // refusal before work in a topic the owner selected.
+                Some(harness) => {
+                    let engine = match harness {
+                        Harness::Muse => Some(ForegroundEngine::Muse),
+                        Harness::Antigravity => Some(ForegroundEngine::Antigravity),
+                        _ => None,
+                    };
+                    let resumes = match engine {
+                        Some(engine) => {
+                            instruction.phase == crate::interaction::TransportPhase::Rejected
+                                && store.quota_continuation_bound(&instruction.id)?
+                                && app.shared.config.interaction.as_ref().is_some_and(|cfg| {
+                                    cfg.provider_quota_resume(engine, input.target.thread_id)
+                                })
+                        }
+                        None => false,
+                    };
+                    super::routing::notice_provider_quota(
+                        app.shared.clone(),
+                        &instruction,
+                        harness,
+                        &limit,
+                        resumes,
+                    );
+                }
             }
         } else if human_authored
             && instruction.local_turn == Some(local)

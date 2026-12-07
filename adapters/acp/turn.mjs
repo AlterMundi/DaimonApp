@@ -6,6 +6,8 @@ import { acpFrames } from './frames.mjs';
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_REPLY_BYTES = 64 * 1024;
 const DEADLINE_MS = 120_000;
+// Session metadata an agent may announce at any time; it is not native work.
+const QUIET_UPDATES = new Set(['available_commands_update', 'current_mode_update']);
 
 export function validateSessionId(value) {
   if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value) > 256
@@ -33,7 +35,7 @@ export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
   unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
   onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn, onPromptRequest, afterPrompt,
-  startPromptRequests, preserveMessageBoundaries = false, promptQuota,
+  startPromptRequests, preserveMessageBoundaries = false, promptQuota, quotaBeforeWork = false,
 }) {
   if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > MAX_INPUT_BYTES) {
     throw new TypeError('Invalid ACP foreground input');
@@ -58,6 +60,9 @@ export async function runAcpTurn({
   let inputAccepted = false;
   let rejectedTool = false;
   let workObserved = false;
+  // Any native activity while the prompt is open: an update other than
+  // command or mode metadata, a client request, or a sideband submission.
+  let promptActivity = false;
   let subscriptionLimit;
   async function acceptInput() {
     if (!interruptSent && !inputAccepted && onInputAccepted) {
@@ -109,6 +114,7 @@ export async function runAcpTurn({
     }
     function submitDuringPrompt(method, params, onWritten, onReply) {
       if (!promptOpen || interruptSent || stop.aborted) return;
+      promptActivity = true;
       const id = ++nextId;
       promptRequests.set(id, onReply);
       // The main reader dispatches sideband replies. A write failure cannot
@@ -124,6 +130,9 @@ export async function runAcpTurn({
         stop.throwIfAborted();
         if (done) throw new Error('ACP closed before its response');
         if (typeof value.method === 'string') {
+          if (method === 'session/prompt' && ('id' in value || !QUIET_UPDATES.has(value.params?.update?.sessionUpdate))) {
+            promptActivity = true;
+          }
           if ('id' in value) {
             if (value.method === 'session/request_permission' && (selectPermission || interruptSent)) {
               const activePrompt = exposed && !interruptSent && value.params?.sessionId === nativeSessionId;
@@ -258,8 +267,13 @@ export async function runAcpTurn({
     return { phase: 'completed', sessionId: nativeSessionId, text: answer, ...evidence };
   } catch {
     if (subscriptionLimit && !interruptSent && !stop.aborted) {
+      // A refusal of a prompt that carried no native activity at all is a
+      // refusal before work, but only for an adapter that opted in.
+      const before = quotaBeforeWork && !promptActivity && !workObserved && !inputAccepted;
       return { phase: 'subscription_limited', sessionId: nativeSessionId, terminalObserved: true,
-        ...(workObserved ? { workObserved } : {}), limit: subscriptionLimit };
+        ...(workObserved ? { workObserved } : {}),
+        ...(before ? { workObserved: false, quotaResumeBound: true, steerSubmitted: [] } : {}),
+        limit: subscriptionLimit };
     }
     return exposed
       ? { phase: 'uncertain',
