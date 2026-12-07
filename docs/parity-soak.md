@@ -8,7 +8,7 @@ sustain it"). Standard library only.
 ```sh
 python3 -B scripts/parity_soak.py target/release/telecodex --smoke --report soak.json   # CI, about 2-3 minutes
 python3 -B scripts/parity_soak.py target/release/telecodex --hours 0.5 --report soak.json
-python3 -B scripts/parity_soak.py target/release/telecodex --hours 72 --fault-every 1800 --report soak.json   # see "A 72 hour run"
+python3 -B scripts/parity_soak.py target/release/telecodex --hours 72 --fault-every 2400 --report soak.json   # see "A 72 hour run"
 ```
 
 ## Isolation
@@ -200,7 +200,9 @@ deploy fault uses. Extrapolated (an estimate, not a measurement) to 72 hours:
 about 42,000 originals, about 210,000 counted writes (under the default
 `--max-writes` of 500,000), a journal of roughly 0.6 to 1.2 GB (under the default
 `--max-state-mb` of 1536 together with the binaries), logs capped at
-`2 x log-max-bytes x (log-backups + 1)` (40 MB by default), 145 fault topics with
-`--fault-every 1800` (under `--fault-pool` 150) and zero model calls. The disk
-floor stops the run before the shared filesystem gets tight. Choose a state
+`2 x log-max-bytes x (log-backups + 1)` (40 MB by default) and zero model calls.
+Every non-Codex fault topic is an Interaction target and the Gateway accepts
+at most 127 targets, so the fault pool is capped at 123 topics (122 with the
+canary); use `--fault-every 2400` (109 faults) for 72 hours, or accept that
+faults stop once the pool is used (`fault pool exhausted`). The disk floor stops the run before the shared filesystem gets tight. Choose a state
 parent on a filesystem with a few GB free.
