@@ -4269,6 +4269,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
     for command in [
         "input submit-human {}",
         "input retry-human {}",
+        "input retire-unsent {}",
         "creation empty {}",
     ] {
         let error = stopping::telegram_command(&app, 100, command, None)
@@ -4489,6 +4490,33 @@ async fn cold_interaction_entry_bootstraps_readable_owned_metadata_without_a_mod
         Some("retained-native-history")
     );
     assert_eq!(current.session_title.as_deref(), Some("Retained title"));
+}
+
+#[tokio::test]
+async fn retire_unsent_is_owner_socket_only_and_refuses_unknown_originals() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("entry.sqlite");
+    let config = cold_interaction_config(path, root.path().into(), 100);
+    let app = App::bootstrap(config).await.unwrap();
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let selected = format!("input retire-unsent {unknown}");
+    let denied = stopping::telegram_command(&app, 100, &selected, None)
+        .await
+        .unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("require the local owner socket")
+    );
+    let refused = stopping::command(&app, 100, &selected, None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("No original"), "{refused:#}");
+    assert!(
+        stopping::command(&app, 100, "input retire-unsent not-an-id", None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

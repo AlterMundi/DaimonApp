@@ -163,6 +163,35 @@ their original UTC capture time.
   message is shortened inside the packet (the original stays retained) and a
   very large backlog is split into consecutive packets.
 
+## Owner retirement of an unsent original
+
+An original that is held known-unsent can become obsolete before Gateway
+delivers it (for example, a later original superseded it). The owner retires it
+on the local socket, before any automatic path delivers it:
+
+`--control CONFIG input retire-unsent INSTRUCTION_ID`
+
+- **Owner socket only.** The Telegram `/stop` command path refuses it, like the
+  other paired conversation input controls.
+- **What qualifies.** A direct paired-human original (Telegram or web, routed
+  or not) of the paired human, in `retained_unsent`, or `queued` with no
+  execution ever claimed, with no native exposure: no native turn, no acceptance
+  or other native or console receipt, no late-packet receipt, no failure
+  certainty other than `not_submitted`, no native input receipt and no running
+  execution. The session's native thread binding alone is not exposure.
+- **Refused without change.** Anything possibly submitted, accepted,
+  uncertain, already delivered as late context, another human's, a
+  session-authored input or an unknown id.
+- **Effect.** In one transaction the instruction becomes `cancelled` and gains
+  `$.owner_retirement` (`reason: "owner_retired_unsent"`, `previous_phase`,
+  `retired_at`). Nothing is deleted: the source, the conversation input and
+  their history stay retained. The live delivery loop, owner recovery and the
+  late originals packet select only `retained_unsent` (or `queued`)
+  originals, so none of them delivers it again. `input delivery ID` shows the
+  receipt with `next_action: none`.
+- **Reply.** `{"instruction", "previous_phase", "phase": "cancelled", "reason",
+  "retired_at"}`. Repeating the control returns the same reply.
+
 ## Limits
 
 - **No history backfill by default.** Automatic delivery covers originals
