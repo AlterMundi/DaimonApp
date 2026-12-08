@@ -1525,7 +1525,7 @@ async function main() {
         return response;
       }
       const controllerTool = tool('interaction_controller',
-        'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
+        'Call the shared Gateway conversation controller. Call capabilities with empty arguments to inspect the available operations. Operation targets lists every owned topic you can ask with session_request. If the paired human asks about earlier decisions in this topic and your native context is incomplete, use topic_history when available before saying the history is missing.',
         { operation: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()) },
         ({ operation, arguments: args }) => callController(operation, args), { alwaysLoad: true });
       const goalTool = tool(SESSION_GOAL.name, SESSION_GOAL.description,

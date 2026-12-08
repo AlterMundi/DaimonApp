@@ -165,6 +165,29 @@ if(require.main===module)(async()=>{
   assert(older.reads.some(route=>route.startsWith('interaction/sessions/b?')),'History fallback');
   assert.deepEqual(rendered(older).map(row=>row[1]),['Retained answer']);
 
+  // The receipt of an unanswered human original: received by the Gateway,
+  // then natively accepted by any harness (model working), none once answered.
+  const r=journal();
+  const receipts=()=>Object.fromEntries(IntegratorStream.thread(r.events).filter(item=>item.role==='user').map(item=>[item.text,item.receipt]));
+  r.original('b','rc-1','Portable question',{update:41});r.instruction('b','rc-1','submitting',21);
+  assert.deepEqual(receipts(),{'Portable question':'received'});
+  r.add('b','status','interaction_instructions','i-rc-1:native_accepted',null,
+    {input_id:'rc-1',instruction:'i-rc-1',phase:'submitting',native_accepted:true,local_turn:21});
+  assert.deepEqual(receipts(),{'Portable question':'working'});
+  r.original('b','rc-2','Codex question',{update:42});
+  assert.equal(receipts()['Codex question'],'received');
+  r.add('b','status','native_input_receipts','42:native_accepted',null,{update_id:42,native_accepted:true,local_turn:22});
+  assert.equal(receipts()['Codex question'],'working');
+  r.reply('b',21,'Portable answer');
+  assert.deepEqual(receipts(),{'Portable question':undefined,'Codex question':'working'});
+  r.reply('b',22,'Codex answer');
+  assert.deepEqual(receipts(),{'Portable question':undefined,'Codex question':undefined});
+  const marked=boot({portableDeliveryText:label,streamPages:server(r.events.slice(0,4))});
+  await marked.control.refresh('binding');await settle();
+  marked.byText('Busy work').click();await settle();
+  assert.deepEqual(Object.fromEntries(log(marked).children.filter(box=>box.dataset.role==='user')
+    .map(box=>[box.children[1].textContent,box.dataset.receipt])),{'Portable question':'working','Codex question':'received'});
+
   // 3. Switch latency with the live history size: about 50,000 events, 5,000
   // of them in the selected topic, read through the stream pages.
   const big=journal();
