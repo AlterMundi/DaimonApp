@@ -520,8 +520,19 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
     last = {}
     try:
         binding = control("presentation", "list", "0", "0")["binding"]
-        submitted = control("input", "submit", json.dumps({"id": original, "binding": binding,
-                                                            "text": f"#{target} {nonce}"}))
+        request = {"id": original, "binding": binding, "text": f"#{target} {nonce}",
+                   # Marks the synthetic original: recorded, never echoed to Telegram.
+                   "client": {"surface": "deploy-canary"}}
+        try:
+            submitted = control("input", "submit", json.dumps(request))
+        except Refused as error:
+            # A release before the deploy-canary surface (for example a rollback
+            # target) refuses the field before capturing anything: submit plainly.
+            if "deploy-canary" not in str(error):
+                raise
+            request.pop("client")
+            receipt["client_surface"] = "unsupported"
+            submitted = control("input", "submit", json.dumps(request))
         routing = submitted.get("routing") or {}
         instruction = routing.get("instruction")
         if not instruction or routing.get("label") != target:
