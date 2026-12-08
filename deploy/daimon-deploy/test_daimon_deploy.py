@@ -346,7 +346,7 @@ args = sys.argv[3:]
 result = None
 if args[:2] in (["presentation", "list"], ["presentation", "before"]):
     items = []
-    if data.get("nonce") and mode in ("visible", "published", "slow", "old", "busy") and args[1] == "before":
+    if data.get("nonce") and mode in ("visible", "published", "slow", "old", "busy", "settling") and args[1] == "before":
         data["polls"] = data.get("polls", 0) + 1
         if mode != "slow" or data["polls"] > 3:
             items.append({"kind": "worker_result", "preview": "Canary reply " + data["nonce"]})
@@ -361,7 +361,16 @@ elif args[:2] == ["input", "submit"]:
         sys.exit(1)
     if mode == "old" and "client" in body:
         # A release without the deploy-canary surface refuses the field before capture.
-        print("Error: unknown variant `deploy-canary`, expected one of `telegram`", file=sys.stderr)
+        print(json.dumps({"error": "unknown variant `deploy-canary`, expected one of `telegram`", "ok": False}))
+        print("Error: Receiving control did not confirm success", file=sys.stderr)
+        sys.exit(1)
+    if mode == "settling" and data.get("refused", 0) < 2:
+        # Right after a selection: the binding or admission is still settling.
+        data["refused"] = data.get("refused", 0) + 1
+        state.write_text(json.dumps(data))
+        print(json.dumps({"error": "Original conversation input binding or admission generation retired",
+                          "ok": False}))
+        print("Error: Receiving control did not confirm success", file=sys.stderr)
         sys.exit(1)
     data["client"] = body.get("client")
     data["nonce"] = body["text"].split()[1]
@@ -440,6 +449,27 @@ class Canary(unittest.TestCase):
             self.assertEqual(result["state"], "failed")
             self.assertIn("Broken pipe", result["reason"])
             self.assertEqual(result["control_retries"], dd.CANARY_CONTROL_ATTEMPTS - 1)
+
+    def test_a_refused_submit_is_retried_with_a_fresh_binding_and_its_reason_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "settling")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "verified", result)
+            self.assertEqual(result["submit_refusals"], 2)
+            self.assertIn("admission generation retired", result["last_refusal"])
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "daimon-gateway"
+            binary.write_text("#!/bin/sh\nif [ \"$4\" = submit ]; then echo '{\"ok\": false, \"error\": \"Conversation unavailable\"}'; "
+                              "echo 'Error: Receiving control did not confirm success' >&2; exit 1; fi\n"
+                              "echo '{\"ok\": true, \"result\": {\"binding\": \"b\"}}'\n")
+            binary.chmod(0o700)
+            clock, sleep = self.clock()
+            result = dd.canary(binary, Path(tmp) / "g.toml", {"target": "Canary", "timeout_seconds": 10},
+                               clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "failed")
+            self.assertIn("Conversation unavailable", result["reason"])
+            self.assertLessEqual(clock(), 12)
 
     def test_a_late_reply_is_waited_for_within_the_bound(self):
         with tempfile.TemporaryDirectory() as tmp:

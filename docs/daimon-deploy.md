@@ -176,6 +176,11 @@ unread (the client sees a broken pipe). The canary retries such a drop a few
 times, one second apart, and records `control_retries`; each retry sends the
 same original ID, which the Gateway captures only once. On 2026-12-08 the
 end-of-watch canary hit this drop and rolled back an otherwise healthy release.
+A submit the Gateway refuses (right after a selection the conversation binding or
+admission can still be settling) is retried with a fresh binding every two
+seconds until `timeout_seconds`. The receipt keeps `submit_refusals` and the
+Gateway's own refusal text (`last_refusal`, the JSON error the control command
+prints on stdout).
 
 A route that costs no quota: give one Interaction target its own harness slot
 that the host does not use for real work and point that slot at the release's
