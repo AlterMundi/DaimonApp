@@ -33,8 +33,10 @@ Checks (each one reports ok/fail with a short detail; "info" never fails):
                         report, except keys named with --option (explicit per-daimon options)
 - uncertain_inputs      info: uncertain inputs per topic; they are never replayed
 
-Exit 0 when no selected check failed, 1 otherwise, 2 on a usage error
-(--only limits the run to named checks, e.g. --only pool,pool_logins).
+Exit 0 when no selected check failed, 1 otherwise, 2 on a usage error or an
+unreadable Gateway TOML. --only limits the run to named checks (e.g. --only
+pool); an unknown name is a usage error and a requested check that could not
+run is reported as failed (not_run). Pool checks run only when selected.
 """
 from __future__ import annotations
 
@@ -52,6 +54,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import topic_harness_migration as thm  # noqa: E402
 
 SCHEMA = 'daimon-gateway.fleet-body-check/v1'
+CHECKS = ('gateway_release', 'running_gateway', 'teledaimon', 'claude_worker', 'no_provider_fallback',
+          'general_harness', 'owner_profile', 'pool', 'pool_logins', 'seat_isolation', 'console_profiles',
+          'topics_on_claude', 'topic_folders', 'uncertain_inputs', 'linger', 'reference_drift')
+# The checks each step adds; a step that fails before adding them fails every one.
+STEP_CHECKS = {
+    'config': ('teledaimon', 'claude_worker', 'no_provider_fallback', 'general_harness'),
+    'owner_profile': ('owner_profile', 'pool', 'pool_logins', 'seat_isolation'),
+    'topics_on_claude': ('topics_on_claude', 'topic_folders', 'uncertain_inputs'),
+}
 
 
 def sha256(path):
@@ -85,6 +96,7 @@ class Report:
         self.fingerprint = {}
 
     def add(self, name, ok, detail=None, level='fail'):
+        self.checks = [c for c in self.checks if c['check'] != name]
         self.checks.append({'check': name, 'ok': bool(ok), 'level': 'info' if level == 'info' else 'fail',
                             'detail': detail})
 
@@ -125,7 +137,8 @@ def check_running(report, unit, system, binary):
     except OSError as error:
         report.add('running_gateway', False, {'unit': unit, 'error': type(error).__name__})
         return
-    report.add('running_gateway', not binary or Path(exe) == Path(binary).resolve(), {'unit': unit, 'exe': exe})
+    matches = not binary or Path(exe) == Path(binary).resolve()
+    report.add('running_gateway', matches, {'unit': unit, 'matches_selected_binary': matches})
 
 
 def worker_profile(command):
@@ -148,17 +161,20 @@ def check_config(report, config, teledaimon_unit, system):
     flags = {flag: flag in command for flag in ('--topic-models-v1', '--session-selection-v1')}
     report.add('claude_worker', bool(command) and claude.get('interaction_direct') is True and all(flags.values()),
                {'configured': bool(command), 'interaction_direct': claude.get('interaction_direct') is True, **flags})
+    fallback_section = interaction.get('provider_fallback')
+    # Releases with the fallback removal accept and ignore the section; an absent
+    # section or enabled = false both mean no cross-provider fallback.
+    fallback_on = isinstance(fallback_section, dict) and fallback_section.get('enabled', True) is not False
     report.fingerprint.update({
         'worker.flags': sorted(f for f in command if f.startswith('--') and f != '--profile'),
         'interaction.general_harness': interaction.get('general_harness', 'codex'),
-        'interaction.provider_fallback': interaction.get('provider_fallback', {}).get('enabled', True),
+        'interaction.provider_fallback': fallback_on,
         'interaction.observer_model': interaction.get('observer_model'),
         'telegram.human_request_language': telegram.get('human_request_language'),
         'identity_prompt.claude_all_topics': config.get('identity_prompt', {}).get('claude_all_topics', False),
     })
-    fallback = interaction.get('provider_fallback', {})
-    report.add('no_provider_fallback', fallback.get('enabled') is False,
-               {'provider_fallback_enabled': fallback.get('enabled', True)})
+    report.add('no_provider_fallback', not fallback_on,
+               {'section': fallback_section is not None, 'enabled': fallback_on})
     report.add('general_harness', interaction.get('general_harness') == 'claude',
                {'general_harness': interaction.get('general_harness', 'codex')})
     return worker_profile(command)
@@ -322,13 +338,21 @@ def main(argv=None):
                         help='topic deliberately kept on another harness (repeatable)')
     parser.add_argument('--min-slots', type=int, default=2)
     parser.add_argument('--verify-logins', action='store_true',
-                        help='also run account-pool.py report --verify (reads login state only)')
+                        help='pool host only: run account-pool.py report --verify (may create broker state '
+                             'and refresh a slot login)')
     parser.add_argument('--service-user', help='check systemd lingering for this user')
     parser.add_argument('--only', help='comma-separated check names to keep in the result')
     parser.add_argument('--reference', help="the reference body's saved report (its fingerprint is compared)")
     parser.add_argument('--option', action='append', default=[],
                         help='fingerprint key that is an explicit per-daimon option (repeatable)')
     args = parser.parse_args(argv)
+    wanted = None
+    if args.only:
+        wanted = {name.strip() for name in args.only.split(',') if name.strip()}
+        unknown = sorted(wanted - set(CHECKS))
+        if not wanted or unknown:
+            print(json.dumps({'schema': SCHEMA, 'error': 'unknown_check', 'checks': unknown}))
+            return 2
     report = Report()
     try:
         config = tomllib.loads(Path(args.config).read_text())
@@ -339,8 +363,11 @@ def main(argv=None):
     def guarded(name, step, default=None):
         try:
             return step()
-        except Exception as error:  # an unreadable input fails its check, never the run
-            report.add(name, False, {'error': type(error).__name__})
+        except Exception as error:  # an unreadable input fails its checks, never the run
+            present = {c['check'] for c in report.checks}
+            for check in STEP_CHECKS.get(name, (name,)):
+                if check not in present or check == name:
+                    report.add(check, False, {'error': type(error).__name__})
             return default
 
     guarded('gateway_release', lambda: check_release(report, args.gateway_bin, args.expect_tag))
@@ -348,8 +375,11 @@ def main(argv=None):
         guarded('running_gateway', lambda: check_running(report, args.unit, args.system, args.gateway_bin))
     profile = guarded('config', lambda: check_config(report, config, args.teledaimon_unit, args.system))
     script = str(Path(__file__).resolve().parents[1] / 'adapters/claude/account-pool.py')
+    # The pool report (it may create broker state and refresh a slot's login) runs
+    # only when pool logins were asked for and selected.
+    verify = args.verify_logins and (wanted is None or 'pool_logins' in wanted)
     pool_path = guarded('owner_profile', lambda: check_pool(report, profile, args.expect_claude, args.min_slots,
-                                                            args.verify_logins, script))
+                                                            verify, script))
     guarded('console_profiles', lambda: check_consoles(report, args.console_dir, pool_path))
     guarded('topics_on_claude', lambda: check_topics(
         report, thm.Gateway(args.config, args.codex_home, Path(args.console_dir) / 'topics.json'), set(args.keep)))
@@ -365,9 +395,11 @@ def main(argv=None):
                          if key not in options and reference.get(key) != report.fingerprint.get(key)}
             report.add('reference_drift', not differing, {'differs': differing, 'options': sorted(options)})
         guarded('reference_drift', drift)
-    if args.only:
-        wanted = {name.strip() for name in args.only.split(',') if name.strip()}
+    if wanted is not None:
         report.checks = [c for c in report.checks if c['check'] in wanted]
+        ran = {c['check'] for c in report.checks}
+        for name in sorted(wanted - ran):
+            report.add(name, False, {'not_run': True})
     result = {'schema': SCHEMA, 'ok': report.ok, 'checks': report.checks, 'fingerprint': report.fingerprint}
     json.dump(result, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write('\n')

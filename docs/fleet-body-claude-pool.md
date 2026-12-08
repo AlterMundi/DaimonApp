@@ -26,7 +26,8 @@ Every conversation of the body runs on Claude:
 
 - each topic target has `harness = "claude"`, and the general conversation has
   `general_harness = "claude"`;
-- there is no cross-provider fallback: set
+- there is no cross-provider fallback. Releases with the fallback removal have
+  none and ignore the old section; on an older release set
   `[interaction.provider_fallback] enabled = false`;
 - no console profile pins a seat. Every profile uses the shared pool: the
   broker picks the seat and moves a session when its seat is limited.
@@ -107,8 +108,8 @@ the old one, so confirm how to revoke a token before minting any.
 
 1. Free disk on the body above the floor (15 % or 100 GB, whichever is smaller).
 2. The body reaches the shared pool through the seat proxy, and the pool has
-   usable seats with valid logins (`fleet_body_check.py --verify-logins` on
-   the pool host; `pool` and `pool_logins`).
+   usable seats with valid logins. Check this on the pool host, as a separate
+   step: `fleet_body_check.py --only pool,pool_logins --verify-logins`.
 3. Lingering is enabled for the service user (`loginctl enable-linger USER`),
    because resident consoles start with `systemd-run --user`. The Gateway unit
    must also carry `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for that
@@ -159,9 +160,11 @@ the old one, so confirm how to revoke a token before minting any.
 
 ## Cutover
 
-1. **Wait for a quiet moment.** No busy session and no running native turn.
-2. **Stop the old Telegram listener.** Then take a `backup()` of the journal
-   and copies of its `.files`, `.visual` and `.voice` directories.
+1. **Stop ingress first.** Stop the old Telegram listener, so no new human
+   message can start a turn.
+2. **Wait until nothing runs.** No busy session and no running native turn.
+   Then take a `backup()` of the journal and copies of its `.files`,
+   `.visual` and `.voice` directories.
 3. **Select the release.** Use one drop-in that names `ExecStart` (binary and
    profile) and the user-bus environment. Add a TeleDaimon unit with
    `Restart=always`. Start the Gateway, then TeleDaimon.
@@ -229,16 +232,18 @@ version, model, effort and access mode.
 python3 -B "$release/scripts/fleet_body_check.py" --config "$gateway_toml" \
   --gateway-bin "$release/daimon-gateway" --expect-tag "$tag" --expect-claude "$version" \
   --unit "$gateway_unit" --teledaimon-unit "$teledaimon_unit" [--system] \
-  --verify-logins --service-user "$user" [--keep TOPIC ...]
+  --service-user "$user" [--keep TOPIC ...] \
+  [--reference reference-report.json --option KEY ...]
 ```
 
-The script only reads, and it lists uncertain inputs as information. It exits
-0 when every check passes.
+The script writes nothing itself and opens the journal read-only. It lists
+uncertain inputs as information, and it exits 0 when every check passes.
 
-- Run it as the pool's owner. With `--verify-logins`, the broker's report may
-  create its own state file, and `claude auth status` may refresh a slot's
-  login.
-- `--only pool,pool_logins` checks a precondition on its own.
+- `--verify-logins` belongs only to the separate pool-host step. There the
+  broker's report may create its own state file, and `claude auth status`
+  may refresh a slot's login. Run it as the pool's owner.
+- `--only` checks named checks on their own. An unknown name is a usage
+  error, and a requested check that could not run fails.
 - The same script gives the baseline before the pass.
 
 Then confirm on the real path:

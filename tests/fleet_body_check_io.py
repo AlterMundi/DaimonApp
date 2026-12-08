@@ -200,6 +200,24 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
         self.assertEqual(code, 1)
         self.assertEqual(list(checks['reference_drift']['detail']['differs']), ['claude.model'])
 
+    def test_only_refuses_unknown_names_and_fails_checks_that_did_not_run(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = f.main(['--config', str(self.config), '--only', 'poool'])
+        self.assertEqual(code, 2)
+        code, checks = self.check('--only', 'pool_logins')
+        self.assertEqual(code, 1)
+        self.assertEqual(checks['pool_logins']['detail'], {'not_run': True})
+        self.profile.unlink()
+        code, checks = self.check('--only', 'pool')
+        self.assertEqual(code, 1)
+        self.assertFalse(checks['pool']['ok'])
+
+    def test_missing_provider_fallback_section_means_no_fallback(self):
+        self.config.write_text(self.config.read_text().replace('[interaction.provider_fallback]\nenabled = false\n', ''))
+        code, checks = self.check()
+        self.assertTrue(checks['no_provider_fallback']['ok'])
+
     def test_wrong_release_or_claude_version_fail(self):
         self.binary.write_bytes(b'other')
         self.claude.write_text('#!/bin/sh\necho "2.1.332 (Claude Code)"\n')
