@@ -325,7 +325,7 @@ impl DraftStops {
 /// The local turn a span's draft id belongs to (see `DraftSpans::draft_id`).
 fn draft_turn(draft_id: i64) -> Option<i64> {
     (draft_id > 0 && draft_id % (MAX_DRAFT_SPANS + 1) != 0)
-        .then(|| draft_id / (MAX_DRAFT_SPANS + 1))
+        .then_some(draft_id / (MAX_DRAFT_SPANS + 1))
 }
 
 #[derive(Default)]
@@ -737,8 +737,10 @@ fn a_draft_stop_reaches_only_the_current_turn_in_its_thread() {
     assert!(current.is_cancelled() && !earlier.is_cancelled());
     stops.release(42, 7, 2);
     assert!(!stops.stop(42, 7, draft(2)));
-    let mut later = DraftSpans::default();
-    later.span = MAX_DRAFT_SPANS - 1;
+    let later = DraftSpans {
+        span: MAX_DRAFT_SPANS - 1,
+        ..Default::default()
+    };
     assert_eq!(draft_turn(later.draft_id(9)), Some(9));
     assert_eq!(draft_turn(0), None);
 }
