@@ -375,7 +375,7 @@ pub(super) fn tool_call(
                 let parent=active_inputs()?.into_iter().next().map(|i| i.id);
                 if super::plan_ref::goal_activates(args.arguments["action"].as_str()) {
                     let original=match parent.as_deref() {
-                        Some(parent)=>app.shared.store.plan_ref_original(human,parent).ok(),
+                        Some(parent)=>super::plan_ref::original_of(&app.shared,human,parent),
                         None=>super::plan_ref::turn_original(&app.shared,key,human,&request),
                     };
                     super::plan_ref::require(&app.shared,human,original.as_deref(),&plan_arg,"session_goal",args.arguments["request_id"].as_str()).await?;
@@ -412,7 +412,7 @@ pub(super) fn tool_call(
                         "reason":"parent_instruction must be an input of this turn; read inputs."}));
                 }
                 if !goal_gated && super::plan_ref::goal_activates(Some(&goal.action)) {
-                    let original=app.shared.store.plan_ref_original(human,&goal.parent_instruction).ok();
+                    let original=super::plan_ref::original_of(&app.shared,human,&goal.parent_instruction);
                     super::plan_ref::require(&app.shared,human,original.as_deref(),&plan_arg,"goal",Some(&goal.request_id)).await?;
                 }
                 match super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine) {
@@ -698,7 +698,7 @@ pub(super) fn tool_call(
                     };
                     // Arbiter consultations are exempt; a goal was gated above.
                     let plan_gate=if arbiter.is_some() || goal_call {None} else {
-                        let original=app.shared.store.plan_ref_original(human,&args.parent_instruction).ok();
+                        let original=super::plan_ref::original_of(&app.shared,human,&args.parent_instruction);
                         super::plan_ref::gate(&app.shared,human,original.as_deref(),&plan_arg,"session_request").await?
                     };
                     let (call,i,fresh)=match &arbiter {

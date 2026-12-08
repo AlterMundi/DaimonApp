@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 GUARDED = {"Agent", "Task", "Workflow"}
-EXEMPT = {"Explore", "claude-code-guide", "web-fetch", "statusline-setup"}
+EXEMPT = {"Explore", "Plan", "claude-code-guide", "web-fetch", "statusline-setup"}
 LINE = re.compile(r"(?im)^[ \t>*_-]*Plan-Ref:[ \t]*([^\s]+)")
 FORM = re.compile(r"(?i)^(?:[a-z][a-z0-9]{0,11}-[0-9a-f]{8,32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
 FIX = ('Work launch needs a plan reference: add a first line "Plan-Ref: <item>" (e.g. cg-1a2b3c4d), '

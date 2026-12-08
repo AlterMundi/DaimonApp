@@ -42,12 +42,15 @@ pub(crate) fn source_key(source: &SourceInput) -> String {
 }
 
 /// The human original an instruction answers. Attributed handoffs, session
-/// results and quota continuations inherit from their upstream chain.
+/// results, quota and rollout continuations and Gateway goal rounds inherit
+/// from their upstream chain. None for an internal turn that answers no single
+/// human original (a late packet carrying several, or another Gateway-authored
+/// turn): such turns are never gated.
 pub(super) fn instruction_original_on(
     conn: &Connection,
     human: i64,
     instruction: &str,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let mut id = instruction.to_owned();
     for _ in 0..16 {
         let i = super::interaction::instruction_on(conn, &id, human)?
@@ -59,18 +62,25 @@ pub(super) fn instruction_original_on(
             && let Ok(reference) =
                 serde_json::from_value::<InputReference>(author["input_ref"].clone())
         {
-            return Ok(reference_key(&reference));
+            return Ok(Some(reference_key(&reference)));
         }
-        let upstream = author.and_then(|author| match author["kind"].as_str() {
-            Some("session_request" | "session_result") => {
-                author["parent_instruction"].as_str().map(str::to_owned)
+        let Some(author) = author else {
+            // A direct human original.
+            return Ok(Some(source_key(&super::routing::source_on(
+                conn, &i.id, human,
+            )?)));
+        };
+        let upstream = match author["kind"].as_str() {
+            Some("session_request" | "session_result") => author["parent_instruction"].as_str(),
+            Some("quota_recovery" | "rollout_continuation") => {
+                author["original_instruction"].as_str()
             }
-            Some("quota_recovery") => author["original_instruction"].as_str().map(str::to_owned),
+            Some("goal_continuation") => author["prior_instruction"].as_str(),
             _ => None,
-        });
+        };
         match upstream {
-            Some(parent) if parent != id => id = parent,
-            _ => return Ok(source_key(&super::routing::source_on(conn, &i.id, human)?)),
+            Some(parent) if parent != id => id = parent.to_owned(),
+            _ => return Ok(None),
         }
     }
     Err(anyhow!("Plan reference chain too deep"))
@@ -131,7 +141,11 @@ impl Store {
     }
 
     /// The human original an instruction answers (see instruction_original_on).
-    pub(crate) fn plan_ref_original(&self, human: i64, instruction: &str) -> Result<String> {
+    pub(crate) fn plan_ref_original(
+        &self,
+        human: i64,
+        instruction: &str,
+    ) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         instruction_original_on(&conn, human, instruction)
     }

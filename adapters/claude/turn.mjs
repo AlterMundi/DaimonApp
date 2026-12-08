@@ -69,6 +69,8 @@ const ACKNOWLEDGEMENT_SCHEMA = {
 
 function turnHooks(profile) {
   const wait = waitGuard();
+  // Launches are gated only where this body keeps a work record.
+  if (!profile.workRecord?.root || !profile.workRecord?.command?.length) return wait;
   const plan = planRefGuard({ workRecord: profile.workRecord });
   return { ...wait, PreToolUse: [...(wait.PreToolUse ?? []), ...plan.PreToolUse] };
 }

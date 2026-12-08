@@ -241,19 +241,10 @@ pub(super) fn apply_reply_directive(
     tokio::spawn(async move {
         let shown = async {
             let cfg = super::routing::profile(&app.shared)?;
-            // A goal line has no arguments of its own: setting one inherits
-            // the plan reference already recorded for its human original.
+            // A goal line carries no arguments, so it cannot cite a plan
+            // reference: it is never refused. One missing is only logged.
             if super::plan_ref::goal_activates(arguments["action"].as_str()) {
-                let original = app.shared.store.plan_ref_original(human, &id).ok();
-                super::plan_ref::require(
-                    &app.shared,
-                    human,
-                    original.as_deref(),
-                    &super::plan_ref::PlanArg::default(),
-                    OPERATION,
-                    None,
-                )
-                .await?;
+                super::plan_ref::note_unreferenced(&app.shared, human, &id);
             }
             plan(&app, &cfg, target, human, &id, Some(id.clone()), arguments).await
         }

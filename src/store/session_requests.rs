@@ -1638,8 +1638,9 @@ impl Store {
         }
         // A fresh admission cites the plan reference of its human original
         // (inherited when already recorded). Exact retries returned above.
-        if let Some(gate) = plan {
-            let original = super::plan_refs::instruction_original_on(&tx, human, parent)?;
+        if let Some(gate) = plan
+            && let Some(original) = super::plan_refs::instruction_original_on(&tx, human, parent)?
+        {
             super::plan_refs::require_on(&tx, human, &original, gate, Some(client))?;
         }
         save_epoch(&tx, &mut i, epoch)?;
@@ -6463,7 +6464,7 @@ mod tests {
                 plan,
             )
         };
-        let original = store.plan_ref_original(100, &parent.id).unwrap();
+        let original = store.plan_ref_original(100, &parent.id).unwrap().unwrap();
         assert!(original.starts_with("conversation:"), "{original}");
         // Admitted before the gate existed; its exact retry is never refused.
         assert!(request("before", None).unwrap().2);
@@ -6507,7 +6508,10 @@ mod tests {
         assert_eq!(history.len(), 1, "{history:?}");
         assert_eq!(history[0]["request_id"], "fresh");
         // The attributed handoff answers the same human original.
-        assert_eq!(store.plan_ref_original(100, &child.id).unwrap(), original);
+        assert_eq!(
+            store.plan_ref_original(100, &child.id).unwrap(),
+            Some(original.clone())
+        );
         // The table is append-only.
         let conn = store.conn.lock().unwrap();
         assert!(

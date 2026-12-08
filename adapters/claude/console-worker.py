@@ -1115,8 +1115,11 @@ def hooks_settings(state, pool=None, work_record=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
-    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry,
-                      "PreToolUse": plan_ref_entry(state, work_record)},
+    hooks = {"Stop": entry, "UserPromptSubmit": entry}
+    if work_record and work_record.get("root") and work_record.get("command"):
+        # Only where this body keeps a work record: elsewhere launches are not gated.
+        hooks["PreToolUse"] = plan_ref_entry(state, work_record)
+    return {"hooks": hooks,
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}

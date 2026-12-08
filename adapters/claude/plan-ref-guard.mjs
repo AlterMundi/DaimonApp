@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 
 const GUARDED = new Set(['Agent', 'Task', 'Workflow']);
-const EXEMPT = new Set(['Explore', 'claude-code-guide', 'web-fetch', 'statusline-setup']);
+const EXEMPT = new Set(['Explore', 'Plan', 'claude-code-guide', 'web-fetch', 'statusline-setup']);
 const LINE = /^[ \t>*_-]*Plan-Ref:[ \t]*(\S+)/im;
 const FORM = /^(?:[a-z][a-z0-9]{0,11}-[0-9a-f]{8,32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 export const FIX = 'Work launch needs a plan reference: add a first line "Plan-Ref: <item>" (e.g. cg-1a2b3c4d), '

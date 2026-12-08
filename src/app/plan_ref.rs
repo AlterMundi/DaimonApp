@@ -123,12 +123,18 @@ async fn run(record: &crate::interaction::WorkRecordConfig, args: &[&str]) -> Re
     })
 }
 
-fn unavailable(detail: &str) -> anyhow::Error {
+fn unavailable(detail: &str) -> String {
     let line = detail.lines().next().unwrap_or("no detail").trim();
-    refused(format!("Work record unavailable: {line}"))
+    tracing::warn!(
+        detail = line,
+        "Work record unavailable; dispatch not blocked"
+    );
+    line.to_owned()
 }
 
-/// Check one cited reference locally: only an open item admits.
+/// Check one cited reference locally: an open item admits; a closed,
+/// conflicting or unknown one is refused with its fix. An unreadable record
+/// never blocks work: the well-formed reference is accepted and logged.
 async fn validate(
     record: &crate::interaction::WorkRecordConfig,
     reference: &str,
@@ -139,9 +145,13 @@ async fn validate(
             "Plan reference {reference:?} is not an item alias: pass plan_ref (e.g. cg-1a2b3c4d) or agreement:\"<what we agreed>\" to record it now."
         )));
     }
-    let outcome = run(record, &["ref", reference])
-        .await
-        .map_err(|error| unavailable(&error.to_string()))?;
+    let outcome = match run(record, &["ref", reference]).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            unavailable(&error.to_string());
+            return Ok(reference.to_owned());
+        }
+    };
     match outcome.code {
         Some(0) => Ok(serde_json::from_str::<Value>(&outcome.stdout)
             .ok()
@@ -156,21 +166,23 @@ async fn validate(
         Some(2) => Err(refused(format!(
             "Plan reference {reference} is unknown in this work record: pass an existing plan_ref or agreement:\"<what we agreed>\" to record it now."
         ))),
-        _ => Err(unavailable(if outcome.stderr.is_empty() {
-            "the record could not be read"
-        } else {
-            &outcome.stderr
-        })),
+        _ => {
+            unavailable(&outcome.stderr);
+            Ok(reference.to_owned())
+        }
     }
 }
 
-/// Record the agreement as a new open item and cite it.
+/// Record the agreement as an open item and cite it. The item's id derives
+/// from the original and the agreement text, so a retry after a refused
+/// admission cites the same item instead of creating another. None when the
+/// record cannot be written: the dispatch then goes ungated, logged.
 async fn agree(
     shared: &AppShared,
     record: &crate::interaction::WorkRecordConfig,
     agreement: &str,
-    original: Option<&str>,
-) -> Result<String> {
+    original: &str,
+) -> Result<Option<String>> {
     let agreement = agreement.trim();
     if agreement.is_empty()
         || agreement.chars().count() > MAX_AGREEMENT_CHARS
@@ -180,21 +192,48 @@ async fn agree(
             "agreement must be one line of 1-{MAX_AGREEMENT_CHARS} characters naming what we agreed, or pass plan_ref (e.g. cg-1a2b3c4d)."
         )));
     }
-    let actor = super::session_goal::daimon_name(shared);
-    let mut args = vec!["--actor", actor.as_str(), "new", agreement];
-    if let Some(original) = original {
-        args.extend(["--origin", original]);
+    let item = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("work-record-agreement:{original}:{agreement}").as_bytes(),
+    )
+    .to_string();
+    let existing = match run(record, &["ref", &item]).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            unavailable(&error.to_string());
+            return Ok(None);
+        }
+    };
+    if matches!(existing.code, Some(0 | 3 | 4)) {
+        return Ok(serde_json::from_str::<Value>(&existing.stdout)
+            .ok()
+            .and_then(|view| view["alias"].as_str().map(str::to_owned))
+            .or(Some(item)));
     }
-    let outcome = run(record, &args)
-        .await
-        .map_err(|error| unavailable(&error.to_string()))?;
-    match (outcome.code, outcome.stdout.split_whitespace().next()) {
-        (Some(0), Some(alias)) if well_formed(alias) => Ok(alias.to_owned()),
-        _ => Err(unavailable(if outcome.stderr.is_empty() {
-            "the agreement was not recorded"
-        } else {
-            &outcome.stderr
-        })),
+    let actor = super::session_goal::daimon_name(shared);
+    let args = [
+        "new",
+        "--actor",
+        actor.as_str(),
+        "--item-id",
+        item.as_str(),
+        "--origin",
+        original,
+        "--",
+        agreement,
+    ];
+    match run(record, &args).await {
+        Ok(outcome) => match (outcome.code, outcome.stdout.split_whitespace().next()) {
+            (Some(0), Some(alias)) if well_formed(alias) => Ok(Some(alias.to_owned())),
+            _ => {
+                unavailable(&outcome.stderr);
+                Ok(None)
+            }
+        },
+        Err(error) => {
+            unavailable(&error.to_string());
+            Ok(None)
+        }
     }
 }
 
@@ -211,9 +250,12 @@ pub(super) async fn gate(
     let Some(record) = configured(shared) else {
         return Ok(None);
     };
-    if let Some(original) = original
-        && shared.store.plan_ref_recorded(human, original)?.is_some()
-    {
+    // A turn that answers no single human original (an internal Gateway
+    // turn) is not gated: the gate is about agreements with a human.
+    let Some(original) = original else {
+        return Ok(None);
+    };
+    if shared.store.plan_ref_recorded(human, original)?.is_some() {
         return Ok(Some(PlanGate {
             operation,
             supplied: None,
@@ -222,7 +264,11 @@ pub(super) async fn gate(
     let supplied = if let Some(reference) = arg.plan_ref.as_deref() {
         Some(validate(record, reference).await?)
     } else if let Some(agreement) = arg.agreement.as_deref() {
-        Some(agree(shared, record, agreement, original).await?)
+        match agree(shared, record, agreement, original).await? {
+            Some(alias) => Some(alias),
+            // The record cannot take the agreement now: do not block work.
+            None => return Ok(None),
+        }
     } else {
         None
     };
@@ -245,16 +291,39 @@ pub(super) async fn require(
     let Some(gate) = gate(shared, human, original, arg, operation).await? else {
         return Ok(());
     };
-    match original {
-        Some(original) => {
-            shared
-                .store
-                .plan_ref_require(human, original, &gate, request_id)?;
-        }
-        None if gate.supplied.is_none() => return Err(refused(PLAN_REF_REQUIRED)),
-        None => {}
+    if let Some(original) = original {
+        shared
+            .store
+            .plan_ref_require(human, original, &gate, request_id)?;
     }
     Ok(())
+}
+
+/// The human original an instruction answers; a lookup failure is logged and
+/// leaves the dispatch ungated rather than refusing work on a store hiccup.
+pub(super) fn original_of(shared: &AppShared, human: i64, instruction: &str) -> Option<String> {
+    match shared.store.plan_ref_original(human, instruction) {
+        Ok(original) => original,
+        Err(error) => {
+            tracing::warn!(%error, "Plan reference original unavailable; dispatch not gated");
+            None
+        }
+    }
+}
+
+/// Log a goal line set under an original with no recorded reference.
+pub(super) fn note_unreferenced(shared: &AppShared, human: i64, instruction: &str) {
+    if configured(shared).is_some()
+        && let Some(original) = original_of(shared, human, instruction)
+        && shared
+            .store
+            .plan_ref_recorded(human, &original)
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        tracing::info!(original, "Goal line set without a plan reference");
+    }
 }
 
 /// The human original named by an `input_ref` argument.
@@ -281,14 +350,14 @@ pub(super) fn turn_original(
         .flatten()
         .is_some()
     {
-        return store.plan_ref_original(human, &request.native_turn).ok();
+        return original_of(shared, human, &request.native_turn);
     }
     if let Some(input) = store
         .interaction_dependency_inputs(request.local_turn, human)
         .ok()
         .and_then(|inputs| inputs.into_iter().find(|i| i.target == key))
     {
-        return store.plan_ref_original(human, &input.id).ok();
+        return original_of(shared, human, &input.id);
     }
     if request.harness.is_portable() {
         return store

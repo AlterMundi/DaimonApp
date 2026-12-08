@@ -24,6 +24,7 @@ items = json.load(open(path)) if os.path.exists(path) else {}
 command = [a for a in args if not a.startswith("--")]
 if "ref" in args:
     alias = args[args.index("ref") + 1].lower()
+    alias = items.get("by-id:" + alias, alias)
     if alias not in items:
         sys.stderr.write("work_record: unknown item\n")
         sys.exit(2)
@@ -34,6 +35,8 @@ if "ref" in args:
 if "new" in args:
     alias = "cg-%08x" % (0xbeef0000 + len(items))
     items[alias] = "open"
+    if "--item-id" in args:
+        items["by-id:" + args[args.index("--item-id") + 1]] = alias
     json.dump(items, open(path, "w"))
     print(alias, "00000000-0000-0000-0000-00000000beef")
     sys.exit(0)
@@ -244,18 +247,27 @@ async fn refused_references_name_their_reason() {
     // The malformed reference never reached the tool.
     assert_eq!(record.calls().len(), 3);
     assert!(record.recorded("telegram:3").is_none());
-    // No record: refused with the tool's own diagnostic.
+    // An unreadable record never blocks work: the well-formed reference is
+    // accepted (and the failure logged).
     std::fs::rename(record.dir.join("record"), record.dir.join("moved")).unwrap();
-    let line = refusal(
-        record
-            .require(Some("telegram:3"), json!({"plan_ref":"cg-1a2b3c4d"}))
-            .await,
-    );
+    record
+        .require(Some("telegram:3"), json!({"plan_ref":"cg-1a2b3c4d"}))
+        .await
+        .unwrap();
     assert_eq!(
-        line,
-        "Work record unavailable: work_record: no work record at the given root"
+        record.recorded("telegram:3").as_deref(),
+        Some("cg-1a2b3c4d")
     );
-    assert!(record.recorded("telegram:3").is_none());
+    // An agreement that cannot be recorded leaves the dispatch ungated.
+    record
+        .require(Some("telegram:8"), json!({"agreement":"Something new"}))
+        .await
+        .unwrap();
+    assert!(record.recorded("telegram:8").is_none());
+    // A turn answering no single human original is never gated or queried.
+    let before = record.calls().len();
+    record.require(None, json!({})).await.unwrap();
+    assert_eq!(record.calls().len(), before);
 }
 
 #[cfg(unix)]
@@ -276,11 +288,13 @@ async fn agreement_records_a_new_item_in_the_same_call() {
     let created = record.recorded("telegram:4").unwrap();
     assert!(created.starts_with("cg-beef"), "{created}");
     let calls = record.calls();
-    assert_eq!(calls.len(), 1);
-    let call = &calls[0];
-    let new = call.iter().position(|a| a == "new").unwrap();
+    // One existence check of the derived item id, then its creation.
+    assert_eq!(calls.len(), 2);
+    let call = &calls[1];
+    assert!(call.iter().any(|a| a == "new"));
+    let title = call.iter().position(|a| a == "--").unwrap();
     assert_eq!(
-        call[new + 1],
+        call[title + 1],
         "Gate fresh work dispatch on a plan reference"
     );
     let origin = call.iter().position(|a| a == "--origin").unwrap();
@@ -288,7 +302,44 @@ async fn agreement_records_a_new_item_in_the_same_call() {
     assert!(call.iter().any(|a| a == "--actor"));
     // The created item is open in the record and inherited from now on.
     record.require(Some("telegram:4"), json!({})).await.unwrap();
-    assert_eq!(record.calls().len(), 1);
+    assert_eq!(record.calls().len(), 2);
+    // A retry of the same agreement whose admission failed cites the same
+    // item instead of creating another.
+    let arg = PlanArg {
+        plan_ref: None,
+        agreement: Some("Retry me".into()),
+    };
+    let first = gate(
+        &record.app.shared,
+        HUMAN,
+        Some("telegram:6"),
+        &arg,
+        "session_request",
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .supplied;
+    let second = gate(
+        &record.app.shared,
+        HUMAN,
+        Some("telegram:6"),
+        &arg,
+        "session_request",
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .supplied;
+    assert_eq!(first, second);
+    assert_eq!(
+        record
+            .calls()
+            .iter()
+            .filter(|c| c.iter().any(|a| a == "new"))
+            .count(),
+        2
+    );
     // Bounded: at most 200 characters, one line.
     for agreement in ["x".repeat(201), "two\nlines".into(), "  ".into()] {
         let line = refusal(
@@ -298,7 +349,14 @@ async fn agreement_records_a_new_item_in_the_same_call() {
         );
         assert!(line.contains("agreement must be one line"), "{line}");
     }
-    assert_eq!(record.calls().len(), 1);
+    assert_eq!(
+        record
+            .calls()
+            .iter()
+            .filter(|c| c.iter().any(|a| a == "new"))
+            .count(),
+        2
+    );
 }
 
 #[cfg(unix)]
