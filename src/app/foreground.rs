@@ -601,11 +601,17 @@ impl WorkerProgress {
         }
     }
 
-    /// End drafting and wait, briefly, for a send already in flight.
+    /// End drafting and wait for a send already in flight. Best effort: after
+    /// a bounded wait the task is left detached and may still land one send.
     async fn settle(mut self) {
         self.ended.cancel();
         let task = std::mem::replace(&mut self._task, tokio::spawn(async {}));
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+        if tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("A Claude draft send was still in flight when the turn settled");
+        }
     }
 
     /// A goal continuation began: no further drafts in this turn.
@@ -789,6 +795,23 @@ async fn a_goal_continuation_ends_drafts_for_the_rest_of_the_turn() {
         true,
     );
     assert_eq!(sent.try_recv().unwrap().0, 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn settling_waits_for_the_draft_task_to_finish() {
+    let (drafts, _updates) = tokio::sync::watch::channel(String::new());
+    let mut progress = WorkerProgress::detached(drafts, String::new(), None);
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ended, done) = (progress.ended.clone(), finished.clone());
+    progress._task = tokio::spawn(async move {
+        ended.cancelled().await;
+        // A send in flight when the turn ends still completes first.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    progress.settle().await;
+    assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[cfg(test)]
@@ -3842,7 +3865,10 @@ pub(super) async fn recover_resident_turn(
     outcome["residentAttempt"] = json!(selected.attempt);
     outcome["residentSchema"] = json!(schema);
     outcome["residentOutputCursor"] = json!(output.cursor());
-    drop(progress);
+    // No draft or progress message may land after the final reply.
+    if let Some(progress) = progress.take() {
+        progress.settle().await;
+    }
     let artifact_job = if outcome["phase"] == "completed" && cfg.artifact_store.is_some() {
         selected.output_anchor.as_ref().and_then(|anchor| {
             match super::artifact_outputs::reopen_routed_output(anchor) {
