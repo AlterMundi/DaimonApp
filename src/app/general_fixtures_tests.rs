@@ -50,6 +50,37 @@ native = first["resume"]["sessionId"] if first.get("resume") else first["freshNa
 print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
                       **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
 assert json.loads(sys.stdin.readline())["committed"] is True
+# A queued controller script runs once, in the first turn that finds it.
+script_path = os.path.join(state, "script.json")
+script = json.load(open(script_path)) if os.path.exists(script_path) else None
+if isinstance(script, dict):
+    script = script["calls"] if script["when"] in first["text"] else None
+if script is not None:
+    import re
+    os.remove(script_path)
+    memo = {}
+    review = re.search(r'"after_review":\{"arguments":\{"return_id":"([^"]+)","revision":"([^"]+)"', first["text"])
+    if review:
+        memo["RETURN"], memo["REVISION"] = review.group(1), review.group(2)
+    for call, (operation, arguments) in enumerate(script, 1):
+        text = json.dumps(arguments)
+        for k, v in memo.items():
+            text = text.replace("$" + k, v)
+        print(json.dumps(dict(ids, type="controller_call", nativeSessionId=native, callId=call,
+                              operation=operation, arguments=json.loads(text))), flush=True)
+        reply = json.loads(sys.stdin.readline())
+        with open(os.path.join(state, "replies.jsonl"), "a") as f:
+            f.write(json.dumps(dict(operation=operation, success=reply["success"], text=reply["text"])) + "\n")
+        try:
+            body = json.loads(reply["text"])
+        except Exception:
+            body = None
+        if isinstance(body, dict) and body.get("inputs"):
+            first_input = body["inputs"][0]
+            if "instruction" in first_input:
+                memo["PARENT"] = first_input["instruction"]
+            if "input_ref" in first_input:
+                memo["INPUT"] = str(first_input["input_ref"])
 while os.path.exists(os.path.join(state, "hang")):
     time.sleep(0.05)
 while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
@@ -833,4 +864,285 @@ async fn switching_the_general_back_to_codex_keeps_heartbeat_on_codex() {
     assert_eq!(deliveries(&app, entry), claude_receipts);
     assert_eq!(fixture.starts().len(), 2);
     let _ = message;
+}
+
+// --- Coordination powers of a Claude-served general (#1409) ---
+
+impl Fixture {
+    fn script(&self, calls: Value) {
+        std::fs::write(self.path("script.json"), calls.to_string()).unwrap();
+    }
+
+    fn replies(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.path("replies.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn with_work_topic(mut self) -> Self {
+        self.config.interaction.as_mut().unwrap().targets =
+            serde_json::from_value(json!([{"name":"work","topic_id":5}])).unwrap();
+        self
+    }
+}
+
+fn reply_named<'a>(replies: &'a [Value], operation: &str) -> Vec<&'a Value> {
+    replies
+        .iter()
+        .filter(|r| r["operation"] == operation)
+        .collect()
+}
+
+fn body(reply: &Value) -> Value {
+    serde_json::from_str(reply["text"].as_str().unwrap()).unwrap_or(Value::Null)
+}
+
+/// The controller operations the general uses to coordinate, from a direct
+/// human turn of a Claude-served general: the same powers as on Codex.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_human_turn_keeps_its_coordination_powers() {
+    let fixture = Fixture::new(false, false).with_work_topic();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(work, "codex-work")
+        .unwrap();
+    fixture.script(json!([
+        ["coordination_inputs", {}],
+        ["session_request", {"parent_instruction":"$PARENT","request_id":"review-1",
+            "selector":"t5","text":"Please review the plan"}],
+        ["goal_inspect", {"selector":"general"}],
+        ["candidates", {"mode":"inventory","selectors":[]}]
+    ]));
+    let id = human_original(&app, entry, "Coordinate the plan with the work topic").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 4, "{replies:#?}");
+    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
+    // As on Codex: a direct original has no routed instruction in this turn,
+    // so coordination_inputs is empty and session_request names dispatch.
+    let inputs = body(reply_named(&replies, "coordination_inputs")[0]);
+    assert_eq!(inputs["inputs"], json!([]), "{inputs}");
+    let request = body(reply_named(&replies, "session_request")[0]);
+    assert_eq!(request["kind"], "session_request_rejected", "{request}");
+    assert!(
+        request["general"].as_str().unwrap().contains("dispatch"),
+        "{request}"
+    );
+    // The goal selector "general" resolves to the integrating entry.
+    let inspected = body(reply_named(&replies, "goal_inspect")[0]);
+    assert_eq!(inspected["kind"], "goal_inspection", "{inspected}");
+    assert_eq!(inspected["target"], json!(entry), "{inspected}");
+    assert_eq!(
+        body(reply_named(&replies, "candidates")[0])["kind"],
+        "observer_candidate_inventory"
+    );
+}
+
+/// The same operations from a Claude turn that continues a general original
+/// Codex refused at its usage limit (Claude standing in for Codex).
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_quota_continuation_keeps_the_general_coordination_powers() {
+    let mut fixture = Fixture::new(false, false).with_work_topic();
+    fixture.config.interaction.as_mut().unwrap().general_harness = None;
+    // The retained Codex thread keeps its native goal while Claude stands in;
+    // goal RPCs are thread metadata and need no Codex usage.
+    fixture.config.codex.binary = codex_goal_fixture(&fixture.state);
+    // Keep the host's own Codex history out of this fixture.
+    fixture.config.codex.auto_attach_latest_history = false;
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let store = &app.shared.store;
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(entry, HUMAN).unwrap();
+    app.ensure_session(work, HUMAN).unwrap();
+    store
+        .set_session_codex_thread(entry, "codex-general")
+        .unwrap();
+    store.set_session_codex_thread(work, "codex-work").unwrap();
+    let binding = store
+        .interaction_presentation_list(HUMAN, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = uuid::Uuid::now_v7().to_string();
+    store
+        .conversation_input_capture(HUMAN, entry, &binding, &id, "Ask the work topic to review")
+        .unwrap();
+    let session = store.get_session(entry).unwrap().unwrap();
+    let refused = store
+        .record_turn_started(
+            session.id,
+            &TurnRequest {
+                session_key: entry,
+                from_user_id: HUMAN,
+                prompt: "Ask the work topic to review".into(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            },
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE turns SET status='failed',completed_at=datetime('now'),native_thread_id='codex-general',
+               execution_harness='codex' WHERE id=?1",
+            [refused],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='accepted',local_turn=?2 WHERE id=?1",
+            rusqlite::params![id, refused],
+        )
+        .unwrap();
+    }
+    let reset = Utc::now().timestamp() + 3600;
+    assert!(
+        store
+            .general_quota_refusal_record(refused, HUMAN, "codex-general", "codex-turn", reset)
+            .unwrap()
+    );
+    store
+        .provider_fallback_activate(
+            entry,
+            HUMAN,
+            crate::execution::Harness::Codex,
+            crate::execution::Harness::Claude,
+            "codex_usage_limit",
+            reset,
+            true,
+        )
+        .unwrap();
+    provider_fallback::sync(&app.shared).unwrap();
+    assert!(
+        store
+            .general_quota_refusal_claim(refused, "claude")
+            .unwrap()
+    );
+    fixture.script(json!([
+        ["inputs", {}],
+        ["coordination_inputs", {}],
+        ["session_request", {"parent_instruction":"$PARENT","request_id":"review-1",
+            "selector":"t5","text":"Please review the plan"}],
+        ["session_goal", {"action":"status"}],
+        ["session_goal", {"action":"clear"}],
+        ["session_goal", {"action":"status"}],
+        ["goal_inspect", {"selector":"general"}],
+        ["candidates", {"mode":"inventory","selectors":[]}]
+    ]));
+    let refusal = store.general_quota_refusal(refused).unwrap().unwrap();
+    general::deliver_quota(&app, &refusal, entry).await.unwrap();
+    let replies = wait_for("the scripted controller replies", || {
+        let replies = fixture.replies();
+        (replies.len() == 8).then_some(replies)
+    })
+    .await;
+    assert!(
+        replies.iter().all(|r| r["success"] == true
+            && !matches!(
+                body(r)["kind"].as_str(),
+                Some("session_request_unavailable" | "goal_rejected")
+            )),
+        "{replies:#?}"
+    );
+    let inputs = body(reply_named(&replies, "inputs")[0]);
+    assert_eq!(inputs["inputs"][0]["input_ref"], json!(id), "{inputs}");
+    assert_eq!(
+        body(reply_named(&replies, "coordination_inputs")[0])["inputs"],
+        json!([])
+    );
+    let request = body(reply_named(&replies, "session_request")[0]);
+    assert_eq!(request["kind"], "session_request_rejected", "{request}");
+    // The goal the human asked to clear is the Codex thread's goal.
+    let goals: Vec<Value> = reply_named(&replies, "session_goal")
+        .into_iter()
+        .map(body)
+        .collect();
+    assert_eq!(goals[0]["harness"], "codex", "{goals:#?}");
+    assert_eq!(
+        goals[0]["goal"]["objective"], "Finish the review loop",
+        "{goals:#?}"
+    );
+    assert_eq!(goals[1]["cleared"], true, "{goals:#?}");
+    assert_eq!(goals[2]["goal"], Value::Null, "{goals:#?}");
+    let inspected = body(reply_named(&replies, "goal_inspect")[0]);
+    assert_eq!(inspected["kind"], "goal_inspection", "{inspected}");
+    assert_ne!(inspected["availability"], "unsupported", "{inspected}");
+}
+
+/// A stdio Codex app server that keeps one native goal of `codex-general`
+/// in a file and answers goal reads and clears; nothing else.
+fn codex_goal_fixture(state: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let goal = state.join("codex-goal.json");
+    std::fs::write(
+        &goal,
+        json!({"threadId":"codex-general","objective":"Finish the review loop","status":"active",
+            "tokenBudget":null,"tokensUsed":0,"timeUsedSeconds":0,"createdAt":1,"updatedAt":1})
+        .to_string(),
+    )
+    .unwrap();
+    let path = state.join("codex");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+goal_path = {goal:?}
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request.get("method")
+    goal = json.load(open(goal_path)) if os.path.exists(goal_path) else None
+    if method == "thread/goal/get":
+        result = dict(goal=goal)
+    elif method == "thread/goal/snapshot":
+        result = dict(goal=goal, revision="rev-" + ("set" if goal else "none"))
+    elif method == "thread/goal/clear":
+        if goal:
+            os.remove(goal_path)
+        result = dict(cleared=goal is not None)
+    else:
+        result = dict()
+    print(json.dumps(dict(id=request["id"], result=result)), flush=True)
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+/// A heartbeat batch delivered to a Claude-served general is reviewed through
+/// heartbeat_source and heartbeat_reported, as on Codex.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_reviews_its_heartbeat_batch() {
+    let fixture = Fixture::new(true, false);
+    fixture.script(json!({"when":"heartbeat_attention","calls":[
+        ["heartbeat_reported", {"return_id":"$RETURN","revision":"$REVISION"}]
+    ]}));
+    heartbeat_mailbox_journey(&fixture, None).await;
+    let replies = wait_for("the heartbeat review", || {
+        let replies = fixture.replies();
+        (!replies.is_empty()).then_some(replies)
+    })
+    .await;
+    assert!(
+        replies.iter().all(|r| r["success"] == true),
+        "{replies:#?} {}",
+        fixture.starts()[1]["text"]
+    );
+    assert_eq!(body(&replies[0])["reviewed"], true, "{replies:#?}");
 }

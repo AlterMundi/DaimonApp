@@ -212,6 +212,40 @@ fn project_shadow_capability() -> Value {
     }, "description":"Read or stage a durable shadow link from this owned topic to an exact Git commit and its retained sources. Work kinds: decision, dependency and next_action. Only select_recovery opts the exact revision into the next cold startup. No Git changes or dispatch."})
 }
 
+fn rebound(
+    request: &crate::execution::ToolInvocation,
+    native_session: String,
+) -> crate::execution::ToolInvocation {
+    crate::execution::ToolInvocation {
+        local_turn: request.local_turn,
+        harness: request.harness,
+        native_session,
+        native_turn: request.native_turn.clone(),
+        tool: request.tool.clone(),
+        namespace: request.namespace.clone(),
+        arguments: request.arguments.clone(),
+    }
+}
+
+/// A portable controller call from the Claude-served general's own turn: a
+/// human original, a duty delivery or a quota continuation. Those turns are
+/// never routed instructions, so they coordinate as the Codex general does.
+fn general_controller_turn(
+    shared: &AppShared,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+    request: &crate::execution::ToolInvocation,
+) -> Result<bool> {
+    Ok(cfg.entry() == key
+        && cfg.human_id == human
+        && cfg.general_claude(key).is_some()
+        && shared
+            .store
+            .interaction_instruction(&request.native_turn, human)?
+            .is_none())
+}
+
 pub(super) fn tool_call(
     app: App,
     key: SessionKey,
@@ -230,20 +264,36 @@ pub(super) fn tool_call(
             if cfg.human_id!=human || (cfg.target(key.thread_id)!=Some(key) && cfg.entry()!=key) || cfg.chat_id!=key.chat_id || request.namespace.is_some() || request.tool!="interaction_controller" || request.arguments.to_string().len()>20000 || closed.is_cancelled(){bail!("Unsupported local session tool");}
             let portable_list = |local, request_id: Option<&str>| app.shared.store.routed_portable_session_requests(
                 key,human,&request.native_session,&request.native_turn,local,request_id);
+            // A turn of the Claude-served general (a human original, a duty
+            // delivery or a quota continuation) is not a routed instruction:
+            // it coordinates as the Codex general does, from its own exact
+            // controller execution and the instructions accepted in this turn.
+            let general_turn = match portable_local {
+                Some(_) => general_controller_turn(&app.shared, &cfg, key, human, &request)?,
+                None => false,
+            };
+            if general_turn {
+                super::observer::tool_owner_for_turn(&app.shared, key, human, &request)?;
+            }
+            // The general's binding identity (fresh anchor or retained Codex
+            // thread) owns its coordination receipts on either harness.
+            let (portable_local, request) = if general_turn {
+                let binding = app.shared.store.get_session(key)?
+                    .and_then(|session| session.codex_thread_id)
+                    .context("The integrating entry has no retained binding identity")?;
+                (None, rebound(&request, binding))
+            } else {
+                let native = request.native_session.clone();
+                (portable_local, rebound(&request, native))
+            };
             if let Some(local) = portable_local {
-                // A quota continuation carries a Codex original that has no
-                // attributed instruction of this turn; it is routed by dispatch.
-                if let Some(original)=app.shared.store.general_quota_continuation_original(key,human,local)? {
-                    return Ok(json!({"kind":"session_request_unavailable","input_ref":original,
-                        "reason":"This turn continues a Codex original refused at its usage limit. Route that original with dispatch (input_ref above); session requests are not available from this turn."}));
-                }
                 let original = app.shared.store.interaction_source(&request.native_turn,human)?;
                 // Keep the selected SDK catalog in the native session's scope.
                 // This source cannot authorize any operation in that catalog.
                 anyhow::ensure!(app.shared.store.routed_telegram_forward(&original)?.is_none(),
                     "Forwarded Telegram context has no controller authority");
                 portable_list(local, Some(""))?;
-            } else {
+            } else if !general_turn {
                 let owned=app.shared.store.interaction_observation(key,human)?.context("Caller ownership unavailable")?;
                 if !owned.execution.matches(request.harness,&request.native_session){bail!("Caller native binding changed");}
             }
@@ -591,8 +641,12 @@ pub(super) fn tool_call(
                     // parent. Caller-selected text never becomes human authorship.
                     let current_parent=active_inputs()?.iter().any(|i|i.id==args.parent_instruction);
                     if !current_parent {
-                        return Ok(json!({"kind":"session_request_rejected","admitted":false,
-                            "reason":"The selected original has no accepted receipt in this native turn. Read coordination_inputs and select the current original."}));
+                        let mut rejected=json!({"kind":"session_request_rejected","admitted":false,
+                            "reason":"The selected original has no accepted receipt in this native turn. Read coordination_inputs and select the current original."});
+                        if cfg.entry()==key {
+                            rejected["general"]=json!("The general conversation routes a direct human original with dispatch (input_ref from inputs); session_request continues an attributed handoff listed by coordination_inputs.");
+                        }
+                        return Ok(rejected);
                     }
                     if attributed_return && !goal_call {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,

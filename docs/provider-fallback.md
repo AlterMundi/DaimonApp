@@ -96,13 +96,23 @@ provider quota. When Codex serves it (`general_harness` omitted or
    maintenance hold or an open turn-failure circuit is never continued.
    From that Claude continuation turn the integrator's controller reads and
    dispatches the refused web original (the still-accepted conversation input
-   of the refused Codex turn) exactly as the Codex entry would have; session
-   requests from that turn name the original to dispatch instead.
+   of the refused Codex turn) exactly as the Codex entry would have.
 3. **Codex-bound inputs wait.** While Claude stands in, a routed input that
    targets the general on its Codex execution (for example a session result)
    stays queued instead of reaching the exhausted Codex; the ordinary queue
    recovery delivers it once Codex serves the general again.
-4. **Return.** At the reset the entry returns to its Codex thread like a
+4. **Coordination while Claude stands in.** Every Claude turn of the general
+   (a human original, a duty delivery or a quota continuation) keeps the
+   Codex general's controller: `coordination_inputs`, `session_request`,
+   `session_requests` and `session_goal` answer from the turn's exact
+   controller execution and the general's binding identity, as on Codex. A
+   direct original is routed with `dispatch`; `session_request` continues an
+   attributed handoff. The general's goal stays its Codex thread's native goal
+   (thread metadata needs no Codex usage): Telegram `/goal`, `session_goal`,
+   `goal_inspect` (selector `general`) and `goal_prepare` read and change it.
+   A heartbeat batch is reviewed (`heartbeat_reported`) inside the Claude
+   delivery turn that carries it, before that turn settles its receipt.
+5. **Return.** At the reset the entry returns to its Codex thread like a
    topic (no running turn, queued Claude delivery or portable original), and
    the next Codex turn carries the seed of what Claude did meanwhile.
 

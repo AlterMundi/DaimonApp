@@ -248,25 +248,6 @@ impl Store {
         original_on(&conn, key, human, native, reference, channel, false)
     }
 
-    /// The original continued by this Claude quota-continuation turn of the
-    /// general, if it is one.
-    pub(crate) fn general_quota_continuation_original(
-        &self,
-        key: SessionKey,
-        human: i64,
-        local: i64,
-    ) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(super::general_quota::quota_continuation_input_on(
-            &conn,
-            local,
-            key,
-            human,
-            &self.instance_id,
-        )?
-        .map(|input| input.id))
-    }
-
     pub(crate) fn interaction_portable_entry_source(
         &self,
         key: SessionKey,

@@ -5010,6 +5010,7 @@ mod tests {
             "native-1",
             &selected.id,
             packet["evidence"]["revision"].as_str().unwrap(),
+            None,
         )
         .unwrap();
         s.heartbeat_native_terminal(local, "report-physical", "completed")
@@ -5182,7 +5183,7 @@ mod tests {
             0
         );
         assert!(
-            s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision)
+            s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision, None)
                 .is_err()
         );
         let local = turn(&s, &entry, "");
@@ -5190,16 +5191,32 @@ mod tests {
         s.workflow_native_submitting(&selected.id).unwrap();
         s.heartbeat_native_started(local, "heartbeat-batch-physical")
             .unwrap();
+        // Before the receipt settles, only the delivery turn itself reviews it.
+        assert!(
+            s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision, None)
+                .is_err()
+        );
+        assert!(
+            s.heartbeat_reported(
+                100,
+                entry.key,
+                "native-1",
+                &selected.id,
+                revision,
+                Some(local + 1)
+            )
+            .is_err()
+        );
         s.workflow_native_outcome(&selected.id, "accepted", Some("heartbeat-batch-physical"))
             .unwrap();
         assert!(super::native_visible_on(&s.conn.lock().unwrap(), local).unwrap());
         assert!(
-            s.heartbeat_reported(101, entry.key, "native-1", &selected.id, revision)
+            s.heartbeat_reported(101, entry.key, "native-1", &selected.id, revision, None)
                 .is_err()
         );
-        s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision)
+        s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision, None)
             .unwrap();
-        s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision)
+        s.heartbeat_reported(100, entry.key, "native-1", &selected.id, revision, None)
             .unwrap();
         s.heartbeat_native_terminal(local, "heartbeat-batch-physical", "completed")
             .unwrap();
