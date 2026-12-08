@@ -313,7 +313,7 @@ pub(in crate::store) fn load_return(
 /// the current epoch instead of staying retired until an owner reconfigures it.
 /// Work admitted before the Stop is never resubmitted: re-arming waits while any
 /// execution is owned or stopping, or any return is reserved, submitting,
-/// accepted or uncertain. Global and lane pauses are unchanged.
+/// uncertain, or accepted without a recorded review. Global and lane pauses are unchanged.
 fn rearm_after_stop_on(conn: &Connection, p: &mut Parent) -> Result<bool> {
     let current = super::super::stopping::admission_epoch_on(conn, p.entry)?;
     if current == p.epoch
@@ -321,10 +321,9 @@ fn rearm_after_stop_on(conn: &Connection, p: &mut Parent) -> Result<bool> {
         || super::super::maintenance_writer_held_on(conn, p.entry)?
         || executions::unresolved_on(conn, p.human, p.entry)?
         || p.native_returns.iter().any(|r| {
-            matches!(
-                r.phase.as_str(),
-                "reserved" | "submitting" | "accepted" | "uncertain"
-            )
+            // An accepted batch already recorded as reviewed is settled work.
+            matches!(r.phase.as_str(), "reserved" | "submitting" | "uncertain")
+                || r.phase == "accepted" && r.reported_revision.is_none()
         })
     {
         return Ok(false);
@@ -1871,11 +1870,11 @@ mod inbox_tests {
 
     #[test]
     fn a_released_stop_never_rearms_over_in_flight_or_rebound_work() {
-        for case in ["uncertain", "rebound", "paused"] {
+        for case in ["uncertain", "accepted", "reviewed", "rebound", "paused"] {
             let (_file, store, entry, source) = setup();
             let session = store.get_session(entry).unwrap().unwrap().id;
             let generation = match case {
-                "uncertain" => {
+                "uncertain" | "accepted" | "reviewed" => {
                     let check = store.heartbeat_begin_check(100, entry).unwrap().unwrap();
                     let selected = selection(&store, entry, &source);
                     store
@@ -1887,7 +1886,15 @@ mod inbox_tests {
                         .unwrap();
                     let conn = store.conn.lock().unwrap();
                     let mut parent = load(&conn, 100, session).unwrap().unwrap();
-                    parent.native_returns[0].phase = "uncertain".into();
+                    parent.native_returns[0].phase = if case == "uncertain" {
+                        "uncertain"
+                    } else {
+                        "accepted"
+                    }
+                    .into();
+                    if case == "reviewed" {
+                        parent.native_returns[0].reported_revision = Some("reviewed".into());
+                    }
                     save(&conn, &parent).unwrap();
                     None
                 }
@@ -1908,7 +1915,10 @@ mod inbox_tests {
             let conn = store.conn.lock().unwrap();
             let parent = load(&conn, 100, session).unwrap().unwrap();
             drop(conn);
-            if case == "paused" {
+            if case == "reviewed" {
+                // An accepted batch already reviewed is settled and does not hold re-arming.
+                assert_eq!(parent.epoch, released);
+            } else if case == "paused" {
                 // Re-arming follows the epoch but keeps the owner's pause.
                 assert_eq!(parent.epoch, released);
                 assert!(store.heartbeat_begin_check(100, entry).unwrap().is_none());

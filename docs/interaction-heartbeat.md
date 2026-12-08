@@ -139,7 +139,8 @@ A Stop advances the human's admission epoch and retires the producer's binding
 while it fences the entry. Once that Stop is released or resumed, the next check
 adopts the current epoch when the same session, native thread and entry binding
 still own the entry, no maintenance writer holds it, no execution is owned or
-stopping and no return is reserved, submitting, accepted or uncertain. Otherwise
+stopping and no return is reserved, submitting, uncertain, or accepted without a
+recorded review. Otherwise
 the producer stays `binding_retired` until an owner reconfigures it. Status shows
 the last adoption as `producer.rearmed_after_stop` (previous and adopted epoch,
 time). Re-arming keeps global and lane pauses and never resubmits earlier work.
