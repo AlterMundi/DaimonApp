@@ -3,6 +3,7 @@
 //! needed: 0 open, 3 closed, 4 conflict, 2 unknown, 5 no record.
 use super::super::tests::cold_interaction_config;
 use super::*;
+use crate::store::PLAN_REF_REQUIRED;
 use serde_json::json;
 use std::path::PathBuf;
 

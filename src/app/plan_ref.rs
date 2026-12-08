@@ -7,7 +7,7 @@
 //! original dispatch, cancels, arbiter consultations and internal recovery are
 //! never gated. Without a configured record the gate is off.
 use super::*;
-use crate::store::{PLAN_REF_REQUIRED, PlanGate, PlanRefRefused};
+use crate::store::{PlanGate, PlanRefRefused};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 

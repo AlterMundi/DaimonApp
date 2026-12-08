@@ -110,9 +110,10 @@ mod plan_refs;
 mod routing;
 mod session_requests;
 mod team_board;
+#[cfg(test)]
+pub(crate) use plan_refs::PLAN_REF_REQUIRED;
 pub(crate) use plan_refs::{
-    PLAN_REF_REQUIRED, PlanGate, PlanRefRefused, reference_key as plan_original_key,
-    source_key as plan_source_key,
+    PlanGate, PlanRefRefused, reference_key as plan_original_key, source_key as plan_source_key,
 };
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
