@@ -13,6 +13,13 @@ bounded backoff; Gateway deduplicates by source, so a retry after a lost
 acknowledgement cannot publish twice. A reply longer than one console output
 is sent whole, as ordered parts with their own derived sources.
 
+Repetition guard: when Gateway answers a post with `loop_stop` (the topic
+kept sending the same reply, see docs/repetition-guard.md), the reply is
+retained there but not published, and the forwarder stops this console's
+loop natively: its interrupt key while Claude works, then `/goal clear`. It
+reports what the transcript confirmed through `topics loop-stop`. Nothing
+else is typed and nothing outside this console is touched.
+
 With the account pool file as a sixth argument it also records every typed
 provider refusal in the transcript for the slot the console runs on, also
 while no Gateway turn is collecting (a native goal or a queued reply that
@@ -134,14 +141,113 @@ def part_sources(source, count):
 
 
 def post(gateway, config, chat, thread, source, text):
-    """True only when Gateway's owner control accepted the output."""
+    """(accepted, Gateway's reply): accepted only when the owner control took the output."""
     body = base64.b64encode(text.encode()).decode()
     try:
         result = subprocess.run([gateway, "--control", config, "topics", "console-output",
                                  chat, thread, source, body], capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
+        return False, {}
+    try:
+        reply = json.loads(result.stdout or b"{}")
+    except ValueError:
+        reply = {}
+    return result.returncode == 0, reply if isinstance(reply, dict) else {}
+
+
+# The native stop of a looping console (repetition guard).
+LOOP_STOP_ATTEMPTS = 3
+INTERRUPT_WAIT_SECONDS = 10
+CLEAR_WAIT_SECONDS = 15
+
+
+def load_console():
+    spec = importlib.util.spec_from_file_location("claude_console_worker", Path(__file__).with_name("console-worker.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def goal_cleared_after(path, offset):
+    """Whether the transcript recorded a cleared native goal after `offset`."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            raw = stream.read(4 * 1024 * 1024)
+    except OSError:
         return False
-    return result.returncode == 0
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        status = row.get("attachment") if isinstance(row, dict) else None
+        if (isinstance(status, dict) and row.get("type") == "attachment" and not row.get("isSidechain")
+                and status.get("type") == "goal_status" and status.get("sentinel") is True
+                and status.get("met") is True and not status.get("failed")):
+            return True
+    return False
+
+
+def stop_native_goal(state, console=None, clock=time.monotonic, sleep=time.sleep):
+    """Interrupt this console if it is working, then type /goal clear.
+
+    Returns "cleared" when the transcript confirms it, "busy" when a Gateway
+    turn owns the console (its own stop path applies), else "uncertain".
+    """
+    if (state / "turn-active").exists():
+        return "busy"
+    console = console or load_console().Console(state.name)
+    if not console.server_alive():
+        return "uncertain"
+    path = transcript(state)
+    offset = path.stat().st_size if path and path.exists() else 0
+    if console.working():
+        console.key("Escape")
+        deadline = clock() + INTERRUPT_WAIT_SECONDS
+        while console.working() and clock() < deadline:
+            sleep(.3)
+    console.command("/goal clear")
+    deadline = clock() + CLEAR_WAIT_SECONDS
+    while clock() < deadline:
+        if path and goal_cleared_after(path, offset):
+            return "cleared"
+        sleep(.5)
+    return "uncertain"
+
+
+def report_stop(gateway, config, chat, thread, trip, phase):
+    try:
+        subprocess.run([gateway, "--control", config, "topics", "loop-stop", chat, thread, trip, phase],
+                       capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def handle_loop_stop(state, reply, chat, thread, gateway, config, stopper=None, reporter=None):
+    """Stop the loop Gateway named, at most LOOP_STOP_ATTEMPTS times per episode."""
+    trip = (reply.get("loop_stop") or {}).get("trip") if isinstance(reply.get("loop_stop"), dict) else None
+    if not isinstance(trip, str):
+        return None
+    record = state / "loop-stop"
+    try:
+        done = json.loads(record.read_text())
+    except (FileNotFoundError, ValueError):
+        done = {}
+    if done.get("trip") != trip:
+        done = {"trip": trip, "attempts": 0, "phase": None}
+    if done["phase"] == "cleared" or done["attempts"] >= LOOP_STOP_ATTEMPTS:
+        return done["phase"]
+    done["attempts"] += 1
+    stopper, reporter = stopper or stop_native_goal, reporter or report_stop
+    try:
+        phase = stopper(state)
+    except Exception:  # noqa: BLE001 - the guard never stops forwarding
+        phase = "uncertain"
+    done["phase"] = phase
+    record.write_text(json.dumps(done))
+    reporter(gateway, config, chat, thread, trip, phase)
+    return phase
 
 
 def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
@@ -189,7 +295,11 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             sources = part_sources(row["uuid"], len(parts))
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
             for index in range(done, len(parts)):
-                if not send(gateway, config, chat, thread, sources[index], parts[index]):
+                result = send(gateway, config, chat, thread, sources[index], parts[index])
+                accepted, reply = result if isinstance(result, tuple) else (result, {})
+                if accepted and reply.get("loop_stop"):
+                    handle_loop_stop(state, reply, chat, thread, gateway, config)
+                if not accepted:
                     # Keep this reply and everything after it for the next pass.
                     cursor.update(offset=start, pending=row["uuid"], done=index)
                     save_state(cursor_file, cursor)

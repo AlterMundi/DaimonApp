@@ -4,17 +4,103 @@
   console-hook.py EVENTS [HUMAN_WAITING_MARKER]
 
 It appends each hook event to the console event log (EVENTS, inside the
-console state directory). On Stop, with a marker path, it also runs the
-human-waiting guard's Stop side (human-waiting-hook.py, docs/human-waiting.md):
-while a queued human original waits, or while the session holds its own goal,
-a native /goal continuation ends with continue:false. It never blocks a Stop
-and never fails the turn.
+console state directory). On Stop it runs two guards, in this order:
+
+1. The repetition guard's velocity breaker (docs/repetition-guard.md): when
+   the console keeps relaunching itself with nobody writing (more than
+   VELOCITY_CONTINUATIONS replies in a row, each less than VELOCITY_SECONDS
+   after the previous one, no human prompt between them) the next
+   continuation ends with continue:false. It reads only the tail of this
+   session's transcript.
+2. With a marker path, the human-waiting guard's Stop side
+   (human-waiting-hook.py, docs/human-waiting.md): while a queued human
+   original waits, or while the session holds its own goal, a native /goal
+   continuation ends with continue:false.
+
+A native /goal is then paused, not cleared; the next human prompt resumes
+it. It never blocks a Stop and never fails the turn.
 """
 import importlib.util
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
+
+VELOCITY_CONTINUATIONS = 5
+VELOCITY_SECONDS = 20
+TAIL_BYTES = 512 * 1024
+REFUSAL = ("Repetition guard: this session kept relaunching itself every few seconds with nobody "
+           "writing, so the automatic continuation was stopped. A new message resumes it.")
+
+
+def _at(row):
+    try:
+        return datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _human_prompt(row):
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+        return False
+    content = (row.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    return isinstance(content, list) and any(
+        isinstance(item, dict) and item.get("type") == "text" for item in content)
+
+
+def _reply(row):
+    message = row.get("message") or {}
+    return (row.get("type") == "assistant" and not row.get("isSidechain")
+            and message.get("stop_reason") == "end_turn")
+
+
+def fast_continuations(rows):
+    """Replies in a row since the last human prompt, each < VELOCITY_SECONDS apart, minus one."""
+    times = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if _human_prompt(row):
+            times = []
+        elif _reply(row) and _at(row) is not None:
+            times.append(_at(row))
+    fast = 0
+    for earlier, later in zip(reversed(times[:-1]), reversed(times)):
+        if later - earlier >= VELOCITY_SECONDS:
+            break
+        fast += 1
+    return fast
+
+
+def tail_rows(path, limit=TAIL_BYTES):
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - limit))
+            raw = stream.read()
+    except (OSError, TypeError):
+        return []
+    lines = raw.splitlines()
+    if size > limit:
+        lines = lines[1:]
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def velocity(event):
+    """The velocity breaker's answer, or None."""
+    if fast_continuations(tail_rows(event.get("transcript_path"))) > VELOCITY_CONTINUATIONS:
+        return {"continue": False, "stopReason": REFUSAL}
+    return None
 
 
 def guard():
@@ -25,10 +111,13 @@ def guard():
     return module
 
 
-def decide(event, events, marker):
+def decide(event, events=None, marker=None):
     """The hook's JSON answer, or None to let Claude Code decide alone."""
-    if event.get("hook_event_name") != "Stop" or not marker:
+    if event.get("hook_event_name") != "Stop":
         return None
+    answer = velocity(event)
+    if answer or not marker:
+        return answer
     module = guard()
     state = {"marker": marker, "dir": str(Path(events).parent)}
     decision = module.stop_decision(event, state)
@@ -45,16 +134,18 @@ def main(argv=sys.argv, stdin=sys.stdin, stdout=sys.stdout):
         event = {}
     answer = None
     try:
+        answer = decide(event, argv[1], argv[2] if len(argv) > 2 else None)
+    except Exception:  # noqa: BLE001 - a hook never fails the console's turn
+        answer = None
+    try:
         keep = {k: event.get(k) for k in ("hook_event_name", "session_id", "stop_hook_active")}
+        if answer and answer.get("stopReason") == REFUSAL:
+            keep["repetition_guard"] = "velocity"
         fd = os.open(argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as log:
             log.write(json.dumps(keep) + "\n")
     except Exception:  # noqa: BLE001 - a hook never fails the console's turn
         pass
-    try:
-        answer = decide(event, argv[1], argv[2] if len(argv) > 2 else None)
-    except Exception:  # noqa: BLE001 - a hook never fails the console's turn
-        answer = None
     if answer:
         stdout.write(json.dumps(answer))
     return 0

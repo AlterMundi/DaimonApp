@@ -138,6 +138,99 @@ impl Default for SupervisionConfig {
     }
 }
 
+/// Repetition guard: a topic whose replies keep repeating has its loops
+/// stopped, its further repeats held back and the human told once.
+/// See docs/repetition-guard.md. Thresholds default to the values Nicolás
+/// asked for on 2026-12-08.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepetitionGuardConfig {
+    #[serde(default = "original_delivery_enabled")]
+    pub enabled: bool,
+    /// K: near-identical replies in a row (no human message between them).
+    #[serde(default = "repetition_consecutive")]
+    pub consecutive: usize,
+    /// Near-identical replies in a row while the human keeps writing.
+    #[serde(default = "repetition_consecutive_with_human")]
+    pub consecutive_with_human: usize,
+    /// Similarity (5-gram Jaccard) at which two replies are the same reply.
+    #[serde(default = "repetition_threshold")]
+    pub threshold: f64,
+    /// M: more replies than this within W minutes, no human message, ...
+    #[serde(default = "repetition_rate_replies")]
+    pub rate_replies: usize,
+    /// W, in minutes.
+    #[serde(default = "repetition_rate_minutes")]
+    pub rate_window_minutes: i64,
+    /// ... and every pair at least this similar.
+    #[serde(default = "repetition_rate_threshold")]
+    pub rate_threshold: f64,
+    /// Velocity: more than this many automatic replies in a row ...
+    #[serde(default = "repetition_velocity_continuations")]
+    pub velocity_continuations: usize,
+    /// ... each less than this many seconds after the previous one.
+    #[serde(default = "repetition_velocity_seconds")]
+    pub velocity_seconds: i64,
+}
+
+fn repetition_velocity_continuations() -> usize {
+    5
+}
+fn repetition_velocity_seconds() -> i64 {
+    20
+}
+
+fn repetition_consecutive() -> usize {
+    3
+}
+fn repetition_consecutive_with_human() -> usize {
+    5
+}
+fn repetition_threshold() -> f64 {
+    0.85
+}
+fn repetition_rate_replies() -> usize {
+    6
+}
+fn repetition_rate_minutes() -> i64 {
+    10
+}
+fn repetition_rate_threshold() -> f64 {
+    0.7
+}
+
+impl Default for RepetitionGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: original_delivery_enabled(),
+            consecutive: repetition_consecutive(),
+            consecutive_with_human: repetition_consecutive_with_human(),
+            threshold: repetition_threshold(),
+            rate_replies: repetition_rate_replies(),
+            rate_window_minutes: repetition_rate_minutes(),
+            rate_threshold: repetition_rate_threshold(),
+            velocity_continuations: repetition_velocity_continuations(),
+            velocity_seconds: repetition_velocity_seconds(),
+        }
+    }
+}
+
+impl RepetitionGuardConfig {
+    pub(crate) fn policy(&self) -> crate::repetition::Policy {
+        crate::repetition::Policy {
+            consecutive: self.consecutive,
+            consecutive_with_human: self.consecutive_with_human,
+            threshold: self.threshold,
+            rate_replies: self.rate_replies,
+            rate_window_seconds: self.rate_window_minutes.saturating_mul(60),
+            rate_threshold: self.rate_threshold,
+            velocity_continuations: self.velocity_continuations,
+            velocity_seconds: self.velocity_seconds,
+            ..crate::repetition::Policy::default()
+        }
+    }
+}
+
 impl Default for OriginalDeliveryConfig {
     fn default() -> Self {
         Self {
@@ -220,6 +313,9 @@ pub struct InteractionConfig {
     /// Silence supervision and failure-storm circuit.
     #[serde(default)]
     pub supervision: SupervisionConfig,
+    /// Stop a topic that keeps sending the same reply. See docs/repetition-guard.md.
+    #[serde(default)]
+    pub repetition_guard: RepetitionGuardConfig,
     /// Retired. Accepted so existing profiles still load, and ignored: every
     /// handoff starts its work in the receiving topic's first turn.
     #[serde(default, rename = "handoff_acknowledgement_topics")]
@@ -1917,6 +2013,7 @@ mod tests {
             antigravity_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             supervision: Default::default(),
+            repetition_guard: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,

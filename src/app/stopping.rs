@@ -287,6 +287,19 @@ pub(super) async fn command(
             "Console output must be 1-4000 characters"
         );
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        // A console looping outside any Gateway turn: the repeat is retained
+        // but not published, and the console's forwarder is told to stop it.
+        let guard = super::repetition_guard::observe(
+            &app.shared,
+            key,
+            human,
+            &format!("console:{source}"),
+            &text,
+        );
+        if guard.suppress {
+            return Ok(serde_json::json!({"queued": false, "suppressed": true,
+                "loop_stop": guard.open.map(|trip| serde_json::json!({"trip": trip}))}));
+        }
         let queued = app
             .shared
             .store
@@ -295,6 +308,12 @@ pub(super) async fn command(
             super::topic_publications::wake(app.shared.clone(), key);
         }
         return Ok(serde_json::json!({"queued": queued}));
+    }
+    if let Some(selected) = args
+        .strip_prefix("topics ")
+        .filter(|rest| rest.starts_with("repetition") || rest.starts_with("loop-stop "))
+    {
+        return super::repetition_guard::owner_command(app, selected);
     }
     if args == "topics publications" {
         return app.shared.store.topic_publication_inventory(human);

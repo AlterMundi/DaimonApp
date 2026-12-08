@@ -1,0 +1,369 @@
+//! Repetition guard: per-topic memory of outgoing assistant replies and the
+//! durable episodes ("trips") opened when a session keeps sending the same
+//! reply. Detection is `crate::repetition`; the actions that stop the loop
+//! run in `app::repetition_guard`. A suppressed reply is retained here (text
+//! and time) and is never published to Telegram or the web.
+use super::*;
+use crate::config::GoalRecoveryAlerts;
+use crate::repetition::{Policy, Reply};
+use serde_json::{Value, json};
+
+/// Replies kept per topic: enough for the comparison history and the rate
+/// window, bounded so a storm cannot grow the table.
+const KEEP_PER_TOPIC: i64 = 64;
+/// A topic seen for the first time scans only this many recent ingress rows;
+/// later observations scan only the rows after the previous reply's mark,
+/// so the check stays a few milliseconds even on a busy journal.
+const INGRESS_SCAN: i64 = 200;
+
+/// What the guard decided for one observed reply.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RepetitionObservation {
+    /// Do not deliver this reply: it repeats a loop that is being stopped.
+    pub suppress: bool,
+    /// The episode this reply opened, if it opened one.
+    pub opened: Option<String>,
+    /// The open episode of the topic after this observation.
+    pub open: Option<String>,
+}
+
+/// An open episode whose stop actions have not run yet.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RepetitionTrip {
+    pub id: String,
+    pub key: SessionKey,
+    pub human: i64,
+    pub rule: String,
+    pub replies: i64,
+    pub similarity: f64,
+    pub source: String,
+    pub opened_at: i64,
+}
+
+/// The newest human original admitted for this topic (Telegram message in
+/// the topic, or a Conversation input routed to it), as an ingress order id.
+/// The deploy canary's synthetic original is not the human.
+fn human_mark_on(conn: &Connection, key: SessionKey, human: i64) -> Result<i64> {
+    let floor: i64 = conn.query_row(
+        "SELECT COALESCE((SELECT human_mark FROM topic_repetition_replies
+           WHERE chat_id=?1 AND thread_id=?2 ORDER BY id DESC LIMIT 1),
+           (SELECT COALESCE(MAX(id),0)-?3 FROM original_ingress_order))",
+        params![key.chat_id, key.thread_id, INGRESS_SCAN],
+        |r| r.get(0),
+    )?;
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(o.id),?4) FROM original_ingress_order o
+         WHERE o.id>?4 AND (
+           (o.channel='telegram' AND EXISTS(SELECT 1 FROM incoming_updates i
+              WHERE i.update_id=CAST(o.event_id AS INTEGER)
+                AND json_extract(i.payload_json,'$.message.from.id')=?3
+                AND json_extract(i.payload_json,'$.message.chat.id')=?1
+                AND COALESCE(json_extract(i.payload_json,'$.message.message_thread_id'),0)=?2))
+           OR (o.channel='conversation' AND EXISTS(SELECT 1 FROM conversation_inputs c
+              JOIN sessions s ON s.chat_id=?1 AND s.thread_id=?2
+              WHERE c.id=o.event_id AND c.human_id=?3
+                AND COALESCE(json_extract(c.doc,'$.client.surface'),'')<>'deploy-canary'
+                AND (c.session_id=s.id OR json_extract(c.doc,'$.routing.target.thread_id')=?2))))",
+        params![key.chat_id, key.thread_id, human, floor],
+        |r| r.get(0),
+    )?)
+}
+
+fn recent_on(conn: &Connection, key: SessionKey, limit: i64) -> Result<Vec<Reply>> {
+    let mut q = conn.prepare(
+        "SELECT normalized,at,human_mark FROM topic_repetition_replies
+         WHERE chat_id=?1 AND thread_id=?2
+           AND id>(SELECT COALESCE(MAX(resolved_reply),0) FROM topic_repetition_trips
+                   WHERE chat_id=?1 AND thread_id=?2)
+         ORDER BY id DESC LIMIT ?3",
+    )?;
+    let mut rows: Vec<Reply> = q
+        .query_map(params![key.chat_id, key.thread_id, limit], |r| {
+            Ok(Reply {
+                normalized: r.get(0)?,
+                at: r.get(1)?,
+                human_mark: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
+impl Store {
+    pub(super) fn init_repetition_guard(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("store mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS topic_repetition_replies(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
+                   at INTEGER NOT NULL,source TEXT NOT NULL,normalized TEXT NOT NULL,human_mark INTEGER NOT NULL,
+                   suppressed_by TEXT,body TEXT);
+                 CREATE INDEX IF NOT EXISTS topic_repetition_replies_topic
+                   ON topic_repetition_replies(chat_id,thread_id,id);
+                 CREATE TABLE IF NOT EXISTS topic_repetition_trips(
+                   id TEXT PRIMARY KEY,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
+                   human_id INTEGER NOT NULL,rule TEXT NOT NULL,replies INTEGER NOT NULL,
+                   similarity REAL NOT NULL,source TEXT NOT NULL,human_mark INTEGER NOT NULL,
+                   opened_at INTEGER NOT NULL,stop_state TEXT NOT NULL DEFAULT 'pending',
+                   stop_receipt TEXT,native_stop TEXT,suppressed INTEGER NOT NULL DEFAULT 0,
+                   resolved_at INTEGER,resolution TEXT,resolved_reply INTEGER);
+                 CREATE UNIQUE INDEX IF NOT EXISTS topic_repetition_trips_open
+                   ON topic_repetition_trips(chat_id,thread_id) WHERE resolved_at IS NULL;",
+            )?;
+        Ok(())
+    }
+
+    /// Observe one outgoing assistant reply of a topic. The reply is recorded;
+    /// it opens an episode when the topic is looping, and is to be suppressed
+    /// while an open episode sees the same reply again. A new human message
+    /// to the topic ends the episode: human input is always admitted and the
+    /// next reply is delivered.
+    pub(crate) fn repetition_observe(
+        &self,
+        key: SessionKey,
+        human: i64,
+        source: &str,
+        text: &str,
+        policy: &Policy,
+        now: i64,
+    ) -> Result<RepetitionObservation> {
+        let normalized = crate::repetition::normalize(text);
+        if normalized.is_empty() {
+            return Ok(RepetitionObservation::default());
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mark = human_mark_on(&tx, key, human)?;
+        let mut open: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id,human_mark FROM topic_repetition_trips
+                 WHERE chat_id=?1 AND thread_id=?2 AND resolved_at IS NULL",
+                params![key.chat_id, key.thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, trip_mark)) = &open
+            && mark > *trip_mark
+        {
+            tx.execute(
+                "UPDATE topic_repetition_trips SET resolved_at=?2,resolution='human_input',
+                   resolved_reply=(SELECT MAX(id) FROM topic_repetition_replies WHERE chat_id=?3 AND thread_id=?4)
+                 WHERE id=?1",
+                params![id, now, key.chat_id, key.thread_id],
+            )?;
+            open = None;
+        }
+        let history = recent_on(&tx, key, KEEP_PER_TOPIC)?;
+        let mut observation = RepetitionObservation::default();
+        if let Some((id, _)) = &open {
+            let start = history.len().saturating_sub(policy.history.max(1));
+            let earlier: Vec<&Reply> = history[start..].iter().collect();
+            if crate::repetition::near(&normalized, &earlier) >= policy.threshold {
+                observation.suppress = true;
+                observation.open = Some(id.clone());
+                tx.execute(
+                    "UPDATE topic_repetition_trips SET suppressed=suppressed+1 WHERE id=?1",
+                    [id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE topic_repetition_trips SET resolved_at=?2,resolution='distinct_reply',
+                       resolved_reply=(SELECT MAX(id) FROM topic_repetition_replies WHERE chat_id=?3 AND thread_id=?4)
+                     WHERE id=?1",
+                    params![id, now, key.chat_id, key.thread_id],
+                )?;
+            }
+        }
+        let suppressed_by = observation.open.clone();
+        tx.execute(
+            "INSERT INTO topic_repetition_replies(chat_id,thread_id,at,source,normalized,human_mark,suppressed_by,body)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![key.chat_id, key.thread_id, now, source, normalized, mark,
+                    suppressed_by, suppressed_by.as_ref().map(|_| text)],
+        )?;
+        let row = tx.last_insert_rowid();
+        if observation.open.is_none() {
+            let mut replies = history;
+            replies.push(Reply {
+                normalized,
+                at: now,
+                human_mark: mark,
+            });
+            if let Some(verdict) = crate::repetition::evaluate(&replies, policy) {
+                let id = Uuid::now_v7().to_string();
+                tx.execute(
+                    "INSERT INTO topic_repetition_trips(id,chat_id,thread_id,human_id,rule,replies,similarity,source,human_mark,opened_at,suppressed)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1)",
+                    params![id, key.chat_id, key.thread_id, human, verdict.rule.as_str(),
+                            verdict.replies as i64, verdict.similarity, source_class(source), mark, now],
+                )?;
+                tx.execute(
+                    "UPDATE topic_repetition_replies SET suppressed_by=?2,body=?3 WHERE id=?1",
+                    params![row, id, text],
+                )?;
+                observation.suppress = true;
+                observation.opened = Some(id.clone());
+                observation.open = Some(id);
+            }
+        }
+        tx.execute(
+            "DELETE FROM topic_repetition_replies WHERE chat_id=?1 AND thread_id=?2 AND id<=
+               (SELECT id FROM topic_repetition_replies WHERE chat_id=?1 AND thread_id=?2 ORDER BY id DESC LIMIT 1 OFFSET ?3)",
+            params![key.chat_id, key.thread_id, KEEP_PER_TOPIC],
+        )?;
+        tx.commit()?;
+        Ok(observation)
+    }
+
+    /// Whether this routed instruction was the deploy canary's synthetic probe.
+    pub(crate) fn instruction_is_deploy_canary(&self, instruction: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+               JOIN interaction_sources s ON s.id=i.input_id AND s.channel='conversation'
+               JOIN conversation_inputs c ON c.id=s.event_id
+             WHERE i.id=?1 AND json_extract(c.doc,'$.client.surface')='deploy-canary')",
+            [instruction],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Open episodes whose stop actions have not run yet.
+    pub(crate) fn repetition_trips_pending(&self) -> Result<Vec<RepetitionTrip>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT id,chat_id,thread_id,human_id,rule,replies,similarity,source,opened_at
+             FROM topic_repetition_trips WHERE stop_state='pending' ORDER BY opened_at LIMIT 32",
+        )?;
+        Ok(q.query_map([], |r| {
+            Ok(RepetitionTrip {
+                id: r.get(0)?,
+                key: SessionKey {
+                    chat_id: r.get(1)?,
+                    thread_id: r.get(2)?,
+                },
+                human: r.get(3)?,
+                rule: r.get(4)?,
+                replies: r.get(5)?,
+                similarity: r.get(6)?,
+                source: r.get(7)?,
+                opened_at: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Retain what the stop did, post the one notice in the topic and queue
+    /// the Alerts incident, once. Returns whether the notice was queued.
+    pub(crate) fn repetition_trip_stopped(
+        &self,
+        trip: &RepetitionTrip,
+        receipt: &Value,
+        notice: &str,
+        alerts: Option<&GoalRecoveryAlerts>,
+        now: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE topic_repetition_trips SET stop_state='done',stop_receipt=?2
+             WHERE id=?1 AND stop_state='pending'",
+            params![trip.id, receipt.to_string()],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let queued = tx.execute(
+            "INSERT OR IGNORE INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+             SELECT t.id,s.id,?3,'repetition_notice',?4,?5,'ready',''
+             FROM sessions s JOIN turns t ON t.session_id=s.id
+             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND t.from_user_id=?3
+             ORDER BY t.id DESC LIMIT 1",
+            params![trip.key.chat_id, trip.key.thread_id, trip.human,
+                    format!("repetition:{}", trip.id), notice],
+        )? > 0;
+        if let Some(settings) = alerts.filter(|a| a.human_id == trip.human) {
+            let payload = json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
+                "incident_id":format!("repetition-{}", trip.id),"operation_id":format!("repetition-{}", trip.id),
+                "revision":1,"receiving_scope":settings.receiving_scope,"phase":"topic_repetition",
+                "resource_ref":settings.resource_ref,"severity":"warning","problem_code":"session_repetition_loop",
+                "summary":format!("A Gateway topic kept sending the same reply ({} replies, rule {}). Its loops were stopped and further repeats are held back; the paired human was told in that topic.", trip.replies, trip.rule),
+                "action":"Inspect the topic's goal and recent replies. Human messages to the topic are admitted; nothing was replayed.",
+                "source_at":trip.opened_at,"updated_at":now,"processing_state":"open","work_preserved":true});
+            tx.execute(
+                "INSERT OR IGNORE INTO goal_recovery_alert_outbox VALUES(?1,?2,?3,?4,NULL)",
+                params![
+                    settings.producer_id,
+                    format!("repetition-{}", trip.id),
+                    1,
+                    payload.to_string()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(queued)
+    }
+
+    /// The console's own report of the native stop it performed for an episode.
+    pub(crate) fn repetition_native_stop(
+        &self,
+        key: SessionKey,
+        id: &str,
+        phase: &str,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            matches!(phase, "cleared" | "no_goal" | "uncertain" | "busy"),
+            "Unknown native stop phase"
+        );
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE topic_repetition_trips SET native_stop=?4
+             WHERE id=?3 AND chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id, id, phase],
+        )? > 0)
+    }
+
+    /// Recent episodes (open first) for /status and owner inspection.
+    pub(crate) fn repetition_trips(
+        &self,
+        key: Option<SessionKey>,
+        limit: i64,
+    ) -> Result<Vec<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT id,chat_id,thread_id,rule,replies,similarity,source,opened_at,stop_state,
+                    stop_receipt,native_stop,suppressed,resolved_at,resolution
+             FROM topic_repetition_trips
+             WHERE ?1 IS NULL OR (chat_id=?1 AND thread_id=?2)
+             ORDER BY resolved_at IS NOT NULL, opened_at DESC LIMIT ?3",
+        )?;
+        Ok(q.query_map(
+            params![key.map(|k| k.chat_id), key.map(|k| k.thread_id), limit],
+            |r| {
+                let receipt: Option<String> = r.get(9)?;
+                Ok(json!({"id":r.get::<_,String>(0)?,"topic":r.get::<_,i64>(2)?,"chat":r.get::<_,i64>(1)?,
+                    "rule":r.get::<_,String>(3)?,"replies":r.get::<_,i64>(4)?,
+                    "similarity":r.get::<_,f64>(5)?,"source":r.get::<_,String>(6)?,
+                    "opened_at":r.get::<_,i64>(7)?,"stop_state":r.get::<_,String>(8)?,
+                    "stop":receipt.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "native_stop":r.get::<_,Option<String>>(10)?,"suppressed":r.get::<_,i64>(11)?,
+                    "resolved_at":r.get::<_,Option<i64>>(12)?,"resolution":r.get::<_,Option<String>>(13)?}))
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// A bounded class of where a reply came from, never its text.
+fn source_class(source: &str) -> String {
+    source
+        .split(':')
+        .next()
+        .unwrap_or("reply")
+        .chars()
+        .take(32)
+        .collect()
+}
