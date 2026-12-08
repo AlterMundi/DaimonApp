@@ -4898,6 +4898,8 @@ impl Store {
                         }
                     }
                 }
+                // A request not retained by the quota hold returns now.
+                super::session_requests::holds::mark_quota_return_on(&tx, &current.id)?;
 
                 let before_work = matches!(phase, Phase::Rejected | Phase::Uncertain)
                     && outcome["quotaResumeBound"] == true

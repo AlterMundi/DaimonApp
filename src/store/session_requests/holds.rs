@@ -418,22 +418,81 @@ fn target_turn_running_on(conn: &Connection, target: SessionKey) -> Result<bool>
 
 /// An operator decision is structured Gateway evidence. It does not impersonate
 /// an adapter or invent a native turn/result.
+/// Gateway's own result for a request that ended without a helper answer:
+/// origin, status, detail and canonical result id.
+fn gateway_result(
+    request: &SessionRequest,
+) -> Option<(&'static str, &'static str, &'static str, Option<Uuid>)> {
+    if let Some(quota) = &request.quota_return {
+        return Some((
+            "gateway_quota",
+            "provider_quota",
+            "Provider quota reached in the target topic: nothing was answered. Ask again later.",
+            Some(quota.result_id),
+        ));
+    }
+    let hold = request.hold.as_ref()?;
+    match hold.phase {
+        HoldPhase::Expired => Some((
+            "gateway_hold",
+            "hold_expired",
+            "The start condition was still pending when the hold expired.",
+            hold.result_id,
+        )),
+        HoldPhase::Canceled => Some((
+            "gateway_hold",
+            "hold_canceled",
+            "The hold was canceled before native submission.",
+            hold.result_id,
+        )),
+        _ => None,
+    }
+}
+
+/// The target turn of a requested local session failed at its provider's
+/// quota. Record Gateway's own result so the caller is not left waiting and
+/// the arbiter quota is released; the ordinary settled-return pass admits the
+/// result for the caller. A request the quota hold already retained keeps
+/// waiting for its reset instead, because its target moved to the new attempt.
+pub(in crate::store) fn mark_quota_return_on(tx: &Connection, target: &str) -> Result<bool> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT doc FROM interaction_session_requests
+             WHERE target_instruction=?1 AND phase='requested'
+               AND json_type(doc,'$.quota_return') IS NOT 'object'
+               AND coalesce(json_extract(doc,'$.hold.phase'),'released')='released'",
+            [target],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(false) };
+    let mut request: SessionRequest = serde_json::from_str(&raw)?;
+    request.quota_return = Some(QuotaReturn {
+        result_id: Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("gateway-quota:{}:{target}", request.id).as_bytes(),
+        ),
+        settled_at: Utc::now(),
+    });
+    let changed = tx.execute(
+        "UPDATE interaction_session_requests SET doc=?2 WHERE id=?1 AND phase='requested'",
+        params![request.id, serde_json::to_string(&request)?],
+    )?;
+    Ok(changed == 1)
+}
+
 pub(super) fn return_allowed_on(
     conn: &Connection,
     request: &SessionRequest,
     input: &Instruction,
     author: &Value,
 ) -> Result<bool> {
-    let Some(hold) = &request.hold else {
+    let Some((origin, status, _, result)) = gateway_result(request) else {
         return Ok(false);
     };
-    let status = match hold.phase {
-        HoldPhase::Expired => "hold_expired",
-        HoldPhase::Canceled => "hold_canceled",
-        _ => return Ok(false),
-    };
-    if author["result_status"] != status
-        || author["canonical_result"] != json!(hold.result_id)
+    if author["result_origin"] != origin
+        || author["result_status"] != status
+        || author["canonical_result"] != json!(result)
         || request.return_instruction.as_deref() != Some(input.id.as_str())
         || request.caller != input.target
         || input.admission_epoch.as_deref() != Some(request.epoch.as_str())
@@ -533,7 +592,7 @@ impl Store {
                  JOIN interaction_instructions i ON i.id=json_extract(c.doc,'$.return_instruction')
                  JOIN interaction_session_authors a ON a.input_id=i.input_id
                  WHERE c.human_id=?1 AND c.phase='returned'
-                   AND json_extract(a.doc,'$.result_origin')='gateway_hold'
+                   AND json_extract(a.doc,'$.result_origin') IN ('gateway_hold','gateway_quota')
                    AND i.phase='retained_unsent' AND i.instance_id!=?2
                    AND json_extract(i.doc,'$.local_turn') IS NULL
                    AND json_extract(i.doc,'$.native_turn') IS NULL
@@ -571,6 +630,29 @@ impl Store {
         Ok(ready)
     }
 
+    /// A Codex turn failed at the provider's usage limit: settle every
+    /// requested local session it was answering with Gateway's own result.
+    pub(crate) fn session_request_quota_failed(&self, local_turn: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<String> = {
+            let mut query = tx.prepare(
+                "SELECT i.id FROM interaction_instructions i
+                 JOIN interaction_session_requests c ON c.target_instruction=i.id
+                 WHERE json_extract(i.doc,'$.local_turn')=?1 AND c.phase='requested'",
+            )?;
+            query
+                .query_map([local_turn], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut marked = false;
+        for target in targets {
+            marked |= mark_quota_return_on(&tx, &target)?;
+        }
+        tx.commit()?;
+        Ok(marked)
+    }
+
     pub(crate) fn settled_session_holds_to_return(
         &self,
         human: i64,
@@ -580,7 +662,8 @@ impl Store {
         let mut query = conn.prepare(
             "SELECT id FROM interaction_session_requests
              WHERE human_id=?1 AND phase='requested'
-               AND json_extract(doc,'$.hold.phase') IN ('expired','canceled')
+               AND (json_extract(doc,'$.hold.phase') IN ('expired','canceled')
+                 OR json_type(doc,'$.quota_return')='object')
                AND json_extract(doc,'$.return_instruction') IS NULL
              ORDER BY rowid LIMIT ?2",
         )?;
@@ -601,7 +684,8 @@ impl Store {
             .query_row(
                 "SELECT doc FROM interaction_session_requests
              WHERE human_id=?1 AND id=?2 AND phase='requested'
-               AND json_extract(doc,'$.hold.phase') IN ('expired','canceled')
+               AND (json_extract(doc,'$.hold.phase') IN ('expired','canceled')
+                 OR json_type(doc,'$.quota_return')='object')
                AND json_extract(doc,'$.return_instruction') IS NULL",
                 params![human, id],
                 |row| row.get(0),
@@ -630,19 +714,15 @@ fn persist_hold_return_on(
     {
         return Ok(None);
     }
-    let hold = request.hold.as_ref().context("Missing terminal hold")?;
-    let result = hold.result_id.context("Missing terminal hold result")?;
-    let (status, detail) = match hold.phase {
-        HoldPhase::Expired => (
-            "hold_expired",
-            "The start condition was still pending when the hold expired.",
-        ),
-        HoldPhase::Canceled => (
-            "hold_canceled",
-            "The hold was canceled before native submission.",
-        ),
-        _ => return Ok(None),
+    let Some((origin, status, detail, result)) = gateway_result(request) else {
+        anyhow::ensure!(request.hold.is_some(), "Missing terminal hold");
+        return Ok(None);
     };
+    let result = result.context("Missing terminal hold result")?;
+    let cancellation = request
+        .hold
+        .as_ref()
+        .and_then(|hold| hold.cancellation_original.clone());
     let child = instruction_on(tx, &request.target_instruction, human)?;
     let route = local_portable_route(Some(config), request.caller)?;
     let source = SourceInput {
@@ -670,13 +750,13 @@ fn persist_hold_return_on(
         route,
         &request.epoch,
     )?;
-    anyhow::ensure!(fresh, "Hold result source already exists");
+    anyhow::ensure!(fresh, "Gateway result source already exists");
     save_epoch(tx, &mut input, &request.epoch)?;
     let author = json!({
-        "kind":"session_result","result_origin":"gateway_hold","result_status":status,
+        "kind":"session_result","result_origin":origin,"result_status":status,
         "session":child.target,"parent_instruction":request.parent_instruction,
         "local_request":request.id,"canonical_result":result,"authorized_human":human,
-        "cancellation_original":hold.cancellation_original
+        "cancellation_original":cancellation
     });
     if route.is_some() {
         crate::interaction::portable_handoff_packet(&input, &author)?;
