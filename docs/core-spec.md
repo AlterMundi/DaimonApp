@@ -379,8 +379,9 @@ step's pull request and checked live after the canary.
 4. **Shadow read model.** The core's event stream is written beside the
    existing store by a separate, best-effort writer that can never fail or
    abort a live transaction (own tables; a checker compares, nothing reads).
-5. **Feature moves**, one pull request each, ordered by incident cost and
-   independence:
+5. **Feature moves**, one pull request each. First, delete the
+   Codex-versus-portable duplicate paths (§7.1); then, ordered by incident cost
+   and independence:
    1. goal as a per-session object + session-scoped controller (F6);
    2. heartbeat on events/propose (F1, F2);
    3. stop and maintenance as holds (F4);
@@ -400,7 +401,38 @@ step's pull request and checked live after the canary.
    release keeps the previous release able to read the database (rollback),
    and old tables are dropped only one release after nothing reads them.
 
-**Measures of progress:** lines deleted per step; `Harness::` branches outside
+### 7.1 Size budgets (acceptance)
+
+The present size is not justified by what Gateway does: about 186,900 lines of
+Rust in `src/` plus 23,200 in adapters. The target is the smallest code that
+keeps the external behaviour. Budgets are acceptance criteria, counted as
+non-blank, non-comment lines of non-test code (tests are counted and reported
+separately, not budgeted):
+
+| Part | Budget | Today (approximate) |
+|---|---:|---:|
+| Core (§3, §4 contract, §4.2 controller, delivery loop, store) | ≤ ~10,000 | ~29,700 core candidates, spread over Codex and portable copies |
+| Each adapter, including the reference | ≤ ~1,500 | Claude 16,500 (three modes); Codex 9,600 in process; ACP 4,400; Muse 1,300; Antigravity 600 |
+| Each module | ≤ ~3,000, and a stated budget in its pull request | heartbeat 11,500; routing 20,000; Matrix/Tribe 12,200; publications 11,800 |
+| All modules together | ≤ ~30,000 | ~150,000 |
+
+A part that exceeds its budget is not accepted as moved; the step must cut it
+or argue in its pull request, for the reviewer, why the budget is wrong.
+
+**Every step reduces the total.** `scripts/size_budget.py` (part of step 1)
+reports lines per part and the repository total; CI prints it on every pull
+request and each release record keeps it. Steps 1 and 2 add the core and the
+reference adapter beside the old code, capped by their budgets; they are the
+only additions. From step 3 on, every step is net negative in total lines, or
+it is not merged.
+
+**Duplicates go first.** The first deletions remove the Codex-versus-portable
+duplicate paths (§1.2 fact 1): once Codex runs behind the adapter contract
+(step 3), each feature keeps one path and the Codex-specific copy
+(`codex_thread_id` joins, `Harness::Codex` branches, in-process special cases)
+is deleted before any other feature move starts.
+
+**Measures of progress:** total lines per release against §7.1; lines deleted per step; `Harness::` branches outside
 adapters (target: zero); `admission_epoch_on` calls (target: zero); incidents per
 class.
 
@@ -426,3 +458,5 @@ Open questions for approval:
    or the fixture backend only?
 4. Should static target lists remain as owner overrides after step 5.6, or be
    removed?
+5. Are the size budgets (§7.1) right, and may steps 1-2 add lines before
+   every later step must reduce them?
