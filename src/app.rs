@@ -166,6 +166,7 @@ struct AppShared {
     controller_leases: StdMutex<HashMap<String, controller::Lease>>,
     pending_goal_controls: Mutex<HashMap<String, goals::PendingGoalControl>>,
     pending_icon_pickers: Mutex<HashMap<String, icons::PendingIconPicker>>,
+    draft_stops: foreground::DraftStops,
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
     routing_runs: StdMutex<HashMap<SessionKey, routing::Run>>,
@@ -599,6 +600,7 @@ impl App {
                 controller_leases: StdMutex::new(HashMap::new()),
                 pending_goal_controls: Mutex::new(HashMap::new()),
                 pending_icon_pickers: Mutex::new(HashMap::new()),
+                draft_stops: Default::default(),
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
                 routing_runs: StdMutex::new(HashMap::new()),
@@ -846,6 +848,17 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        if let Some(stop) = &update.stopped_message_generation {
+            // Drafts go only to the paired human's private chat. A stop ends
+            // that live preview; the native turn and its reply continue.
+            if stop.chat.id > 0 && stop.chat.kind == "private" {
+                let thread = stop.message_thread_id.unwrap_or(0);
+                if !self.shared.draft_stops.stop(stop.chat.id, thread) {
+                    tracing::debug!("A draft stop arrived for no active draft");
+                }
+            }
+            return Ok(());
+        }
         if update.message_reaction.is_some() {
             // Receipt only: no inferred topic, ACL grant, native input or reply.
             // Telegram may deliver already queued events after capture is disabled.
