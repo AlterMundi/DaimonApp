@@ -53,9 +53,18 @@ for example `ai003`.
   - the tokens the next answered request had to send or cache again;
   - the day's total and their share;
   - moves by reason.
-- **Idle slots.** `account-pool.py refresh-idle POOL` runs one minimal
-  Claude Code request in each slot whose login expires within three hours.
-  Claude Code refreshes its own login. Only the expiry time is read.
+- **Idle slots.** `account-pool.py refresh-idle POOL`, run by a user timer
+  every two minutes, keeps slots used only through the seat proxy logged in.
+  - It acts only when a slot's login expires within five minutes, or has
+    expired: Claude Code refreshes a login only inside that window.
+  - It then runs one minimal haiku request in that slot, with no hooks, no
+    tools and no MCP servers, and Claude Code refreshes its own login first.
+  - The cost is one tiny request per idle slot per token lifetime (hours).
+    Slots that consoles use are refreshed by their own work and are skipped.
+  - Only the expiry time is read. A slot with no readable login is reported
+    as `no_login` and left alone.
+  - The proxy skips a token only in its last minute.
+  - Exit 1 means a due slot stayed unrefreshed.
 - **Usage observations.** The SDK worker forwards each provider
   `rate_limit_event`: window, status, utilization and reset. A resident
   console's status line reports the same windows on every refresh; with a

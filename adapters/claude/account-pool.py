@@ -1003,7 +1003,10 @@ def limit_waste(pool, day=None, *, roots=(), threshold=0.05):
             "overThreshold": share > threshold, "threshold": threshold, "moves": moves}
 
 
-REFRESH_MARGIN = 3 * 3600
+# Claude Code refreshes a login only within five minutes of its expiry (or
+# after it); earlier it reports the refresh as not needed. Run this often
+# (every two minutes) and act only inside that window.
+REFRESH_DUE = 5 * 60
 
 
 def token_expiry(directory):
@@ -1016,14 +1019,16 @@ def token_expiry(directory):
     return expires / 1000 if type(expires) in (int, float) else None
 
 
-def refresh_idle(pool, *, margin=REFRESH_MARGIN, now=None, run=subprocess.run, home=None):
+def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=None):
     """Keep idle slots' logins fresh with Claude Code itself.
 
     Bodies served by the seat proxy never run Claude Code in a slot, so a slot
     they alone use would let its access token lapse. For each slot whose token
-    expires within `margin`, run one minimal Claude Code request in that slot's
-    configuration directory; Claude Code refreshes its own login first, under
-    its own lock. The proxy and this command never refresh a token themselves.
+    expires within `due` seconds (or has expired), run one minimal Claude Code
+    request in that slot's configuration directory, with no hooks and no MCP
+    servers; Claude Code refreshes its own login first, under its own lock.
+    The proxy and this command never refresh a token themselves. A slot with
+    no readable login is reported and left alone.
     """
     now = time.time() if now is None else now
     home = home or str(Path.home())
@@ -1033,19 +1038,23 @@ def refresh_idle(pool, *, margin=REFRESH_MARGIN, now=None, run=subprocess.run, h
         if not directory or not eligible(account, int(now), False):
             continue
         before = token_expiry(directory)
-        if before is not None and before - now > margin:
-            results.append({"slot": account["slot"], "action": "fresh"})
+        if before is None:
+            results.append({"slot": account["slot"], "action": "no_login"})
+            continue
+        if before - now > due:
+            results.append({"slot": account["slot"], "action": "not_due"})
             continue
         env = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": directory,
                "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         try:
             run([pool["binary"], "-p", "Reply with the single word: ok", "--model", "haiku",
-                 "--max-turns", "1", "--no-session-persistence", "--tools", ""],
+                 "--max-turns", "1", "--no-session-persistence", "--tools", "",
+                 "--strict-mcp-config", "--settings", '{"disableAllHooks":true}'],
                 env=env, cwd=home, capture_output=True, timeout=120, check=False)
         except (OSError, subprocess.TimeoutExpired):
             pass
         after = token_expiry(directory)
-        results.append({"slot": account["slot"], "action": "refreshed" if after and after - now > margin
+        results.append({"slot": account["slot"], "action": "refreshed" if after and after - now > due
                         else "still_expiring"})
     return {"slots": results}
 

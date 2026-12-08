@@ -202,27 +202,32 @@ class BrokerTest(unittest.TestCase):
             self.assertNotIn("PRIVATE-TEXT", json.dumps(result))
             self.assertNotIn("@", json.dumps(result))
 
-    def test_refresh_idle_runs_claude_only_in_slots_about_to_expire(self):
+    def test_refresh_idle_runs_claude_only_inside_the_cli_refresh_window(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
             now = time.time()
-            def login(index, hours):
+            names = [a["slot"] for a in slots.pool["accounts"]]
+            def login(index, seconds):
                 path = Path(slots.pool["accounts"][index]["configurationDirectory"]) / ".credentials.json"
                 private_write(path, json.dumps({"claudeAiOauth": {"accessToken": "never-read",
-                                                                  "expiresAt": int((now + hours * 3600) * 1000)}}).encode())
-            login(0, 8)
-            login(1, 1)
-            login(2, 1)
+                                                                  "expiresAt": int((now + seconds) * 1000)}}).encode())
+            login(0, 3 * 3600)   # hours away: the CLI would answer "not needed"
+            login(1, 120)        # inside the CLI's five-minute window
             calls = []
             def run(argv, env, **kwargs):
-                calls.append(env["CLAUDE_CONFIG_DIR"])
-                if env["CLAUDE_CONFIG_DIR"] == slots.pool["accounts"][1]["configurationDirectory"]:
-                    login(1, 8)  # Claude Code refreshed its own login.
+                calls.append(argv)
+                # Model of the installed CLI: it refreshes only within five minutes of expiry.
+                directory = env["CLAUDE_CONFIG_DIR"]
+                index = next(i for i, a in enumerate(slots.pool["accounts"]) if a["configurationDirectory"] == directory)
+                left = pooler.token_expiry(directory) - now
+                if left <= 300:
+                    login(index, 8 * 3600)
             result = pooler.refresh_idle(slots.pool, now=now, run=run, home=directory)
             actions = {s["slot"]: s["action"] for s in result["slots"]}
-            names = [a["slot"] for a in slots.pool["accounts"]]
-            self.assertEqual(actions, {names[0]: "fresh", names[1]: "refreshed", names[2]: "still_expiring"})
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(actions, {names[0]: "not_due", names[1]: "refreshed", names[2]: "no_login"})
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--strict-mcp-config", calls[0])
+            self.assertIn('{"disableAllHooks":true}', calls[0])
             self.assertNotIn("never-read", json.dumps(result))
 
     def write_pool(self, slots):

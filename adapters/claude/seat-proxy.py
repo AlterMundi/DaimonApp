@@ -24,8 +24,8 @@ Anthropic API. The response streams back unchanged.
 - Idle slots: nothing on the body refreshes a seat token. Each slot's token is
   refreshed by Claude Code running in that slot on the pool host; keep the
   pool host's periodic slot use (or report --verify) so idle seats stay live.
-- A slot whose token expires within ten minutes is skipped for new requests;
-  its own Claude Code refreshes it. The proxy never refreshes a token itself,
+- A slot whose token expires within a minute is skipped for that request;
+  Claude Code in the slot (or refresh-idle) renews it from five minutes out. The proxy never refreshes a token itself,
   so it never races a slot's own refresh.
 - Inference only: POST /v1/messages and /v1/messages/count_tokens. Every
   other endpoint is refused, so no body can reach account state (files,
@@ -73,7 +73,8 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "transfer-encoding", "upgrade", "host", "authorization", "x-api-key", "content-length",
        "accept-encoding"}
 WINDOW_PREFIX = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
-EXPIRY_MARGIN = 600
+# Skip a token only in its last minute; refresh-idle renews it from five minutes out.
+EXPIRY_MARGIN = 60
 LOGIN_BACKOFF = 600
 LENGTH = re.compile(r"[0-9]{1,10}")
 # Only model inference crosses the proxy. A seat's credential has account
