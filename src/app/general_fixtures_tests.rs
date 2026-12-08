@@ -783,10 +783,19 @@ async fn claude_general_takes_a_tribu_original_once_as_attributed_input() {
     assert_eq!(deliveries(&restarted, entry).len(), 1);
 }
 
+/// Boxed: the owner command future is large for a default test stack.
 async fn presentation(app: &App, args: &str) -> Value {
-    stopping::command(app, HUMAN, &format!("presentation {args}"), None)
-        .await
-        .unwrap()
+    presentation_result(app, args).await.unwrap()
+}
+
+async fn presentation_result(app: &App, args: &str) -> anyhow::Result<Value> {
+    Box::pin(stopping::command(
+        app,
+        HUMAN,
+        &format!("presentation {args}"),
+        None,
+    ))
+    .await
 }
 
 /// The Live voice hears the Claude-served general: its completed answers to
@@ -842,14 +851,9 @@ async fn claude_general_answers_reach_the_live_voice_in_completion_order() {
         full
     );
     assert!(
-        stopping::command(
-            &app,
-            HUMAN,
-            &format!("presentation part {source} {} 0", "0".repeat(64)),
-            None
-        )
-        .await
-        .is_err()
+        presentation_result(&app, &format!("part {source} {} 0", "0".repeat(64)))
+            .await
+            .is_err()
     );
 
     // Without the lane the page is the native/delivery page it always was.
