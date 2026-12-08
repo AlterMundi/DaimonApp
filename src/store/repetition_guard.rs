@@ -139,6 +139,46 @@ fn human_turn_on(conn: &Connection, turn: i64, human: i64) -> Result<bool> {
     )?)
 }
 
+/// Why a completed turn ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnOrigin {
+    /// It answered a genuine human input: a fresh streak starts with it.
+    Human,
+    /// The session continued by itself: a goal round, a quota or rollout
+    /// continuation, or a native turn no admitted input started.
+    SelfContinuation,
+    /// It answered distinct work from elsewhere (another topic's request or
+    /// result, a relay, a deploy probe). Neutral: neither counts nor resets.
+    External,
+}
+
+/// Inputs that continue the session's own work rather than bring new work.
+const SELF_CHANNELS: [&str; 3] = [
+    super::gateway_goals::GOAL_CHANNEL,
+    "local-quota-recovery",
+    super::rollout_continuation::ROLLOUT_CHANNEL,
+];
+
+pub(crate) fn turn_origin_on(conn: &Connection, turn: i64, human: i64) -> Result<TurnOrigin> {
+    if human_turn_on(conn, turn, human)? {
+        return Ok(TurnOrigin::Human);
+    }
+    let channel: Option<String> = conn
+        .query_row(
+            "SELECT s.channel FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+             WHERE json_extract(i.doc,'$.local_turn')=?1 ORDER BY i.rowid LIMIT 1",
+            [turn],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match channel.as_deref() {
+        None => TurnOrigin::SelfContinuation,
+        Some(channel) if channel == super::late_originals::LATE_CHANNEL => TurnOrigin::Human,
+        Some(channel) if SELF_CHANNELS.contains(&channel) => TurnOrigin::SelfContinuation,
+        Some(_) => TurnOrigin::External,
+    })
+}
+
 /// Resolve the topic's open incident when the human wrote after it opened.
 fn settle_on(
     conn: &Connection,
@@ -175,7 +215,7 @@ fn recent_on(
 ) -> Result<Vec<(String, i64)>> {
     let mut q = conn.prepare(
         "SELECT normalized,streak FROM repetition_outputs
-         WHERE chat_id=?1 AND thread_id=?2 AND at>?3 AND at<=?4
+         WHERE chat_id=?1 AND thread_id=?2 AND at>?3 AND at<=?4 AND verdict NOT IN ('private','external')
            AND at>COALESCE((SELECT MAX(resolved_at) FROM repetition_incidents
                WHERE chat_id=?1 AND thread_id=?2 AND resolution<>'human_input'),-1)
          ORDER BY at DESC,id DESC LIMIT ?5",
@@ -260,7 +300,8 @@ impl Store {
         }
         let open = settle_on(&tx, key, human, human_at, at)?;
         let normalized = normalize(text);
-        let previous = recent_on(&tx, key, human_at.unwrap_or(-1), at, policy.lookback)?;
+        let since = human_at.unwrap_or(-1).max(at - policy.window_ms);
+        let previous = recent_on(&tx, key, since, at, policy.lookback)?;
         let (streak, similar) = next_streak(&previous, &normalized, policy);
         let (verdict, incident) = match open {
             Some(mut open) if similar => {
@@ -343,14 +384,11 @@ impl Store {
             return Ok(None);
         };
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let human_at = human_input_at_on(&conn, key, human)?.unwrap_or(-1);
-        let previous = recent_on(
-            &conn,
-            key,
-            human_at,
-            Utc::now().timestamp_millis() + 60_000,
-            policy.lookback,
-        )?;
+        let now = Utc::now().timestamp_millis();
+        let since = human_input_at_on(&conn, key, human)?
+            .unwrap_or(-1)
+            .max(now - policy.window_ms);
+        let previous = recent_on(&conn, key, since, now + 60_000, policy.lookback)?;
         let normalized = normalize(text);
         Ok(previous
             .iter()
@@ -391,6 +429,7 @@ impl Store {
                    AND t.status='completed' AND t.private_handoff=0
                    AND t.from_user_id=?2 AND s.creator_user_id=?2
                    AND t.assistant_text IS NOT NULL AND length(trim(t.assistant_text))>0
+                   AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='foreground_context_local:'||t.id)
                    AND julianday(t.completed_at)>=julianday(?3)
                    AND NOT EXISTS(SELECT 1 FROM repetition_outputs o WHERE o.chat_id=s.chat_id
                        AND o.thread_id=s.thread_id AND o.source='turn:'||t.id)
@@ -417,9 +456,27 @@ impl Store {
             let at = chrono::DateTime::parse_from_rfc3339(&completed)
                 .map(|t| t.timestamp_millis())
                 .unwrap_or_else(|_| Utc::now().timestamp_millis());
+            // Internal rounds (context checkpoints, workflow bookkeeping)
+            // never reach the topic: they are not the session speaking to it.
+            // Answers to distinct work from elsewhere are not repetition either.
+            let skip = if !self.workflow_native_visible(turn)? {
+                Some("private")
+            } else {
+                let conn = self.conn.lock().expect("store mutex poisoned");
+                (turn_origin_on(&conn, turn, human)? == TurnOrigin::External).then_some("external")
+            };
+            if let Some(verdict) = skip {
+                let conn = self.conn.lock().expect("store mutex poisoned");
+                conn.execute(
+                    "INSERT OR IGNORE INTO repetition_outputs(chat_id,thread_id,source,producer,normalized,streak,verdict,at)
+                     VALUES(?1,?2,?3,?4,'',0,?5,?6)",
+                    params![chat, thread, format!("turn:{turn}"), harness, verdict, at],
+                )?;
+                continue;
+            }
             let human_rooted = {
                 let conn = self.conn.lock().expect("store mutex poisoned");
-                human_turn_on(&conn, turn, human)?
+                turn_origin_on(&conn, turn, human)? == TurnOrigin::Human
             };
             let verdict = self.repetition_observe(
                 key,
@@ -552,6 +609,7 @@ mod tests {
         consecutive: 3,
         similarity: 0.85,
         lookback: 4,
+        window_ms: 900_000,
     };
 
     /// Paraphrased from the 2026-12-08 loop (no private text): a blocked
@@ -807,5 +865,97 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Link a turn to an admitted input of `channel`, as routing does.
+    fn admitted(store: &Store, session: i64, turn: i64, channel: &str) {
+        let source = Uuid::new_v4().to_string();
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+             VALUES(?1,?2,?3,?1,?2,7,'{}',?4)",
+            params![source, HUMAN, channel, Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+             VALUES(?1,?2,?3,?4,'accepted',?5,'fixture')",
+            params![Uuid::new_v4().to_string(), source, session, turn, json!({"local_turn":turn}).to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn answers_to_distinct_relayed_work_are_neutral_and_goal_rounds_count() {
+        let (_file, store, session) = fixture();
+        assert!(
+            store
+                .repetition_scan_turns(HUMAN, &POLICY, 64)
+                .unwrap()
+                .is_empty()
+        );
+        // Three relayed requests from other topics, answered alike: not a loop.
+        for _ in 0..3 {
+            let id = turn(&store, session, "Done.");
+            admitted(&store, session, id, "local-session");
+        }
+        // Three Gateway goal rounds answering alike: a loop.
+        for _ in 0..3 {
+            let id = turn(&store, session, WAITING[3]);
+            admitted(
+                &store,
+                session,
+                id,
+                super::super::gateway_goals::GOAL_CHANNEL,
+            );
+        }
+        let observed = store.repetition_scan_turns(HUMAN, &POLICY, 64).unwrap();
+        assert_eq!(
+            observed.len(),
+            3,
+            "relayed answers are not observed as repeats"
+        );
+        assert!(matches!(observed[2].verdict, RepetitionVerdict::Tripped(_)));
+        for (channel, origin) in [
+            ("local-session-result", TurnOrigin::External),
+            ("local-quota-recovery", TurnOrigin::SelfContinuation),
+            ("local-late-originals", TurnOrigin::Human),
+            ("telegram:1", TurnOrigin::Human),
+            ("conversation", TurnOrigin::Human),
+        ] {
+            let id = turn(&store, session, "Any answer.");
+            admitted(&store, session, id, channel);
+            let conn = store.conn.lock().unwrap();
+            assert_eq!(
+                turn_origin_on(&conn, id, HUMAN).unwrap(),
+                origin,
+                "{channel}"
+            );
+        }
+        // A native turn no admitted input started continues the session itself.
+        let id = turn(&store, session, "Any answer.");
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            turn_origin_on(&conn, id, HUMAN).unwrap(),
+            TurnOrigin::SelfContinuation
+        );
+    }
+
+    #[test]
+    fn outputs_far_apart_never_build_a_streak() {
+        let (_file, store, _) = fixture();
+        let base = Utc::now().timestamp_millis() - 3 * 3_600_000;
+        // An hourly scheduled check that answers the same each time.
+        for hour in 0..3 {
+            assert_eq!(
+                observe(
+                    &store,
+                    &format!("h{hour}"),
+                    WAITING[3],
+                    base + hour * 3_600_000
+                ),
+                RepetitionVerdict::Pass { streak: 1 }
+            );
+        }
     }
 }

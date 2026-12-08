@@ -142,6 +142,8 @@ pub struct RepetitionGuardConfig {
     pub similarity: f64,
     /// How many previous outputs each new one is compared with.
     pub lookback: usize,
+    /// Only outputs this close together can build a streak.
+    pub window_seconds: i64,
 }
 
 impl Default for RepetitionGuardConfig {
@@ -152,6 +154,7 @@ impl Default for RepetitionGuardConfig {
             consecutive: policy.consecutive,
             similarity: policy.similarity,
             lookback: policy.lookback,
+            window_seconds: policy.window_ms / 1000,
         }
     }
 }
@@ -168,6 +171,7 @@ impl RepetitionGuardConfig {
                 0.85
             },
             lookback: self.lookback.clamp(1, 16),
+            window_ms: self.window_seconds.clamp(30, 86_400) * 1000,
         }
     }
 }

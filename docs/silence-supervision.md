@@ -134,8 +134,15 @@ default. Human input is a paired human original routed to the topic (Telegram
 or Conversation, also when written in the general conversation) or a
 Telegram message written there. A turn that answers a human input starts a
 fresh streak, so a burst of queued human messages answered alike ("received
-4 of 18", "received 5 of 18") never trips. A deploy canary's answers carry
-unique tokens, so they are not near-duplicates of each other.
+4 of 18", "received 5 of 18") never trips. Only outputs the session
+produced by itself count: console replies outside a turn, goal rounds,
+quota and rollout continuations, and native turns no admitted input started.
+A turn answering distinct work from elsewhere (another topic's request or
+result, a relay, a deploy probe) is neutral: it neither counts nor resets.
+Internal rounds that never reach the topic (context checkpoints, workflow
+bookkeeping) are not observed. Only outputs within `window_seconds` of each
+other build a streak, so a scheduled check that answers alike every hour
+never trips.
 
 **On the trip.** One durable incident per topic (`repetition_incidents`):
 
@@ -179,8 +186,9 @@ pass writes a text-free `telecodex.gateway-supervision/v1` projection (open
 circuits with counts, number of originals still silent).
 
 `[interaction.repetition_guard]`, all optional: `enabled` (true),
-`consecutive` (3, bounded 2 to 50), `similarity` (0.85, bounded 0.5 to 1.0)
-and `lookback` (4, bounded 1 to 16). No configuration change is needed to
+`consecutive` (3, bounded 2 to 50), `similarity` (0.85, bounded 0.5 to 1.0),
+`lookback` (4, bounded 1 to 16) and `window_seconds` (900, bounded 30 to
+86400). No configuration change is needed to
 get the defaults.
 
 ## Independent observer

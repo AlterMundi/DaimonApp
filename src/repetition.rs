@@ -19,6 +19,9 @@ pub(crate) struct RepetitionPolicy {
     pub similarity: f64,
     /// How many of the previous outputs a new one is compared with.
     pub lookback: usize,
+    /// Only earlier outputs this recent (milliseconds) can continue a streak:
+    /// a runaway loop repeats within minutes, a scheduled check does not.
+    pub window_ms: i64,
 }
 
 impl Default for RepetitionPolicy {
@@ -27,6 +30,7 @@ impl Default for RepetitionPolicy {
             consecutive: 3,
             similarity: 0.85,
             lookback: 4,
+            window_ms: 900_000,
         }
     }
 }
