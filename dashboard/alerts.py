@@ -424,7 +424,7 @@ class Receiver:
                     self.sender.verify()
                 deliveries, _ = self.client.collection('/v1/deliveries', 'DeliveryPage',
                     adapter_id=self.adapter, state='pending')
-                handled, now = 0, time.time()
+                handled, now, failed = 0, time.time(), None
                 open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']): r['projection']
                              for r in incidents}
                 for delivery in deliveries:
@@ -435,7 +435,15 @@ class Receiver:
                         if decision == 'wait':
                             continue
                         handled += 1
-                        self.dispatch(delivery, withhold=None if decision == 'send' else decision)
+                        try:
+                            self.dispatch(delivery, withhold=None if decision == 'send' else decision)
+                        except (AlertsUnavailable, OSError, ValueError, KeyError) as error:
+                            # One delivery's failure never blocks the others; it retries next tick.
+                            if str(error) in ('receiving_grant_unavailable', 'local_capacity_exceeded'):
+                                raise
+                            failed = failed or error
+                if failed is not None:
+                    raise failed
         except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError, KeyError, sqlite3.Error) as error:
             code = str(error) if isinstance(error, AlertsUnavailable) else 'receiving_unavailable'
             with self.lock:
@@ -537,6 +545,13 @@ class Receiver:
                 or value['incident_id'] != delivery['incident_id']):
             raise AlertsUnavailable('delivery_binding_mismatch')
         delivery_id, request_id = identifier(delivery['delivery_id']), secrets.token_hex(16)
+        with self.database() as db:
+            # Read-only: a delivery already claimed here returns before any service call,
+            # so a re-read that can no longer succeed never touches it again.
+            claimed = db.execute("SELECT 1 FROM attempts WHERE delivery_id=? AND NOT (state='receipted' AND updated<?)",
+                                 (delivery_id, int(time.time()) - 30 * 86400)).fetchone()
+        if claimed:
+            return  # Restart or a parallel receiver can never repeat the send.
         if not withhold and value['processing_state'] == 'open':
             # The open view was read at tick start; an incident resolved since then,
             # with nothing lost, is withheld instead of announced as a stale outage.

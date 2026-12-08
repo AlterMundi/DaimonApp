@@ -611,6 +611,34 @@ class Receiving(unittest.TestCase):
         self.assertEqual([p['incident_id'] for p in self.sender.calls if p['incident_id'] == 'attention-9'],
                          ['attention-9'])
 
+    def test_persistently_failing_reread_does_not_block_other_deliveries(self):
+        self.publish(self.attention_incident('attention-11'))
+        self.publish(self.attention_incident('attention-12'))
+        original, failures = self.client.call, []
+        def gone(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/attention-11'):
+                failures.append(path)
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        self.client.call = gone
+        self.receiver.tick()
+        self.client.call = original
+        self.assertTrue(failures)
+        self.assertEqual([p['incident_id'] for p in self.sender.calls if p['incident_id'] == 'attention-12'],
+                         ['attention-12'])
+        self.assertNotIn('attention-11', [p['incident_id'] for p in self.sender.calls])
+        self.assertEqual({d['state'] for d in self.deliveries_of('attention-11')}, {'pending'})
+        # A delivery already claimed here returns before any re-read, even if that read now fails.
+        [sent] = self.deliveries_of('attention-12')
+        def unreadable(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/attention-12'):
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        self.client.call = unreadable
+        self.receiver.dispatch({**sent, 'projection': {**sent['projection'], 'processing_state': 'open'}})
+        self.client.call = original
+        self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-12']), 1)
+
     def test_resolved_within_grace_with_unconfirmed_work_is_still_told(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()
