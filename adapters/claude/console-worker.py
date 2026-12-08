@@ -1094,7 +1094,16 @@ def trust_workspace(config, workspace):
     os.replace(temp, path)
 
 
-def hooks_settings(state, pool=None):
+def plan_ref_entry(state, work_record=None):
+    """PreToolUse guard: subagent and workflow launches cite their work record item."""
+    guard = [sys.executable, "-B", str(adapter_link(state) / "plan-ref-guard.py"), str(state / "events.jsonl")]
+    if work_record and work_record.get("root") and work_record.get("command"):
+        guard += [str(work_record["root"]), *map(str, work_record["command"])]
+    command = " ".join(shlex.quote(part) for part in guard)
+    return [{"matcher": "Agent|Task|Workflow", "hooks": [{"type": "command", "command": command, "timeout": 15}]}]
+
+
+def hooks_settings(state, pool=None, work_record=None):
     hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
@@ -1106,17 +1115,18 @@ def hooks_settings(state, pool=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
-    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
+    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry,
+                      "PreToolUse": plan_ref_entry(state, work_record)},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
 
 
 
-def write_settings(state, plugins=None, pool=None):
+def write_settings(state, plugins=None, pool=None, work_record=None):
     settings = state / "settings.json"
     selected = {"enabledPlugins": plugins} if plugins is not None else {}
-    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool)}))
+    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool, work_record)}))
     settings.chmod(0o600)
     return settings
 
@@ -1126,7 +1136,7 @@ def launch_command(profile, native, resume, state, start):
     # own settings enable beyond it is switched off, whichever slot serves.
     plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
                if profile.get("accountPoolFile") else None)
-    settings = write_settings(state, plugins, profile.get("accountPoolFile"))
+    settings = write_settings(state, plugins, profile.get("accountPoolFile"), profile.get("workRecord"))
     options = system_prompt_options(start, profile["binary"])
     skills = profile.get("sharedSkillsDirectory")
     if skills:
@@ -1290,7 +1300,7 @@ def refresh_console_config(console, profile):
     effect when Claude next starts one. A failure here never refuses the turn.
     """
     try:
-        write_settings(console.state, pool=profile.get("accountPoolFile"))
+        write_settings(console.state, pool=profile.get("accountPoolFile"), work_record=profile.get("workRecord"))
         mcp_config(profile, console.state)
     except (OSError, ValueError) as error:
         print(f"Console MCP config refresh failed: {type(error).__name__}", file=sys.stderr, flush=True)

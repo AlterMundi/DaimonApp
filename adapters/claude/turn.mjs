@@ -8,6 +8,7 @@ import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
 import { waitGuard } from './wait-guard.mjs';
+import { planRefGuard } from './plan-ref-guard.mjs';
 import { SESSION_GOAL } from '../session-goal.mjs';
 
 const SERVER = 'matrix';
@@ -65,6 +66,12 @@ const ACKNOWLEDGEMENT_SCHEMA = {
   required: ['message', 'question'],
   additionalProperties: false,
 };
+
+function turnHooks(profile) {
+  const wait = waitGuard();
+  const plan = planRefGuard({ workRecord: profile.workRecord });
+  return { ...wait, PreToolUse: [...(wait.PreToolUse ?? []), ...plan.PreToolUse] };
+}
 
 function acknowledgementResult(value) {
   const bounded = (text, bytes) =>
@@ -652,7 +659,8 @@ export async function runClaudeTurn({
         ...(profile.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: profile.maxBudgetUsd }),
         settingSources: [],
         // Blocking waits are capped, and a cut wait is never repeated in the same turn.
-        ...(acknowledgement ? {} : { hooks: waitGuard() }),
+        // Subagent and workflow launches cite their work record item (Plan-Ref).
+        ...(acknowledgement ? {} : { hooks: turnHooks(profile) }),
         settings: {
           autoMemoryEnabled: false, autoDreamEnabled: false,
           ...(acknowledgement ? { disableAllHooks: true } : {}),
