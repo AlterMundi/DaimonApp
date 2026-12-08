@@ -35,6 +35,20 @@ class OwnerControlReplyUnavailable(ProviderUnavailable):
     """The owner socket closed before returning a complete acknowledgement."""
 
 
+class OwnerControlRefused(ProviderUnavailable):
+    """The owner answered with an explicit refusal (ok: false) and its reason."""
+    def __init__(self, reason):
+        super().__init__('Receiving operation was not confirmed; inspect its status')
+        self.reason = reason
+
+
+class SubmissionRefused(ProviderUnavailable):
+    """The Gateway refused an original and its journal holds no row for it."""
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class VoiceStorageFull(ProviderUnavailable, RetentionUnavailable):
     """Known admission refusal, also compatible with existing voice consumers."""
     pass
@@ -103,7 +117,8 @@ def control(path, nonce=None, command='all', *, envelope=None):
             data.extend(block)
         reply = json.loads(data)
         if reply.get('ok') is not True:
-            raise ProviderUnavailable('Receiving operation was not confirmed; inspect its status')
+            reason = reply.get('error')
+            raise OwnerControlRefused(reason[:400] if isinstance(reason, str) else None)
         return reply['result']
 
 
@@ -1238,7 +1253,22 @@ class Provider:
             raise ValueError('A message must contain text and fit the selected destination')
         # The Rust journal owns idempotency and exact-source checks. No retry.
         prefix = 'input submit-human ' if private_host_access is True else 'input submit '
-        return self.decorate_input(self.presentation(prefix + json.dumps(body, ensure_ascii=False)))
+        try:
+            value = self.presentation(prefix + json.dumps(body, ensure_ascii=False))
+        except OwnerControlRefused as refusal:
+            # A refusal is "not sent" only when the journal, read after the
+            # reply, holds no row for this id; otherwise it stays unconfirmed.
+            if refusal.reason:
+                try:
+                    with closing(readonly(self.receiver['db_path'])) as db:
+                        existing = db.execute('SELECT 1 FROM conversation_inputs WHERE id=? AND human_id=?',
+                                              (body['id'], self.human)).fetchone()
+                except (OSError, sqlite3.Error):
+                    existing = True
+                if not existing:
+                    raise SubmissionRefused(refusal.reason) from None
+            raise
+        return self.decorate_input(value)
 
     CLIENT_SURFACES = ('telegram', 'daimonapp-web', 'holodeck', 'voice')
     CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')

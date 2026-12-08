@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse, RedirectResponse
 from init_data_py import errors, validate_by_signature
 
-from .provider import OwnerControlReplyUnavailable, Provider, ProviderUnavailable
+from .provider import OwnerControlReplyUnavailable, Provider, ProviderUnavailable, SubmissionRefused
 from .computer_health import ComputerHealth, HealthUnavailable
 from .coordination import Coordination, CoordinationUnavailable, ControlRejected
 from .visual import VisualSelectionInvalid
@@ -899,6 +899,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 private_host_access=not dict(session).get('_companion_credential', False))
         except VisualSelectionInvalid:
             return JSONResponse({'detail':'Select the captured image again. This attempt did not submit a message.','code':'visual_reselection','submission_attempted':False},status_code=400)
+        except SubmissionRefused as refused:
+            return JSONResponse({'detail':f'Not sent. The Gateway refused this message: {refused.reason}','code':'not_submitted','reason':refused.reason,'submission_attempted':False},status_code=409)
         except (ValueError, UnicodeError):
             raise HTTPException(400, 'Provide one original message of at most 32 KiB') from None
         except (ProviderUnavailable, OSError):

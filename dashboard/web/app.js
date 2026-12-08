@@ -152,6 +152,7 @@ async function api(route, body) {
         error.status = response.status===401 && sharedVerified ? 503 : response.status;
         if(sharedVerified && response.status===401)error.message="This observation is unavailable; your sign-in is still valid.";
         if(value.code==="visual_reselection"&&value.submission_attempted===false)error.visualReselection=true;
+        if(value.code==="not_submitted"&&value.submission_attempted===false)error.notSubmitted=String(value.reason||"");
         throw error;
       }
       return value;
