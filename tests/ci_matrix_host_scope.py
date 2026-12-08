@@ -125,6 +125,7 @@ class MatrixHostScope(unittest.TestCase):
             "dashboard/web/codex-conversation.js",
             "tests/codex_conversation_ui.js",
             "tests/session_workspace_browser.js",
+            "tests/side_rail_layout_browser.js",
             "tests/session_workspace_ui.js",
             "tests/ci_matrix_host_scope.py",
             ".github/workflows/ci.yml",
