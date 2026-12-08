@@ -642,6 +642,15 @@ impl Store {
         Ok(())
     }
 
+    /// Remove a settle fence that no console effect followed.
+    pub(crate) fn withdraw_workspace_settle(&self, id: &str) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "DELETE FROM bot_state WHERE key=?1 AND value='settling'",
+            [settled_key(id)],
+        )?;
+        Ok(())
+    }
+
     /// The exact relocation a Claude worker must perform before resuming this
     /// topic's native session from its current directory.
     pub(crate) fn claude_workspace_relocation(
@@ -786,6 +795,9 @@ mod tests {
         store
             .record_workspace_settle(id, key, 100, session, Some(&console))
             .unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "settled");
+        store.withdraw_workspace_settle(id).unwrap();
         let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
         assert_eq!(value["console_settle"], "settled");
         assert!(

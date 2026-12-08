@@ -2245,16 +2245,26 @@ def follow_moved_transcript(console, before, after):
         saved = None
     if isinstance(saved, dict) and saved.get("path") == str(before):
         saved["path"] = str(after)
-        temporary = cursor.with_name(cursor.name + ".settle")
-        temporary.write_text(json.dumps(saved))
-        temporary.chmod(0o600)
-        os.replace(temporary, cursor)
+        private_replace(cursor, json.dumps(saved))
     path = console.state / "transcript-path"
     try:
         if path.read_text().strip() == str(before):
-            path.write_text(str(after))
+            private_replace(path, str(after))
     except FileNotFoundError:
         pass
+
+
+def private_replace(path, text):
+    """Replace a private state file atomically, never readable by others."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.settle")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def restart_resident(profile, console, native, launched):
@@ -2284,6 +2294,23 @@ def restart_resident(profile, console, native, launched):
     ensure_forwarder(console, profile)
 
 
+def console_in_use(console, profile, native, source):
+    """Why a resident console must not be stopped now, or None.
+
+    A native turn, a dialog, text in the composer (a person typing), an
+    attached client or recently active subagents all mean someone or
+    something still uses it."""
+    screen = console.screen()
+    if console.working() or blocking_dialog(screen) or not empty_composer(screen):
+        return "console_not_idle"
+    tmux = getattr(console, "tmux", None)
+    if tmux is not None and tmux("list-clients", check=False, capture=True).stdout.strip():
+        return "console_client_attached"
+    if native and active_subagents(dict(profile, workspace=source), native):
+        return "console_subagents_active"
+    return None
+
+
 def settle_request(request):
     keys = set(request) if isinstance(request, dict) else set()
     if not {"topicId", "workspace"} <= keys <= {"topicId", "workspace", "from", "sessionId"}:
@@ -2299,7 +2326,19 @@ def settle_request(request):
     return request
 
 
+class SettleInvalid(ValueError):
+    """The settle request or selection is invalid; nothing was changed."""
+
+
 def settle_workspace(path, request):
+    try:
+        return _settle_workspace(path, request)
+    except SettleInvalid as error:
+        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": "settle_selection_invalid",
+                "detail": str(error), "effects": False}
+
+
+def _settle_workspace(path, request):
     """Bring a resident console to the topic's committed workspace.
 
     Gateway calls this for an idle topic after it committed the directory.
@@ -2308,19 +2347,23 @@ def settle_workspace(path, request):
     previous one, relocates the native transcript in every configuration
     directory that holds it and, when the console was resident on that
     session, starts it again there. It never types into the console."""
-    profile, _ = load_profile(path)
-    request = settle_request(request)
-    topic = profile["topicId"]
-    if request["topicId"] != topic:
-        raise ValueError("Workspace settle names another topic")
-    selected_by_topic(path, topic)
-    workspace = request["workspace"]
-    if not os.path.isdir(workspace):
-        raise ValueError("The new workspace is not a directory")
+    try:
+        profile, _ = load_profile(path)
+        request = settle_request(request)
+        topic = profile["topicId"]
+        if request["topicId"] != topic:
+            raise ValueError("Workspace settle names another topic")
+        selected_by_topic(path, topic)
+        workspace = request["workspace"]
+        if not os.path.isdir(workspace):
+            raise ValueError("The new workspace is not a directory")
+    except (OSError, ValueError, KeyError) as error:
+        raise SettleInvalid(str(error) or type(error).__name__) from error
     native = request.get("sessionId")
 
     def refused(reason, **detail):
-        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason, **detail}
+        # Every refusal happens before a transcript or the profile changed.
+        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason, "effects": False, **detail}
 
     console = Console(topic)
     fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -2346,15 +2389,9 @@ def settle_workspace(path, request):
         if stale:
             if marker is not None:
                 return refused("console_turn_active", turnMarker=marker)
-            screen = console.screen()
-            if console.working() or blocking_dialog(screen) or not empty_composer(screen):
-                # A person may be typing or a native turn is running there.
-                return refused("console_not_idle")
-            if console.tmux("list-clients", check=False, capture=True).stdout.strip():
-                # Someone is attached to the console and may type at any moment.
-                return refused("console_client_attached")
-            if native and active_subagents(dict(profile, workspace=source or workspace), native):
-                return refused("console_subagents_active")
+            busy = console_in_use(console, profile, native, source or workspace)
+            if busy:
+                return refused(busy)
         resident = bool(alive and native and console.running_session() == native)
         launched = console.launched_system_options() if resident else None
         configs = transcript_configs(profile, native) if native and source else []
@@ -2398,7 +2435,7 @@ def settle_workspace(path, request):
         if native:
             pinned, _ = pinned_slot(profile, native)
             present = cmw.workspace_transcript(pinned, workspace, native).is_file()
-        return {"schema": SETTLE_SCHEMA, "settled": True, "topicId": topic, "workspace": workspace,
+        return {"schema": SETTLE_SCHEMA, "settled": True, "effects": True, "topicId": topic, "workspace": workspace,
                 "from": source, "sessionId": native, "profile": selected, "consoleStopped": stopped,
                 "restarted": restarted,
                 "identityCarried": (bool(launched) if restarted else None),
@@ -2465,7 +2502,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             if acknowledgement:
                 outcome({"phase": "not_submitted", "reason": "console_acknowledgement_resident_writer_present"})
                 return
-            if console.working():
+            # The same idle checks as an owner settle: a person typing or
+            # attached, a dialog or running subagents keep the console. The
+            # input is retained and delivered once the console is free.
+            if console_in_use(console, profile, relocation["sessionId"], relocation["from"]):
                 outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
                 return
             console.stop()

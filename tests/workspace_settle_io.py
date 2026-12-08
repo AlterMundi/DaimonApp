@@ -43,6 +43,12 @@ if "--observe-runtime" in sys.argv or "--observe-failover" in sys.argv:
 if "--console-workspace-settle" in sys.argv:
     request = json.loads(sys.stdin.readline())
     record({"settle": request, "argv": sys.argv[3:]})
+    refuse = config / "refuse-settle"
+    if refuse.exists():
+        refuse.unlink()
+        print(json.dumps({"schema": "daimon-gateway.claude-workspace-settle/v1", "settled": False,
+                          "reason": "console_client_attached", "effects": False}))
+        sys.exit(0)
     old = transcript(request["from"], request["sessionId"])
     new = transcript(request["workspace"], request["sessionId"])
     result = "already"
@@ -152,12 +158,18 @@ timeout_seconds=5
         assert committed["native_resume_pending"] is True
         print("PASS prepare and commit switched the topic directory and kept the native session")
 
+        # A refusal before any effect leaves the migration abortable.
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "refuse-settle").touch()
+        early = owner("settle", "7", str(session), MIGRATION)["result"]
+        assert early["console"]["settled"] is False and early["console_settle"] == "none", early
+        print("PASS a settle refused before any effect left abort available")
         settled = owner("settle", "7", str(session), MIGRATION)["result"]
         request = [e for e in entries() if "settle" in e]
-        assert len(request) == 1, request
-        assert request[0]["settle"] == {"topicId": str(session), "workspace": target, "from": previous,
+        assert len(request) == 2 and request[0]["settle"] == request[1]["settle"], request
+        assert request[1]["settle"] == {"topicId": str(session), "workspace": target, "from": previous,
                                         "sessionId": native}, request
-        assert request[0]["argv"] == ["--console-workspace-settle", str(profile)], request
+        assert request[1]["argv"] == ["--console-workspace-settle", str(profile)], request
         assert settled["console_settle"] == "settled" and settled["console"]["settled"] is True, settled
         refused = journey.read("topics", "workspace", "abort", "7", str(session), MIGRATION, ok=False)
         assert refused is not None

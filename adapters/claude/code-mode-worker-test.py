@@ -1263,7 +1263,7 @@ def start(command, workspace, env):
     events.append(["start", workspace, worker.cmw.workspace_transcript(config, str(old), native).exists()])
     running["alive"] = True
 console = SimpleNamespace(state=state, owned_server=lambda: True,
-                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          running_session=lambda: native, screen=lambda: "header\n" + "\u2500" * 20 + "\n\u276f \n" + "\u2500" * 20 + "\nfooter", paste=paste,
                           server_alive=lambda: running["alive"], working=lambda: False, stop=stop,
                           start=start, ready=lambda **_: True,
                           session_file=lambda: state / "native-session")
@@ -3019,12 +3019,21 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
 
     def test_settle_requires_the_owner_selection_for_exactly_this_topic(self):
         self.worker.CONSOLE_TOPICS.write_text(json.dumps({"17": str(self.profile), "19": str(self.profile)}))
-        with self.assertRaises(ValueError):
-            self.settle()
+        refused = self.settle()
+        self.assertEqual((refused["reason"], refused["effects"]), ("settle_selection_invalid", False))
         self.worker.CONSOLE_TOPICS.write_text(json.dumps({"17": str(self.profile)}))
-        with self.assertRaises(ValueError):
-            self.settle(topicId="18")
+        self.assertEqual(self.settle(topicId="18")["reason"], "settle_selection_invalid")
         self.assertEqual(self.events, [])
+
+    def test_turn_path_uses_the_same_idle_checks_before_stopping(self):
+        self.assertIsNone(self.worker.console_in_use(self.fake, json.loads(self.profile.read_text()) | {
+            "workspace": str(self.old)}, self.native, str(self.old)))
+        self.fake.clients = "/dev/pts/3: main"
+        self.assertEqual(self.worker.console_in_use(self.fake, {"workspace": str(self.old), "home": str(self.base)},
+                                                    None, str(self.old)), "console_client_attached")
+        self.fake.clients = ""
+        self.fake.screen_text = "header\n" + "─" * 20 + "\n❯ draft\n" + "─" * 20 + "\nfooter"
+        self.assertEqual(self.worker.console_in_use(self.fake, {}, None, str(self.old)), "console_not_idle")
 
     def test_crash_after_the_move_finishes_on_retry(self):
         # A crash between the transcript move and the profile rewrite: the
@@ -3205,7 +3214,7 @@ def stop():
 def start(command, workspace, env):
     events.append(["start", workspace, transcript.exists()])
     running["alive"] = True
-for name, value in dict(owned_server=lambda: True, running_session=lambda: native, screen=lambda: "",
+for name, value in dict(owned_server=lambda: True, running_session=lambda: native, screen=lambda: "header\n" + "\u2500" * 20 + "\n\u276f \n" + "\u2500" * 20 + "\nfooter",
                         paste=paste, server_alive=lambda: running["alive"], working=lambda: False,
                         stop=stop, start=start, ready=lambda **_: True,
                         session_file=lambda: state / "native-session").items():

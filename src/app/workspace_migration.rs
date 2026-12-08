@@ -532,15 +532,23 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
         request["sessionId"] = json!(native);
     }
     store.record_workspace_settle(&id, key, human, session, None)?;
-    let mut child = tokio::process::Command::new(&worker.worker_command[0])
+    // Nothing reached the console unless the worker ran: withdraw the fence.
+    let spawned = tokio::process::Command::new(&worker.worker_command[0])
         .args(&worker.worker_command[1..position])
         .args(["--console-workspace-settle", profile])
         .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            store.withdraw_workspace_settle(&id)?;
+            return Err(error).context("Could not start the console worker");
+        }
+    };
     let mut stdin = child.stdin.take().context("Console settle pipe missing")?;
     let mut line = serde_json::to_vec(&request)?;
     line.push(b'\n');
@@ -553,13 +561,25 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
     )
     .await
     .context("Console workspace settle timed out; rerun it with the same ID")??;
-    anyhow::ensure!(
-        output.status.success(),
-        "The console worker refused the workspace settle"
-    );
+    if !output.status.success() {
+        // An unknown failure may have changed files: the fence stays.
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let last = detail
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        bail!(
+            "The console worker failed during the workspace settle; rerun it with the same ID ({})",
+            last.chars().take(300).collect::<String>()
+        );
+    }
     let console: Value = serde_json::from_slice(&output.stdout)?;
     if console["settled"] == true && console["transcriptInWorkspace"] != false {
         store.record_workspace_settle(&id, key, human, session, Some(&console))?;
+    } else if console["settled"] == false && console["effects"] == false {
+        // A refusal before any effect leaves abort available.
+        store.withdraw_workspace_settle(&id)?;
     }
     let (_, mut value) = store
         .workspace_migration(&id, key, human)?
