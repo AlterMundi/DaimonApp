@@ -1103,7 +1103,7 @@ async function main() {
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
-        || Buffer.byteLength(standingIdentity) > 8 * 1024))
+        || Buffer.byteLength(standingIdentity) > 16 * 1024))
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
       || (relocation !== undefined && (workspace === undefined || !closed(relocation, ['sessionId', 'from'])

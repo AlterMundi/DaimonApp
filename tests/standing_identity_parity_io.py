@@ -5,6 +5,8 @@ Builds a disposable identity repository whose main holds the identity file,
 serves a checkout of it through the built executable's --identity-prompt
 readback for Claude, Antigravity and Muse, and requires the parity check to
 pass. A drifted served file, an unselected harness and a foreign main must fail.
+The shared conversation style follows the identity by default; turning it off,
+an owner override and a style that differs from the Gateway source are checked.
 """
 import json
 import os
@@ -51,9 +53,9 @@ def verify(binary):
                 "[identity_prompt]", 'being_ref="dm:being:v1:fixture"', f'file="{served}"',
                 *lines, ""]))
 
-        def run():
+        def run(**style):
             return parity.check(str(gateway), str(config), "7", parity.HARNESSES,
-                                str(repo), "main", "identity/standing-identity.md")
+                                str(repo), "main", "identity/standing-identity.md", **style)
 
         select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]")
         report = run()
@@ -66,6 +68,48 @@ def verify(binary):
             "codex": "codex.base_instructions.first",
         }, report
         assert TEXT not in json.dumps(report) and str(served) not in json.dumps(report)
+        assert all(row["conversation_style"] == "shared" for row in report["served"].values()), report
+
+        # The expected style comes from the Gateway source; a different source fails.
+        same = root / "same-gateway"
+        same.mkdir()
+        git(same, "init", "-q", "-b", "main")
+        git(same, "config", "user.email", "fixture@example.invalid")
+        git(same, "config", "user.name", "Fixture")
+        (same / "identity").mkdir()
+        (same / parity.STYLE_PATH).write_text(parity.LOCAL_STYLE.read_text(encoding="utf-8"), encoding="utf-8")
+        git(same, "add", ".")
+        git(same, "commit", "-q", "-m", "Style")
+        assert run(style_repo=str(same), style_ref="main")["equal"]
+        other = root / "other-gateway"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        git(other, "config", "user.email", "fixture@example.invalid")
+        git(other, "config", "user.name", "Fixture")
+        (other / "identity").mkdir()
+        (other / parity.STYLE_PATH).write_text("A different style.\n", encoding="utf-8")
+        git(other, "add", ".")
+        git(other, "commit", "-q", "-m", "Style")
+        report = run(style_repo=str(other), style_ref="main")
+        assert not report["equal"] and not any(row["equal"] for row in report["served"].values()), report
+
+        # Off for this being: main's identity alone.
+        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]",
+               "conversation_style=false")
+        report = run()
+        assert report["equal"] and all(row["conversation_style"] == "off"
+                                       for row in report["served"].values()), report
+
+        # An owner override follows main's identity and is reported as an override.
+        own = root / "own-style.md"
+        own.write_text("Own style.\n", encoding="utf-8")
+        own.chmod(0o600)
+        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]",
+               f'conversation_style_file="{own}"')
+        report = run()
+        assert report["equal"] and all(row["conversation_style"] == "override"
+                                       for row in report["served"].values()), report
+        select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]")
 
         cli = subprocess.run([sys.executable, "-B", str(Path(parity.__file__)), "--gateway", str(gateway),
                               "--config", str(config), "--topic", "7", "--repo", str(repo),
