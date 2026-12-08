@@ -34,9 +34,28 @@ class Stopping(Goals):
             return True
         return False
     def control(self,args,ok=True):
+        if args=='all':
+            # A non-interactive client cannot send a global Stop; this fixture
+            # sends the human-confirmed request the dashboard Stop dialog sends.
+            refused=subprocess.run([self.binary,'--control',str(self.config),'stop','all'],capture_output=True,text=True,timeout=35,stdin=subprocess.DEVNULL)
+            assert refused.returncode!=0 and 'Nothing was stopped' in refused.stderr,(refused.returncode,refused.stdout,refused.stderr)
+            return self.confirmed_global_stop()
         result=subprocess.run([self.binary,'--control',str(self.config),'stop',*args.split()],capture_output=True,text=True,timeout=35)
         assert (result.returncode==0)==ok,(result.returncode,result.stdout,result.stderr)
         return json.loads(result.stdout)
+    def confirmed_global_stop(self):
+        import socket,uuid
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(30);stream.connect(str(self.socket))
+            stream.sendall(json.dumps({'command':'all','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'dashboard'}).encode()+b'\n')
+            data=b''
+            while b'\n' not in data:
+                block=stream.recv(65536)
+                if not block:break
+                data+=block
+        reply=json.loads(data)
+        assert reply.get('ok') is True,reply
+        return reply
     def operation(self):
         return self.row('SELECT id,phase FROM stop_operations ORDER BY rowid DESC LIMIT 1')[0]
     def preload(self,thread,status):
