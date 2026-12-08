@@ -126,6 +126,18 @@ GATEWAY_DUTIES = {
         'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit / voice_submit / '
                   'submit_general_telegram_original', 'src/app.rs general attachments',
                   'src/app/foreground.rs run_portable_turn']},
+    'foreground_delegation': {
+        'status': 'implemented',
+        'detail': 'A foreground (Live/avatar) delegation of a Claude-served general takes its Claude route with '
+                  'the formulation, exact sources and Live window within the worker bound (refused before work, '
+                  'never truncated, beyond it); a retry is not a second turn. Avatar interruption recordings are '
+                  'not advertised and refused before capture. A Codex general keeps its path.',
+        'tests': ['foreground_delegation_to_claude_general_reaches_the_claude_worker',
+                  'long_foreground_delegation_to_claude_general_stays_within_the_worker_bound',
+                  'codex_general_keeps_foreground_delegations_on_codex'],
+        'paths': ['src/app/conversation_inputs.rs foreground delegate / voice_submit',
+                  'src/store/conversation_inputs.rs foreground_delegate_on',
+                  'src/app/foreground.rs run_portable_turn / portable_foreground_prompt']},
     'observer_card_for_entry': {
         'status': 'not_required',
         'detail': 'The fresh Integradora boots from declared sources, not from the old history; no seed or '
@@ -377,7 +389,7 @@ def qualify(root, rust_results=None):
 
 def full_name(name):
     """Exact libtest path of a fixture."""
-    if name in GATEWAY_DUTIES['voice_and_files']['tests']:
+    if name in (GATEWAY_DUTIES['voice_and_files']['tests'] + GATEWAY_DUTIES['foreground_delegation']['tests']):
         return 'app::general_media_tests::' + name
     if name.startswith(('one_attributed', 'a_restart')):
         return 'store::general_deliveries::tests::' + name

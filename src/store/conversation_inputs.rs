@@ -1294,6 +1294,7 @@ impl Store {
 
     /// Admit one immutable formulation directly to the integrator, never a
     /// voice-selected worker. Exact retries observe; uncertain work is not replayed.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn conversation_foreground_delegate(
         &self,
@@ -1305,7 +1306,7 @@ impl Store {
         formulation: &str,
         source_ids: &[String],
     ) -> Result<(ConversationInput, bool)> {
-        self.foreground_delegate_on(
+        self.conversation_foreground_delegate_to(
             human,
             entry,
             binding,
@@ -1317,6 +1318,35 @@ impl Store {
         )
     }
 
+    /// The same admission, through the general's Claude route when `portable`
+    /// names its body: a Claude-served general carries the delegation itself,
+    /// never a Codex turn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conversation_foreground_delegate_to(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        intent_id: &str,
+        formulation: &str,
+        source_ids: &[String],
+        portable: Option<&crate::interaction::MatrixDestination>,
+    ) -> Result<(ConversationInput, bool)> {
+        self.foreground_delegate_on(
+            human,
+            entry,
+            binding,
+            id,
+            intent_id,
+            formulation,
+            source_ids,
+            None,
+            portable,
+        )
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn conversation_foreground_live_delegate(
         &self,
@@ -1329,6 +1359,34 @@ impl Store {
         source_ids: &[String],
         text: &str,
         proof: crate::voice::PublicLiveWindow,
+    ) -> Result<(ConversationInput, bool)> {
+        self.conversation_foreground_live_delegate_to(
+            human,
+            entry,
+            binding,
+            id,
+            intent_id,
+            formulation,
+            source_ids,
+            text,
+            proof,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conversation_foreground_live_delegate_to(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        intent_id: &str,
+        formulation: &str,
+        source_ids: &[String],
+        text: &str,
+        proof: crate::voice::PublicLiveWindow,
+        portable: Option<&crate::interaction::MatrixDestination>,
     ) -> Result<(ConversationInput, bool)> {
         use sha2::{Digest, Sha256};
         if text.trim().is_empty()
@@ -1347,6 +1405,7 @@ impl Store {
             formulation,
             source_ids,
             Some((text, proof)),
+            portable,
         )
     }
 
@@ -1361,6 +1420,7 @@ impl Store {
         formulation: &str,
         source_ids: &[String],
         live: Option<(&str, crate::voice::PublicLiveWindow)>,
+        portable: Option<&crate::interaction::MatrixDestination>,
     ) -> Result<(ConversationInput, bool)> {
         use sha2::{Digest, Sha256};
         if Uuid::parse_str(intent_id)
@@ -1493,7 +1553,17 @@ impl Store {
             sources,
             live_window: live.map(|(_, proof)| proof),
         });
-        input.phase = "queued".into();
+        // The general's Claude route is frozen with the delegation in the same
+        // transaction; its writer then queues it like other Claude originals.
+        if let Some(body) = portable {
+            input.portable = Some(portable::Selection::claude(body, binding)?);
+        }
+        input.phase = if input.portable.is_some() {
+            "retained"
+        } else {
+            "queued"
+        }
+        .into();
         let doc = serde_json::to_string(&input)?;
         // Keep the full retained outcome below the existing256KiB owner reply
         // limit, including JSON escaping, rather than only counting raw text.
@@ -1512,7 +1582,7 @@ impl Store {
         } else {
             "foreground"
         };
-        let changed=tx.execute("UPDATE conversation_inputs SET phase='queued',doc=?1,instance_id=?2 WHERE id=?3 AND human_id=?4 AND phase=?5",params![doc,self.instance_id,id,human,expected_phase])?;
+        let changed=tx.execute("UPDATE conversation_inputs SET phase=?6,doc=?1,instance_id=?2 WHERE id=?3 AND human_id=?4 AND phase=?5",params![doc,self.instance_id,id,human,expected_phase,input.phase])?;
         if changed != 1 {
             bail!("Foreground delegation admission changed");
         }

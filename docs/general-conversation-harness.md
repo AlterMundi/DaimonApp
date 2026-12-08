@@ -84,11 +84,28 @@ and name the general's topic and workspace as above.
   - app `files` and a `visual` selection, and direct Telegram documents and
     photos (caption as text), reach the worker as attachments. A repeated
     Telegram update is recognized before its media is downloaded again.
-  - Reply and playback metadata are refused on the Claude route. Avatar
-    interruption and foreground voice captures keep their existing paths.
+  - Reply and playback metadata are refused on the Claude route. Foreground
+    voice captures are retained as before (no work).
     Telegram album members are separate originals.
+- A foreground (Live/avatar) delegation (`input foreground delegate`) of a
+  Claude-served general freezes the general's Claude route with the
+  delegation in one commit and is queued on the Claude worker like other
+  originals, never as a Codex turn. Claude receives the same
+  `[Voice foreground formulation]` block (formulation and exact sources) and
+  answer text (`[Live input transcript window]` or committed voice input)
+  that the Codex integrator renders. Over the worker's 16 KiB text bound the
+  root source text is carried once and referenced by its digest; still over
+  it, the original is refused before work (`claude_rejected`), retained and
+  never truncated. A retried delegation is the same original. An `/interrupt`
+  delegation is queued after a running Claude turn and cancels nothing. The
+  echo reads `Your Live voice request`. A Codex general is unchanged.
+- An Avatar interruption recording targets the Codex integrator's active
+  turn: a Claude-served general does not advertise `voice_avatar_interrupt`
+  and refuses a new one before capture, so the client keeps the exact
+  original. It never reaches Codex.
 - The mandatory echo of a completed Claude exchange is one pair: the
-  attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
+  attributed input (`You · app`, `Your voice transcript`,
+  `Your Live voice request` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
 - Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
   the controller's `goal` operation. A Codex general is never served by
@@ -148,9 +165,10 @@ native session. Telegram cannot issue it.
 
 ## Remaining gaps
 
-Steer of a running Claude turn and Telegram `/goal` forwarding. Voice and
-files are fixture-qualified; their live receipt in the served general is not
-yet observed.
+Steer of a running Claude turn and Telegram `/goal` forwarding. Avatar
+interruption of a running Claude turn. Voice, files and foreground
+delegations are fixture-qualified (`src/app/general_media_tests.rs`); their
+live receipt in the served general is not yet observed.
 
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

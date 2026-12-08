@@ -2415,7 +2415,20 @@ pub(super) async fn run_portable_turn(
         } else {
             None
         };
-        let transcribed = portable_transcription_prompt(input);
+        // A foreground (Live/avatar) delegation carries its formulation,
+        // exact sources and Live window, as the Codex integrator received
+        // them. Beyond the worker's bound it is refused before work, never
+        // truncated; the original stays retained.
+        let foreground = match portable_foreground_prompt(input) {
+            Some(Some(text)) => Some(text),
+            Some(None) => {
+                return Ok(
+                    json!({"phase":"not_submitted","reason":"foreground_context_exceeds_bound"}),
+                );
+            }
+            None => None,
+        };
+        let transcribed = foreground.or_else(|| portable_transcription_prompt(input));
         let current = transcribed.as_deref().unwrap_or(&input.text);
         let prompt = runtime_context
             .and_then(|context| {
@@ -2511,6 +2524,38 @@ pub(super) async fn run_portable_turn(
     super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
+}
+
+/// The worker's bound on one turn's text.
+const PORTABLE_TEXT_BOUND: usize = 16 * 1024;
+
+/// The Claude packet of a foreground (Live/avatar) delegation: the same
+/// formulation block, exact sources and answer text (Live transcript window
+/// or committed voice input) that the Codex integrator renders. Over the
+/// bound, the root source's text is carried once (by the answer text) and
+/// referenced by its digest in the sources; still over it, `Some(None)`.
+fn portable_foreground_prompt(input: &crate::store::ConversationInput) -> Option<Option<String>> {
+    input.foreground_delegation.as_ref()?;
+    let answer = input.answer_text();
+    let full = format!("{}{answer}", input.foreground_context());
+    if full.len() <= PORTABLE_TEXT_BOUND {
+        return Some(Some(full));
+    }
+    let mut compact = input.clone();
+    for source in compact
+        .foreground_delegation
+        .iter_mut()
+        .flat_map(|delegation| delegation.sources.iter_mut())
+        .filter(|source| source.id == input.id)
+    {
+        source.text.clear();
+    }
+    let compact = format!(
+        "{}The root source text (id {}) is the input below, given once; its text_sha256 above is of that exact text.\n\n{answer}",
+        compact.foreground_context(),
+        input.id
+    );
+    Some((compact.len() <= PORTABLE_TEXT_BOUND).then_some(compact))
 }
 
 /// A committed voice transcript reaches Claude with the same machine

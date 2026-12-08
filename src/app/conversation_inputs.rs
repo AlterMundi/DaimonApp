@@ -660,10 +660,15 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             proof: crate::voice::PublicLiveWindow,
         }
         let selected: Delegate = serde_json::from_str(body)?;
+        // A Claude-served general carries the delegation on its Claude route,
+        // never on the retained Codex thread. A Codex general is unchanged.
+        let portable = cfg
+            .general_claude(cfg.entry())
+            .map(|worker| worker.transport.source.clone());
         let _ingress = app.shared.conversation_ingress.lock().await;
         // Freeze the listener-owned execution before checking the journal.
         // A later execution cannot inherit the pending request's interrupt.
-        let target = if selected.live_window.is_some() {
+        let target = if selected.live_window.is_some() && portable.is_none() {
             avatar_interrupt_snapshot(app, cfg.entry(), human).await
         } else {
             None
@@ -678,7 +683,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                     crate::voice::public_live_window_source(&path, &checked)
                 })
                 .await??;
-                app.shared.store.conversation_foreground_live_delegate(
+                app.shared.store.conversation_foreground_live_delegate_to(
                     human,
                     cfg.entry(),
                     &selected.binding,
@@ -688,6 +693,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                     &selected.source_ids,
                     &text,
                     proof,
+                    portable.as_ref(),
                 )?
             }
             #[cfg(not(unix))]
@@ -695,7 +701,7 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 bail!("Private Live journal reader unavailable on this receiver");
             }
         } else {
-            app.shared.store.conversation_foreground_delegate(
+            app.shared.store.conversation_foreground_delegate_to(
                 human,
                 cfg.entry(),
                 &selected.binding,
@@ -703,9 +709,14 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 &selected.intent_id,
                 &selected.formulation,
                 &selected.source_ids,
+                portable.as_ref(),
             )?
         };
-        if fresh {
+        if fresh && input.portable.is_some() {
+            // Queued after any running Claude turn: an Avatar /interrupt
+            // never cancels work in progress on the Claude route.
+            admit_portable(app, &input).await?;
+        } else if fresh {
             // Trust the acoustic text validated by the native store, never the
             // provider's formulation, echoed text or an earlier capture.
             let priority = input
@@ -736,7 +747,13 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             .conversation_request_binding(human, cfg.entry())?;
         result["voice_available"] = json!(app.shared.config.voice.is_some());
         result["voice_original_hold"] = json!("v1");
-        result["voice_avatar_interrupt"] = json!("v1");
+        // A Claude-served general has no Avatar interruption of its Claude
+        // turn; the capability stays unadvertised rather than reaching Codex.
+        result["voice_avatar_interrupt"] = if cfg.general_claude(cfg.entry()).is_some() {
+            Value::Null
+        } else {
+            json!("v1")
+        };
         result["foreground_retention"] = json!("v1");
         #[cfg(unix)]
         {
@@ -1969,13 +1986,21 @@ async fn voice_submit(
     {
         Some(original) => original.portable.map(|target| target.body),
         None => {
-            let portable = app
+            let general_claude = app
                 .shared
                 .config
                 .interaction
                 .as_ref()
-                .and_then(|cfg| cfg.general_claude(entry))
-                .filter(|_| request.foreground_dialogue.is_none() && !request.avatar_interrupt)
+                .and_then(|cfg| cfg.general_claude(entry));
+            // An Avatar interruption targets the Codex integrator's active
+            // turn. A Claude-served general refuses it before capture (the
+            // client keeps the exact original) rather than reaching Codex.
+            anyhow::ensure!(
+                general_claude.is_none() || !request.avatar_interrupt,
+                "Avatar interruption unavailable on the Claude general; preserve the exact original"
+            );
+            let portable = general_claude
+                .filter(|_| request.foreground_dialogue.is_none())
                 .map(|worker| worker.transport.source.clone());
             anyhow::ensure!(
                 portable.is_none() || paired_actor,

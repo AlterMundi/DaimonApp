@@ -441,3 +441,185 @@ async fn codex_general_keeps_voice_and_files_on_codex() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(f.starts().is_empty());
 }
+
+/// Retain one foreground (Live/avatar) original of the general and delegate
+/// it with an assistant-authored formulation, as the voice layer does.
+async fn foreground_delegation(f: &Fixture, id: &str, intent: &str) -> Value {
+    let binding = f.binding();
+    stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input foreground delegate {}",
+            json!({"binding":binding,"id":id,"intent_id":intent,
+                "formulation":"Prepare the weekly summary; keep it private.","source_ids":[id]})
+        ),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn retain_foreground(f: &Fixture, text: &str) -> String {
+    let id = uuid::Uuid::now_v7().to_string();
+    stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input foreground retain {}",
+            json!({"binding":f.binding(),"id":id,"text":text,
+                "dialogue_id":uuid::Uuid::now_v7().to_string()})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    id
+}
+
+fn turn_harnesses(f: &Fixture) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        &f.database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut query = db
+        .prepare("SELECT coalesce(execution_harness,'codex') FROM turns ORDER BY id")
+        .unwrap();
+    query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A foreground (Live/avatar) delegation of a Claude-served general reaches
+/// the general's Claude route with its formulation and exact sources, never
+/// a Codex turn. A retried delegation is the same original, not a second turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_delegation_to_claude_general_reaches_the_claude_worker() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    // No Avatar interruption of a Claude turn is advertised.
+    let capabilities = stopping::command(&f.app, 100, "input voice capabilities", None)
+        .await
+        .unwrap();
+    assert!(
+        capabilities["voice_avatar_interrupt"].is_null(),
+        "{capabilities}"
+    );
+    let id = retain_foreground(&f, "Prepará el resumen semanal, sin publicarlo.").await;
+    let intent = uuid::Uuid::now_v7().to_string();
+    let first = foreground_delegation(&f, &id, &intent).await;
+    assert_eq!(first["new_input"], true, "{first}");
+    let status = f.reply(&id).await;
+    assert_eq!(
+        status["claude_reply"]["text"],
+        "Received",
+        "{status} turns={:?}",
+        turn_harnesses(&f)
+    );
+    let again = foreground_delegation(&f, &id, &intent).await;
+    assert_eq!(again["new_input"], false, "{again}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let text = starts[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[Voice foreground formulation]")
+            && text.contains("Prepare the weekly summary; keep it private.")
+            && text.contains(&id)
+            && text.ends_with("Prepará el resumen semanal, sin publicarlo."),
+        "{text}"
+    );
+    assert_eq!(turn_harnesses(&f), vec!["claude".to_owned()]);
+}
+
+/// The general's Claude route carries a long delegation with its root source
+/// text once, and refuses one beyond the worker bound before any work.
+#[cfg(unix)]
+#[tokio::test]
+async fn long_foreground_delegation_to_claude_general_stays_within_the_worker_bound() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let delegate = |id: String, formulation: String| {
+        let f = &f;
+        async move {
+            stopping::command(
+                &f.app,
+                100,
+                &format!(
+                    "input foreground delegate {}",
+                    json!({"binding":f.binding(),"id":id,"intent_id":uuid::Uuid::now_v7().to_string(),
+                        "formulation":formulation,"source_ids":[id]})
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let long = "a".repeat(6000);
+    let id = retain_foreground(&f, &long).await;
+    delegate(id.clone(), "b".repeat(5000)).await;
+    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1);
+    let text = starts[0]["text"].as_str().unwrap();
+    assert!(text.len() <= 16 * 1024, "{}", text.len());
+    assert_eq!(text.matches(&long).count(), 1);
+    assert!(text.contains(&"b".repeat(5000)) && text.ends_with(&long));
+    assert!(text.contains(&format!("The root source text (id {id})")));
+
+    let oversized = retain_foreground(&f, &"c".repeat(9000)).await;
+    delegate(oversized.clone(), "d".repeat(8000)).await;
+    let mut phase = String::new();
+    for _ in 0..200 {
+        phase = f
+            .app
+            .shared
+            .store
+            .conversation_input_read(100, f.entry, &oversized)
+            .unwrap()
+            .phase;
+        if phase == "claude_rejected" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(phase, "claude_rejected");
+    assert_eq!(f.starts().len(), 1);
+    assert_eq!(
+        turn_harnesses(&f),
+        vec!["claude".to_owned(), "claude".to_owned()]
+    );
+}
+
+/// A Codex general keeps foreground delegations on its existing Codex path,
+/// with the Avatar interruption capability.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_general_keeps_foreground_delegations_on_codex() {
+    let f = general(None).await;
+    let capabilities = stopping::command(&f.app, 100, "input voice capabilities", None)
+        .await
+        .unwrap();
+    assert_eq!(capabilities["voice_avatar_interrupt"], "v1");
+    let id = retain_foreground(&f, "Prepará el resumen semanal.").await;
+    let first = foreground_delegation(&f, &id, &uuid::Uuid::now_v7().to_string()).await;
+    assert_eq!(first["new_input"], true, "{first}");
+    let input = f
+        .app
+        .shared
+        .store
+        .conversation_input_read(100, f.entry, &id)
+        .unwrap();
+    assert!(input.portable.is_none() && !input.targets_claude());
+    for _ in 0..200 {
+        if !turn_harnesses(&f).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(turn_harnesses(&f), vec!["codex".to_owned()]);
+    assert!(f.starts().is_empty());
+}
