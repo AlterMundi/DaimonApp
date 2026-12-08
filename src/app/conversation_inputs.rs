@@ -771,6 +771,8 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         result["foreground_resume"] = json!("v1");
         result["foreground_resume_compaction"] = json!("v1");
         result["foreground_continuation"] = json!("v1");
+        // Completed Claude general answers: presentation list ... claude CURSOR.
+        result["foreground_claude_answers"] = json!("v1");
         result["foreground_completed_reader"] = json!(
             app.shared
                 .config

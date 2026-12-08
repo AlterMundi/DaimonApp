@@ -168,6 +168,18 @@ pub(super) fn owner_read(app: &App, human: i64, args: &str) -> Result<serde_json
                 *operation == "before",
             )
         }
+        [operation, delivery, native, "claude", claude]
+            if matches!(*operation, "list" | "before") =>
+        {
+            app.shared.store.interaction_presentation_page_claude(
+                human,
+                cfg.entry(),
+                delivery.parse()?,
+                native.parse()?,
+                claude.parse()?,
+                *operation == "before",
+            )
+        }
         [operation, delivery, native, matrix] if matches!(*operation, "list" | "before") => {
             app.shared.store.interaction_presentation_page_matrix(
                 human,

@@ -30,6 +30,20 @@ const NATIVE_VISIBILITY: &str = "t.execution_harness='codex' AND t.from_user_id=
               AND NOT EXISTS(SELECT 1 FROM interaction_results r WHERE r.native_thread=m.native_thread
                   AND r.native_turn=m.native_turn AND r.item_id=m.item_id)))))";
 
+// A completed answer of a Claude-served turn of this entry's current
+// generation: the general's own reply to an original or an attributed
+// delivery. It is the integrator's answer, never human speech. Attributed
+// coordination turns stay private exactly as in the native journal.
+fn claude_answer() -> String {
+    format!(
+        "t.execution_harness<>'codex' AND t.status='completed' AND length(trim(t.assistant_text))>0
+        AND t.execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=t.session_id)
+        AND NOT EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.local_turn=t.id
+            AND json_extract(c.doc,'$.client.surface')='deploy-canary')
+        AND NOT ({ONLY_INTERNAL_HANDOFF})"
+    )
+}
+
 fn companion_hint_key(native: &str, physical: &str) -> String {
     format!(
         "interaction-companion:{}",
@@ -538,6 +552,53 @@ impl Store {
         after_publication: Option<i64>,
         before: bool,
     ) -> Result<Value> {
+        self.presentation_page_lanes(
+            human,
+            entry,
+            after_delivery,
+            after_native,
+            [after_matrix, after_inbox, after_response, after_publication],
+            None,
+            before,
+        )
+    }
+
+    /// The delivery/native page plus the opt-in lane of completed answers of
+    /// a Claude-served general, cursored by local turn.
+    pub fn interaction_presentation_page_claude(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        after_delivery: i64,
+        after_native: i64,
+        after_claude: i64,
+        before: bool,
+    ) -> Result<Value> {
+        self.presentation_page_lanes(
+            human,
+            entry,
+            after_delivery,
+            after_native,
+            [None; 4],
+            Some(after_claude),
+            before,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn presentation_page_lanes(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        after_delivery: i64,
+        after_native: i64,
+        [after_matrix, after_inbox, after_response, after_publication]: [Option<i64>; 4],
+        after_claude: Option<i64>,
+        before: bool,
+    ) -> Result<Value> {
+        if after_claude.is_some_and(|v| v < 0) {
+            bail!("Invalid Claude answer cursor");
+        }
         if after_publication.is_some_and(|v| v < 0) {
             bail!("Invalid publication cursor");
         }
@@ -649,6 +710,30 @@ impl Store {
         } else {
             vec![]
         };
+        // A later answer waits while an earlier turn of this entry still runs,
+        // so the forward lane follows completion order and never skips one.
+        let claudes = if let Some(cursor) = after_claude {
+            let bound = if before && cursor == 0 {
+                i64::MAX
+            } else {
+                cursor
+            };
+            let settled = if before {
+                ""
+            } else {
+                " AND NOT EXISTS(SELECT 1 FROM turns r WHERE r.session_id=t.session_id
+                   AND r.status='running' AND r.id>?1 AND r.id<t.id)"
+            };
+            let mut q = conn.prepare(&format!(
+                "SELECT t.id FROM turns t WHERE t.id{comparison}?1 AND t.session_id=?2 AND t.from_user_id=?3
+                 AND {}{settled} ORDER BY t.id {order} LIMIT 9",
+                claude_answer()
+            ))?;
+            q.query_map(params![bound, session, human], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
         let mut items = Vec::new();
         // This lane has its own immutable message identities. It never advances
         // a native or delivery cursor or represents a completed request.
@@ -710,13 +795,20 @@ impl Store {
                 items.push(source);
             }
         }
+        for row in claudes.iter().take(8) {
+            if let Some(mut source) = source_on(&conn, human, entry, &format!("claude:{row}"))? {
+                source["sequence"] = json!(row);
+                preview(&mut source);
+                items.push(source);
+            }
+        }
         let mut result = json!({"schema":"telecodex.presentation-list/v1",
             "binding":entry_binding(&conn,human,entry,session)?,"items":items,"can_report_playback":true,"can_report_word_position":true,"can_limit_capture_questions":true,"can_reply_updates":true,
             "cursor":{"delivery":deliveries.iter().take(8).next_back().map_or(after_delivery,|r|r.0),
                       "native":natives.iter().take(8).next_back().copied().unwrap_or(after_native)},
             "newest":{"delivery":deliveries.iter().take(8).map(|r|r.0).max().unwrap_or(0),
                       "native":natives.iter().take(8).copied().max().unwrap_or(0)},
-            "more":deliveries.len()>8 || natives.len()>8 || matrices.len()>8 || inbox.len()>8 || responses.len()>8 || publications.len()>8,"playback":"not_observed"});
+            "more":deliveries.len()>8 || natives.len()>8 || claudes.len()>8 || matrices.len()>8 || inbox.len()>8 || responses.len()>8 || publications.len()>8,"playback":"not_observed"});
         let draft:Option<String>=conn.query_row("SELECT b.value FROM bot_state b JOIN turns t ON t.id=json_extract(b.value,'$.local') JOIN native_collections n ON n.local_turn=t.id
             WHERE b.key=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.native_thread_id=?4 AND t.status='running' AND t.completed_at IS NULL
             AND json_extract(b.value,'$.thread')=?4 AND json_extract(b.value,'$.generation')=?5 AND length(trim(json_extract(b.value,'$.text')))>0
@@ -733,6 +825,17 @@ impl Store {
             }
             _ => Value::Null,
         };
+        if let Some(cursor) = after_claude {
+            result["cursor"]["claude"] = json!(
+                claudes
+                    .iter()
+                    .take(8)
+                    .next_back()
+                    .copied()
+                    .unwrap_or(cursor)
+            );
+            result["newest"]["claude"] = json!(claudes.iter().take(8).copied().max().unwrap_or(0));
+        }
         if let Some(cursor) = after_matrix {
             result["cursor"]["matrix"] =
                 json!(matrices.iter().take(8).next_back().map_or(cursor, |r| r.0));
@@ -1026,6 +1129,31 @@ fn source_with_project_lineage(
             "correction_pending":pending,"completed":delivery.completed,"delivery_phase":phase,
             "native_binding_current":!force_fresh && current_native.as_deref()==Some(result_native.as_str()),
             "target_native":current_native,"result_native":result_native})
+    } else if let Some(local) = id
+        .strip_prefix("claude:")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| *n > 0 && id == format!("claude:{n}"))
+    {
+        let found = conn
+            .query_row(
+                &format!(
+                    "SELECT t.assistant_text,COALESCE(t.completed_at,t.started_at) FROM turns t
+                     WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND {}",
+                    claude_answer()
+                ),
+                params![local, entry_session, human],
+                |r| {
+                    Ok(json!({"id":id,"kind":"integrator_answer","harness":"claude",
+                    "text":r.get::<_, String>(0)?,"local_turn":local,"observed_at":r.get::<_, String>(1)?,
+                    "target":Value::Null,"current":Value::Null,"correction_pending":Value::Null,
+                    "completed":Value::Null,"native_binding_current":true}))
+                },
+            )
+            .optional()?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        found
     } else if let Some(row) = id
         .strip_prefix("native:")
         .and_then(|s| s.parse::<i64>().ok())
@@ -1098,7 +1226,7 @@ fn source_with_project_lineage(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-        } else if source["kind"] == "integrator_answer" {
+        } else if source["kind"] == "integrator_answer" && !id.starts_with("claude:") {
             Some((
                 entry_native.clone(),
                 source["native_turn"].as_str().unwrap_or("").to_owned(),
@@ -1118,7 +1246,11 @@ fn source_with_project_lineage(
             source["companion_hint"] = serde_json::from_str(&raw)?;
         }
     }
-    if let Some(local) = source["local_turn"].as_i64() {
+    // A Claude answer has no native journal item, markers or return set.
+    if let Some(local) = source["local_turn"]
+        .as_i64()
+        .filter(|_| !id.starts_with("claude:"))
+    {
         let (marker, return_sources): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT presentation_input,native_return_sources FROM interaction_native_messages WHERE rowid=?1",

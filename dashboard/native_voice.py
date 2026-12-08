@@ -518,7 +518,8 @@ def install(app,config,provider,origins,bind_voice,detector_command,active):
                 for source in question_sources:bridge.integrating_source(source)
                 cursor=dict(start)
                 for _ in range(8):
-                    value=await bridge._owner(provider.presentation_list,cursor['delivery'],cursor['native'],'after')
+                    lane={'claude':cursor['claude']} if 'claude' in cursor else {}
+                    value=await bridge._owner(provider.presentation_list,cursor['delivery'],cursor['native'],'after',**lane)
                     if value['binding']!=meta['binding']:raise ForegroundUnavailable('Integrating conversation changed')
                     for item in value['items']:
                         # Reported worker results/questions can be presented as
@@ -582,7 +583,10 @@ def install(app,config,provider,origins,bind_voice,detector_command,active):
                     CaptionRecovery.configuration(provider.receiver.get('voice'))
                     await asyncio.to_thread(private_directory,Path(config['state_dir'])/'native-caption-audio')
                 await asyncio.to_thread(app.state.native_history.capacity)
-                initial=await asyncio.to_thread(provider.presentation_list,0,0,'before')
+                # A Claude-served general's completed answers have their own
+                # cursor; an older receiver keeps the native/delivery lanes only.
+                claude_lane={'claude':0} if capabilities.get('foreground_claude_answers')=='v1' else {}
+                initial=await asyncio.to_thread(provider.presentation_list,0,0,'before',**claude_lane)
                 if initial['binding']!=meta['binding']:raise ForegroundUnavailable('Integrating conversation changed')
                 cursor=initial['newest']
                 # Reuse owned conversation sources for continuity, never as a
@@ -658,6 +662,7 @@ def install(app,config,provider,origins,bind_voice,detector_command,active):
                 bridge=ForegroundBridge(provider,stream,selected['cache_root'],meta['id'],meta['binding'],recheck,
                     speech_context=speech_context)
                 bridge._owners=owner_slots
+                bridge.claude_answers=bool(claude_lane)
                 bridge.max_pcm_bytes=session_seconds*32000
                 if session_seconds>300:bridge.max_captures=1024
                 bridge.idle_notify=notice_if_idle

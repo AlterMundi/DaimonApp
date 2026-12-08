@@ -130,6 +130,38 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stale['kind'],'not_ready')
         self.assertEqual(self.owner.delegations,[]);self.assertEqual(self.owner.inputs,{})
 
+    async def test_result_index_offers_claude_general_answers_from_their_own_lane(self):
+        reads=[];ident='claude:42';revision='c'*64
+        def listed(*args,**lane):
+            reads.append((args,lane))
+            return {'cursor':{'delivery':0,'native':0,'claude':42},'more':False,'items':[
+                {'id':ident,'revision':revision,'kind':'integrator_answer','current':None,
+                 'native_binding_current':True,'label':'Integrator','preview':'Claude answer'},
+                {'id':'claude:042','revision':revision,'kind':'integrator_answer'}]}
+        self.owner.presentation_list=listed
+        self.bridge.claude_answers=True
+        index=await self.bridge.tool({'type':'recent_results_query','call_id':'index','delivery':0,'native':0})
+        self.assertEqual(reads,[((0,0,'before'),{'claude':0})])
+        self.assertEqual([item['id'] for item in index['items']],[ident]);self.assertEqual(index['omitted'],1)
+        # Older pages keep the native/delivery lanes only.
+        await self.bridge.tool({'type':'recent_results_query','call_id':'older','delivery':3,'native':4})
+        self.assertEqual(reads[-1],((3,4,'before'),{}))
+        self.owner.parts[ident]={'id':ident,'revision':revision,'kind':'integrator_answer','entry_binding':[1],
+            'native_binding_current':True,'text':'The Claude general answered. '*80}
+        event={'type':'integrating_source_query','call_id':'read-answer','source':ident,'revision':revision,'offset':0}
+        page=await self.bridge.tool(event)
+        self.assertEqual(page['kind'],'integrating_source');self.assertEqual(page['text'],self.owner.parts[ident]['text'][:1600])
+        self.assertEqual(page['next_offset'],1600)
+        rest=await self.bridge.tool({**event,'call_id':'rest','offset':1600})
+        self.assertEqual(page['text']+rest['text'],self.owner.parts[ident]['text']);self.assertIsNone(rest['next_offset'])
+        self.assertEqual(self.owner.delegations,[]);self.assertEqual(self.owner.inputs,{})
+        # The owner command names the lane; it never combines with Matrix cursors.
+        sent=[];owner=type('Owner',(),{'presentation':lambda self,command:sent.append(command) or {}})()
+        Provider.presentation_list(owner,0,0,'before',claude=0);Provider.presentation_list(owner,2,3,claude=42)
+        self.assertEqual(sent,['presentation before 0 0 claude 0','presentation list 2 3 claude 42'])
+        for invalid in ({'claude':-1},{'claude':True},{'claude':0,'matrix':0}):
+            with self.assertRaises(ValueError):Provider.presentation_list(owner,0,0,**invalid)
+
     async def test_result_index_truncation_never_offers_unreturned_source_or_skips_records(self):
         self.owner.presentation_list=lambda *args:{'cursor':{'delivery':8,'native':8},'items':[
             {'id':'native:'+str(n+1),'revision':'c'*64,'kind':'integrator_answer',

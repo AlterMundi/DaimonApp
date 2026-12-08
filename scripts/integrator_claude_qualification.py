@@ -126,6 +126,15 @@ GATEWAY_DUTIES = {
         'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit / voice_submit / '
                   'submit_general_telegram_original', 'src/app.rs general attachments',
                   'src/app/foreground.rs run_portable_turn']},
+    'live_voice_answers': {
+        'status': 'implemented',
+        'detail': 'Completed Claude general answers (to originals and attributed deliveries) are integrator_answer '
+                  'sources claude:<local turn> in an opt-in presentation lane, in completion order, with an exact '
+                  'revision and the bounded part reader; the Live voice reads them. The default page and the echo '
+                  'are unchanged.',
+        'tests': ['claude_general_answers_reach_the_live_voice_in_completion_order'],
+        'paths': ['src/store/presentation.rs presentation_page_lanes / claude_answer',
+                  'dashboard/native_voice.py returns', 'dashboard/native_foreground.py _recent_results']},
     'observer_card_for_entry': {
         'status': 'not_required',
         'detail': 'The fresh Integradora boots from declared sources, not from the old history; no seed or '
