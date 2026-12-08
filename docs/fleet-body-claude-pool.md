@@ -28,77 +28,79 @@ Every conversation of the body runs on Claude:
   `general_harness = "claude"`;
 - there is no cross-provider fallback: set
   `[interaction.provider_fallback] enabled = false`;
-- no console profile pins a seat. Every profile names the body's
-  `accountPoolFile`. The broker picks the slot and moves a session when its
-  slot is limited.
+- no console profile pins a seat. Every profile uses the shared pool: the
+  broker picks the seat and moves a session when its seat is limited.
 
 Topics the owner deliberately keeps on another harness are listed with
 `--keep` in the check. They are an explicit decision, never a default.
 
 ## Pool access for a body
 
-A pool slot is a private `CLAUDE_CONFIG_DIR` holding one Claude login (see
-[claude-credential-pool.md](claude-credential-pool.md)). Credentials never leave
-their directory, and the broker runs Claude Code locally with that directory.
-A body therefore cannot use slots on another host or VM. Its workspace, tools
-and MCP servers live in its own machine. The following were rejected:
+There is **one pool**: the account pool on the pool host holds every seat and
+chooses the seat for every body, with the same round robin (headroom ranking)
+and failover as for the pool host's own topics. No body logs in a seat and no
+body keeps a pool of its own.
 
-- remote execution on the pool host (the workspace and tools are elsewhere);
-- sharing slot directories into a VM (this mixes transcripts between beings);
-- handing out access tokens (this exports credential material).
+A body still runs Claude Code in its own machine, because its workspace, tools
+and MCP servers live there. Its transcripts stay in a private Claude
+configuration directory of the body. That directory holds no
+`.credentials.json` and is never shared with another being.
 
-**Each body runs its own pool** with the release's `account-pool.py`. It has a
-private pool file and `rotation.sqlite3` in the service user's state directory.
-Every slot directory is created in place on that body (`prepare-slot`) and
-logged in once there, so a fresh login is made and nothing is copied. The same
-team seats can serve several bodies.
+### Seat proxy (design under qualification)
 
-Each broker reads the provider's utilization for a seat whenever it observes
-it. Brokers do not share their local limit records, so a body can select a seat
-that another body just saw refused. The first turn's refusal then excludes the
-seat until its reset, and the session moves.
+Seat credentials never leave the pool host. A seat proxy on the pool host
+serves each body over its own channel:
 
-### Logging a seat in on a body
+- a vsock port for a virtual machine on the pool host, with its context ID
+  checked, as `pool-call.py` already does;
+- a body-bound authenticated channel for a body on another host.
 
-claude.ai shows a human challenge to automated browsers, so **a person completes
-the browser step**. Never try to solve or bypass it. On the body, as the service
-user, in a private terminal multiplexer pane:
+The body's Claude Code reaches the proxy through `ANTHROPIC_UNIX_SOCKET` or
+a local forwarder, and carries a placeholder bearer that is not a secret. For
+each request the proxy:
 
-```sh
-python3 -B "$release/adapters/claude/account-pool.py" prepare-slot "$pool" "$slot"   # once the pool file exists
-BROWSER=echo CLAUDE_CONFIG_DIR="$slot_config" "$claude" auth login --claudeai --email "$seat"
-```
+1. asks the broker for the body's seat (pinned per body and native session,
+   with a per-seat concurrency cap);
+2. replaces the bearer with that seat's credential and forwards the request;
+3. records the rate-limit headers for the seat centrally;
+4. enforces the body's daily cap, and can cut one body off at once.
 
-1. The command prints a sign-in URL and waits at `Paste code here`.
-2. The person opens the URL, signs in as that seat and authorizes.
-3. The page shows a one-time code. The person returns it through a
-   purpose-bound secure drop, and it is pasted into the pane without being
-   printed (see [claude-credential-pool.md](claude-credential-pool.md#adding-a-plan)).
+Failover moves the pin at a turn boundary. The transcript is already local, so
+nothing is copied.
 
-Then, for each slot:
+Prove these on a disposable virtual machine before a living body depends on
+the proxy:
 
-```sh
-CLAUDE_CONFIG_DIR="$slot_config" "$claude" auth status >/dev/null && echo logged-in
-python3 -B "$release/adapters/claude/account-pool.py" enroll "$pool" "$slot" "$slot_config"
-```
+- Claude Code accepts the proxy endpoint with a placeholder bearer and behaves
+  as a subscriber (subscription type and rate-limit tier supplied by the lease);
+- rate-limit readings reach the proxy and the console's status line;
+- the prompt-cache cost of a custom endpoint is measured;
+- the Gateway worker and the console accept a proxied auth mode (today
+  `providerEnvironment` requires a `claude auth status` email);
+- one native session continues when the proxy switches seats.
 
-- **First slot.** `load_pool` needs at least one account, so the first slot's
-  entry is written by hand: `slot`, `email` from `auth status`, and
-  `configurationDirectory`. Write it to a `0600` pool file with `binary`,
-  `stateDirectory` and `"failover": true`. Later slots use `prepare-slot`
-  and `enroll`.
-- **Canonical profile.** Seed it once from a clean slot
-  (`sync-profile "$pool" --seed "$slot_config"`), then run `sync-profile`.
-  Never seed it from, or enroll, the user's interactive `~/.claude`.
-  `sync-profile` rewrites settings and quarantines local instructions,
-  agents and skills in every enrolled slot.
-- **Drain dates.** Copy a seat's drain and expiry dates into every body's pool.
+If the endpoint is refused, the fallback is a leased long-lived seat token.
+It comes from `claude setup-token`: inference-only scope, valid for one year,
+minted once per seat on the pool host. An in-pane launcher passes it to
+Claude Code on a pipe through `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`,
+never in the environment, argv or a file. Minting a new token does not revoke
+the old one, so confirm how to revoke a token before minting any.
+
+### Human step
+
+- Proxy over the pool host's existing slot logins: nothing new, only the
+  existing periodic re-login of each seat on the pool host.
+- Token fallback: once per seat per year, on the pool host. A person completes
+  the browser sign-in, because claude.ai shows a human challenge to automated
+  browsers that must not be bypassed, and returns the code through a secure
+  drop. Nothing is done per body.
 
 ## Preconditions (all must hold before the cutover)
 
 1. Free disk on the body above the floor (15 % or 100 GB, whichever is smaller).
-2. At least two usable slots with valid logins:
-   `fleet_body_check.py --verify-logins`, checks `pool` and `pool_logins`.
+2. The body reaches the shared pool through the seat proxy, and the pool has
+   usable seats with valid logins (`fleet_body_check.py --verify-logins` on
+   the pool host; `pool` and `pool_logins`).
 3. Lingering is enabled for the service user (`loginctl enable-linger USER`),
    because resident consoles start with `systemd-run --user`. The Gateway unit
    must also carry `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for that
@@ -123,11 +125,11 @@ python3 -B "$release/adapters/claude/account-pool.py" enroll "$pool" "$slot" "$s
        and manifest. Read them with `matrix_operator.py --body-status` over a
        binding whose observation grant answers `runtime.status`.
      - `matrixStatusCommand` runs that same read.
-     - `accountPoolFile`, `cliVersion` and `sdk` as above.
+     - the shared pool's lease, `cliVersion` and `sdk` as above.
      - `sharedSkillsDirectory` is the body's shared skills root.
      - `bodyGuidanceFile` is written for this being. Never reuse another
        being's.
-     - `consoleDefault` names a template that carries `accountPoolFile`.
+     - `consoleDefault` names a template that uses the shared pool.
    - **Standing identity.** The being's own identity text, rendered with
      `standing_identity_render.py --check`. Claude Code does not read
      `AGENTS.md`, so the identity must reach it through `identity_prompt`.
@@ -168,8 +170,9 @@ python3 -B "$release/adapters/claude/account-pool.py" enroll "$pool" "$slot" "$s
    any slot; the profile keeps the pool), `apply`, then `activate` right
    before the restart that adopts the targets.
    - **Long topics.** A topic with more than 24 turns needs a fresh Observer
-     card before `plan`. Refresh it through the owner's observe route while a
-     model is available for it.
+     card before `plan`. The Observer runs on Claude Sonnet through the shared
+     pool (`observer_model`), so a body whose Codex quota is exhausted can
+     still refresh its cards.
    - **Never replay** a failed or uncertain input.
    - **Goals.** Paused and blocked goals stay with their status on the
      archived thread.

@@ -21,6 +21,7 @@ Checks (each one reports ok/fail with a short detail; "info" never fails):
 - general_harness       the integrating conversation is served by Claude
 - owner_profile         owner profile names an account pool; its and the pool's Claude Code are --expect-claude
 - pool                  pool file valid for the broker, failover on, at least --min-slots usable slots
+                        (run on the pool host; a body served by the seat proxy is checked there)
 - pool_logins           (with --verify-logins) every usable slot has a valid first-party login
 - console_profiles      no console profile pins a seat: every one names the same account pool
 - topics_on_claude      every topic resolves to Claude, except --keep topics
