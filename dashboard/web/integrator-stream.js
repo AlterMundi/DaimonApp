@@ -21,6 +21,22 @@
   // Replies whose text is a native turn reply the selected history can read
   // again (Listen and Continue reading resolve it there on demand).
   const TURN_REPLIES = new Set(["interaction_native_messages", "interaction_results", "turns"]);
+  // Visible handoffs between topics, recorded as statuses: the request a
+  // topic received (an encargo), its completed request/report pair, and the
+  // request a topic sent. They are messages of the topic's conversation.
+  const HANDOFFS = new Set(["portable_handoff_input", "portable_report_request", "handoff_request"]);
+
+  // "Handoff from #Caller\n\ntext" reads as "Encargo de #Caller: text" (in the
+  // page's language) in the topic that received it.
+  function encargo(kind, text) {
+    if (kind === "handoff_request") return text;
+    const match = /^Handoff from #([^\n]+)\n\n([\s\S]*)$/.exec(text);
+    if (!match) return text;
+    const nav = typeof navigator !== "undefined" ? navigator : undefined;
+    const language = String(nav?.language || (typeof document !== "undefined" ? document.documentElement?.lang : "") || "");
+    const label = /^es\b/i.test(language) ? "Encargo de" : "Request from";
+    return `${label} #${match[1]}: ${match[2]}`;
+  }
 
   // The web adapter's stream.events routes (gateway-client.js) when loaded.
   const adapter = () => (typeof window !== "undefined" ? window : globalThis).GatewayClientV1;
@@ -71,7 +87,7 @@
   // originals that still wait last. Authored originals (goal rounds, session
   // returns) and statuses are not messages.
   function thread(events) {
-    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set();
+    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
     for (const event of events) {
@@ -124,6 +140,16 @@
             role: "assistant", text, timestamp: event.at, handoff_acknowledgement: true, publication: key(d.publication),
             more: text.length >= TEXT_BOUND };
           items.push(lastAck);
+        } else if (event.source === "topic_publications" && HANDOFFS.has(d.kind)) {
+          const raw = typeof event.text === "string" ? event.text : "";
+          if (!raw.trim()) continue;
+          // The completed pair repeats the encargo already shown while it ran.
+          const turn = key(d.local_turn);
+          if (d.kind === "portable_report_request" && turn && handoffTurns.has(turn)) continue;
+          if (d.kind === "portable_handoff_input" && turn) handoffTurns.add(turn);
+          items.push({ id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
+            role: "assistant", text: encargo(d.kind, raw), timestamp: event.at, handoff: true, handoff_kind: d.kind,
+            publication: key(d.publication), more: raw.length >= TEXT_BOUND });
         }
         continue;
       }
@@ -338,5 +364,5 @@
     };
   }
 
-  return Object.freeze({ create, thread, visibleAnswer, TEXT_BOUND, PAGE });
+  return Object.freeze({ create, thread, visibleAnswer, encargo, TEXT_BOUND, PAGE });
 });

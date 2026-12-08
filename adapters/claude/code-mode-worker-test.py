@@ -350,6 +350,39 @@ class Worker(unittest.TestCase):
             self.assertEqual([observer.observe(dict(sessionId=native, **row), native, condition,
                                                {packet: correction}) for row in rows], [None] * 5)
 
+    def test_a_human_message_steered_into_any_turn_is_answered_at_the_tool_boundary(self):
+        # An encargo, a return or the human's own work: the human's message is
+        # answered in the turn and released when the next tool result arrives.
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        native, correction = str(uuid4()), str(uuid4())
+        packet = "como va? recibiste el encargo?"
+        instructions = console.steer_reply_instructions(correction, goal=False)
+        self.assertIn("one or two sentences", instructions)
+        self.assertIn("in the human's language", instructions)
+        self.assertIn(f"[Gateway reply {correction}]", instructions)
+        self.assertIn("continue the current work", instructions)
+        self.assertNotIn("native goal", instructions)
+        self.assertIn("native goal", console.steer_reply_instructions(correction, goal=True))
+        prompt, answer, call, result = [str(uuid4()) for _ in range(4)]
+        reply = f"[Gateway reply {correction}]\nSí, lo estoy laminando. ¿Sigo?\n[Gateway end reply {correction}]"
+        rows = [
+            dict(type="user", uuid=prompt, parentUuid=str(uuid4()), message={"content": packet}),
+            dict(type="assistant", uuid=answer, parentUuid=prompt, requestId="req_fixture",
+                 message={"content": [{"type": "text", "text": reply}], "stop_reason": "tool_use"}),
+            dict(type="assistant", uuid=call, parentUuid=answer, requestId="req_fixture",
+                 message={"content": [{"type": "tool_use", "id": "toolu_fixture", "name": "Bash"}],
+                          "stop_reason": "tool_use"}),
+            dict(type="user", uuid=result, parentUuid=call,
+                 message={"content": [{"type": "tool_result", "tool_use_id": "toolu_fixture"}]}),
+        ]
+        observer = console.GoalCorrectionReply()
+        seen = [observer.observe(dict(sessionId=native, **row), native, None, {packet: correction})
+                for row in rows]
+        self.assertEqual(seen[:-1], [None] * 3)
+        self.assertEqual(seen[-1], (correction, answer, "Sí, lo estoy laminando. ¿Sigo?"))
+
     def test_console_retained_terminal_matches_exact_original_and_stop_chain(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         console = importlib.util.module_from_spec(spec)
