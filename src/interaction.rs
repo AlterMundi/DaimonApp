@@ -129,6 +129,49 @@ impl Default for SupervisionConfig {
     }
 }
 
+/// Repetition breaker: stops a topic whose session keeps sending the same or
+/// nearly the same message with no human input in between, on every harness
+/// and outgoing path. See docs/silence-supervision.md.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RepetitionGuardConfig {
+    pub enabled: bool,
+    /// Consecutive near-duplicate outputs (the first one included) that trip it.
+    pub consecutive: i64,
+    /// Similarity (0.5-1.0) at or above which two outputs are near-duplicates.
+    pub similarity: f64,
+    /// How many previous outputs each new one is compared with.
+    pub lookback: usize,
+}
+
+impl Default for RepetitionGuardConfig {
+    fn default() -> Self {
+        let policy = crate::repetition::RepetitionPolicy::default();
+        Self {
+            enabled: true,
+            consecutive: policy.consecutive,
+            similarity: policy.similarity,
+            lookback: policy.lookback,
+        }
+    }
+}
+
+impl RepetitionGuardConfig {
+    /// The effective policy, clamped to bounds that can neither trip on a
+    /// single message nor never trip at all.
+    pub(crate) fn policy(&self) -> crate::repetition::RepetitionPolicy {
+        crate::repetition::RepetitionPolicy {
+            consecutive: self.consecutive.clamp(2, 50),
+            similarity: if self.similarity.is_finite() {
+                self.similarity.clamp(0.5, 1.0)
+            } else {
+                0.85
+            },
+            lookback: self.lookback.clamp(1, 16),
+        }
+    }
+}
+
 /// Answer through the other harness while a topic's provider is exhausted.
 /// See docs/provider-fallback.md.
 #[derive(Debug, Clone, Deserialize)]
@@ -265,6 +308,9 @@ pub struct InteractionConfig {
     /// Silence supervision and failure-storm circuit.
     #[serde(default)]
     pub supervision: SupervisionConfig,
+    /// Repetition breaker for sessions that repeat themselves.
+    #[serde(default)]
+    pub repetition_guard: RepetitionGuardConfig,
     /// Retired. Accepted so existing profiles still load, and ignored: every
     /// handoff starts its work in the receiving topic's first turn.
     #[serde(default, rename = "handoff_acknowledgement_topics")]
@@ -2029,6 +2075,7 @@ mod tests {
             antigravity_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             supervision: Default::default(),
+            repetition_guard: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             provider_fallback: Default::default(),
             fallback_routes: Default::default(),

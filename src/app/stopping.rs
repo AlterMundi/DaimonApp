@@ -38,6 +38,8 @@ pub(super) async fn telegram_command(
         || args.starts_with("input late-originals ")
         || args.starts_with("input retire-unsent ")
         || args.starts_with("input circuit ")
+        || args.starts_with("input repetition ")
+        || args.starts_with("topics console-stop ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
         || args.starts_with("input reconcile-claude-sdk-quota ")
         || args.starts_with("input reconcile-claude-console-quota ")
@@ -265,6 +267,12 @@ pub(super) async fn command(
             "Console output must be 1-4000 characters"
         );
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        // A session repeating itself is stopped, not forwarded.
+        if let Some(withheld) =
+            super::repetition_guard::observe_console(app, key, human, source, &text)
+        {
+            return Ok(withheld);
+        }
         let queued = app
             .shared
             .store
@@ -273,6 +281,9 @@ pub(super) async fn command(
             super::topic_publications::wake(app.shared.clone(), key);
         }
         return Ok(serde_json::json!({"queued": queued}));
+    }
+    if let Some(selected) = args.strip_prefix("topics console-stop ") {
+        return super::repetition_guard::console_stop_receipt(app, selected);
     }
     if args == "topics publications" {
         return app.shared.store.topic_publication_inventory(human);
@@ -505,6 +516,9 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("input circuit ") {
         return super::silence::command(app, selected);
+    }
+    if let Some(selected) = args.strip_prefix("input repetition ") {
+        return super::repetition_guard::command(app, selected);
     }
     if let Some(selected) = args.strip_prefix("input retire-unsent ") {
         let id = Uuid::parse_str(selected)?.to_string();

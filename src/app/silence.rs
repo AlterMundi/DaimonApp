@@ -125,6 +125,10 @@ pub(super) fn observe(
 /// circuit. Retained originals therefore never wait for the next human
 /// message once the cause has cleared.
 pub(super) fn automatic_held(shared: &AppShared, key: SessionKey) -> bool {
+    super::repetition_guard::held(shared, key) || circuit_held(shared, key)
+}
+
+fn circuit_held(shared: &AppShared, key: SessionKey) -> bool {
     if settings(shared).is_none() {
         return false;
     }
@@ -151,13 +155,18 @@ pub(super) fn automatic_input_held(
     shared: &AppShared,
     input: &crate::interaction::Instruction,
 ) -> bool {
-    automatic_held(shared, input.target)
-        && !shared
-            .store
-            .interaction_source(&input.id, input.human_id)
-            .is_ok_and(|source| {
-                human_channel(&source.channel) || source.channel == "local-quota-recovery"
-            })
+    let source = shared.store.interaction_source(&input.id, input.human_id);
+    if source
+        .as_ref()
+        .is_ok_and(|source| human_channel(&source.channel))
+    {
+        return false;
+    }
+    // A session that repeats itself gets no automatic round at all, not even
+    // a quota continuation, until the human writes in that topic.
+    super::repetition_guard::held(shared, input.target)
+        || (circuit_held(shared, input.target)
+            && !source.is_ok_and(|source| source.channel == "local-quota-recovery"))
 }
 
 /// What the session is executing, named for the human.

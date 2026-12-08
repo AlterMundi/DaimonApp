@@ -106,10 +106,69 @@ A console turn that did not negotiate steering when it started cannot take a
 steer: its new originals stay queued with the busy status above, and nothing is
 pasted outside the turn protocol.
 
+## Repetition breaker
+
+A session can also fail without failing: on 2026-12-08 a native goal blocked
+on the human re-woke its Claude console every few seconds, and each wake-up
+answered "still waiting for your message" in a few rotating phrasings. The
+console forwarder projected every reply, the topic never became free for the
+human's own messages, and the loop used up an account's quota. The repetition
+breaker (`src/repetition.rs`, `src/app/repetition_guard.rs`,
+`src/store/repetition_guard.rs`) stops such a loop in any topic, with any
+harness or model.
+
+**What it observes.** Every model-authored output of a topic: each completed
+turn of every harness (goal rounds and continuations included, observed by a
+pass every `supervision.interval_seconds`), and each Claude console reply
+projected outside a Gateway turn (checked synchronously in
+`topics console-output` before it is queued). Text is normalized (case,
+whitespace, punctuation, markdown and markup, digits, dates and clock times)
+and compared by character edit distance, so it works the same in every
+language and script, with no word lists.
+
+**When it trips.** A new output that near-duplicates any of the last
+`lookback` outputs (similarity at or above `similarity`) extends the
+topic's streak; otherwise a new streak starts. `consecutive` near-duplicates
+in a row with no genuine human input between them trip it: the third by
+default. Human input is a paired human original routed to the topic (Telegram
+or Conversation, also when written in the general conversation) or a
+Telegram message written there. A turn that answers a human input starts a
+fresh streak, so a burst of queued human messages answered alike ("received
+4 of 18", "received 5 of 18") never trips. A deploy canary's answers carry
+unique tokens, so they are not near-duplicates of each other.
+
+**On the trip.** One durable incident per topic (`repetition_incidents`):
+
+- the running turn in that topic gets the same scoped interruption as
+  `/interrupt`, which frees the topic;
+- a Codex topic's active native goal is paused through its native goal
+  control; a Gateway goal (other portable harnesses) is paused;
+- a Claude console's forwarder, told by Gateway that its reply was withheld,
+  sends the console's native interrupt key and types `/goal clear`, then
+  reports the outcome (`topics console-stop`); it repeats this at most every
+  30 seconds while duplicates keep arriving;
+- automatic rounds into the topic (goal rounds, quota continuations, relayed
+  results) are withheld and stay queued, not discarded;
+- further near-duplicate outputs are withheld: console replies are refused
+  before they are queued and model-authored topic publications are dropped
+  before sending;
+- an Alerts incident (`topic_repetition`, `worker_stalled`, text-free) is
+  queued through the goal-recovery outbox when `[goal_recovery.alerts]` is
+  configured, and revised with severity `error` when a stop control fails;
+- the human reads one plain notice in the topic: the session was stopped
+  because it kept repeating itself, and their next message resumes it.
+
+A failed stop control never lets the loop through: duplicates stay withheld
+and the alert says the session may still be looping. Other topics are not
+touched. The paired human's next message in that topic resolves the
+incident; outputs after it start a new streak.
+
 ## Owner controls
 
 On the local owner socket: `input circuit list` shows open and resolved
 incidents; `input circuit close TOPIC` closes one after its cause is fixed.
+`input repetition list` shows repetition incidents with each stop control's
+outcome; `input repetition close TOPIC` closes one without a human message.
 
 ## Configuration
 
@@ -118,6 +177,11 @@ incidents; `input circuit close TOPIC` closes one after its cause is fixed.
 `failure_window_seconds` (60) and `projection`, an owner-only path where each
 pass writes a text-free `telecodex.gateway-supervision/v1` projection (open
 circuits with counts, number of originals still silent).
+
+`[interaction.repetition_guard]`, all optional: `enabled` (true),
+`consecutive` (3, bounded 2 to 50), `similarity` (0.85, bounded 0.5 to 1.0)
+and `lookback` (4, bounded 1 to 16). No configuration change is needed to
+get the defaults.
 
 ## Independent observer
 

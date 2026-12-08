@@ -62,8 +62,10 @@ pub(crate) use integrator_stream::PAGE_BOUND as INTEGRATOR_STREAM_PAGE;
 mod interaction;
 mod interactions;
 mod late_originals;
+mod repetition_guard;
 mod silence;
 pub(crate) use gateway_goals::GOAL_CHANNEL;
+pub(crate) use repetition_guard::{RepetitionIncident, RepetitionVerdict};
 pub(crate) use silence::{
     CIRCUIT_PROBE_AFTER_SECONDS, CircuitIncident, CircuitOutcome, CircuitPolicy, cause_words,
     human_channel,
@@ -492,6 +494,7 @@ impl Store {
         store.init_goal_alerts()?;
         store.init_turn_failure_guard()?;
         store.init_silence_supervision()?;
+        store.init_repetition_guard()?;
         store.init_observer_cards()?;
         store.init_project_checkpoints()?;
         store.init_workspace_migrations()?;

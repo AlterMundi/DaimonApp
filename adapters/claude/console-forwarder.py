@@ -17,6 +17,14 @@ With the account pool file as a sixth argument it also records every typed
 provider refusal in the transcript for the slot the console runs on, also
 while no Gateway turn is collecting (a native goal or a queued reply that
 continues after a turn closed).
+
+Repetition breaker: Gateway withholds a reply that repeats the session's
+previous ones (a native goal re-waking a blocked session over and over).
+Such a reply counts as handled, so the cursor moves past it, and when Gateway
+asks for it this forwarder stops the loop at its source: the native interrupt
+key, then `/goal clear` typed into this console, and a receipt back to
+Gateway (`topics console-stop`). Gateway keeps withholding duplicates even
+when that stop fails.
 """
 import base64
 import importlib.util
@@ -32,6 +40,10 @@ from pathlib import Path
 PART_CHARS = 4000
 FIRST_RETRY_SECONDS = 2
 MAX_RETRY_SECONDS = 60
+# A loop that keeps going after a console stop is stopped again, at most this often.
+RESTOP_SECONDS = 30
+WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+GOAL_CLEAR_COMMAND = "/goal clear"
 
 
 def transcript(state):
@@ -134,17 +146,91 @@ def part_sources(source, count):
 
 
 def post(gateway, config, chat, thread, source, text):
-    """True only when Gateway's owner control accepted the output."""
+    """Gateway's control result when it accepted the output, else None."""
     body = base64.b64encode(text.encode()).decode()
     try:
         result = subprocess.run([gateway, "--control", config, "topics", "console-output",
                                  chat, thread, source, body], capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        reply = json.loads(result.stdout or b"{}")
+    except ValueError:
+        return {}
+    selected = reply.get("result") if isinstance(reply, dict) else None
+    return selected if isinstance(selected, dict) else {}
 
 
-def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
+def withheld(result):
+    """The repetition incident when Gateway withheld this reply as a repeat."""
+    if isinstance(result, dict) and result.get("suppressed") == "repetition":
+        return str(result.get("incident") or "")
+    return None
+
+
+def tmux(state, *args, run=subprocess.run):
+    socket = Path(f"/tmp/tmux-{os.getuid()}") / f"dm-claude-console-{state.name}"
+    return run(["/usr/bin/tmux", "-N", "-S", str(socket), *args],
+               capture_output=True, text=True, timeout=10)
+
+
+def stop_console(state, run=subprocess.run, sleep=time.sleep):
+    """Interrupt this console's native turn and clear its native goal.
+
+    Returns a plain outcome code. A Gateway turn owns its console: while one
+    is active Gateway's own interruption applies and nothing is typed here.
+    """
+    if (state / "turn-active").exists():
+        return "gateway_turn_active"
+    try:
+        if tmux(state, "has-session", "-t", "main", run=run).returncode != 0:
+            return "console_unavailable"
+        # The native interrupt key stops the running goal iteration.
+        if tmux(state, "send-keys", "-t", "main", "Escape", run=run).returncode != 0:
+            return "interrupt_failed"
+        sleep(1.5)
+        typed = tmux(state, "send-keys", "-l", "-t", "main", "--", GOAL_CLEAR_COMMAND, run=run)
+        entered = tmux(state, "send-keys", "-t", "main", "Enter", run=run)
+        if typed.returncode != 0 or entered.returncode != 0:
+            return "goal_clear_failed"
+        sleep(3)
+        screen = tmux(state, "capture-pane", "-p", "-t", "main", run=run)
+        if screen.returncode != 0:
+            return "unconfirmed"
+        return "still_working" if any(m in screen.stdout.lower() for m in WORKING_MARKERS) else "stopped"
+    except (OSError, subprocess.SubprocessError):
+        return "tmux_unavailable"
+
+
+def report_stop(gateway, config, chat, thread, incident, outcome):
+    try:
+        subprocess.run([gateway, "--control", config, "topics", "console-stop",
+                        chat, thread, incident, outcome], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def answer_repetition(state, chat, thread, gateway, config, incident, stop=stop_console,
+                      report=report_stop, now=time.time):
+    """Stop the console once per incident, again only if the loop persists."""
+    marker = state / "repetition-stop"
+    try:
+        last = json.loads(marker.read_text())
+    except (FileNotFoundError, ValueError):
+        last = {}
+    if last.get("incident") == incident and now() - float(last.get("at", 0)) < RESTOP_SECONDS:
+        return None
+    outcome = stop(state)
+    save_state(marker, {"incident": incident, "at": now(), "outcome": outcome})
+    if incident:
+        report(gateway, config, chat, thread, incident, outcome)
+    return outcome
+
+
+def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post,
+         on_repetition=answer_repetition):
     """One pass over new transcript rows. Returns True when nothing is left pending."""
     cursor_file = state / "forwarder-cursor"
     try:
@@ -186,11 +272,20 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             sources = part_sources(row["uuid"], len(parts))
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
             for index in range(done, len(parts)):
-                if not send(gateway, config, chat, thread, sources[index], parts[index]):
+                result = send(gateway, config, chat, thread, sources[index], parts[index])
+                if result is None or result is False:
                     # Keep this reply and everything after it for the next pass.
                     cursor.update(offset=start, pending=row["uuid"], done=index)
                     save_state(cursor_file, cursor)
                     return False
+                incident = withheld(result)
+                if incident is not None:
+                    # A repeat: handled without publication, rest of it too.
+                    cursor.update(offset=position, pending=None, done=0)
+                    save_state(cursor_file, cursor)
+                    if result.get("stop_console"):
+                        on_repetition(state, chat, thread, gateway, config, incident)
+                    break
         cursor.update(offset=position, pending=None, done=0)
     save_state(cursor_file, cursor)
     return True

@@ -6,6 +6,7 @@ times out or loses its acknowledgement on demand.
 """
 import importlib.util
 import json
+import subprocess
 import tempfile
 import unittest
 import uuid
@@ -133,6 +134,148 @@ class Forwarder(unittest.TestCase):
         cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
         self.assertEqual((cursor["offset"], cursor["scanned"], cursor["pending"]), (size, size, None))
         self.assertEqual(forwarder.load_cursor(self.state / "forwarder-cursor", self.transcript), size)
+
+
+
+# Paraphrased from the 2026-12-08 loop (no private text): a blocked native goal
+# re-woke the console every few seconds with the same wait.
+LOOP = [
+    "Still waiting for your message and nothing is running.",
+    "Still waiting for your message. Nothing is running.",
+    "Still waiting for your message and nothing is running.",
+    "Still waiting for your message and nothing is running.",
+]
+
+
+class RepeatingGateway(Gateway):
+    """Fake owner control with Gateway's repetition verdicts: the third
+    near-duplicate since the human last wrote, and every later one, is
+    withheld and the console is asked to stop."""
+
+    def __init__(self):
+        super().__init__()
+        self.streak = 0
+        self.incident = str(uuid.uuid4())
+
+    def human_writes(self):
+        self.streak = 0
+
+    def __call__(self, gateway, config, chat, thread, source, text):
+        self.calls.append(source)
+        self.streak += 1
+        if self.streak >= 3:
+            return {"queued": False, "suppressed": "repetition", "incident": self.incident, "stop_console": True}
+        self.published.setdefault(source, text)
+        return {"queued": True}
+
+
+class Repetition(unittest.TestCase):
+    setUp, tearDown = Forwarder.setUp, Forwarder.tearDown
+    append, saved = Forwarder.append, Forwarder.saved
+
+    def step(self, gateway, stops=None):
+        def on_repetition(state, chat, thread, gw, cfg, incident):
+            stops.append(incident)
+        return forwarder.step(self.state, "100", "7", "gw", "cfg", None, self.cursor, self.transcript,
+                              send=gateway, on_repetition=on_repetition)
+
+    def test_the_third_repeat_is_withheld_the_console_stopped_and_a_human_message_resets(self):
+        gateway, stops = RepeatingGateway(), []
+        rows = [reply(text) for text in LOOP]
+        self.append(*rows)
+        self.assertTrue(self.step(gateway, stops))
+        self.assertEqual(list(gateway.published.values()), LOOP[:2])
+        # Withheld replies count as handled: the cursor is past all of them.
+        self.assertEqual(self.saved()["offset"], self.transcript.stat().st_size)
+        self.assertIsNone(self.saved()["pending"])
+        self.assertEqual(stops, [gateway.incident, gateway.incident])
+        # Nothing is re-sent on the next pass.
+        calls = len(gateway.calls)
+        self.assertTrue(self.step(gateway, stops))
+        self.assertEqual(len(gateway.calls), calls)
+        # The human writes; the next reply is published again.
+        gateway.human_writes()
+        after = reply("Back on it: here is the plan you asked for.")
+        self.append(after)
+        self.assertTrue(self.step(gateway, stops))
+        self.assertEqual(gateway.published[after["uuid"]], after["message"]["content"][0]["text"])
+
+    def test_a_withheld_long_reply_skips_its_remaining_parts(self):
+        gateway, stops = RepeatingGateway(), []
+        gateway.streak = 2
+        long = reply("\n".join("line " + "x" * 90 for _ in range(120)))
+        self.append(long)
+        self.assertTrue(self.step(gateway, stops))
+        self.assertEqual(gateway.calls, [long["uuid"]])
+        self.assertEqual(gateway.published, {})
+
+    def test_the_stop_is_answered_once_per_incident_until_the_loop_persists(self):
+        outcomes, reports, clock = [], [], [1000.0]
+        stop = lambda state: outcomes.append(state) or "stopped"
+        report = lambda *args: reports.append(args[4:])
+        now = lambda: clock[0]
+        answer = forwarder.answer_repetition
+        self.assertEqual(answer(self.state, "100", "7", "gw", "cfg", "i-1", stop, report, now), "stopped")
+        self.assertIsNone(answer(self.state, "100", "7", "gw", "cfg", "i-1", stop, report, now))
+        clock[0] += forwarder.RESTOP_SECONDS
+        self.assertEqual(answer(self.state, "100", "7", "gw", "cfg", "i-1", stop, report, now), "stopped")
+        self.assertEqual(answer(self.state, "100", "7", "gw", "cfg", "i-2", stop, report, now), "stopped")
+        self.assertEqual(len(outcomes), 3)
+        self.assertEqual(reports, [("i-1", "stopped"), ("i-1", "stopped"), ("i-2", "stopped")])
+
+
+class Tmux:
+    """Fake tmux: records commands; `screen` is what capture-pane shows."""
+
+    def __init__(self, alive=True, screen="> ", fail=()):
+        self.commands, self.alive, self.screen, self.fail = [], alive, screen, set(fail)
+
+    def __call__(self, argv, **_):
+        self.sockets = getattr(self, "sockets", set()) | {argv[3]}
+        self.commands.append(argv[4:])
+        verb = argv[4]
+        code = 1 if verb in self.fail or (verb == "has-session" and not self.alive) else 0
+        return subprocess.CompletedProcess(argv, code, stdout=self.screen if verb == "capture-pane" else "")
+
+
+class StopConsole(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.state = Path(self.directory.name) / "63"
+        self.state.mkdir()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def stop(self, tmux):
+        return forwarder.stop_console(self.state, run=tmux, sleep=lambda _: None)
+
+    def test_interrupts_then_clears_the_native_goal(self):
+        tmux = Tmux()
+        self.assertEqual(self.stop(tmux), "stopped")
+        sent = [c for c in tmux.commands if c[0] == "send-keys"]
+        self.assertEqual(sent[0][-1], "Escape")
+        self.assertEqual(sent[1][-1], "/goal clear")
+        self.assertEqual(sent[2][-1], "Enter")
+        # Only this topic's own console server is addressed.
+        self.assertEqual({Path(s).name for s in tmux.sockets}, {"dm-claude-console-63"})
+
+    def test_reports_a_console_still_working(self):
+        self.assertEqual(self.stop(Tmux(screen="✻ Working… (esc to interrupt)")), "still_working")
+
+    def test_failures_are_reported_never_raised(self):
+        self.assertEqual(self.stop(Tmux(alive=False)), "console_unavailable")
+        self.assertEqual(self.stop(Tmux(fail={"send-keys"})), "interrupt_failed")
+
+        def broken(argv, **_):
+            raise OSError("no tmux")
+        self.assertEqual(self.stop(broken), "tmux_unavailable")
+
+    def test_a_gateway_turn_owns_its_console(self):
+        (self.state / "turn-active").write_text("")
+        tmux = Tmux()
+        self.assertEqual(self.stop(tmux), "gateway_turn_active")
+        self.assertEqual(tmux.commands, [])
 
 
 if __name__ == "__main__":

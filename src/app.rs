@@ -78,6 +78,7 @@ mod private_projection {
 }
 mod questions;
 mod rename;
+mod repetition_guard;
 mod routing;
 mod scoped_maintenance;
 mod session_goal;
@@ -700,6 +701,10 @@ impl App {
         let supervision_app = self.clone();
         tokio::spawn(async move {
             silence::run(supervision_app).await;
+        });
+        let repetition_app = self.clone();
+        tokio::spawn(async move {
+            repetition_guard::run(repetition_app).await;
         });
         let restart_app = self.clone();
         tokio::spawn(async move {

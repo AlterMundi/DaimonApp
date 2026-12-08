@@ -118,6 +118,18 @@ fn a_received_request_reads_as_an_encargo_in_the_topic() {
     );
 }
 
+/// Publications whose body is the session's own words.
+fn model_authored(kind: &str, source: &str) -> bool {
+    matches!(
+        kind,
+        "native"
+            | "entry_progress"
+            | "portable_topic_exchange"
+            | "portable_entry_exchange"
+            | "portable_general_exchange"
+    ) || (kind == "notice" && source.starts_with("console:"))
+}
+
 async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool) -> Result<()> {
     'queue: while let Some(publication) = if files {
         shared.store.topic_publication_claim_files(key, human)?
@@ -132,6 +144,15 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
         // revalidated by the store before every part. Both topics see them.
         let handoff = handoff_notice(&publication.kind);
         if !publication.direct && !handoff && !enabled(shared, key, human) {
+            shared
+                .store
+                .topic_publication_not_selected(publication.id)?;
+            continue;
+        }
+        // A session caught repeating itself: its duplicates are withheld.
+        if model_authored(&publication.kind, &publication.source)
+            && super::repetition_guard::duplicate(shared, key, &publication.body)
+        {
             shared
                 .store
                 .topic_publication_not_selected(publication.id)?;
