@@ -1231,11 +1231,24 @@ async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether the worker proved a steer never reached the native session: a
+/// rejection, or a turn that requires a fresh execution. Human and delivery
+/// steers of the general read this one rule.
+pub(super) fn steer_proven_unsent(error: &CodexSteerError) -> bool {
+    matches!(
+        error,
+        CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired
+    )
+}
+
 /// Offer a fresh portable original of a Claude-served general to its running
 /// turn, as Codex steers its general. False keeps the queued behavior: no
-/// running turn offered steering, or an earlier original still waits. A
-/// steer the worker proves unsent returns to the queue; one that may have
-/// reached the native session stays unconfirmed and is never resent.
+/// running turn offered steering, or an earlier original still waits. True
+/// means the original was steered, or held behind an earlier unresolved
+/// steer: it is admitted, in ingress order, once that steer resolves, so a
+/// later original never overtakes an earlier one the worker refuses. A steer
+/// the worker proves unsent returns to the queue; one that may have reached
+/// the native session stays unconfirmed and is never resent.
 fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
     // A command keeps its own turn.
     if !general_plain_text(app, input) || input.text.trim_start().starts_with('/') {
@@ -1251,8 +1264,10 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         return Ok(false);
     };
     let local = active.turn_id;
-    if !app.shared.store.portable_steer_begin(input, local)? {
-        return Ok(false);
+    match app.shared.store.portable_steer_begin(input, local)? {
+        crate::store::PortableSteerBegin::Begun => {}
+        crate::store::PortableSteerBegin::Held => return Ok(true),
+        crate::store::PortableSteerBegin::Declined => return Ok(false),
     }
     let (send, receive) = oneshot::channel();
     let shared = app.shared.clone();
@@ -1281,27 +1296,27 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
     tokio::spawn(async move {
         // The native receipt is recorded by the turn itself; a correction may
         // wait for a tool boundary, so there is no local deadline.
-        let result: Result<()> = async {
-            match receive.await {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired)) => {
-                    let _ingress = app.shared.conversation_ingress.lock().await;
-                    if app
-                        .shared
-                        .store
-                        .portable_steer_known_unsent(&input, local)?
-                    {
-                        admit_portable(&app, &input).await?;
+        let answer = receive.await;
+        let _ingress = app.shared.conversation_ingress.lock().await;
+        let result: Result<()> = match answer {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if steer_proven_unsent(&error) => app
+                .shared
+                .store
+                .portable_steer_known_unsent(&input, local)
+                .map(|requeued| {
+                    if !requeued {
+                        tracing::warn!("General steer was already settled");
                     }
-                    Ok(())
-                }
-                _ => app.shared.store.portable_steer_unconfirmed(&input, local),
-            }
-        }
-        .await;
+                }),
+            _ => app.shared.store.portable_steer_unconfirmed(&input, local),
+        };
         if let Err(error) = result {
             tracing::warn!(%error, "General steer outcome retained without automatic replay");
         }
+        // The steer is resolved: its own original (when proven unsent) and
+        // the originals held behind it take their turns in ingress order.
+        admit_general_released(&app, &input).await;
     });
     Ok(true)
 }
@@ -1412,6 +1427,29 @@ pub(super) async fn submit_general_telegram_original(
             .conversation_input_read(human, cfg.entry(), &input.id)?,
         fresh,
     )
+}
+
+/// Admit, in ingress order, the general originals that are retained again
+/// after a steer resolved: the requeued steer itself and the originals held
+/// behind it. One that cannot be admitted is finished known unsent, a visible
+/// outcome, so nothing stays silently retained.
+async fn admit_general_released(app: &App, input: &ConversationInput) {
+    let store = &app.shared.store;
+    let released = match store.portable_steer_release(input) {
+        Ok(released) => released,
+        Err(error) => {
+            tracing::warn!(%error, "General originals held behind a steer were not released");
+            return;
+        }
+    };
+    for held in released {
+        if let Err(error) = admit_portable(app, &held).await {
+            tracing::warn!(%error, "General original finished known unsent after its steer");
+            if let Err(error) = store.conversation_input_finish(held.human, &held.id) {
+                tracing::warn!(%error, "General original outcome unavailable");
+            }
+        }
+    }
 }
 
 /// Queue a retained original of the selected Claude route on its worker.

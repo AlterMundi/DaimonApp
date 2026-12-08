@@ -65,16 +65,20 @@ Once a general turn's worker reports `steer_ready`, the turn is offered
 
 - a paired human's plain-text original (app or Telegram) enters it as a steer
   with the human's priority, unless an earlier original still waits for its
-  own turn;
+  own turn. While an earlier steer is unresolved, a later original is held
+  (`general_steer_held`) and released after it in ingress order, so a steer
+  the worker refuses never runs after a later original;
 - an attributed non-heartbeat return (workflow, routed, Live) enters it with
   its reservation linked to that turn.
 
 Each steer is journaled (`conversation_inputs` / `general_deliveries`
 phases `steering` → `accepted` on the worker's receipt) and settled with
-the turn: replied/delivered and echoed with it, or unconfirmed. A steer the
-worker proves unsent returns to the queue (an original) or to the
+the turn: replied/delivered and echoed with it, in ingress order, or
+unconfirmed. A steer the worker proves unsent (rejected, or a turn that
+requires a fresh execution) returns to the queue (an original) or to the
 reservation's bounded retry (a return); anything that may have reached the
-native session is never resent. Without a steering offer, inputs queue as
+native session is never resent. An original that cannot be queued again
+finishes known unsent (`retained_unsent`), a visible outcome. Without a steering offer, inputs queue as
 before. The Codex general keeps its own session-worker steer path.
 
 Human originals to a Claude-served general take the existing Claude route

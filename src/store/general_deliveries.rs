@@ -234,7 +234,7 @@ pub(in crate::store) struct SteeredEcho {
 
 /// Settle the steers a general turn accepted, in the same transaction as the
 /// turn itself: `completed` replies them, otherwise they stay unconfirmed
-/// (never resent). Returns the echoes of a completed turn, in acceptance order.
+/// (never resent). Returns the echoes of a completed turn, in ingress (capture) order.
 pub(in crate::store) fn settle_general_steers_on(
     conn: &Connection,
     session: i64,

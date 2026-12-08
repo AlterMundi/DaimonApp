@@ -122,11 +122,7 @@ fn steer_delivery(
     }
     let shared = app.shared.clone();
     tokio::spawn(async move {
-        let (phase, native) = match receive.await {
-            Ok(Ok(Some(native))) => ("accepted", Some(native)),
-            Ok(Err(crate::codex::CodexSteerError::Rejected(_))) => ("retained_unsent", None),
-            _ => ("uncertain", None),
-        };
+        let (phase, native) = delivery_steer_phase(receive.await);
         if phase != "accepted"
             && let Err(error) = shared.store.general_delivery_steer_settle(
                 &delivery,
@@ -146,6 +142,22 @@ fn steer_delivery(
         super::topic_publications::wake(shared, entry);
     });
     Ok(true)
+}
+
+/// The journal phase of a delivery steer from the worker's answer. A refusal
+/// the worker proves unsent (a rejection, or a turn that requires a fresh
+/// execution) keeps the reservation's bounded retry, as a human steer is
+/// requeued; anything else may have reached the session and is uncertain.
+pub(super) fn delivery_steer_phase(
+    answer: Result<crate::codex::CodexSteerResponse, oneshot::error::RecvError>,
+) -> (&'static str, Option<String>) {
+    match answer {
+        Ok(Ok(Some(native))) => ("accepted", Some(native)),
+        Ok(Err(error)) if super::conversation_inputs::steer_proven_unsent(&error) => {
+            ("retained_unsent", None)
+        }
+        _ => ("uncertain", None),
+    }
 }
 
 /// Deliver one reserved return to a Claude-served general as an attributed

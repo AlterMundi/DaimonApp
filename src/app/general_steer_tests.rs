@@ -5,7 +5,8 @@ use super::tests::cold_interaction_config;
 use super::*;
 
 /// A Claude-served general whose worker can hold its turn open: `steer`
-/// offers steering and waits for one correction, `serial` offers none and
+/// offers steering and waits for one correction, `reject` reads one
+/// correction and, at a release file, proves it unsent, `serial` offers none and
 /// waits for a release file, `interrupt` offers steering with the native
 /// interrupt, input acceptance and progress, reports the input receipt and
 /// waits for an interrupt, `uncertain` takes one correction without a receipt.
@@ -54,7 +55,7 @@ record(first)
 ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
 native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
 extra = {"workspace": first["workspace"]} if "workspace" in first else {}
-if mode in ("steer", "interrupt", "uncertain"):
+if mode in ("steer", "interrupt", "uncertain", "reject"):
     extra["steering"] = True
 if mode == "interrupt":
     extra.update(targetedInterrupt=True, inputAcceptance=True, workAcceptance=True, progressStream=True)
@@ -62,7 +63,7 @@ print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, se
 ack = json.loads(sys.stdin.readline())
 assert ack["committed"] is True
 hold = "Hold" in first["text"]
-if mode in ("steer", "interrupt", "uncertain"):
+if mode in ("steer", "interrupt", "uncertain", "reject"):
     assert ack.get("steering") is True
 if mode == "interrupt":
     record(dict(ack, type="decision"))
@@ -82,6 +83,16 @@ elif hold and mode == "uncertain":
     record(steer)
     print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
                           steerSubmitted=[steer["id"]], text="Answered the first"))), flush=True)
+elif hold and mode == "reject":
+    # The correction is read but never written to the session: the outcome
+    # proves it unsent once the release file appears.
+    print(json.dumps(dict(ids, type="steer_ready")), flush=True)
+    steer = json.loads(sys.stdin.readline())
+    record(steer)
+    while not os.path.exists(log + ".release"):
+        time.sleep(0.02)
+    print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                          steerSubmitted=[], text="Answered the first"))), flush=True)
 elif hold and mode == "steer":
     print(json.dumps(dict(ids, type="steer_ready")), flush=True)
     steer = json.loads(sys.stdin.readline())
@@ -95,7 +106,7 @@ else:
         while not os.path.exists(log + ".release"):
             time.sleep(0.02)
     out = dict(phase="completed", sessionId=native, text="Reviewed: " + first["text"][:40])
-    if mode in ("steer", "interrupt", "uncertain"):
+    if mode in ("steer", "interrupt", "uncertain", "reject"):
         out["steerSubmitted"] = []
     print(json.dumps(dict(ids, type="outcome", outcome=out)), flush=True)
 "#).unwrap();
@@ -692,4 +703,104 @@ async fn claude_general_never_replays_an_unconfirmed_steer() {
     assert_eq!(frames.len(), 2, "{frames:#?}");
     assert_eq!(frames[1]["type"], "steer");
     assert!(app.shared.general_steer.lock().unwrap().is_none());
+}
+
+/// A steer the worker proves unsent keeps the human's order: a later original
+/// arriving while that steer is unresolved is held, never entered into the
+/// running turn ahead of it, and both then take their own turns in ingress
+/// order.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_keeps_ingress_order_when_a_steer_is_refused() {
+    let (app, _root, log, binding, entry) = claude_general_steer_fixture("reject").await;
+    let first = submit_general_text(&app, &binding, "Hold: plan the release").await;
+    let local = wait_for_general_steer(&app, &log).await;
+    let second = submit_general_text(&app, &binding, "Also check the tests").await;
+    for _ in 0..400 {
+        if worker_frames(&log).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let third = submit_general_text(&app, &binding, "And the changelog").await;
+    let store = &app.shared.store;
+    assert_eq!(
+        store
+            .conversation_input_read(100, entry, &second)
+            .unwrap()
+            .phase,
+        "steering"
+    );
+    // Held behind the unresolved steer, not entered into the running turn.
+    let held = store.conversation_input_read(100, entry, &third).unwrap();
+    assert_eq!(held.phase, "retained");
+    assert_eq!(held.local_turn, None);
+    std::fs::write(log.with_extension("jsonl.release"), "").unwrap();
+    assert_eq!(
+        general_reply(&app, &first).await["claude_reply"]["text"],
+        "Answered the first"
+    );
+    let second_reply = general_reply(&app, &second).await;
+    let third_reply = general_reply(&app, &third).await;
+    assert!(
+        second_reply["claude_reply"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Also check the tests")
+    );
+    assert!(
+        third_reply["claude_reply"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("And the changelog")
+    );
+    let frames = worker_frames(&log);
+    assert_eq!(frames.len(), 4, "{frames:#?}");
+    assert_eq!(frames[1]["type"], "steer");
+    assert_eq!(frames[1]["id"], second.as_str());
+    assert!(
+        frames[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Also check the tests")
+    );
+    assert!(
+        frames[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("And the changelog")
+    );
+    for id in [&second, &third] {
+        let input = store.conversation_input_read(100, entry, id).unwrap();
+        assert_eq!(input.phase, "claude_replied");
+        assert_ne!(input.local_turn, Some(local));
+    }
+}
+
+/// A delivery steer refused because the turn requires a fresh execution was
+/// proven unsent, like a rejection: it keeps the reservation's bounded retry
+/// (`retained_unsent`), as a human steer is requeued, and is never uncertain.
+#[test]
+fn a_fresh_execution_refusal_proves_a_general_steer_unsent() {
+    use crate::codex::CodexSteerError;
+    for error in [
+        CodexSteerError::FreshExecutionRequired,
+        CodexSteerError::Rejected("refused".into()),
+    ] {
+        assert!(conversation_inputs::steer_proven_unsent(&error));
+        assert_eq!(
+            general::delivery_steer_phase(Ok(Err(error))),
+            ("retained_unsent", None)
+        );
+    }
+    let undetermined = CodexSteerError::Undetermined("unconfirmed".into());
+    assert!(!conversation_inputs::steer_proven_unsent(&undetermined));
+    assert_eq!(
+        general::delivery_steer_phase(Ok(Err(undetermined))),
+        ("uncertain", None)
+    );
+    assert_eq!(
+        general::delivery_steer_phase(Ok(Ok(Some("native".into())))),
+        ("accepted", Some("native".into()))
+    );
 }

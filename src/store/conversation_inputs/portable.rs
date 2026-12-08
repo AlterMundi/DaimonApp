@@ -114,6 +114,30 @@ impl ConversationInput {
     }
 }
 
+/// How a fresh original of the Claude-served general met its running turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortableSteerBegin {
+    /// Entered the running turn as a steer.
+    Begun,
+    /// Held behind an earlier unresolved steer; released after it.
+    Held,
+    /// Takes its own turn through the queue.
+    Declined,
+}
+
+/// Whether a steer of the general in `session` is still unresolved, or an
+/// original already waits held behind one.
+fn unresolved_steer_on(conn: &Connection, session: i64, except: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND id<>?2
+           AND retired=0 AND json_type(doc,'$.portable')='object'
+           AND (phase='steering'
+             OR (phase='retained' AND json_extract(doc,'$.general_steer_held')=1)))",
+        params![session, except],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) fn current_on(conn: &Connection, input: &ConversationInput) -> Result<bool> {
     let Some(target) = &input.portable else {
         return Ok(false);
@@ -480,16 +504,35 @@ impl Store {
     }
 
     /// Enter a fresh portable original of the Claude-served general into its
-    /// running turn `local`. Refused (false) when an earlier original is still
-    /// waiting for its own turn, so ingress order is kept.
+    /// running turn `local`. Declined when an earlier original is still
+    /// waiting for its own turn, so ingress order is kept. Held when an
+    /// earlier steer is unresolved (or an original is already held behind
+    /// it): the worker may still refuse that steer and requeue it, so this
+    /// original waits and is released after it, never ahead of it.
     pub(crate) fn portable_steer_begin(
         &self,
         input: &ConversationInput,
         local: i64,
-    ) -> Result<bool> {
+    ) -> Result<PortableSteerBegin> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = read_on(&tx, &input.id, input.human)?;
+        if current.phase != "retained"
+            || current.local_turn.is_some()
+            || current.portable.is_none()
+            || !admitted_on(&tx, &current, &self.instance_id)?
+        {
+            return Ok(PortableSteerBegin::Declined);
+        }
+        if unresolved_steer_on(&tx, current.session, &current.id)? {
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.general_steer_held',json('true'))
+                 WHERE id=?1 AND phase='retained' AND instance_id=?2",
+                params![current.id, self.instance_id],
+            )?;
+            tx.commit()?;
+            return Ok(PortableSteerBegin::Held);
+        }
         let waiting: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND id<>?2
                AND phase IN ('retained','queued') AND retired=0
@@ -497,11 +540,7 @@ impl Store {
             params![current.session, current.id],
             |r| r.get(0),
         )?;
-        if current.phase != "retained"
-            || current.local_turn.is_some()
-            || current.portable.is_none()
-            || waiting
-            || !admitted_on(&tx, &current, &self.instance_id)?
+        if waiting
             || !crate::store::general_deliveries::general_turn_running_on(
                 &tx,
                 current.session,
@@ -509,7 +548,7 @@ impl Store {
                 local,
             )?
         {
-            return Ok(false);
+            return Ok(PortableSteerBegin::Declined);
         }
         tx.execute(
             "UPDATE conversation_inputs SET phase='steering',local_turn=?1,
@@ -518,7 +557,50 @@ impl Store {
             params![local, current.id, self.instance_id],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(PortableSteerBegin::Begun)
+    }
+
+    /// Once no steer of the general is unresolved, take the originals held
+    /// behind it (and a steer the worker proved unsent) back for admission,
+    /// in ingress order. Nothing is taken while another steer is unresolved;
+    /// that steer's own resolution releases them.
+    pub(crate) fn portable_steer_release(
+        &self,
+        input: &ConversationInput,
+    ) -> Result<Vec<ConversationInput>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let steering: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1
+               AND phase='steering' AND retired=0 AND json_type(doc,'$.portable')='object')",
+            [input.session],
+            |r| r.get(0),
+        )?;
+        if steering {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<(String, i64)> = {
+            let mut statement = tx.prepare(
+                "SELECT id,human_id FROM conversation_inputs WHERE session_id=?1 AND instance_id=?2
+                   AND phase='retained' AND local_turn IS NULL
+                   AND json_extract(doc,'$.general_steer_held')=1 ORDER BY rowid",
+            )?;
+            statement
+                .query_map(params![input.session, self.instance_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut released = Vec::with_capacity(ids.len());
+        for (id, human) in ids {
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_remove(doc,'$.general_steer_held') WHERE id=?1",
+                [&id],
+            )?;
+            released.push(read_on(&tx, &id, human)?);
+        }
+        tx.commit()?;
+        Ok(released)
     }
 
     /// Admission of a general steer at the moment the worker would take it.
@@ -548,8 +630,10 @@ impl Store {
         local: i64,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        // Released with the originals held behind it, in ingress order.
         Ok(conn.execute(
-            "UPDATE conversation_inputs SET phase='retained',local_turn=NULL
+            "UPDATE conversation_inputs SET phase='retained',local_turn=NULL,
+               doc=json_set(json_remove(doc,'$.general_steer'),'$.general_steer_held',json('true'))
              WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='steering' AND local_turn=?4",
             params![input.id, input.human, self.instance_id, local],
         )? == 1)
