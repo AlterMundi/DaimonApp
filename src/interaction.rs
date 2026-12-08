@@ -106,9 +106,8 @@ fn supervision_interval() -> u64 {
 }
 
 fn supervision_status_after() -> u64 {
-    5
+    10
 }
-
 fn supervision_threshold() -> usize {
     3
 }

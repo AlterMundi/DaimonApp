@@ -53,15 +53,15 @@ fn problem_code(reason: &str) -> &'static str {
     }
 }
 
-pub(crate) fn notice_text(reason: &str, incident: bool) -> String {
-    let filed = if incident {
-        "Ya abrí un incidente"
-    } else {
-        "Quedó registrado para revisión"
-    };
-    format!(
-        "No pude procesar tus últimos mensajes en este tema: los turnos están fallando (motivo: {reason}). {filed}; tus mensajes quedan retenidos, no se perdieron."
-    )
+/// One short line per failure episode. The cause is named only when it is
+/// known, in plain words; the internal reason code stays in the incident.
+pub(crate) fn notice_text(reason: &str, _incident: bool) -> String {
+    match super::silence::cause_words(reason, true) {
+        Some(why) => format!(
+            "Esta sesión falló varias veces seguidas ({why}). Tus mensajes quedan guardados; los entrego cuando vuelva a responder."
+        ),
+        None => "Esta sesión falló varias veces seguidas. Tus mensajes quedan guardados; los entrego cuando vuelva a responder.".to_owned(),
+    }
 }
 
 fn parse(at: &str) -> Option<i64> {
@@ -215,6 +215,15 @@ impl Store {
                 ],
             )?;
             if notice > 0 {
+                // The episode notice is the status of the originals whose
+                // turns failed in it: they get no second line of their own.
+                tx.execute(
+                    "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
+                     SELECT i.id,?2,'turn_failure_notice',?3 FROM interaction_instructions i
+                     WHERE json_extract(i.doc,'$.target_session')=?1
+                       AND json_extract(i.doc,'$.local_turn') BETWEEN ?4 AND ?5",
+                    params![session, human, now, first, last],
+                )?;
                 let key: (i64, i64) = tx.query_row(
                     "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
                     [session],
@@ -390,7 +399,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(body, notice_text(reason, true));
-        assert!(body.contains("Ya abrí un incidente"));
+        assert!(!body.contains(reason), "No internal reason code: {body}");
+        assert!(!body.contains("incidente"), "No internal jargon: {body}");
         let receipt = json!({"schema":"daimon-alerts/v1","producer_id":alerts.producer_id,
             "incident_id":open["incident_id"],"revision":1});
         store.goal_recovery_alert_accepted(open, &receipt).unwrap();

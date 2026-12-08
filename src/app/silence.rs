@@ -7,7 +7,14 @@
 //! never issues a Stop: human ingress and status stay available while open.
 //! See docs/silence-supervision.md.
 use super::*;
-use crate::store::{CircuitIncident, CircuitOutcome, CircuitPolicy, human_channel};
+use crate::store::{
+    CIRCUIT_PROBE_AFTER_SECONDS, CircuitIncident, CircuitOutcome, CircuitPolicy, cause_words,
+    human_channel,
+};
+
+/// A circuit whose last failure is older than this no longer speaks for the
+/// session: a new original gets the ordinary status, never "keeps failing".
+const CIRCUIT_RECENT_SECONDS: i64 = 600;
 use serde_json::Value;
 
 fn settings(shared: &AppShared) -> Option<(i64, crate::interaction::SupervisionConfig)> {
@@ -112,8 +119,28 @@ pub(super) fn observe(
 }
 
 /// Whether automatic rounds into this topic are withheld.
+/// After `CIRCUIT_PROBE_AFTER_SECONDS` without a new failure the circuit is half
+/// open: one automatic round may go through as a probe. A failed probe counts
+/// on the same incident and closes the gate again; a completed one closes the
+/// circuit. Retained originals therefore never wait for the next human
+/// message once the cause has cleared.
 pub(super) fn automatic_held(shared: &AppShared, key: SessionKey) -> bool {
-    settings(shared).is_some() && matches!(shared.store.circuit_open(key), Ok(Some(_)))
+    if settings(shared).is_none() {
+        return false;
+    }
+    match shared.store.circuit_open(key) {
+        Ok(Some(incident)) => !probe_due(&incident, Utc::now().timestamp()),
+        _ => false,
+    }
+}
+
+fn probe_due(incident: &CircuitIncident, now: i64) -> bool {
+    now - incident.last_failure_at >= CIRCUIT_PROBE_AFTER_SECONDS
+}
+
+/// The circuit only speaks for the session while its failures are recent.
+fn recent_circuit(incident: Option<CircuitIncident>, now: i64) -> Option<CircuitIncident> {
+    incident.filter(|c| now - c.last_failure_at <= CIRCUIT_RECENT_SECONDS)
 }
 
 /// Whether this input is an automatic round withheld by an open circuit.
@@ -133,40 +160,6 @@ pub(super) fn automatic_input_held(
             })
 }
 
-fn category(cause: &str, spanish: bool) -> &'static str {
-    let has = |words: &[&str]| words.iter().any(|w| cause.contains(w));
-    match (
-        has(&["quota", "limit", "rate", "usage", "exhaust"]),
-        has(&[
-            "auth",
-            "login",
-            "permission",
-            "credential",
-            "denied",
-            "expired",
-        ]),
-        has(&[
-            "unavailable",
-            "connect",
-            "timeout",
-            "closed",
-            "missing",
-            "not_submitted",
-            "not submitted",
-        ]),
-        spanish,
-    ) {
-        (true, _, _, true) => "límite de uso del proveedor",
-        (true, _, _, false) => "provider usage limit",
-        (_, true, _, true) => "acceso o permisos",
-        (_, true, _, false) => "access or permissions",
-        (_, _, true, true) => "la sesión no está disponible",
-        (_, _, true, false) => "the session is unavailable",
-        (_, _, _, true) => "el mismo error del arnés",
-        (_, _, _, false) => "the same harness error",
-    }
-}
-
 /// What the session is executing, named for the human.
 fn running_label(work: routing::RunningWork, spanish: bool) -> &'static str {
     use routing::RunningWork as W;
@@ -184,43 +177,31 @@ fn running_label(work: routing::RunningWork, spanish: bool) -> &'static str {
     }
 }
 
-/// "Guardé tu mensaje. La sesión sigue ejecutando X": the status of a human
-/// original waiting while the topic's writer runs other work. A steer in
-/// flight waits for the native receipt; otherwise the message goes at the
-/// first boundary, before internal returns and goal rounds.
+/// The status of a human original waiting while the topic's writer runs
+/// other work. A steer in flight waits for the native receipt; otherwise the
+/// message goes at the first boundary, before internal returns and goal rounds.
 fn busy_text(label: &str, phase: &str, work: routing::RunningWork, es: bool) -> String {
     let what = running_label(work, es);
     let text = match (phase, es) {
-        ("steering", true) => format!(
-            "Guardé tu mensaje. La sesión sigue ejecutando {what}; se lo estoy pasando ahora y espero su confirmación."
-        ),
-        ("steering", false) => format!(
-            "Your message is saved. The session is still running {what}; I am passing it in now and waiting for its receipt."
-        ),
-        (_, true) => format!(
-            "Guardé tu mensaje. La sesión sigue ejecutando {what}; se lo paso en la primera pausa, antes que otros retornos."
-        ),
-        (_, false) => format!(
-            "Your message is saved. The session is still running {what}; it gets your message at the first boundary, before other returns."
-        ),
+        ("steering", true) => format!("recibido; la sesión está con {what} y se lo paso ahora."),
+        ("steering", false) => {
+            format!("received; the session is on {what} and I am passing it in now.")
+        }
+        (_, true) => format!("recibido; la sesión está con {what} y después sigue con el tuyo."),
+        (_, false) => format!("received; the session is on {what} and takes yours next."),
     };
     format!("#{label}: {text}")
 }
 
-/// "Tu mensaje ya entró en el turno en curso": the visible receipt of a
-/// paired human's original that a running turn took at its next native
-/// boundary while it was executing other work (a native goal round, a late
-/// packet, a delegation), instead of keeping it queued until the turn ends.
+/// The receipt of a paired human's original that a running turn took at its
+/// next native boundary while it was executing other work. It replaces the
+/// message's status line when there is one.
 fn steered_text(label: &str, work: routing::RunningWork, es: bool) -> String {
     let what = running_label(work, es);
     if es {
-        format!(
-            "#{label}: tu mensaje ya entró en el turno en curso. La sesión seguía ejecutando {what} y lo tomó en la siguiente pausa entre herramientas, sin esperar a que termine."
-        )
+        format!("#{label}: tu mensaje ya entró en el turno en curso ({what}).")
     } else {
-        format!(
-            "#{label}: your message is in the running turn. The session was still running {what} and took it at the next tool boundary, without waiting for it to end."
-        )
+        format!("#{label}: your message is in the running turn ({what}).")
     }
 }
 
@@ -273,55 +254,53 @@ pub(super) fn steer_receipts(
     }
 }
 
+/// One short line per original. "Failing" is said only for a circuit with
+/// recent repeated failures, and a cause only when it is known.
 fn status_text(
-    shared: &AppShared,
-    key: SessionKey,
+    label: &str,
+    es: bool,
     phase: &str,
     circuit: Option<&CircuitIncident>,
     running: Option<routing::RunningWork>,
 ) -> (&'static str, String) {
-    let label = routing::label(shared, key);
-    let es = spanish(shared);
     if let Some(incident) = circuit {
-        let why = category(&incident.cause, es);
-        return (
-            "circuit_open",
-            if es {
-                format!(
-                    "#{label}: guardé tu mensaje. Esta sesión viene fallando por la misma causa ({why}) y paré sus reintentos automáticos; lo intento con tu mensaje y te aviso. No hace falta reenviarlo."
-                )
-            } else {
-                format!(
-                    "#{label}: your message is saved. This session keeps failing for the same cause ({why}) and its automatic retries are stopped; I am trying with your message and will report back. No need to resend it."
-                )
-            },
-        );
+        let text = match (cause_words(&incident.cause, es), es) {
+            (Some(why), true) => format!(
+                "recibido. Los últimos intentos en esta sesión fallaron ({why}); lo intento con tu mensaje y te aviso acá."
+            ),
+            (None, true) => "recibido. Los últimos intentos en esta sesión fallaron; lo intento con tu mensaje y te aviso acá.".to_owned(),
+            (Some(why), false) => format!(
+                "received. The last attempts in this session failed ({why}); I am trying with your message and will update here."
+            ),
+            (None, false) => "received. The last attempts in this session failed; I am trying with your message and will update here.".to_owned(),
+        };
+        return ("circuit_open", format!("#{label}: {text}"));
     }
     if let Some(work) = running
         && matches!(phase, "queued" | "steering")
     {
-        return ("waiting_busy", busy_text(&label, phase, work, es));
+        return ("waiting_busy", busy_text(label, phase, work, es));
     }
     let (kind, es_text, en_text) = match phase {
         "queued" | "submitting" | "steering" => (
             "waiting_delivery",
-            "guardé tu mensaje y lo estoy entregando a la sesión; todavía no confirmó que lo recibió.",
-            "your message is saved and being delivered; the session has not confirmed it yet.",
+            "recibido; se lo estoy entregando a la sesión.",
+            "received; delivering it to the session.",
         ),
         "retained_unsent" => (
             "retained",
-            "guardé tu mensaje. La sesión todavía no pudo recibirlo; lo reintento solo, sin duplicarlo.",
-            "your message is saved. The session could not take it yet; I retry by myself without duplicating it.",
+            "recibido; la sesión todavía no lo tomó. Lo reintento automáticamente, sin duplicarlo.",
+            "received; the session has not taken it yet. I retry by myself without duplicating it.",
         ),
         "uncertain" => (
             "uncertain",
-            "guardé tu mensaje, pero no pude confirmar si la sesión lo recibió. No lo repito a ciegas; te aviso cuando sepa.",
-            "your message is saved, but I could not confirm the session received it. I will not repeat it blindly; I will report back.",
+            "recibido, pero no sé si la sesión lo tomó. No lo repito a ciegas; te aviso acá.",
+            "received, but I do not know whether the session took it. I will not repeat it blindly; I will update here.",
         ),
         _ => (
             "rejected",
-            "guardé tu mensaje, pero la sesión no lo aceptó. Queda guardado para reintentarlo.",
-            "your message is saved, but the session did not accept it. It stays saved for a retry.",
+            "recibido; la sesión no lo aceptó. Queda guardado para reintentarlo.",
+            "received; the session did not accept it. It stays saved for a retry.",
         ),
     };
     (
@@ -340,20 +319,22 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let after = settings.status_after_seconds.clamp(1, 120) as i64;
     let mut shown = 0;
     for original in store.silent_originals(human, cutoff, &now.to_rfc3339(), 16)? {
-        let circuit = store.circuit_open(original.target)?;
         let age = chrono::DateTime::parse_from_rfc3339(&original.captured_at)
             .map(|at| now.timestamp() - at.timestamp())
             .unwrap_or(i64::MAX);
-        if circuit.is_none() && age < after {
+        // Nothing to say while the reply may still arrive in time, even when
+        // the topic's circuit is open: the original is the circuit's probe.
+        if age < after {
             continue;
         }
+        let circuit = recent_circuit(store.circuit_open(original.target)?, now.timestamp());
         let own_turn = store
             .interaction_instruction(&original.id, human)?
             .and_then(|instruction| instruction.local_turn);
         let running = routing::running_work(&app.shared, original.target, &original.id, own_turn);
         let (kind, text) = status_text(
-            &app.shared,
-            original.target,
+            &routing::label(&app.shared, original.target),
+            spanish(&app.shared),
             &original.phase,
             circuit.as_ref(),
             running,
@@ -361,12 +342,8 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         if !store.original_status_claim(&original.id, human, kind, now.timestamp())? {
             continue;
         }
-        if age > 5 && circuit.is_none() {
-            tracing::warn!(
-                instruction = original.id,
-                age,
-                "Original status later than five seconds"
-            );
+        if age > after + 5 {
+            tracing::warn!(instruction = original.id, age, "Original status late");
         }
         let Some(instruction) = store.interaction_instruction(&original.id, human)? else {
             continue;
@@ -455,11 +432,11 @@ mod tests {
     fn a_message_taken_into_a_running_native_goal_gets_a_visible_receipt() {
         assert_eq!(
             steered_text("Game Mode", W::GoalRound, true),
-            "#Game Mode: tu mensaje ya entró en el turno en curso. La sesión seguía ejecutando una ronda de su objetivo y lo tomó en la siguiente pausa entre herramientas, sin esperar a que termine."
+            "#Game Mode: tu mensaje ya entró en el turno en curso (una ronda de su objetivo)."
         );
         assert!(
             steered_text("Game Mode", W::Other, false)
-                .starts_with("#Game Mode: your message is in the running turn.")
+                .starts_with("#Game Mode: your message is in the running turn")
         );
     }
 
@@ -467,22 +444,84 @@ mod tests {
     fn a_waiting_original_names_what_the_session_is_running() {
         assert_eq!(
             busy_text("General", "queued", W::HumanOriginal, true),
-            "#General: Guardé tu mensaje. La sesión sigue ejecutando tu mensaje anterior; se lo paso en la primera pausa, antes que otros retornos."
+            "#General: recibido; la sesión está con tu mensaje anterior y después sigue con el tuyo."
         );
         assert!(
             busy_text("General", "queued", W::HelperResult, true)
-                .contains("sigue ejecutando el resultado que le devolvió otra sesión")
+                .contains("está con el resultado que le devolvió otra sesión")
         );
-        assert!(
-            busy_text("General", "queued", W::GoalRound, true)
-                .contains("sigue ejecutando una ronda de su objetivo")
+        assert!(busy_text("General", "steering", W::Delegation, true).contains("se lo paso ahora"));
+    }
+
+    fn incident(cause: &str, last_failure_at: i64) -> CircuitIncident {
+        CircuitIncident {
+            id: "i".into(),
+            chat_id: 1,
+            thread_id: 7,
+            producer: "human".into(),
+            cause: cause.into(),
+            opened_at: last_failure_at - 4,
+            last_failure_at,
+            failures: 3,
+            resolved_at: None,
+            resolution: None,
+        }
+    }
+
+    /// #Refactor, 2026-12-08: a circuit opened at 02:58 by a console waiting
+    /// on a dialog announced "viene fallando por acceso o permisos" to a
+    /// message at 04:27 whose reply arrived 33 s later.
+    #[test]
+    fn a_stale_circuit_never_speaks_and_a_recent_one_names_only_known_causes() {
+        let now = 10_000;
+        assert!(recent_circuit(Some(incident("x", now - 5_340)), now).is_none());
+        let recent = recent_circuit(
+            Some(incident(
+                "not_submitted console_permission_waiting",
+                now - 30,
+            )),
+            now,
+        )
+        .unwrap();
+        let (kind, text) = status_text("Refactor", true, "queued", Some(&recent), None);
+        assert_eq!(kind, "circuit_open");
+        assert_eq!(
+            text,
+            "#Refactor: recibido. Los últimos intentos en esta sesión fallaron (la consola de Claude quedó esperando una confirmación); lo intento con tu mensaje y te aviso acá."
         );
-        assert!(
-            busy_text("General", "steering", W::Delegation, true)
-                .contains("espero su confirmación")
+        assert!(!text.contains("permisos") && !text.contains("viene fallando"));
+        let (_, unknown) = status_text(
+            "Refactor",
+            true,
+            "queued",
+            Some(&incident("unclassified", now)),
+            None,
         );
-        assert!(busy_text("General", "queued", W::Other, false).starts_with(
-            "#General: Your message is saved. The session is still running other work"
-        ));
+        assert!(!unknown.contains('(') && !unknown.contains("unclassified"));
+        // Without a recent circuit the ordinary, short status applies.
+        let (kind, text) = status_text("Refactor", true, "queued", None, None);
+        assert_eq!(kind, "waiting_delivery");
+        assert_eq!(
+            text,
+            "#Refactor: recibido; se lo estoy entregando a la sesión."
+        );
+    }
+
+    #[test]
+    fn statuses_are_short_spanish_lines_without_internal_codes() {
+        for phase in ["queued", "retained_unsent", "uncertain", "rejected"] {
+            let (_, text) = status_text("T", true, phase, None, None);
+            assert!(text.chars().count() <= 120, "{text}");
+            assert!(!text.contains('_') && !text.contains("Gateway"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_open_circuit_lets_one_probe_through_after_quiet_time() {
+        let settings = crate::interaction::SupervisionConfig::default();
+        assert_eq!(settings.status_after_seconds, 10);
+        let open = incident("boom", 1_000);
+        assert!(!probe_due(&open, 1_030));
+        assert!(probe_due(&open, 1_000 + 120));
     }
 }
