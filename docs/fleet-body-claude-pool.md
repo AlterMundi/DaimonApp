@@ -26,9 +26,10 @@ Every conversation of the body runs on Claude:
 
 - each topic target has `harness = "claude"`, and the general conversation has
   `general_harness = "claude"`;
-- there is no cross-provider fallback. Releases with the fallback removal have
-  none and ignore the old section; on an older release set
-  `[interaction.provider_fallback] enabled = false`;
+- there is no cross-provider fallback: set
+  `[interaction.provider_fallback] enabled = false`. Released Gateways turn
+  the fallback on when the section is absent, and releases that removed the
+  fallback ignore the key, so it is always kept;
 - no console profile pins a seat. Every profile uses the shared pool: the
   broker picks the seat and moves a session when its seat is limited.
 

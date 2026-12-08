@@ -36,7 +36,8 @@ Checks (each one reports ok/fail with a short detail; "info" never fails):
 Exit 0 when no selected check failed, 1 otherwise, 2 on a usage error or an
 unreadable Gateway TOML. --only limits the run to named checks (e.g. --only
 pool); an unknown name is a usage error and a requested check that could not
-run is reported as failed (not_run). Pool checks run only when selected.
+run is reported as failed (not_run). The pool login report (--verify-logins)
+runs only when pool_logins is selected; the pool file is always validated.
 """
 from __future__ import annotations
 
@@ -162,9 +163,10 @@ def check_config(report, config, teledaimon_unit, system):
     report.add('claude_worker', bool(command) and claude.get('interaction_direct') is True and all(flags.values()),
                {'configured': bool(command), 'interaction_direct': claude.get('interaction_direct') is True, **flags})
     fallback_section = interaction.get('provider_fallback')
-    # Releases with the fallback removal accept and ignore the section; an absent
-    # section or enabled = false both mean no cross-provider fallback.
-    fallback_on = isinstance(fallback_section, dict) and fallback_section.get('enabled', True) is not False
+    # Released Gateways default the fallback to on when the section is absent, so
+    # only an explicit enabled = false proves it off. Releases that removed the
+    # fallback accept and ignore the key, so keeping it is always safe.
+    fallback_on = not (isinstance(fallback_section, dict) and fallback_section.get('enabled') is False)
     report.fingerprint.update({
         'worker.flags': sorted(f for f in command if f.startswith('--') and f != '--profile'),
         'interaction.general_harness': interaction.get('general_harness', 'codex'),
@@ -367,7 +369,10 @@ def main(argv=None):
             present = {c['check'] for c in report.checks}
             for check in STEP_CHECKS.get(name, (name,)):
                 if check not in present or check == name:
-                    report.add(check, False, {'error': type(error).__name__})
+                    detail = {'error': type(error).__name__}
+                    if check != name:
+                        detail['inherited_from'] = name
+                    report.add(check, False, detail)
             return default
 
     guarded('gateway_release', lambda: check_release(report, args.gateway_bin, args.expect_tag))

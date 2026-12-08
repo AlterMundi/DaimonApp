@@ -213,10 +213,17 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
         self.assertEqual(code, 1)
         self.assertFalse(checks['pool']['ok'])
 
-    def test_missing_provider_fallback_section_means_no_fallback(self):
+    def test_missing_provider_fallback_section_fails_because_released_gateways_default_it_on(self):
         self.config.write_text(self.config.read_text().replace('[interaction.provider_fallback]\nenabled = false\n', ''))
         code, checks = self.check()
-        self.assertTrue(checks['no_provider_fallback']['ok'])
+        self.assertEqual(code, 1)
+        self.assertFalse(checks['no_provider_fallback']['ok'])
+
+    def test_seat_proxied_body_with_only_pool_reports_it_not_run(self):
+        self.proxied()
+        code, checks = self.check('--only', 'pool')
+        self.assertEqual(code, 1)
+        self.assertEqual(checks['pool']['detail'], {'not_run': True})
 
     def test_wrong_release_or_claude_version_fail(self):
         self.binary.write_bytes(b'other')
