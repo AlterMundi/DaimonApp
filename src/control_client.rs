@@ -6,7 +6,44 @@ pub async fn run(config: &crate::config::Config, command: &str) -> Result<()> {
         .session_control
         .as_ref()
         .context("No receiving session_control configured")?;
+    if matches!(command.trim(), "all" | "stop all") {
+        confirm_global_stop_on_terminal()?;
+        return exchange_with(
+            &cfg.socket_path,
+            command,
+            serde_json::json!({"confirm": GLOBAL_STOP_CONFIRMATION, "origin": "human-terminal"}),
+        )
+        .await;
+    }
     exchange(&cfg.socket_path, command).await
+}
+
+/// The exact confirmation the receiver requires before a socket-side global Stop.
+pub const GLOBAL_STOP_CONFIRMATION: &str = "stop-all-owned-sessions";
+
+/// A global Stop holds every owned conversation, so the terminal client sends it
+/// only after a person types the confirmation at an interactive prompt. A
+/// script, agent or pipe has no terminal and is refused before any request.
+#[cfg(unix)]
+fn confirm_global_stop_on_terminal() -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        bail!(
+            "A global Stop needs a person at an interactive terminal (or Telegram /stop all). Nothing was stopped."
+        );
+    }
+    let mut err = std::io::stderr().lock();
+    write!(
+        err,
+        "This stops EVERY owned conversation and holds new messages until /stop release ID or /stop resume ID.\nType STOP ALL to confirm: "
+    )?;
+    err.flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    if line.trim() != "STOP ALL" {
+        bail!("Not confirmed. Nothing was stopped.");
+    }
+    Ok(())
 }
 
 /// Read the owner-only turn credential without putting its token in argv/output.
@@ -53,6 +90,15 @@ pub async fn controller(path: &std::path::Path, payload: &str) -> Result<()> {
 
 #[cfg(unix)]
 async fn exchange(path: &std::path::Path, command: &str) -> Result<()> {
+    exchange_with(path, command, serde_json::json!({})).await
+}
+
+#[cfg(unix)]
+async fn exchange_with(
+    path: &std::path::Path,
+    command: &str,
+    extra: serde_json::Value,
+) -> Result<()> {
     let nonce = uuid::Uuid::now_v7().to_string();
     // A selected native run includes bounded Matrix host and worker calls.
     let timeout = if [
@@ -67,12 +113,13 @@ async fn exchange(path: &std::path::Path, command: &str) -> Result<()> {
     } else {
         30
     };
-    let reply = request_with_timeout(
-        path,
-        serde_json::json!({"command": command, "nonce": nonce}),
-        timeout,
-    )
-    .await?;
+    let mut request = serde_json::json!({"command": command, "nonce": nonce});
+    if let (Some(object), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    let reply = request_with_timeout(path, request, timeout).await?;
     println!("{}", serde_json::to_string_pretty(&reply)?);
     if reply["ok"] != true {
         bail!("Receiving control did not confirm success");

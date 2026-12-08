@@ -37,6 +37,11 @@ pub(super) fn fenced_on(conn: &Connection, key: SessionKey) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN stop_operations o ON o.human=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded'))",params![key.chat_id,key.thread_id],|r|r.get(0))?)
 }
 impl Store {
+    /// The newest Stop that still fences this conversation, if any.
+    pub fn stop_holding(&self, key: SessionKey) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row("SELECT o.id FROM sessions s JOIN stop_operations o ON o.human=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded') ORDER BY o.rowid DESC LIMIT 1",params![key.chat_id,key.thread_id],|r|r.get(0)).optional()?)
+    }
     pub(super) fn init_stopping(&self) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute_batch("CREATE TABLE IF NOT EXISTS stop_operations(id TEXT PRIMARY KEY,human INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,document TEXT NOT NULL,UNIQUE(human,nonce));")?;
         // Retain fences on restart. Never replay a native mutation or continuation.

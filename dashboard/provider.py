@@ -86,8 +86,21 @@ def receiving_authority(receiver, *, legacy_native_helpers=False):
     }, sort_keys=True, separators=(',', ':')).encode()
 
 
-def control(path, nonce=None, command='all', *, envelope=None):
-    """One bounded connect-only request; a lost acknowledgement is not retried."""
+GLOBAL_STOP_CONFIRMATION = 'stop-all-owned-sessions'
+
+
+def control(path, nonce=None, command=None, *, envelope=None, extra=None):
+    """One bounded connect-only request; a lost acknowledgement is not retried.
+
+    The command is always explicit. A bare `all` is a global Stop at the
+    receiver, so it is never a default and is sent only by `stop()` with the
+    receiver's confirmation and the dashboard origin.
+    """
+    if envelope is None and not (isinstance(command, str) and command.strip()):
+        raise ValueError('Control command required')
+    if envelope is None and command.strip() in ('all', 'stop all') and not (
+            extra and extra.get('confirm') == GLOBAL_STOP_CONFIRMATION):
+        raise ValueError('A global Stop requires the explicit dashboard confirmation')
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(12)
         try:
@@ -105,7 +118,7 @@ def control(path, nonce=None, command='all', *, envelope=None):
             if envelope is not None:
                 raise OwnerControlNotSubmitted('Receiving operation was not submitted') from error
             raise
-        request = envelope if envelope is not None else {'command': command, 'nonce': nonce}
+        request = envelope if envelope is not None else {'command': command, 'nonce': nonce, **(extra or {})}
         stream.sendall(json.dumps(request).encode() + b'\n')
         data = bytearray()
         while b'\n' not in data:
@@ -1885,7 +1898,9 @@ class Provider:
         self.assert_binding()
         if not self.authorized(self.human):
             raise ProviderUnavailable('Receiving owner grant no longer authorizes Stop')
-        return control(self.receiver['session_control']['socket_path'], nonce)
+        # Only the human-confirmed dashboard dialog reaches here (see app.action).
+        return control(self.receiver['session_control']['socket_path'], nonce, 'all',
+                       extra={'confirm': GLOBAL_STOP_CONFIRMATION, 'origin': 'dashboard'})
 
     def resume(self, nonce, operation):
         self.assert_binding()
