@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Read-only conformance check of one daimon body against the fleet target.
 
-Run on the body as its Gateway service user. It reads the Gateway TOML, the
-journal (SQLite, read-only), the Claude owner profile, the console profiles
-and the private account pool file. It starts no service, sends nothing, writes
-no file and never prints an account name, credential or message text; pool
-slots are named by slot only.
+Run on the body as its Gateway service user (the pool's owner). It reads the
+Gateway TOML, the journal (SQLite, read-only), the Claude owner profile, the
+console profiles and the private account pool file. It starts no service,
+sends nothing and never prints an account name, credential or message text;
+pool slots are named by slot only. It writes nothing itself; with
+--verify-logins the broker's report may create its own state file and
+`claude auth status` may refresh a slot's login, as in any pool report.
+A check that cannot read its input fails with the error type instead of
+stopping the run.
 
 Checks (each one reports ok/fail with a short detail; "info" never fails):
 
 - gateway_release       binary sha256 matches the release.json beside it, and its tag is --expect-tag
 - running_gateway       the unit's MainPID executes that binary (with --unit)
-- teledaimon            TeleDaimon unit active, Gateway uses external Telegram polling
+- teledaimon            Gateway uses external Telegram polling and the TeleDaimon unit is active
 - claude_worker         interaction-direct Claude worker with --topic-models-v1 and --session-selection-v1
 - no_provider_fallback  [interaction.provider_fallback] enabled = false (no cross-provider fallback)
 - general_harness       the integrating conversation is served by Claude
-- owner_profile         owner profile names an account pool; Claude Code version is --expect-claude
-- pool                  pool file valid, failover on, at least --min-slots usable slots
+- owner_profile         owner profile names an account pool; its and the pool's Claude Code are --expect-claude
+- pool                  pool file valid for the broker, failover on, at least --min-slots usable slots
 - pool_logins           (with --verify-logins) every usable slot has a valid first-party login
 - console_profiles      no console profile pins a seat: every one names the same account pool
 - topics_on_claude      every topic resolves to Claude, except --keep topics
@@ -24,7 +28,8 @@ Checks (each one reports ok/fail with a short detail; "info" never fails):
 - linger                (with --service-user) systemd lingering, needed by resident consoles
 - uncertain_inputs      info: uncertain inputs per topic; they are never replayed
 
-Exit 0 when no check failed, 1 otherwise, 2 on a usage error.
+Exit 0 when no selected check failed, 1 otherwise, 2 on a usage error
+(--only limits the run to named checks, e.g. --only pool,pool_logins).
 """
 from __future__ import annotations
 
@@ -50,6 +55,15 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 20), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def load_pool(account_pool_script, path):
+    """The broker's own pool validation, imported from the release beside this script."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('account_pool', account_pool_script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.load_pool(path)
 
 
 def run(argv, timeout=20):
@@ -118,9 +132,9 @@ def worker_profile(command):
 def check_config(report, config, teledaimon_unit, system):
     telegram = config.get('telegram', {})
     interaction = config.get('interaction', {})
-    external = telegram.get('external_polling') is True or telegram.get('enabled') is False
+    external = telegram.get('external_polling') is True
     state = systemctl(teledaimon_unit, system, 'ActiveState') if teledaimon_unit else None
-    report.add('teledaimon', external and (teledaimon_unit is None or state == 'active'),
+    report.add('teledaimon', external and state == 'active',
                {'external_polling': external, 'unit': teledaimon_unit, 'state': state})
     claude = interaction.get('claude_foreground', {})
     command = claude.get('worker_command', [])
@@ -146,20 +160,27 @@ def check_pool(report, profile_path, expect_claude, min_slots, verify_logins, ac
         return None
     profile = json.loads(Path(profile_path).read_text())
     pool_path = profile.get('accountPoolFile')
-    version = None
-    if profile.get('binary'):
-        code, out = run([profile['binary'], '--version'])
-        version = out.split(' ')[0] if code == 0 and out else None
-    ok = bool(pool_path) and (expect_claude is None or (profile.get('cliVersion') == expect_claude
-                                                        and version == expect_claude))
+    pool, pool_error = None, None
+    if pool_path:
+        try:
+            pool = load_pool(account_pool_script, pool_path)
+        except Exception as error:  # the broker's own validation, reported by type only
+            pool_error = type(error).__name__
+    binaries = {'profile': profile.get('binary'), 'pool': (pool or {}).get('binary')}
+    versions = {}
+    for name, binary in binaries.items():
+        if binary:
+            code, out = run([binary, '--version'])
+            versions[name] = out.split(' ')[0] if code == 0 and out else None
+    ok = bool(pool_path) and (expect_claude is None or (
+        profile.get('cliVersion') == expect_claude and all(v == expect_claude for v in versions.values())))
     report.add('owner_profile', ok, {'account_pool': bool(pool_path), 'cliVersion': profile.get('cliVersion'),
-                                     'binary_version': version, 'expected': expect_claude})
+                                     'binary_versions': versions, 'expected': expect_claude})
     if not pool_path:
         return None
-    try:
-        pool = json.loads(Path(pool_path).read_text())
-    except (OSError, ValueError) as error:
-        report.add('pool', False, {'error': type(error).__name__})
+    pool_path = str(Path(pool_path).resolve())
+    if pool is None:
+        report.add('pool', False, {'error': pool_error})
         return pool_path
     now = int(time.time())
     accounts = pool.get('accounts', [])
@@ -178,28 +199,30 @@ def check_pool(report, profile_path, expect_claude, min_slots, verify_logins, ac
         except ValueError:
             logins = {}
         report.add('pool_logins', code == 0 and all(logins.get(s) == 'valid' for s in live),
-                   {'logins': logins})
+                   {'logins': logins, 'exit_code': code})
     return pool_path
 
 
 def check_consoles(report, console_dir, pool_path):
-    pinned, other_pool, total = [], [], 0
+    pinned, other_pool, unreadable, total = [], [], [], 0
     for path in sorted(Path(console_dir).glob('*.json')) if Path(console_dir).is_dir() else []:
         if path.name == 'topics.json':
             continue
         try:
             value = json.loads(path.read_text())
-        except ValueError:
+        except (OSError, ValueError):
+            unreadable.append(path.name)
             continue
         if not isinstance(value, dict) or 'binary' not in value:
+            unreadable.append(path.name)
             continue
         total += 1
-        if 'accountPoolFile' not in value:
+        if not value.get('accountPoolFile'):
             pinned.append(path.name)
-        elif pool_path and value['accountPoolFile'] != pool_path:
+        elif pool_path and str(Path(value['accountPoolFile']).resolve()) != pool_path:
             other_pool.append(path.name)
-    report.add('console_profiles', not pinned and not other_pool,
-               {'profiles': total, 'pinned_seat': pinned, 'other_pool': other_pool})
+    report.add('console_profiles', not pinned and not other_pool and not unreadable,
+               {'profiles': total, 'pinned_seat': pinned, 'other_pool': other_pool, 'unreadable': unreadable})
 
 
 def check_topics(report, gw, keep):
@@ -211,10 +234,11 @@ def check_topics(report, gw, keep):
                                                     'kept': sorted(keep)})
     seen, missing = {}, []
     for t in inventory:
-        if t['topic'] == 0:
+        if t['topic'] == 0 or t['topic'] in keep:
             continue
-        if not t['topic_folder']:
+        if not t['topic_folder'] or not t['workspace']:
             missing.append(t['session'])
+            continue
         seen.setdefault(t['workspace'], []).append(t['session'])
     shared = {w: s for w, s in seen.items() if len(s) > 1}
     report.add('topic_folders', not missing and not shared,
@@ -241,6 +265,7 @@ def main(argv=None):
     parser.add_argument('--verify-logins', action='store_true',
                         help='also run account-pool.py report --verify (reads login state only)')
     parser.add_argument('--service-user', help='check systemd lingering for this user')
+    parser.add_argument('--only', help='comma-separated check names to keep in the result')
     args = parser.parse_args(argv)
     report = Report()
     try:
@@ -248,18 +273,30 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         print(json.dumps({'schema': SCHEMA, 'error': type(error).__name__}))
         return 2
-    check_release(report, args.gateway_bin, args.expect_tag)
+
+    def guarded(name, step, default=None):
+        try:
+            return step()
+        except Exception as error:  # an unreadable input fails its check, never the run
+            report.add(name, False, {'error': type(error).__name__})
+            return default
+
+    guarded('gateway_release', lambda: check_release(report, args.gateway_bin, args.expect_tag))
     if args.unit:
-        check_running(report, args.unit, args.system, args.gateway_bin)
-    profile = check_config(report, config, args.teledaimon_unit, args.system)
+        guarded('running_gateway', lambda: check_running(report, args.unit, args.system, args.gateway_bin))
+    profile = guarded('config', lambda: check_config(report, config, args.teledaimon_unit, args.system))
     script = str(Path(__file__).resolve().parents[1] / 'adapters/claude/account-pool.py')
-    pool_path = check_pool(report, profile, args.expect_claude, args.min_slots, args.verify_logins, script)
-    check_consoles(report, args.console_dir, pool_path)
-    gw = thm.Gateway(args.config, args.codex_home, Path(args.console_dir) / 'topics.json')
-    check_topics(report, gw, set(args.keep))
+    pool_path = guarded('owner_profile', lambda: check_pool(report, profile, args.expect_claude, args.min_slots,
+                                                            args.verify_logins, script))
+    guarded('console_profiles', lambda: check_consoles(report, args.console_dir, pool_path))
+    guarded('topics_on_claude', lambda: check_topics(
+        report, thm.Gateway(args.config, args.codex_home, Path(args.console_dir) / 'topics.json'), set(args.keep)))
     if args.service_user:
         code, out = run(['loginctl', 'show-user', args.service_user, '-p', 'Linger', '--value'])
         report.add('linger', code == 0 and out == 'yes', {'user': args.service_user, 'linger': out})
+    if args.only:
+        wanted = {name.strip() for name in args.only.split(',') if name.strip()}
+        report.checks = [c for c in report.checks if c['check'] in wanted]
     result = {'schema': SCHEMA, 'ok': report.ok, 'checks': report.checks}
     json.dump(result, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write('\n')

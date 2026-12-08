@@ -31,8 +31,8 @@ class Cases(unittest.TestCase):
         self.claude.write_text('#!/bin/sh\necho "2.1.325 (Claude Code)"\n')
         self.claude.chmod(0o755)
         self.pool = root / 'pool.json'
-        self.write_pool([{'slot': 'ai003', 'email': 'a@example.test', 'configurationDirectory': '/p/a'},
-                         {'slot': 'ai004', 'email': 'b@example.test', 'configurationDirectory': '/p/b'}])
+        self.write_pool([{'slot': 'slot-a', 'email': 'a@example.test', 'configurationDirectory': '/p/a'},
+                         {'slot': 'slot-b', 'email': 'b@example.test', 'configurationDirectory': '/p/b'}])
         self.profile = root / 'owner.json'
         self.profile.write_text(json.dumps({'binary': str(self.claude), 'cliVersion': '2.1.325',
                                             'accountPoolFile': str(self.pool)}))
@@ -59,7 +59,10 @@ class Cases(unittest.TestCase):
         self.write_config()
 
     def write_pool(self, accounts, failover=True):
-        self.pool.write_text(json.dumps({'binary': '/c', 'stateDirectory': '/s', 'failover': failover, 'accounts': accounts}))
+        state = self.root / 'state'
+        state.mkdir(mode=0o700, exist_ok=True)
+        self.pool.write_text(json.dumps({'binary': str(self.claude), 'stateDirectory': str(state),
+                                         'failover': failover, 'accounts': accounts}))
         os.chmod(self.pool, 0o600)
 
     def write_config(self, fallback='enabled = false', general='general_harness = "claude"', extra=''):
@@ -88,11 +91,13 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
 ''')
 
     def check(self, *extra):
+        f.systemctl = lambda unit, system, prop: {'ActiveState': 'active'}.get(prop)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = f.main(['--config', str(self.config), '--gateway-bin', str(self.binary),
                            '--expect-tag', 'gateway-2026.12.08.9', '--expect-claude', '2.1.325',
-                           '--console-dir', str(self.console), '--codex-home', str(self.root / 'none'), *extra])
+                           '--console-dir', str(self.console), '--codex-home', str(self.root / 'none'),
+                           '--teledaimon-unit', 'teledaimon.service', *extra])
         result = json.loads(out.getvalue())
         return code, {c['check']: c for c in result['checks']}
 
@@ -112,12 +117,12 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
 
     def test_pinned_seat_profile_and_thin_pool_fail(self):
         (self.console / 'pinned.json').write_text(json.dumps({'binary': '/c', 'configurationDirectory': '/p/a'}))
-        self.write_pool([{'slot': 'hb01', 'email': 'a@example.test', 'configurationDirectory': '/p/a'},
-                         {'slot': 'ai004', 'email': 'b@example.test', 'configurationDirectory': '/p/b', 'drainingAt': 1}])
+        self.write_pool([{'slot': 'slot-c', 'email': 'a@example.test', 'configurationDirectory': '/p/a'},
+                         {'slot': 'slot-b', 'email': 'b@example.test', 'configurationDirectory': '/p/b', 'drainingAt': 1}])
         code, checks = self.check()
         self.assertEqual(code, 1)
         self.assertEqual(checks['console_profiles']['detail']['pinned_seat'], ['pinned.json'])
-        self.assertEqual(checks['pool']['detail']['usable'], ['hb01'])
+        self.assertEqual(checks['pool']['detail']['usable'], ['slot-c'])
         self.assertFalse(checks['pool']['ok'])
 
     def test_codex_topic_and_shared_workspace_fail_unless_kept(self):
@@ -131,6 +136,26 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
         self.assertEqual(checks['topic_folders']['detail']['without_folder'], [4])
         code, checks = self.check('--keep', '9')
         self.assertTrue(checks['topics_on_claude']['ok'])
+
+    def test_old_schema_and_missing_journal_fail_their_check_without_stopping(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute('ALTER TABLE sessions RENAME COLUMN topic_folder TO old_folder')
+            c.commit()
+        code, checks = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(checks['topics_on_claude']['detail'], {'error': 'OperationalError'})
+        self.assertTrue(checks['pool']['ok'])
+        self.db.unlink()
+        code, checks = self.check()
+        self.assertFalse(checks['topics_on_claude']['ok'])
+
+    def test_disabled_telegram_and_unreadable_console_profile_fail(self):
+        self.config.write_text(self.config.read_text().replace('external_polling = true', 'enabled = false'))
+        (self.console / 'broken.json').write_text('{')
+        code, checks = self.check('--only', 'teledaimon,console_profiles')
+        self.assertEqual(set(checks), {'teledaimon', 'console_profiles'})
+        self.assertFalse(checks['teledaimon']['ok'])
+        self.assertEqual(checks['console_profiles']['detail']['unreadable'], ['broken.json'])
 
     def test_wrong_release_or_claude_version_fail(self):
         self.binary.write_bytes(b'other')

@@ -174,17 +174,29 @@ python3 -B "$release/adapters/claude/account-pool.py" enroll "$pool" "$slot" "$s
    - **Goals.** Paused and blocked goals stay with their status on the
      archived thread.
 6. **Move the general conversation** with `general_harness = "claude"`
-   ([general-conversation-harness.md](general-conversation-harness.md)). Settle
-   its uncertain deliveries by evidence only.
+   ([general-conversation-harness.md](general-conversation-harness.md)).
+   - Follow the preconditions of
+     [general-conversation-cutover.md](general-conversation-cutover.md):
+     `integrator_claude_qualification.py`, an `entry-readiness` showing a
+     quiescent general, the boot packet and a disposable rehearsal.
+   - Choose the variant with the paired human and record it. In place keeps
+     the retained Codex thread as the binding anchor. A fresh topic follows the
+     cutover document.
+   - Settle uncertain deliveries by evidence only.
 
 Allowed owner-control verbs during the pass:
 
-- `status`;
-- `coordination graph`;
-- `topics continuity stage|status|withdraw`;
-- `topics workspace plan|prepare|commit|abort`;
-- `rollout begin|cancel`;
-- `general deliveries`.
+- **Through `daimon-gateway --control CONFIG`:**
+  - `coordination graph`;
+  - `topics continuity stage|status|withdraw`;
+  - `topics workspace plan|prepare|commit|abort|status`;
+  - `rollout begin|cancel`;
+  - `observer observe #Topic`, for the Observer refresh of a long topic.
+- **On the owner socket only:**
+  - the read-only status;
+  - `general deliveries`;
+  - `general settle-uncertain DELIVERY_ID EVIDENCE`, with the evidence
+    observed.
 
 Never send `stop` or a bare `all` (a global Stop), and never use
 `input submit` to manufacture a test.
@@ -198,8 +210,16 @@ python3 -B "$release/scripts/fleet_body_check.py" --config "$gateway_toml" \
   --verify-logins --service-user "$user" [--keep TOPIC ...]
 ```
 
-The script only reads. It exits 0 when every check passes, and it lists
-uncertain inputs as information. Then confirm on the real path:
+The script only reads, and it lists uncertain inputs as information. It exits
+0 when every check passes.
+
+- Run it as the pool's owner. With `--verify-logins`, the broker's report may
+  create its own state file, and `claude auth status` may refresh a slot's
+  login.
+- `--only pool,pool_logins` checks a precondition on its own.
+- The same script gives the baseline before the pass.
+
+Then confirm on the real path:
 
 - `--observe-status` of a topic names Code Mode and a pool slot;
 - the being answers the next real message from its human on Claude;
