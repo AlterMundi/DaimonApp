@@ -335,7 +335,9 @@ pub(super) async fn plan(
             "Coordinated Stop holds this topic; no goal change was submitted.",
         )));
     }
-    let engine = if super::general::claude(&app.shared, target).is_some() {
+    let engine = if super::goals::general_codex_goal(&app.shared, target) {
+        None
+    } else if super::general::claude(&app.shared, target).is_some() {
         Some(crate::interaction::ForegroundEngine::Claude)
     } else {
         super::routing::portable_topic(&app.shared, target).map(|(engine, _)| engine)

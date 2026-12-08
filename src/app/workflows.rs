@@ -199,12 +199,17 @@ pub(super) async fn tool(
         }
         "heartbeat_reported" => {
             let args: AttentionReported = serde_json::from_value(arguments)?;
+            // A Claude-served general reviews its batch inside the delivery
+            // turn that carries it; the controller execution is that turn.
+            let delivered_in =
+                (request.harness != crate::execution::Harness::Codex).then_some(request.local_turn);
             store.heartbeat_reported(
                 human,
                 key,
                 &request.native_session,
                 &args.return_id,
                 &args.revision,
+                delivered_in,
             )?;
             Ok(
                 json!({"reviewed":true,"hearing_receipt":false,"source_incorporation":false,"task_completed":false}),

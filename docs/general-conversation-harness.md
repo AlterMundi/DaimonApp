@@ -75,7 +75,17 @@ and name the general's topic and workspace as above.
   attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
 - Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
-  the controller's `goal` operation.
+  the controller's `goal` operation. While Claude only stands in for an
+  exhausted Codex general (`general_harness` Codex), goal controls keep
+  reaching the Codex thread's goal ([provider-fallback.md](provider-fallback.md)).
+- Controller calls from the general's own Claude turns (human originals,
+  deliveries, quota continuations) coordinate as the Codex general does:
+  `coordination_inputs` lists the instructions accepted in that turn,
+  `session_request` continues an attributed handoff and names `dispatch` for a
+  direct original, and receipts are owned by the general's binding identity.
+  A heartbeat batch is reviewed inside the delivery turn that carries it.
+  `candidates` `inventory` is paged (`cursor`, `next_cursor`) to fit one
+  worker frame.
 
 Role contract: [integrator-role-contract.md](integrator-role-contract.md). Boot:
 [daimon-boot-checklist.md](daimon-boot-checklist.md). Cut-over and rollback:

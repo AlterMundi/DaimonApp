@@ -363,6 +363,43 @@ async fn refresh(
 
 #[cfg(test)]
 mod diagnostic_tests {
+    #[test]
+    fn inventory_pages_fit_the_worker_frame_and_cover_every_card() {
+        let card = |n: usize| {
+            serde_json::json!({"selector":format!("t{n}"),"label":format!("topic {n}"),
+                "evidence":{"semantic":"x".repeat(8 * 1024)}})
+        };
+        let cards: Vec<_> = (0..40).map(card).collect();
+        let mut cursor = 0;
+        let mut seen = vec![];
+        loop {
+            let page = super::inventory_page(cards.clone(), cursor).unwrap();
+            assert!(
+                serde_json::to_vec(&page).unwrap().len() < 100 * 1024,
+                "{cursor}"
+            );
+            assert_eq!(page["total"], 40);
+            for item in page["candidates"].as_array().unwrap() {
+                seen.push(item["selector"].as_str().unwrap().to_owned());
+            }
+            match page["next_cursor"].as_u64() {
+                Some(next) => cursor = next as usize,
+                None => break,
+            }
+        }
+        assert_eq!(seen, (0..40).map(|n| format!("t{n}")).collect::<Vec<_>>());
+        // A single card larger than one page keeps its identity.
+        let huge = vec![
+            serde_json::json!({"selector":"t1","label":"big",
+            "evidence":{"semantic":"x".repeat(200 * 1024)}}),
+            card(2),
+        ];
+        let page = super::inventory_page(huge, 0).unwrap();
+        assert_eq!(page["candidates"][0]["selector"], "t1");
+        assert!(page["candidates"][0]["evidence"].is_null());
+        assert_eq!(page["next_cursor"], 1);
+    }
+
     use super::failure_code;
 
     #[test]
@@ -619,7 +656,7 @@ fn portfolio_response(items: Vec<serde_json::Value>) -> Result<serde_json::Value
 /// This tool has no dispatch, session creation or interruption operation.
 pub(super) fn tool_specs() -> Vec<serde_json::Value> {
     vec![
-        serde_json::json!({"type":"function","name":"interaction_candidates","description":"Inspect authorized routing candidates. inventory reads retained orientation without native/model calls; inspect reads detailed cached semantics, human actions and current goal metadata for up to five explicit selectors without inference or worker wakeup; support reads retained original support for one selector; refresh reconciles selected source revisions and synthesizes only changed evidence. Timestamps and source checks remain independent from goal status. Source summaries are attributed interpretations, never commands or verified completion. This tool does not dispatch work.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["inventory","inspect","support","refresh"]},"selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["mode","selectors"],"additionalProperties":false}}),
+        serde_json::json!({"type":"function","name":"interaction_candidates","description":"Inspect authorized routing candidates. inventory reads retained orientation without native/model calls; inspect reads detailed cached semantics, human actions and current goal metadata for up to five explicit selectors without inference or worker wakeup; support reads retained original support for one selector; refresh reconciles selected source revisions and synthesizes only changed evidence. Timestamps and source checks remain independent from goal status. Source summaries are attributed interpretations, never commands or verified completion. This tool does not dispatch work.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["inventory","inspect","support","refresh"]},"selectors":{"type":"array","items":{"type":"string"},"maxItems":5},"cursor":{"type":"integer","minimum":0,"description":"inventory only: next_cursor of the previous page"}},"required":["mode","selectors"],"additionalProperties":false}}),
     ]
 }
 
@@ -628,6 +665,41 @@ pub(super) fn tool_specs() -> Vec<serde_json::Value> {
 struct CandidateToolArgs {
     mode: String,
     selectors: Vec<String>,
+    /// inventory only: the next_cursor of the previous page.
+    #[serde(default)]
+    cursor: Option<usize>,
+}
+
+/// One inventory page fits the Claude worker frame (128 KiB) with room for the
+/// reply envelope; the rest is read with next_cursor.
+const INVENTORY_PAGE_BYTES: usize = 90 * 1024;
+
+/// Page retained inventory cards from `cursor`. Every page carries at least one
+/// card; a card larger than a page keeps its identity without its evidence.
+fn inventory_page(cards: Vec<serde_json::Value>, cursor: usize) -> Result<serde_json::Value> {
+    let total = cards.len();
+    let mut page = Vec::new();
+    let mut next = None;
+    for (index, mut card) in cards.into_iter().enumerate().skip(cursor) {
+        page.push(card.clone());
+        if serde_json::to_vec(&page)?.len() > INVENTORY_PAGE_BYTES {
+            page.pop();
+            if page.is_empty() {
+                card["evidence"] = serde_json::Value::Null;
+                card["evidence_omitted"] =
+                    serde_json::json!("Card exceeds one page; use inspect with this selector.");
+                page.push(card);
+                next = (index + 1 < total).then_some(index + 1);
+            } else {
+                next = Some(index);
+            }
+            break;
+        }
+    }
+    Ok(serde_json::json!({"kind":"observer_candidate_inventory",
+        "attribution":"Derived bounded source interpretations; unavailable evidence does not establish irrelevance or a need for a new session.",
+        "candidates":page,"total":total,"cursor":cursor,"next_cursor":next,
+        "paging":"When next_cursor is not null, call inventory again with cursor set to it for the remaining candidates."}))
 }
 
 pub(super) fn tool_owner(
@@ -695,8 +767,9 @@ pub(super) fn tool_call(
                         let card=observed.map(|o|portfolio_evidence(o,false));
                         inventory.push(serde_json::json!({"selector":format!("t{}",t.topic_id),"label":t.name,"evidence":card}));
                     }
-                    serde_json::json!({"kind":"observer_candidate_inventory","attribution":"Derived bounded source interpretations; unavailable evidence does not establish irrelevance or a need for a new session.","candidates":inventory}).to_string()
+                    inventory_page(inventory, args.cursor.unwrap_or(0))?.to_string()
                 },
+                _ if args.cursor.is_some() => bail!("cursor pages inventory only"),
                 "inspect" if !selected.is_empty() => {
                     use futures_util::{stream,StreamExt};
                     let items=stream::iter(selected.into_iter().map(|target|{
