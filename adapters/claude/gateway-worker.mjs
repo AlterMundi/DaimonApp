@@ -949,6 +949,30 @@ async function main() {
     process.exitCode = code ?? 1;
     return;
   }
+  if (flag === '--console-workspace-settle' && extra.length === 0) {
+    // An owner settle of a committed topic workspace move: the selected
+    // console worker moves its profile, transcript and resident console.
+    const request = (await frames(process.stdin).next()).value;
+    const fields = ['topicId', 'workspace', 'from', 'sessionId'];
+    if (request === null || typeof request !== 'object' || Array.isArray(request)
+        || !Object.keys(request).every(key => fields.includes(key))
+        || typeof request.topicId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.topicId)
+        || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)
+        || typeof request.from !== 'string' || !isAbsolute(request.from)
+        || ('sessionId' in request && (typeof request.sessionId !== 'string' || !UUID.test(request.sessionId)))) {
+      throw new Error('Invalid workspace settle request');
+    }
+    const profile = await consoleSelection(request.topicId);
+    if (!profile) throw new Error('No owner-selected console for this topic');
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'), '--workspace-settle', profile],
+      { stdio: ['pipe', 'inherit', 'inherit'] });
+    const finished = once(child, 'exit');
+    child.stdin.end(JSON.stringify(request) + '\n');
+    const [code] = await finished;
+    process.exitCode = code ?? 1;
+    return;
+  }
   if (flag === '--sdk-topic-receipt' && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
     if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])

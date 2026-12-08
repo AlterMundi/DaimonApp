@@ -1121,13 +1121,13 @@ def write_settings(state, plugins=None, pool=None):
     return settings
 
 
-def launch_command(profile, native, resume, state, start):
+def launch_command(profile, native, resume, state, start, options=None):
     # A pooled console loads the pool's canonical plugin set; whatever a slot's
     # own settings enable beyond it is switched off, whichever slot serves.
     plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
                if profile.get("accountPoolFile") else None)
     settings = write_settings(state, plugins, profile.get("accountPoolFile"))
-    options = system_prompt_options(start, profile["binary"])
+    options = system_prompt_options(start, profile["binary"]) if options is None else list(options)
     skills = profile.get("sharedSkillsDirectory")
     if skills:
         plugin = state / "shared-skills"
@@ -2062,9 +2062,17 @@ def main(path):
         outcome({"phase": "not_submitted", "reason": "console_topic_mismatch"})
         return
 
+    adopted = None
     if "workspace" in start and start["workspace"] != profile["workspace"]:
-        outcome({"phase": "not_submitted", "reason": "console_workspace_mismatch"})
-        return
+        relocation = start.get("relocation")
+        # A committed move whose console profile still names the previous
+        # directory: the profile follows under this turn's writer lease.
+        if (acknowledgement or not isinstance(relocation, dict) or relocation.get("from") != profile["workspace"]
+                or not isinstance(start["workspace"], str) or not os.path.isabs(start["workspace"])
+                or not os.path.isdir(start["workspace"])):
+            outcome({"phase": "not_submitted", "reason": "console_workspace_mismatch"})
+            return
+        adopted = start["workspace"]
 
     text = start.get("text")
     selection = start.get("selection") if isinstance(start.get("selection"), dict) else {}
@@ -2084,13 +2092,23 @@ def main(path):
         except BlockingIOError:
             outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
             return
+        if adopted is not None:
+            try:
+                selected_by_topic(path, profile["topicId"])
+                select_profile_workspace(path, profile["workspace"], adopted)
+            except (OSError, ValueError):
+                outcome({"phase": "not_submitted", "reason": "console_workspace_mismatch"})
+                return
+            profile["workspace"] = adopted
         pool = None
         prior = start.get("resume")
         native = prior["sessionId"] if prior else start["freshNativeSessionId"]
         if "accountPoolFile" in profile:
             pool = account_pool.load_pool(profile["accountPoolFile"])
+            # A workspace relocation moves history inside one slot; it never
+            # combines with a slot move, as in the SDK worker.
             member, scope, moved = pooled_account(pool, profile, scope, prior, native, console,
-                                                  allow_handoff=not acknowledgement)
+                                                  allow_handoff=not acknowledgement and "relocation" not in start)
             if "reason" in member:
                 refused = {"phase": "not_submitted", "reason": member["reason"]}
                 if "resetsAt" in member:
@@ -2139,6 +2157,294 @@ def main(path):
             outcome(value)
 
         run_turn(profile, scope, config, env, start, coordinates, pooled_outcome, console, acknowledgement, lease.fileno())
+
+
+CONSOLE_TOPICS = Path.home() / ".config/dm-claude-console/topics.json"
+SETTLE_SCHEMA = "daimon-gateway.claude-workspace-settle/v1"
+
+
+def transcript_configs(profile, native, first=None):
+    """Every Claude configuration directory that can hold this native session.
+
+    The directory serving the session comes first, then each pool slot (a
+    session moved between slots keeps a copy in each), the profile's own and
+    the default one. Paths are deduplicated in that order."""
+    found = [first] if first else []
+    if native and (first is None or "accountPoolFile" in profile):
+        found.append(selected_config(profile, native))
+    if "accountPoolFile" in profile:
+        pool = account_pool.load_pool(profile["accountPoolFile"])
+        found.extend(account["configurationDirectory"] for account in pool["accounts"]
+                     if account.get("configurationDirectory"))
+    if profile.get("configurationDirectory"):
+        found.append(profile["configurationDirectory"])
+    if profile.get("home"):
+        found.append(str(Path(profile["home"]) / ".claude"))
+    ordered, seen = [], set()
+    for directory in found:
+        real = os.path.realpath(directory)
+        if real not in seen:
+            seen.add(real)
+            ordered.append(os.path.normpath(directory))
+    return ordered
+
+
+def pinned_slot(profile, native):
+    """The configuration directory and binary that serve this native session."""
+    binary = profile["binary"]
+    if "accountPoolFile" in profile:
+        pool = account_pool.load_pool(profile["accountPoolFile"])
+        with account_pool.closing(account_pool.database(pool)) as db:
+            pin = db.execute("SELECT binary FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is not None and pin[0]:
+            binary = pin[0]
+    # The same directory every console turn and receipt reads for this session.
+    return selected_config(profile, native), binary
+
+
+def selected_by_topic(path, topic):
+    """The owner's console selection names this profile for this topic only."""
+    selection = json.loads(cmw.private_bytes(CONSOLE_TOPICS))
+    target = os.path.normpath(str(path))
+    names = sorted(key for key, value in selection.items()
+                   if isinstance(value, str) and os.path.normpath(value) == target)
+    if names != [topic]:
+        raise ValueError("The console profile is not selected for exactly this topic")
+
+
+def select_profile_workspace(path, source, workspace):
+    """Name the new workspace in the console profile, keeping every other field."""
+    value = json.loads(cmw.private_bytes(path))
+    if value["workspace"] == workspace:
+        return "unchanged"
+    if value["workspace"] != source:
+        raise ValueError("The console profile names another workspace")
+    value["workspace"] = workspace
+    path = Path(path)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.settle")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(json.dumps(value, indent=2) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return "selected"
+
+
+def follow_moved_transcript(console, before, after):
+    """Point the forwarder's transcript and cursor at the moved file.
+
+    The file keeps its inode and bytes, so the cursor offset stays exact: no
+    reply is forwarded twice and none is skipped. Only state naming the
+    previous path changes. Run it only while no forwarder runs: the cursor is
+    written before the transcript path a forwarder reloads on."""
+    cursor = console.state / "forwarder-cursor"
+    try:
+        saved = json.loads(cursor.read_text())
+    except (FileNotFoundError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("path") == str(before):
+        saved["path"] = str(after)
+        private_replace(cursor, json.dumps(saved))
+    path = console.state / "transcript-path"
+    try:
+        if path.read_text().strip() == str(before):
+            private_replace(path, str(after))
+    except FileNotFoundError:
+        pass
+
+
+def private_replace(path, text):
+    """Replace a private state file atomically, never readable by others."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.settle")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def restart_resident(profile, console, native, launched):
+    """Start the console again on the same native session in its new workspace.
+
+    It carries the system prompt options the stopped console was started
+    with, so it keeps the same standing identity until a Gateway turn selects
+    another one. Nothing is typed into it."""
+    config, binary = pinned_slot(profile, native)
+    profile = dict(profile, binary=binary, configurationDirectory=config)
+    workspace = profile["workspace"]
+    if not cmw.workspace_transcript(config, workspace, native).is_file():
+        raise ValueError("No transcript to resume in the new workspace")
+    env = dict(cmw.launcher.environment(code_mode_requested(profile), config), HOME=profile["home"])
+    env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    options = [part for flag in SYSTEM_PROMPT_FLAGS if flag in launched for part in (flag, launched[flag])]
+    trust_workspace(config, workspace)
+    launch = launch_command(profile, native, True, console.state, {}, options=options)
+    console.start(launch, workspace, env)
+    try:
+        console.ready(code_mode=code_mode_requested(profile))
+    except ValueError:
+        console.stop()
+        raise
+    console.session_file().write_text(native)
+    (console.state / "workspace").write_text(workspace)
+    ensure_forwarder(console, profile)
+
+
+def console_in_use(console, profile, native, source):
+    """Why a resident console must not be stopped now, or None.
+
+    A native turn, a dialog, text in the composer (a person typing), an
+    attached client or recently active subagents all mean someone or
+    something still uses it."""
+    screen = console.screen()
+    if console.working() or blocking_dialog(screen) or not empty_composer(screen):
+        return "console_not_idle"
+    tmux = getattr(console, "tmux", None)
+    if tmux is not None and tmux("list-clients", check=False, capture=True).stdout.strip():
+        return "console_client_attached"
+    if native and active_subagents(dict(profile, workspace=source), native):
+        return "console_subagents_active"
+    return None
+
+
+def settle_request(request):
+    keys = set(request) if isinstance(request, dict) else set()
+    if not {"topicId", "workspace"} <= keys <= {"topicId", "workspace", "from", "sessionId"}:
+        raise ValueError("Invalid workspace settle request")
+    for key in ("workspace", "from"):
+        if key in request and (not isinstance(request[key], str) or not os.path.isabs(request[key])
+                               or "\0" in request[key] or len(request[key].encode()) > 4096):
+            raise ValueError("Workspace settle paths must be absolute")
+    if "sessionId" in request and not cmw.canonical_uuid(request["sessionId"]):
+        raise ValueError("Select the exact native session")
+    if request.get("from") == request["workspace"]:
+        raise ValueError("The previous workspace is the new one")
+    return request
+
+
+class SettleInvalid(ValueError):
+    """The settle request or selection is invalid; nothing was changed."""
+
+
+def settle_workspace(path, request):
+    try:
+        return _settle_workspace(path, request)
+    except SettleInvalid as error:
+        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": "settle_selection_invalid",
+                "detail": str(error), "effects": False}
+
+
+def _settle_workspace(path, request):
+    """Bring a resident console to the topic's committed workspace.
+
+    Gateway calls this for an idle topic after it committed the directory.
+    Under the same writer lease every console turn takes, it names the new
+    workspace in the console profile, stops a console still started in the
+    previous one, relocates the native transcript in every configuration
+    directory that holds it and, when the console was resident on that
+    session, starts it again there. It never types into the console."""
+    try:
+        profile, _ = load_profile(path)
+        request = settle_request(request)
+        topic = profile["topicId"]
+        if request["topicId"] != topic:
+            raise ValueError("Workspace settle names another topic")
+        selected_by_topic(path, topic)
+        workspace = request["workspace"]
+        if not os.path.isdir(workspace):
+            raise ValueError("The new workspace is not a directory")
+    except (OSError, ValueError, KeyError) as error:
+        raise SettleInvalid(str(error) or type(error).__name__) from error
+    native = request.get("sessionId")
+
+    def refused(reason, **detail):
+        # Every refusal happens before a transcript or the profile changed.
+        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason, "effects": False, **detail}
+
+    console = Console(topic)
+    fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return refused("console_writer_busy")
+        recorded = console_workspace(console)
+        alive = console.server_alive()
+        # The directory a console was last started in matters only while it runs.
+        sources = {request.get("from"), profile["workspace"], recorded if alive else None} - {None, workspace}
+        if len(sources) > 1:
+            return refused("console_workspace_source_ambiguous", sources=sorted(sources))
+        source = next(iter(sources), None)
+        try:
+            marker = (console.state / "turn-active").read_text().strip() or None
+        except FileNotFoundError:
+            marker = None
+        # Only a console started in another directory is stopped; one already
+        # in the new workspace keeps running.
+        stale = alive and source is not None and recorded != workspace
+        if stale:
+            if marker is not None:
+                return refused("console_turn_active", turnMarker=marker)
+            busy = console_in_use(console, profile, native, source or workspace)
+            if busy:
+                return refused(busy)
+        resident = bool(alive and native and console.running_session() == native)
+        launched = console.launched_system_options() if resident else None
+        configs = transcript_configs(profile, native) if native and source else []
+        try:
+            if configs:
+                cmw.check_relocation(configs[0], source, workspace, native)
+        except cmw.RelocationConflict:
+            return refused("claude_workspace_relocation_conflict")
+        stopped = False
+        if stale:
+            console.stop()
+            stopped = True
+            if console.server_alive() or console.server_pid() is not None:
+                # A surviving writer would keep appending to the moved file.
+                return refused("console_stop_unconfirmed")
+        # The transcript moves before the profile names the new workspace: a
+        # retry after a crash in between finds it already moved.
+        moved = cmw.relocate_everywhere(configs, source, workspace, native) if configs else []
+        if configs and not console.server_alive():
+            follow_moved_transcript(console, cmw.workspace_transcript(configs[0], source, native),
+                                    cmw.workspace_transcript(configs[0], workspace, native))
+        selected = (select_profile_workspace(path, source, workspace)
+                    if profile["workspace"] != workspace else "unchanged")
+        profile["workspace"] = workspace
+        if not console.server_alive():
+            # Nothing runs in the previous directory any more.
+            (console.state / "workspace").write_text(workspace)
+        restarted = None
+        if stopped and resident and not launched:
+            # Without a readback of its identity the next Gateway turn starts it.
+            restarted = False
+        elif stopped and resident:
+            try:
+                restart_resident(profile, console, native, launched or {})
+                restarted = True
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                # The next Gateway turn starts the console on the same session.
+                record_startup_failure(console, error)
+                restarted = False
+        present = None
+        if native:
+            pinned, _ = pinned_slot(profile, native)
+            present = cmw.workspace_transcript(pinned, workspace, native).is_file()
+        return {"schema": SETTLE_SCHEMA, "settled": True, "effects": True, "topicId": topic, "workspace": workspace,
+                "from": source, "sessionId": native, "profile": selected, "consoleStopped": stopped,
+                "restarted": restarted,
+                "identityCarried": (bool(launched) if restarted else None),
+                "transcripts": [{"config": config, "result": result} for config, result in moved],
+                "transcriptInWorkspace": present, "turnMarker": marker}
 
 
 def record_startup_failure(console, error):
@@ -2200,13 +2506,21 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             if acknowledgement:
                 outcome({"phase": "not_submitted", "reason": "console_acknowledgement_resident_writer_present"})
                 return
-            if console.working():
+            # The same idle checks as an owner settle: a person typing or
+            # attached, a dialog or running subagents keep the console. The
+            # input is retained and delivered once the console is free.
+            if console_in_use(console, profile, relocation["sessionId"], relocation["from"]):
                 outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
                 return
             console.stop()
             restart = True
         try:
-            cmw.relocate_transcript(config, relocation["from"], workspace, relocation["sessionId"])
+            cmw.relocate_everywhere(transcript_configs(profile, relocation["sessionId"], first=config),
+                                    relocation["from"], workspace, relocation["sessionId"])
+            if not console.server_alive():
+                follow_moved_transcript(
+                    console, cmw.workspace_transcript(config, relocation["from"], relocation["sessionId"]),
+                    cmw.workspace_transcript(config, workspace, relocation["sessionId"]))
         except cmw.RelocationConflict:
             outcome({"phase": "not_submitted", "reason": "claude_workspace_relocation_conflict"})
             return
@@ -2793,6 +3107,8 @@ if __name__ == "__main__":
             print(json.dumps({"sessionId": native, "resident": owned,
                               "codeMode": native_code_mode(path, native),
                               "codeModeRequested": code_mode_requested(profile)}))
+        elif sys.argv[1] == "--workspace-settle":
+            print(json.dumps(settle_workspace(sys.argv[2], cmw.frame(5))))
         elif sys.argv[1] == "--check-profile":
             profile, _ = load_profile(sys.argv[2])
             cfg = profile.get("configurationDirectory")
