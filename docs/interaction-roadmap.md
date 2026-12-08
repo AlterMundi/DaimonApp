@@ -1418,6 +1418,33 @@ The plan is in [general-conversation-cutover.md](general-conversation-cutover.md
 | Human-message priority: 3 queued requests + 1 human message, one measured run | pending: live measured run after cut-over |
 | Boot checklist B1–B12 against the fresh Integradora | pending |
 
+## Gateway release train gateway-2026.12.08.7 (2026-12-08)
+
+Human-requested train, deployed with daimon-deploy and the deploy canary enabled.
+`gateway-2026.12.08.7` (master f2c0baad) serves; `gateway-2026.12.08.4` is the
+rollback. The canary verified after selection and at the end of the watch.
+The dashboard projection with the confirmed-only global Stop (#1403) was selected
+before the Gateway.
+
+| Item | State |
+|---|---|
+| #1405, #1415, #1416 canary topic reuse on a storeless Goose slot | live; canary verified twice |
+| #1407 watch owner-control retry, rollback retry and truthful links | live; the automatic rollback of `.5` and `.6` worked |
+| #1406 conformance and question-answer expectations (409 `not_submitted`) | merged |
+| #1403 global Stop needs an explicit human (dashboard + Gateway) | live; bare `all` refusal covered by `tests/stopping_io.py` and the Rust guard tests |
+| #1401 quiet notices, #1402 topic targets and ✍ receipts | live |
+| #1404 Sabios bounded full tools (config applied in the same deploy) | live |
+| #1333 images, files and voice to the Claude-served general | live |
+| #1408 self-amending quote context | live; the held 06:08Z original had already been delivered once as late context and is never redelivered |
+| #1410 steer human originals into any running turn; encargos visible | live |
+| #1411 owner retire control for an unsent original | live |
+| #1412 typed stop order interrupts the topic's turn | live |
+| #1413 Claude-served general keeps coordination powers | live |
+
+Pending live evidence (needs real human messages, none fabricated): a web original
+with an image accepted by the general, a ✍ reaction on a real message, and a human
+message to a topic busy with an encargo answered within about one tool step.
+
 ## Topic-to-topic requests and two-stage receipts (2026-12-08)
 
 Paired human request, 2026-12-08: any owned topic can write to any other owned
