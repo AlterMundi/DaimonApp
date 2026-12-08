@@ -1723,6 +1723,9 @@ pub struct Instruction {
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
+    /// The owner retired this never-exposed original (`input retire-unsent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_retirement: Option<serde_json::Value>,
 }
 
 impl Instruction {
