@@ -522,7 +522,10 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
                 value = None
             if not reply.returncode and isinstance(value, dict) and value.get("ok") is True:
                 return value.get("result") or {}
-            detail = (reply.stderr or reply.stdout)[-200:]
+            # The Gateway's own refusal is the JSON error on stdout; stderr only
+            # says that control did not confirm success.
+            detail = (value.get("error") if isinstance(value, dict) and value.get("error")
+                      else (reply.stderr or reply.stdout))[-300:]
             if attempt + 1 < CANARY_CONTROL_ATTEMPTS and CANARY_CONTROL_BUSY.search(detail):
                 receipt["control_retries"] = receipt.get("control_retries", 0) + 1
                 sleep(1.0)
@@ -531,20 +534,31 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
 
     last = {}
     try:
-        binding = control("presentation", "list", "0", "0")["binding"]
-        request = {"id": original, "binding": binding, "text": f"#{target} {nonce}",
-                   # Marks the synthetic original: recorded, never echoed to Telegram.
-                   "client": {"surface": "deploy-canary"}}
-        try:
-            submitted = control("input", "submit", json.dumps(request))
-        except Refused as error:
-            # A release before the deploy-canary surface (for example a rollback
-            # target) refuses the field before capturing anything: submit plainly.
-            if "deploy-canary" not in str(error):
-                raise
-            request.pop("client")
-            receipt["client_surface"] = "unsupported"
-            submitted = control("input", "submit", json.dumps(request))
+        # Marks the synthetic original: recorded, never echoed to Telegram.
+        client = {"surface": "deploy-canary"}
+        while True:
+            # Right after a selection the conversation binding or admission can
+            # still be settling, so a refused submit is retried with a fresh
+            # binding until the timeout. The original ID stays the same and the
+            # Gateway captures it once, so a retry never makes a second original.
+            binding = control("presentation", "list", "0", "0")["binding"]
+            request = {"id": original, "binding": binding, "text": f"#{target} {nonce}",
+                       **({"client": client} if client else {})}
+            try:
+                submitted = control("input", "submit", json.dumps(request))
+                break
+            except Refused as error:
+                receipt["submit_refusals"] = receipt.get("submit_refusals", 0) + 1
+                receipt["last_refusal"] = str(error)[-300:]
+                if client and "deploy-canary" in str(error):
+                    # A release before the deploy-canary surface (for example a
+                    # rollback target) refuses the field before capture: submit plainly.
+                    client = None
+                    receipt["client_surface"] = "unsupported"
+                    continue
+                if clock() - started >= timeout:
+                    raise
+                sleep(2.0)
         routing = submitted.get("routing") or {}
         instruction = routing.get("instruction")
         if not instruction or routing.get("label") != target:
