@@ -1300,6 +1300,9 @@ html[data-style-policy="authored"] .standalone-conversation .pending-carousel .p
 }
 .composer-draft-notice > span {min-width:0;overflow-wrap:anywhere;}
 .composer-draft-notice > button {max-width:100%;}
+.reply-pending-notice {display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-top:8px;padding:6px 10px;border-left:3px solid var(--accent);background:color-mix(in srgb,var(--accent) 8%,transparent);font-size:14px;}
+.reply-pending-notice > p {flex:1 1 14rem;min-width:0;margin:0;overflow-wrap:anywhere;}
+.reply-pending-notice > button {min-height:44px;}
 #conversation-send-feedback {grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 8px;line-height:1.4;font-size:14px;}
 #conversation-send-feedback[hidden],#conversation-send-feedback:not(:has([data-attention="true"]:not(:empty),#conversation-send-check:not([hidden]))) {display:none;}
 #conversation-send-feedback p {margin:4px 0;color:var(--ink);}

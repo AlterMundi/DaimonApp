@@ -3,6 +3,9 @@
 //! client reports one. Every harness turn prompt carries it as one tiny line
 //! ("From: DaimonApp web (phone)") so the daimon knows where the human is.
 //! It is presentation context reported by the client, never authority.
+//! `deploy-canary` marks the synthetic original that daimon-deploy's canary
+//! submits through owner control: it is not the human speaking, so it is kept
+//! in the conversation record but never echoed to Telegram.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +16,7 @@ pub enum Surface {
     DaimonappWeb,
     Holodeck,
     Voice,
+    DeployCanary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +46,11 @@ impl ClientSurface {
         device: None,
     };
 
+    /// The operator's deploy canary, not the human: no Telegram echo.
+    pub fn is_deploy_canary(surface: Option<Self>) -> bool {
+        surface.is_some_and(|client| client.surface == Surface::DeployCanary)
+    }
+
     /// One short line. Fixed ASCII labels, the same in every language.
     pub fn line(&self) -> String {
         let surface = match self.surface {
@@ -49,6 +58,7 @@ impl ClientSurface {
             Surface::DaimonappWeb => "DaimonApp web",
             Surface::Holodeck => "Holodeck",
             Surface::Voice => "voice",
+            Surface::DeployCanary => "daimon-deploy canary",
         };
         match self.device {
             Some(device) => {
@@ -120,6 +130,11 @@ mod tests {
         assert_eq!(ClientSurface::VOICE.line(), "From: voice");
         let holodeck: ClientSurface = serde_json::from_str(r#"{"surface":"holodeck"}"#).unwrap();
         assert_eq!(holodeck.line(), "From: Holodeck");
+        let canary: ClientSurface = serde_json::from_str(r#"{"surface":"deploy-canary"}"#).unwrap();
+        assert_eq!(canary.line(), "From: daimon-deploy canary");
+        assert!(ClientSurface::is_deploy_canary(Some(canary)));
+        assert!(!ClientSurface::is_deploy_canary(Some(holodeck)));
+        assert!(!ClientSurface::is_deploy_canary(None));
         for line in [web.line(), holodeck.line(), ClientSurface::TELEGRAM.line()] {
             assert!(!line.contains('\n') && line.len() <= 40, "{line}");
         }

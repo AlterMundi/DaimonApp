@@ -895,7 +895,9 @@ fn conversation_echo_on(
         [json!([input.human, input.entry.chat_id, input.entry.thread_id]).to_string()],
         |r| r.get(0),
     )?;
-    if !selected {
+    // The deploy canary's synthetic original is not the human: keep it in the
+    // conversation record, never echo it to Telegram.
+    if !selected || crate::client_surface::ClientSurface::is_deploy_canary(input.client) {
         return Ok(());
     }
     let author = if input.voice.is_some() {

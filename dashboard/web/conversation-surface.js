@@ -189,44 +189,65 @@ window.ConversationSurface=(()=>{
       && pending.original.binding===binding && pending.original.text===pending.text
       && JSON.stringify(pending.original).length<=262144;
     let current,timer;
+    // Uncertain originals never lock the composer. Each one is projected on
+    // its own message and its receipt is read again automatically with
+    // backoff; only an explicit retry resubmits it, with the same identity,
+    // so the journal keeps it idempotent. A later message does not hide an
+    // earlier uncertain one.
+    const checkDelays=[2000,4000,8000,15000,30000],maxPending=8,watches=new Map();
+    function unwatch(id){if(id===undefined){for(const t of watches.values())clearTimeout(t);watches.clear();return;}clearTimeout(watches.get(id));watches.delete(id);}
+    function watch(s,p){
+      if(s!==current||!s.pendings.includes(p)||p.checking||watches.has(p.id))return;
+      watches.set(p.id,setTimeout(()=>{
+        watches.delete(p.id);
+        if(s!==current||!s.pendings.includes(p))return;
+        if(typeof document!=='undefined'&&document.hidden||busy())return watch(s,p);
+        void checkPending(s,p);
+      },checkDelays[Math.min(p.checks||0,checkDelays.length-1)]));
+    }
+    const stored=p=>({id:p.id,text:p.text,at:p.at,...(p.original?{original:p.original}:{})});
     function buffers(key=slot){
       try{const values=JSON.parse(window.sessionStorage.getItem(key));return Array.isArray(values)?values.filter(v=>v&&Date.now()-v.at<ttl):[];}
       catch{return [];}
     }
     function persist(s){
       const storageKey=s.topic?topicSlot:slot;
-      try{window.sessionStorage.setItem(storageKey,JSON.stringify([{key:s.key,at:Date.now(),text:s.text,base:s.base,dirty:s.dirty,pending:s.pending},
+      try{window.sessionStorage.setItem(storageKey,JSON.stringify([{key:s.key,at:Date.now(),text:s.text,base:s.base,dirty:s.dirty,pendings:s.pendings.map(stored)},
         ...buffers(storageKey).filter(v=>v.key!==s.key).slice(0,s.topic?15:3)]));}catch{}
     }
     function render(s){
       if(current!==s || busy())return;
       if(field.value!==s.text)field.value=s.text;
-      const pending=!!s.pending;
-      show(pending?'unconfirmed':s.conflict?'conflict':'',pending?()=>checkPending(s):()=>choose(s,true),
-        pending?(s.pending.original?()=>checkPending(s,true):undefined):()=>choose(s,false));
+      show(s.conflict?'conflict':'',()=>choose(s,true),()=>choose(s,false),
+        s.pendings.map(p=>({id:p.id,text:p.text,original:p.original,at:p.at,checks:p.checks||0,discard:()=>discard(s,p.id)})));
+      for(const p of s.pendings)watch(s,p);
+    }
+    function restore(value,binding){
+      if(!uuid(value?.id)||!textOK(value?.text))return;
+      const {id,text,original}=value,at=Number.isSafeInteger(value.at)?value.at:undefined;
+      return exactOriginal(value,binding)?{id,text,original,at}:{id,text,at};
     }
     function bind(owner,binding,topic){
       const key=scope(owner)&&scope(binding)&&(!topic||topicKey(topic))?owner+'|'+binding+(topic?'|'+topic:''):undefined;
       if(key===current?.key)return;
-      clearTimeout(timer);
-      if(current){field.value='';show('');}
+      clearTimeout(timer);unwatch();
+      if(current){field.value='';show('',undefined,undefined,[]);}
       current=undefined;
       if(!key)return;
       const saved=buffers(topic?topicSlot:slot).find(v=>v.key===key);
-      const s={key,owner,binding,topic,text:'',base:0,dirty:false};
+      const s={key,owner,binding,topic,text:'',base:0,dirty:false,pendings:[]};
       if(saved&&Number.isSafeInteger(saved.base)&&saved.base>=0&&bufferOK(saved.text)){
         Object.assign(s,{text:saved.text,base:saved.base,dirty:saved.dirty===true});
-        if(uuid(saved.pending?.id)&&textOK(saved.pending?.text)){
-          const {id,text,original}=saved.pending;
-          s.pending=exactOriginal(saved.pending,binding)?{id,text,original}:{id,text};
-        }
+        // v1 buffers held one pending original; later ones hold a list.
+        const values=Array.isArray(saved.pendings)?saved.pendings:saved.pending?[saved.pending]:[];
+        s.pendings=values.map(v=>restore(v,binding)).filter(Boolean).slice(0,maxPending);
       }
       current=s;render(s);
-      if(s.pending)void checkPending(s);
+      for(const p of s.pendings)void checkPending(s,p);
     }
     function pulse(s){
       clearTimeout(timer);
-      if(s.topic||!s.remote||!s.dirty||s.conflict||s.posting||s.pending?.text===s.text||!textOK(s.text))return;
+      if(s.topic||!s.remote||!s.dirty||s.conflict||s.posting||!textOK(s.text))return;
       timer=setTimeout(async()=>{
         if(current!==s || s.posting)return;
         const sent=s.text,revision=s.base;
@@ -263,37 +284,53 @@ window.ConversationSurface=(()=>{
     function attempt(original){
       const s=current;
       if(!s||!uuid(original.id)||!textOK(original.text)||original.binding!==s.binding)return;
-      s.pending={id:original.id,text:original.text,original};
-      if(!exactOriginal(s.pending,s.binding))delete s.pending.original;
+      const p={id:original.id,text:original.text,original,at:Date.now()};
+      if(!exactOriginal(p,s.binding))delete p.original;
+      for(const old of s.pendings.slice(maxPending-1))unwatch(old.id);
+      s.pendings=[...s.pendings.filter(q=>q.id!==p.id),p].slice(-maxPending);
       persist(s);
     }
-    function confirm(value){
-      const s=current;if(!s||!s.pending||value?.id!==s.pending.id||value.binding!==s.binding||!value.phase||value.phase==='reselection')return;
-      if(s.text===s.pending.text){s.text='';s.dirty=true;}
-      s.pending=undefined;persist(s);render(s);pulse(s);
+    function settle(s,id){
+      const p=s.pendings.find(q=>q.id===id);if(!p)return;
+      unwatch(id);s.pendings=s.pendings.filter(q=>q!==p);return p;
     }
-    async function checkPending(s,sendAgain=false){
-      if(s!==current||!s.pending||s.checking)return;
-      s.checking=true;
+    function confirm(value){
+      const s=current;if(!s||value?.binding!==s.binding||!value.phase||value.phase==='reselection')return;
+      const p=settle(s,value.id);if(!p)return;
+      if(s.text===p.text){s.text='';s.dirty=true;}
+      persist(s);render(s);pulse(s);
+    }
+    // Forget the local attempt only. Whatever the server already retained
+    // stays retained; nothing is resent.
+    function discard(s,id){
+      if(s!==current||!settle(s,id))return;
+      persist(s);render(s);
+    }
+    async function checkPending(s,p,sendAgain=false){
+      if(s!==current||!s.pendings.includes(p)||p.checking)return;
+      p.checking=true;unwatch(p.id);
       try{
-        const {id,original,text}=s.pending;
-        const value=sendAgain&&original?await retry(original):await check(id,text);
+        const value=sendAgain&&p.original?await retry(p.original):await check(p.id,p.text);
         if(current===s)confirm(value);
       }
       catch{/* An absent or unknown receipt must not repeat the input. */}
-      finally{s.checking=false;render(s);}
+      finally{p.checking=false;if(s.pendings.includes(p))p.checks=(p.checks||0)+1;render(s);}
     }
     function unsent(id){
-      const s=current;if(s?.pending?.id!==id)return;
-      s.pending=undefined;persist(s);render(s);pulse(s);
+      const s=current;if(!s||!settle(s,id))return;
+      persist(s);render(s);pulse(s);
     }
     function setTopic(topic){
       if(!current)return;
       persist(current);bind(current.owner,current.binding,topic);
     }
     return {bind,setTopic,observe,change,attempt,confirm,unsent,
-      hasUnconfirmed:text=>!!current?.pending&&(!!current.pending.original||current.pending.text===text),
-      lockedText:()=>current?.pending?.original&&current.pending.text===current.text?current.pending.text:undefined};
+      discard:id=>current&&discard(current,id),
+      pending:()=>current?current.pendings.map(stored):[],
+      // Only identical text is held back, so it is never sent twice under two
+      // identities; any edited or new message can be sent at once.
+      hasUnconfirmed:text=>!!current?.pendings.some(p=>p.text===text),
+      lockedText:()=>undefined};
   }
   return {create,mountDraft};
 })();

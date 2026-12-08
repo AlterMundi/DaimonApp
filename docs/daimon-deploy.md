@@ -164,8 +164,18 @@ conversation presentation. It passes when incorporation is `verified` and a
 `require_publication`, the delivery is `published`). Each run writes
 `receipts/canary-<phase>.json` (`after_selection`, `end_of_watch`,
 `after_rollback`, `teledaimon`) with the original, instruction, states and
-seconds. The canary original and its reply are visible in the paired human's
-conversation; that is intended.
+seconds. The canary original and its reply stay in the paired human's
+conversation record (the DaimonApp conversation). The original is submitted with
+the client surface `deploy-canary`: it is not the human speaking, so the Gateway
+never echoes it to Telegram as "You · app", and a deploy sends no Telegram
+notification to the human. A release without that surface (for example a
+rollback target) refuses the field before capturing anything; the tool then
+submits the same original without it and records `client_surface: unsupported`.
+The owner socket serves four connections at a time and drops an extra one
+unread (the client sees a broken pipe). The canary retries such a drop a few
+times, one second apart, and records `control_retries`; each retry sends the
+same original ID, which the Gateway captures only once. On 2026-12-08 the
+end-of-watch canary hit this drop and rolled back an otherwise healthy release.
 
 A route that costs no quota: give one Interaction target its own harness slot
 that the host does not use for real work and point that slot at the release's
