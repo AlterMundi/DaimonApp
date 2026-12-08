@@ -1,25 +1,201 @@
-# DaimonGateway core specification
+# DaimonGateway core: a plan built on continuity
 
-Status: proposal, step 1 of the core refactor; direction approved by the
-designated reviewer with conditions, which are folded in (§3, §4, §5, §6, §7.2,
-§8). No code changes with this
-document. It defines the small, harness-agnostic core that Gateway should
-converge on, the interfaces that every other feature uses on top of it, and
-the strangler migration that gets there without changing external behaviour.
-Approval of this specification precedes any implementation step.
+Status: proposal (step 1 of the core refactor). Documentation only.
 
-Evidence base: DaimonApp `origin/master` at `cbf58164` (2026-12-08), the
-incidents and pull requests of 2026-12-08, and the existing contracts in
-[human original delivery](human-original-delivery.md),
-[parity soak](parity-soak.md), the
-[Claude worker protocol](../adapters/claude/README.md) and the
-[harness capability inventory](../adapters/acp/gateway-coverage.md).
-"Observed" means read in code, logs or a merged/open pull request; "inferred"
-is marked as such.
+The criterion for every step is one thing:
 
-## 1. Why: what the code is today
+> **Nothing breaks the continuity of the daimons and of their work.**
+> Mechanisms are what is being evaluated. None of them is protected by
+> existing.
 
-### 1.1 Size by area
+The plan was rebuilt on this criterion by the designated reviewer and adopted
+here. Facts about today's code are measured at DaimonApp `origin/master`
+`cbf58164` (2026-12-08) and summarized in the appendix. Everything about
+*usage* is measured in step 0; until then it is inference and is marked so.
+
+## 1. The continuity contract
+
+This is the whole list of what must survive every step. A step that breaks any
+item is not merged; a step that keeps all of them may delete anything else.
+
+| # | What survives | Concretely |
+|---|---|---|
+| C1 | **Each daimon stays itself** | Identity, keys, signed bindings, Tribe membership, standing identity per body, its memory (DMK) untouched |
+| C2 | **Each conversation stays the same place** | Same id from the human's side (Telegram topic, web, Matrix), its full history readable, its workspace, its paired human, its checkpoint |
+| C3 | **The native thread of thought continues** | The current native session resumes; when it cannot (harness change, incompatible store), the new session starts from a continuity seed and the old one is archived read-only, never deleted |
+| C4 | **No human word is lost silently or answered twice** | Every received original keeps its receipts; an `uncertain` one reaches the human with a resolve action, never replayed automatically |
+| C5 | **Work in flight is carried, not dropped** | At cutover a conversation is at rest, or its running turn finishes first; queued and retained originals move with it; goals keep objective, status and authorship |
+| C6 | **Beings can still reach each other** | Who can address whom (Tribe, mailbox, A2A, session requests) is the same set, or wider only by an explicit human decision |
+| C7 | **What was published stays reachable** | Home artifacts, publications and their links keep resolving |
+| C8 | **The human keeps the brake** | At every moment the paired human can stop a conversation's work and see that it stopped |
+
+Everything not in this table is a mechanism: owner-socket commands, client API
+shapes, projected text formats, Telegram command names, heartbeat batching,
+provider fallback, global Stop, static lists, per-harness entry paths, observer
+cards, workflows. A mechanism stays only if it earns its place (§3).
+
+## 2. How continuity is checked
+
+The gates of every step are continuity gates.
+
+1. **Continuity export.** One command (`gateway continuity export <conversation>`)
+   writes the C1-C8 state of a conversation as a versioned, self-checking
+   bundle: conversation record; its history itself (or a content-addressed
+   read-only archive) with count and digest; native session refs and archives;
+   originals with phases and receipts; goals; workspace path and commit; every
+   surface address (Telegram chat and topic id, web URL, Matrix room); the
+   standing-identity readback or attestation digest and signed-binding digests;
+   reachability set; published links. Export reads a consistent snapshot and
+   writes nothing to the live store. The format is readable by both engines. It is built first (step 1) and is
+   the unit of migration, rollback and audit.
+2. **Continuity verify.** `gateway continuity verify <bundle> --against <live>`
+   compares a bundle with the live state after a step: same conversations;
+   history count and digest equal; same originals and receipts matched by id
+   (none lost, none duplicated); goals equal; the native session resumed with
+   the same id, or seeded only with a recorded reason (harness change,
+   incompatible store); identity and binding digests equal (C1); every surface
+   address resolving to the same conversation (C2); reachability, computed from
+   signed membership, mailbox bindings and session grants and resolved through
+   the owning engine without sending, equal or changed by a recorded human
+   decision (C6); links resolving (C7).
+3. **Live proof per conversation.** After a conversation moves, one real
+   exchange: the human writes, the daimon answers in the same thread with its
+   memory of the previous turns (DMK recall included), then stops the
+   conversation's work and sees that it stopped (C8). This is the only gate
+   that uses a real model, and it is the one that matters.
+4. **Rollback is re-import.** Rollback exports the conversation from the engine
+   that owns it now, including every original, receipt and goal change it
+   accepted after the flip, and imports that into the other engine. Old tables
+   are not dual-written. The rollback window closes at step 6.
+
+The adapter conformance suite (appendix A.4) and the size budgets (A.5) are
+acceptance for the new code itself; they do not compare it with the old
+engine.
+
+## 3. Evaluating the mechanisms
+
+Before anything is moved, each mechanism gets one row in an inventory, measured
+from the live stores and logs of every body (step 0):
+
+- **Used?** Calls, rows or events in the last 30 days, per body.
+- **Which continuity item does it serve?** C1-C8, or none.
+- **Incident cost.** Incidents attributed to it (appendix A.2 and the earlier
+  audits).
+
+Verdict per mechanism: **keep** (serves C-items, used, cheap), **rebuild**
+(serves C-items, but its shape causes incidents) or **drop** (unused, or serves
+no C-item). A dropped mechanism is deleted, not migrated. If someone depends on
+it, the inventory names who and what replaces it for them.
+
+First reading, to be confirmed by step 0 (inference, not measurement):
+
+| Mechanism | Likely verdict | Why |
+|---|---|---|
+| Human original delivery and receipts | keep | It is C4 |
+| Native session binding | rebuild | C3, but shaped around `codex_thread_id` (observed, A.1) |
+| Goals | rebuild | C5; today split across several store files and Codex-specific paths |
+| Heartbeat | rebuild small | Serves attention, not continuity; incidents F1, F2 |
+| Provider fallback | drop | Breaks C3 (splits a conversation across providers, lost an image) |
+| Global Stop by admission epoch | drop; per-conversation stop is C8 | Fenced every conversation for most of an hour and left the heartbeat dead for hours |
+| Static target lists | drop | Reachability comes from signed membership (C6) |
+| Codex-versus-portable duplicate paths | drop the duplicate | Two copies of most features |
+| Per-harness × surface admission | drop | One admission |
+| Observer, workflows, voice, live context, dialogue, team board, integrator stream | measure | 50,000+ lines; kept only with a user and a C-item |
+
+The decisions already taken on 2026-12-08 stand as inputs, delivered by their
+own pull requests and not by this plan: no automatic cross-provider fallback
+(#1440), global Stop disabled until it is bounded (#1454), static lists replaced
+by live pointers (the Matrix live-query change).
+
+## 4. The target
+
+Small enough to read in a day (budgets in A.5).
+
+- **Core** (≤ ~10k lines): conversation, session, original, queue, turn,
+  result, goal; hold, per-session controller, event outbox (A.3).
+  Invariants: one writer per native session; harness never in an address or a
+  routing key; no captured epochs; human originals ahead of module work; C4.
+- **One adapter contract** for every harness, Codex included (≤ ~1.5k lines
+  each), routed by declared capabilities (A.3).
+- **Modules** only for mechanisms that survived §3, each ≤ ~3k lines, using
+  events, propose, hold and registered controls; never core tables.
+- **Transports** (Telegram, web, Matrix) as ingress plus projections.
+
+## 5. Migration: move conversations, not features
+
+Conversations move one at a time from the old engine to the new one, carrying
+their continuity bundle.
+
+0. **Inventory and usage** (no code change). Fill §3 from every body's store
+   and logs, through snapshots or read-only transactions; no owner-socket or
+   store writes; only counts are published. Output: the keep / rebuild / drop list, which the paired human
+   approves (it decides which mechanisms exist).
+1. **Continuity export and verify** against today's Gateway. Useful on its own:
+   a backup of every conversation's continuity, and the test that later tells
+   us nothing was lost. Run it nightly on every body. Bundles are
+   deduplicated, the last few are kept, the build-storage floor is checked
+   first, and large native archives go off the shared disk where possible.
+2. **New core, reference adapter and conformance suite**, beside the old code,
+   not wired into production. The fixture backend scripts refusals, crashes,
+   lost outcomes and quota results. Every adapter passes the suite before it
+   serves a conversation.
+3. **Adapters for the harnesses actually in use** (the inventory says which):
+   Claude as one adapter with modes, Codex behind the same contract, the ACP
+   family. Harnesses nobody uses are not ported.
+4. **Engine choice at every entry point.** Every entry point (Telegram, web,
+   Matrix and mailbox inbound, A2A, session requests, controller calls,
+   heartbeat and alert producers, owner socket) resolves the owning engine
+   from one per-conversation flag. Only one engine owns a conversation at a
+   time. The new engine has per-conversation stop before the first flip. The
+   two-engine period ends at step 6.
+5. **Move conversations.** For each: bring it to rest (hold, no running turn, no
+   submitting original, native goal continuation suppressed, no
+   `external_writer` activity since the export), export, import into the new
+   engine, verify, flip, then import the delta of originals received since the
+   export (ingress keeps recording them while at rest) before the hold is
+   released, verify again, live proof. A human stop during a move wins: the
+   move aborts and the conversation stays on its current engine. Start with a test conversation, then the review topics, then one
+   general, then the rest by body. A failure re-imports into the old engine.
+6. **Delete.** When no conversation on any body has been on the old engine for
+   seven days and nightly verify is clean (links included, C7), the old engine
+   is deleted. Its tables are dropped one release later, and only after every
+   bundle verifies against the release without them. Mechanisms marked *drop* are never ported; their code goes with the
+   old engine.
+
+Measures: conversations moved; continuity verify results (target: zero
+discrepancies); lines remaining (A.5); incidents per class.
+
+## 6. Risks to continuity this plan must handle
+
+1. **Cross-body takeover.** Another body of the same being taking a
+   conversation is a continuity event: the bundle carries the native archives
+   (native stores are local to a body), and a fence across hosts enforces the
+   one-writer rule before import.
+2. **A human typing into a Claude console** is a second writer; the adapter
+   reports it as an attributed original (capability `external_writer`).
+3. **Native sessions the new adapter cannot resume:** seed plus archive; the
+   live proof checks that the daimon still knows what it was doing.
+4. **Multi-human conversations:** if step 0 finds any, the conversation record
+   carries participants, not one human.
+5. **Memory** lives in DMK outside Gateway; the plan never touches it, and the
+   live proof checks that recall still works from the moved conversation.
+6. **Holds** are renewable leases with orphan recovery, so a crashed step cannot
+   leave a conversation stopped.
+7. **Shared disks:** archives are compressed; the old engine's outputs are
+   deleted after each body's move.
+
+## 7. Questions for the paired human
+
+1. Is the continuity contract C1-C8 complete? Anything missing from it is
+   something this plan is allowed to break.
+2. Is the keep / rebuild / drop list approved once after step 0, or per
+   mechanism as each comes up?
+3. Order of conversations to move: review and test topics first, then which
+   general?
+
+## Appendix: kept from the earlier draft
+
+### A.1 Code size by area
 
 Line counts from `git ls-files` + `wc -l`; each Rust file is assigned to the first
 matching area by file name, so the split is approximate (±10 %) but the
@@ -49,36 +225,16 @@ Muse 1,300; Antigravity 600; Home publisher and shared helpers 400), dashboard
 (Python + web) about 30,000, scripts 12,700, tests 74,800. Repository total
 about 335,000 lines (`.rs .py .js .ts .mjs .sh` files).
 
-### 1.2 Structural facts behind the size
+Structural facts (observed): Codex runs in process while every other harness is
+a "portable" worker (`Harness::is_portable()` is `!Codex`), so most features
+exist twice (`store/routed_portable.rs` alone is 8,600 lines);
+`sessions.codex_thread_id` (Codex ids only) appears 424 times in 67 files of `src/`,
+including heartbeat ownership checks; about 350 `Harness::<Variant>` branches;
+features join core tables directly in single SQL statements;
+`admission_epoch_on` has 42 call sites in 21 files; `matrix_targets` is a
+static list of at most 16.
 
-1. **Two execution paths.** `Harness::is_portable()` is `!Codex`
-   (`src/execution.rs`). Codex runs in process (`src/codex.rs`, app-server over
-   WebSocket); every other harness is a "portable" worker process speaking a
-   JSONL protocol. Most features exist twice: a Codex branch and a portable
-   branch (`store/routed_portable.rs` alone is 8,600 lines).
-2. **The session is Codex-shaped.** `sessions.codex_thread_id` appears 424
-   times in 67 files, including heartbeat ownership checks
-   (`store/heartbeat/executions.rs`, `delegation.rs`, `app/heartbeat.rs`:
-   "no heartbeat if `codex_thread_id` is none") and the
-   `crate::codex::NativeInferenceAllowance` type used by heartbeat executions.
-3. **Harness branching everywhere.** About 350 occurrences of `Harness::<Variant>`
-   in `src/` (`grep -o`, tests included); seven variants (Codex, Claude, Antigravity, Goose, Muse, Qwen,
-   MiniMax). Claude alone has three entry modes (SDK worker, Code Mode, console).
-4. **Features write and join core tables directly.** For example two heartbeat
-   freshness checks (`store/heartbeat/delegation.rs`, `executions.rs`) are single
-   SQL statements joining `turns`, `sessions`, `interaction_instructions` or
-   `general_deliveries`, `conversation_inputs`, `native_collections` and
-   `incoming_updates`. A change to how any one of them records a turn breaks
-   the heartbeat silently.
-5. **Captured epochs.** 42 call sites of `admission_epoch_on` in 21 files. Standing
-   records (heartbeat producer, Matrix inbox selection, live context,
-   workflows, foreground returns) store the epoch current at configuration and
-   retire themselves when it changes.
-6. **Static configuration lists** decide reachability: `matrix_targets` (at most
-   16 entries), `claude_quota_resume_topics`, per-harness `*_foreground` blocks,
-   named targets with a fixed `harness`.
-
-## 2. What failed on 2026-12-08, by class
+### A.2 Failure classes of 2026-12-08
 
 | # | Observed failure (2026-12-08) | Class | Structural cause |
 |---|---|---|---|
@@ -91,107 +247,30 @@ about 335,000 lines (`.rs .py .js .ts .mjs .sh` files).
 | F7 | Matrix targets, quota-resume topics and harness per target come from static lists; "a topic list never covers the general" (#1439) | Static lists | Reachability and policy keyed on enumerated names |
 | F8 | Workspace commit moved Gateway's directory but not the Claude console's (#1445); usable Claude slot reported as "no capacity" after scope drift (#1425) | Per-harness side state | Harness-specific state outside the adapter boundary |
 
-The same classes appear in earlier records (2026-12-05 coherence audit,
-2026-12-06 architecture review). Each fix today was correct locally and added
-a branch; none removed a class.
+### A.3 Core objects and adapter contract
 
-## 3. The core model
-
-The core owns ten things and their invariants: seven objects (conversation,
-session, original, queue, turn, result, goal) and three mechanisms that every
-module depends on (hold, controller, event stream with its outbox). Everything else is a
-module (§5). Names are the existing ones where they already exist.
-
-**Conversation** (today: topic). A durable place with one owner (the being on
-this host), its paired human (whether a conversation may have several human
-participants is to be verified against today's code before step 3; §7.2), one workspace path and one *selected harness*.
-Identity: a Gateway-allocated conversation id. It never contains a provider
-thread id. The selected harness changes only by an explicit, attributed
-`select_harness` command (human or owner), never by a module as a side effect.
-
-**Session** (today: native binding). The current native session of a
-conversation on its selected harness: `{conversation, harness, native_session,
-revision}` (already `ExecutionBinding`). A conversation has at most one live
-session per harness and exactly one *current* session. Changing harness opens a
-new session in the same conversation, seeded by a continuity summary; the old
-session is archived read-only, never deleted.
-
-**Original** (today: conversation input / instruction). An immutable input with
-author, source surface, text, attachments, reply reference and receipt id. The
-three receipts of [human original delivery](human-original-delivery.md)
-(reception, incorporation, publication) are core state. A module may *propose*
-an original (heartbeat batch, session request, Matrix message); it enters the
-same admission with its author attribution. No surface or author has a separate
-admission path.
-
-**Queue**. Per conversation, ordered by capture time; human originals sort
-ahead of module originals. Each item is in one phase:
-`queued → submitting → accepted → answered`, or `retained_unsent` (known not
-sent, retried by the delivery loop), or `uncertain` (exposure recorded, outcome
-unknown; fences the session, never replayed, shown to the human with a
-resolve action). These are today's phases.
-
-**Turn**. One adapter execution that consumes one or more originals from the
-queue. A running turn can take a later original by *steer* when the adapter
-offers it; otherwise the original stays queued. At most one turn runs per
-session.
-
-**Result**. The turn's terminal outcome: `completed(text, artifacts)`,
-`refused_before_work(reason, reset?)`, `interrupted` or `uncertain`. A quota
-refusal is a `refused_before_work` with a reset time; the original returns to
-`retained_unsent` on the same session. Results are published by projection
-modules, not by the core.
-
-**Goal**. An ordinary per-session object: `{objective, status (active | paused |
-met | cleared), budget?, accounting?, native_goal_ref?, updated_by,
-updated_at}`. Gateway's record is authoritative. The session that owns it can
-read, set, pause, resume or clear it *at any time* through its controller,
-inside or outside a Gateway turn, and so can the paired human. Every change is
-visible in the conversation (visibility, not prohibition). The core stores and
-mirrors the goal; it never schedules work for it. Continuation exists only
-where the harness provides it natively (Codex thread goal with its exact
-identity and accounting, Claude `/goal`). Where the native feature lacks an
-operation (Claude Code has no supported pause), the adapter enforces it by
-suppressing the native continuation, visibly (inferred design, to be verified
-against Claude Code in the conformance suite; today's in-progress
-human-waiting guard uses a Stop hook for the same purpose). A harness without a native goal
-keeps the object as a visible record only. No timer, poller or autonomous
-continuation is introduced.
-
-**Core invariants** (each is a test in the parity suite):
-
-- I1. A human original, once received, is never lost silently and never
-  answered twice. An original whose outcome is `uncertain` reaches the paired
-  human with its receipt and a resolve action (retry as new, mark answered,
-  retire); it is never replayed automatically.
-- I2. One writer per native session; an uncertain exposure fences only that
-  session.
-- I3. The harness never appears in an address, a routing key or a module
-  subscription; modules see conversations and sessions.
-- I4. No module stores a value whose change silently retires it (no captured
-  epochs). Holds are explicit objects with an owner, a scope and an expiry.
-- I5. A pending human original always takes precedence over module work and
-  goal continuations in the same conversation. A human original steered into a
-  running module-originated turn and acknowledged (`accepted`) satisfies I5.
-- I6. A received original that is known unsent (`retained_unsent`) is retried by
-  the core delivery loop (today: 15 s doubling to 10 min) until incorporated
-  or retired by the owner with a receipt; late originals are offered to the
-  next turn as a packet. This is today's
-  [human original delivery](human-original-delivery.md) contract, moved into
-  the core unchanged.
-- I7. Changing harness never replays an `uncertain` original. It travels to
-  the new session only as visible context in the continuity seed, marked
-  uncertain.
-
-## 4. Adapter contract
-
-One contract for every harness. Today's `daimon-gateway.claude-turn/v2` JSONL
-protocol already has most of it (`start`, `prepare_submission`,
-`submission_decision`, `input_accepted`, `outcome` in
-[the Claude worker protocol](../adapters/claude/README.md); `steer_*`,
-`native_progress` and `controller_call` frames in the `gateway-worker.mjs`
-workers); the contract generalizes it and makes Codex one
-more adapter instead of an in-process special case.
+**Objects.** *Conversation* (today: topic): one owner, its human
+participant(s), a workspace and a selected harness, changed only by an
+explicit attributed `select_harness`. *Session*: `{conversation, harness,
+native_session, revision}`; one current per conversation; a harness change
+opens a seeded new session and archives the old one read-only. *Original*:
+immutable input with author, surface, text, attachments and its three receipts
+(reception, incorporation, publication). *Queue*: per conversation, human
+originals first; phases `queued → submitting → accepted → answered`,
+`retained_unsent` (retried by the core delivery loop) or `uncertain` (fences
+that session, shown to the human with a resolve action). *Turn*: one adapter
+execution; at most one per session. *Result*: `completed`,
+`refused_before_work(reason, reset?)`, `interrupted` or `uncertain`. *Goal*:
+a per-session record `{objective, status, budget?, accounting?,
+native_goal_ref?, updated_by}` that its session or the human can change at any
+time; the core stores and mirrors it and never schedules work for it.
+*Hold*: a renewable lease on one session or conversation with owner, reason
+and orphan recovery; it never retires standing records. *Controller*: a
+per-session capability valid outside turns, refused after the session's
+revision changes; it writes core state without the writer lock, and only
+`goal_sync` waits for the writer. *Event outbox*: events written in the same
+transaction as the state change, delivered by cursor; transactional before its
+first consumer.
 
 **Descriptor** (returned at adapter start, versioned): harness name and
 version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
@@ -222,20 +301,10 @@ event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
 provider.
 
-**Mapping (current code → contract):**
+### A.4 Minimal reference harness and conformance suite
 
-| Harness | Transport today | Gaps to close |
-|---|---|---|
-| Claude (SDK, Code Mode, console) | JSONL worker, claude-turn/v2 | Three entry modes become one adapter with a `mode` option; console `relocate` (#1445); controller outside turns |
-| Codex | In-process app-server (`src/codex.rs`) | Wrap as an adapter (in process at first, behind the same trait); `codex_thread_id` becomes `native_session` |
-| Antigravity | ACP worker | No steer (declares none); no native readback |
-| Muse | MSP worker | No outbound controller yet |
-| Goose, Qwen, MiniMax, others | ACP worker | As today; `open` creates fresh sessions only |
-
-### 4.1 Minimal reference harness and conformance suite
-
-The base adapter is a *minimal reference harness*, and the core is proved
-against it before any production harness is moved. The idea follows Microsoft
+The base adapter is a *minimal reference harness*, and the new core is tested against it
+before any production harness adapter is written. The idea follows Microsoft
 Research's **Freehand** (observed 2026-12-08: repository
 [microsoft/FreeHand](https://github.com/microsoft/FreeHand), MIT License,
 Python, PyPI `freehand-ai`, preview releases v0.1.0-v0.1.3 of 2026-12-03 to 12-06,
@@ -244,7 +313,7 @@ marked alpha; paper "Freehand: The Bitter Lesson Comes to Agent Harnesses",
 Freehand gives the model a runtime description of about 200 words, one `bash`
 tool, control over its own context and a meter for context, cost and time; its
 authors report better scores at lower cost than mainstream harnesses (Codex,
-Claude Code, Gemini CLI, OpenCode, Pi) with
+Claude Code, Gemini CLI, OpenCode, Pi, DeepSeek Harness) with
 frontier models, and the reverse with weaker models (their claim, not verified
 here). Relevant to us: it exposes **Agent Client Protocol v1** (`freehand acp`:
 `initialize`, `session/new`, `session/prompt`, `session/cancel`,
@@ -255,273 +324,46 @@ rejected rather than turned into a steer; there is no native goal; and it has
 What we take from it is the contract's minimality, not necessarily the program:
 
 1. **Reference adapter** (`adapters/reference/`, in this repository): the
-   smallest implementation of §4 over the existing ACP worker path. Two
+   smallest implementation of the contract in A.3 over the existing ACP worker path. Two
    backends behind the same adapter: a deterministic *fixture* backend (no
    model, no network; scripted replies, refusals, quota results, crashes and
-   lost outcomes, like today's `parity_soak` fixture worker and canary worker)
-   and, once an owner approves a contained body for it, Freehand over ACP as
-   the minimal real harness. Its minimal profile declares only `resume`, `interrupt` and
+   lost outcomes, like today's soak fixture worker and canary worker).
+   Freehand over ACP may be added later as a real backend, in a
+   contained body, on one provider account with no fallback, and outside the
+   gates. Its minimal profile declares only `resume`, `interrupt` and
    `acceptance_receipt`, so the absent-capability paths (no steer, no native
    goal, attestation instead of identity readback) are exercised by default.
    On Freehand, `relocate` is a new session plus a continuity seed, because
    `session/load` requires the saved working directory.
 2. **Conformance suite** (`tests/adapter_conformance/`): black-box tests of the
-   adapter contract and of the core invariants I1-I7 through a fixture
-   Gateway: two-phase submit, exactly one terminal `outcome`, `uncertain` on a
+   adapter contract and of the core invariants (§4, C4) through a fixture
+   core: two-phase submit, exactly one terminal `outcome`, `uncertain` on a
    missing outcome after exposure, quota as `refused_before_work` with no
    provider change, declined steer leaves the original queued, interrupt
    affects one turn, `relocate` settles, a hold suppresses native goal
-continuation, controller calls outside a turn,
+   continuation, controller calls outside a turn,
    stale-capability refusal after `select_harness`, restart recovery and
    `retained_unsent` retry. Each test runs under the capability profiles
    that declare what it needs; the fixture backend runs under several
    (minimal; plus a `steer` that declines; plus `controller_tools`; plus
    `external_writer`). **Every adapter must pass it** before it serves a
    conversation through the core: reference first, then Claude (each mode),
-   Codex, Antigravity, Muse, Goose/Qwen/MiniMax and any new harness.
+   Codex and the ACP family in use, and any new harness.
 
+### A.5 Size budgets (acceptance)
 
-### 4.2 Controller
-
-**Controller** (the session's tool surface into Gateway): a per-session
-capability issued at `open`, valid for the life of the session, not of a turn.
-Its authority is the session identity and revision: after `select_harness`
-or an archive, the old capability is refused. Operations: `goal_*`, `targets`,
-`session_request`, `inputs`, plus whatever modules register (§5). A call
-outside a turn writes core state (goal record, requests, receipts) directly,
-without taking the session's writer lock; only `goal_sync` into the native
-session waits for the writer (I2). Every call is attributed to the session
-and visible in the conversation; module-registered operations get the same
-rule. This removes the `NO_TURN` refusal class while keeping
-attribution exact.
-
-## 5. Modules on top of the core
-
-A module is code that uses only these interfaces:
-
-1. **Events** (read): an append-only core event stream, written through a
-   transactional outbox in the same SQLite transaction as the state change it
-   reports (so no event is lost or invented on crash), and delivered at least
-   once to each consumer by cursor: original received /
-   phase changed, turn started / outcome, session opened / archived, goal
-   changed, harness selected. Modules keep their own tables keyed by
-   conversation and session ids.
-2. **Propose** (write): `propose_original(conversation, author, payload)` into the
-   ordinary queue. The only way a module causes model work.
-3. **Hold** (write): `hold(scope, owner, reason, lease)` / `renew` /
-   `release(hold)`. A hold is a renewable lease: its owner renews it; a hold
-   whose owner is gone or whose lease lapses is recovered as an orphan by the
-   core and released with a receipt. Built on the existing `interaction::session_hold`. Scope is
-   one session or one conversation. Admission skips held scopes; an expired
-   hold is released by the core. Holds never retire standing records: module
-   producers stay live under a hold and only their admission is skipped.
-   Native goal continuation does not pass through the core queue, so while a
-   hold covers a session, `goal_sync` suppresses it.
-4. **Controls** (register): a named controller operation or owner-socket
-   command with its schema and authority (session, paired human, owner).
-5. **Projections** (subscribe): render results and receipts to a surface.
-
-| Module | Uses | Notes |
-|---|---|---|
-| Heartbeat / alerts attention | events, propose, controls | Its producer is keyed by conversation; it never reads `turns` or `sessions` tables; no epoch (F1, F2) |
-| Stop / interrupt / maintenance | hold, adapter `interrupt` | Per-topic stop = interrupt + hold on one session. Target for the bounded multi-conversation Stop (pending the paired human's yes): human-only with typed confirmation; per conversation an interrupt plus an expiring hold, each with a receipt; released in a single step; no admission epoch; never accepted from the automated owner socket (F4) |
-| Quota and Claude pool | events (outcomes), probe, hold | Pool rotation of accounts *within* a provider stays; switching provider is never automatic (F3) |
-| Routing and targets | events, controls | Destinations derive at call time from owned conversations, signed Tribe membership and mailbox bindings; signed membership is itself the consent. No static list; an owner deny override may exist only as a pointer to a signed policy record, never a copied list (F7) |
-| Migration and workspaces | core `select_harness`, adapter `relocate` | Harness move = new session + continuity seed in the same conversation; workspace move settled by the adapter (F8) |
-| Publications (Telegram, web, Home) | projections | TeleDaimon and the web are projections; no admission code (F5) |
-| Matrix / Tribe / mailbox | propose, projections, controls | Incoming Matrix messages are originals with a Matrix author; outgoing replies are a projection |
-| Observer, creation, workflows, session requests, voice/live | propose, events, controls | Voice enters as an original with a transcript; delegations are ordinary originals (#1442 class) |
-
-Modules may be removed or disabled without breaking the core; the core never
-calls a module synchronously on the turn path, except the admission check of
-active holds.
-
-## 6. How the core removes each failure class
-
-**Refactor versus policy.** The refactor changes structure, not behaviour. Three
-of the classes also needed a policy decision, and the paired human already made
-each one on 2026-12-08: no automatic cross-provider fallback (original
-558be2d6), global Stop disabled until it is bounded (3acd59b6), static lists
-replaced by live pointers (6b021631). Those policies are delivered by their own
-pull requests (#1440, #1454, and the Matrix live-query change), not by the
-refactor. Each refactor step preserves the behaviour current when it starts;
-the table shows why the core makes the decided policy cheap to keep.
-
-| Class | Mechanism in the core | Old code that can be deleted when moved |
-|---|---|---|
-| F1 Captured epoch | I4: holds are explicit objects; producers key on conversation id | `admission_epoch_on` reads (42 calls, 21 files); `rearm_after_stop` (#1450) |
-| F2 Codex-specific ownership | Session is `{harness, native_session}`; heartbeat uses events | `codex_thread_id` joins in heartbeat and delegation |
-| F3 Cross-provider fallback | Harness changes only via `select_harness`; quota is a result | `provider_fallback.rs` (app 706 + store 1,176 lines), `general_quota` continuation routing |
-| F4 Global Stop | No global admission state; stop = per-scope holds with expiry that retire nothing; a human-only, bounded multi-conversation route at most | Global Stop transaction paths in `stopping.rs` |
-| F5 Per-harness entry | One admission for every surface and author; adapter capabilities | `takes_general_claude_route` and per-surface × harness refusals |
-| F6 Controller only in turns | Controller is per session, not per turn | Turn-correlation guards for goal/session_request |
-| F7 Static lists | Targets resolved at call time; policy per conversation | `matrix_targets`, `*_quota_resume_topics` lists (no static override remains) |
-| F8 Side state | `relocate` and quota `probe` are adapter duties | Console-specific settle paths in Gateway |
-
-## 7. Migration strategy (strangler)
-
-**Rule:** the core is built beside the current code; features move one at a
-time behind the same external behaviour (owner-socket commands, client API v1,
-Telegram and web output, worker protocol); old code for a feature is deleted
-once its move is complete (below); nothing moves without its gate.
-
-**Gates for every step** (all must be green):
-
-- the adapter conformance suite (§4.1) for every adapter the step touches;
-- the moved feature's own fixture-Gateway IO journeys in `tests/` (for example
-  `tests/stopping_io.py`, the heartbeat and routing journeys), plus a
-  recorded-trace replay: synthetic traffic captured from the old path is
-  replayed into a *separate* fixture Gateway on the new path and must yield
-  the same receipts and projected text after normalizing ids and timestamps. Old and new paths never write to the
-  same store, so no original is submitted twice;
-- `scripts/parity_soak.py --smoke` in CI, extended in step 2 with Antigravity,
-  Muse and a console route that runs the real console worker against a tmux
-  stub (today it covers four routes and only models the console's stream);
-- `standing_identity_parity.py` on every adapter touched;
-- one canary deploy with rollback copy, one deploy at a time, then an observed
-  check on a real path.
-
-Step 1 handles no production traffic: its gates are the conformance suite and
-the existing CI only, and it does not depend on step 2. Gates reduce risk;
-they do not prove the absence of breakage. Paths not
-covered by a fixture (real Telegram, real consoles, voice) are named in each
-step's pull request and checked live after the canary.
-
-**Steps:**
-
-1. **Minimal reference harness, core and conformance suite** (no production
-   traffic). Build the core objects and invariants (§3) with the reference
-   adapter (fixture backend) and the conformance suite (§4.1). The core is
-   tested first against this minimal adapter only. "Beside" means: the core
-   and the reference adapter live in their own crate/module that the release
-   binary does not wire in, with no production store migration; the existing
-   ACP worker path is reused unchanged (one new caller). Freehand over ACP joins as
-   the reference's real backend when an owner approves a contained body for it.
-2. **Baseline of today's external behaviour.** Record the external contracts as
-   fixtures (owner-socket command set, client API v1 responses, Telegram/web
-   projection per route); add I1-I7 as tests against today's code; extend
-   `parity_soak` as above.
-3. **Existing adapters onto the contract.** Version the worker protocol as
-   `daimon-gateway.adapter/v1` (a superset of claude-turn/v2). Claude (its three
-   entry modes as one adapter with modes), Codex (wrapped in process behind the
-   same trait), Antigravity, Muse and the ACP harnesses each pass the
-   conformance suite before serving any conversation through the core.
-4. **Event outbox.** First as a shadow: a checker compares the core read model
-   with the live store, nothing consumes it. Before the first consumer, at the
-   latest with step 5.1, the event stream becomes a transactional outbox:
-   written in the same SQLite transaction as the state change, small and
-   covered by its own tests, so a consumer never sees a lost or invented
-   event.
-5. **Feature moves**, one pull request each. First, delete the
-   Codex-versus-portable duplicate paths (§7.1); then, ordered by incident cost
-   and independence:
-   1. goal as a per-session object + session-scoped controller (F6);
-   2. heartbeat on events/propose (F1, F2);
-   3. stop and maintenance as holds (F4);
-   4. quota as result + pool, no provider switch (F3; #1440 lands first);
-   5. single admission for all surfaces and authors (F5);
-   6. targets resolved at call time; Matrix as module (F7);
-   7. migration/workspaces via `select_harness` + `relocate` (F8);
-   8. publications, observer, workflows, voice.
-
-   Before 5.1 the conformance suite includes a Claude goal-pause parity test
-   (pause and resume behave the same on Claude as on the reference).
-
-   Each move: the new path behind a per-conversation switch (exclusive: one
-   path writes for a conversation at any time). The switch flips only when the
-   conversation is at rest (no running turn, no submitting or uncertain
-   original); the conversation's state is carried to the new path, and the
-   feature dual-writes the old tables until step 6 so the old path and a
-   rollback can still read them. Gates green, canary on one
-   conversation, then all. The old path and the switch are deleted by a
-   follow-up pull request, after the switch has been fully on for one release and
-   seven days without a regression in that class.
-6. **Core owns the store.** When no feature reads core tables directly, the core
-   tables become the source. Schema changes are additive until then; each
-   release keeps the previous release able to read the database (rollback),
-   and old tables are dropped only one release after nothing reads them.
-
-### 7.1 Size budgets (acceptance)
-
-The present size is not justified by what Gateway does: about 186,900 lines of
-Rust in `src/` plus 23,200 in adapters. The target is the smallest code that
-keeps the external behaviour. Budgets are acceptance criteria, counted as
-non-blank, non-comment lines of non-test code (tests are counted and reported
-separately, not budgeted):
+Counted as non-blank, non-comment lines of non-test code; tests are reported,
+not budgeted. `scripts/size_budget.py` (part of step 2) reports them on every
+pull request and in every release record.
 
 | Part | Budget | Today (approximate) |
 |---|---:|---:|
-| Core (§3, §4 contract, §4.2 controller, delivery loop, store) | ≤ ~10,000 | ~29,700 core candidates, spread over Codex and portable copies |
+| Core (A.3 objects, adapter contract, controller, delivery loop, store) | ≤ ~10,000 | ~29,700 core candidates, spread over Codex and portable copies |
 | Each adapter, including the reference | ≤ ~1,500 | Claude 16,500 (three modes); Codex 9,600 in process; ACP 4,400; Muse 1,300; Antigravity 600 |
 | Each module | ≤ ~3,000, and a stated budget in its pull request | heartbeat 11,500; routing 20,000; Matrix/Tribe 12,200; publications 11,800 |
 | All modules together | ≤ ~30,000 | ~150,000 |
 
-A part that exceeds its budget is not accepted as moved; the step must cut it
-or argue in its pull request, for the reviewer, why the budget is wrong.
-
-**Every step reduces the total.** `scripts/size_budget.py` (part of step 1)
-reports lines per part and the repository total; CI prints it on every pull
-request and each release record keeps it. Steps 1 and 2 add the core and the
-reference adapter beside the old code, capped by their budgets; they are the
-only additions. From step 3 on, every step is net negative in total lines, or
-it is not merged.
-
-**Duplicates go first.** The first deletions remove the Codex-versus-portable
-duplicate paths (§1.2 fact 1): once Codex runs behind the adapter contract
-(step 3), each feature keeps one path and the Codex-specific copy
-(`codex_thread_id` joins, `Harness::Codex` branches, in-process special cases)
-is deleted before any other feature move starts.
-
-**Measures of progress:** total lines per release against §7.1; lines deleted per step; `Harness::` branches outside
-adapters (target: zero); `admission_epoch_on` calls (target: zero); incidents per
-class.
-
-### 7.2 Risks named by the review
-
-1. **Cross-body takeover** (another body of the same being taking over a
-   conversation or session) is core, not a module: it has its own conformance
-   tests (exact handover, no second writer, no lost original).
-2. **Multi-human conversations.** Whether any conversation has more than the
-   paired human as an author is to be verified in code and data before step 3;
-   the core model changes if it does.
-3. **Holds** are renewable leases with orphan recovery (§5), so a crashed
-   holder can never leave a conversation stopped.
-4. **Regression per class.** From step 2, every F-class fix adds an invariant
-   test to the suite, so a class once removed cannot come back unseen.
-5. **Claude goal pause** has no native operation; the parity test before 5.1
-   decides whether adapter suppression is enough.
-6. **Archived sessions on shared disks.** Archived sessions are kept read-only,
-   never deleted, under a retention and compaction policy (compressed
-   transcripts, size reported by `size_budget.py`'s storage line) so they do
-   not fill disks shared by every body on a host.
-
-**Rollback:** each step is a deploy with the previous release kept; until the
-old path is deleted, the per-conversation switch returns one conversation to
-it without a deploy.
-
-## 8. Non-goals and open questions
-
-Non-goals: no change to identity, signed bindings, Matrix semantics, the human
-original delivery receipts, Telegram/web appearance, or the worker processes'
-security checks. No new background attention, timer or autonomous reply; the
-heartbeat module keeps its present authority.
-
-Decisions after review (the designated reviewer approved the direction with
-conditions; items marked "pending" still need the paired human):
-
-1. **Multi-conversation Stop:** target is the bounded human-only Stop in §5
-   (typed confirmation, interrupt and expiring hold per conversation,
-   receipts, single-step release, no epoch, never from the automated owner
-   socket). Pending the paired human's yes; until then global Stop stays
-   disabled (#1454).
-2. **Codex adapter** stays in process behind the adapter trait. The conformance
-   suite adds a restart test with a live Codex app-server. It moves out to a
-   worker process when the in-process wrapper exceeds its adapter budget, or
-   when a Gateway restart cannot keep the live Codex turn's outcome.
-3. **Reference backend:** fixture only in step 1; Freehand is optional later,
-   in a contained body, on one provider account with no fallback.
-4. **Destinations:** no static list. Destinations derive from signed Tribe
-   membership and mailbox bindings; the signed membership is the consent. An
-   owner deny override may exist only as a pointer to a signed policy record.
-5. **Size budgets** (§7.1) are kept; steps 1-2 may add lines within their
-   budgets, every later step reduces the total.
+A part over its budget is not accepted until it is cut, or its pull request
+argues why the budget is wrong. Steps 1 and 2 add code beside the old engine
+within their budgets, and steps 3-4 add adapters and the entry flag within
+theirs; steps 5-6 are net negative in total lines.
