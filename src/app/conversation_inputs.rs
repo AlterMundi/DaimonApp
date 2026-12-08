@@ -1048,13 +1048,20 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
     // contract), except the deploy canary's explicit #target probe (see
     // takes_general_claude_route). An explicit Claude target of a Codex
     // general stays text.
-    // A topic view's session destination, a live question's answer and a
-    // handoff acknowledgement are routed by Gateway itself, as before the
-    // general was served by Claude; they are not addressed to its model.
-    if !request
+    // A reply that selects something (a topic view's session destination, a
+    // result card's session, a live question's answer, a handoff
+    // acknowledgement) is routed by Gateway itself, as before the general was
+    // served by Claude; it is not addressed to its model. An explicit Claude
+    // target never silently goes to another session instead.
+    let selects = request
         .reply
         .as_ref()
-        .is_some_and(crate::store::ConversationReply::routes_by_gateway)
+        .is_some_and(crate::store::ConversationReply::routes_by_gateway);
+    anyhow::ensure!(
+        !(selects && matches!(request.target, Some(InputTarget::Claude))),
+        "An explicit Claude target cannot also select a session; send it without the selection"
+    );
+    if !selects
         && takes_general_claude_route(
             matches!(request.target, Some(InputTarget::Claude)),
             cfg.general_claude(cfg.entry()).is_some(),
@@ -1105,7 +1112,8 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         }
         // The signed private route carries text only: a human message is never
         // refused for its device-reported context, which is left out here.
-        if request.reply.is_some() || request.playback.is_some() {
+        let context_omitted = request.reply.is_some() || request.playback.is_some();
+        if context_omitted {
             tracing::info!(
                 input_id = %request.id,
                 reply = request.reply.is_some(),
@@ -1155,13 +1163,17 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 }
             });
         }
-        return response(
+        let mut value = response(
             app,
             &app.shared
                 .store
                 .conversation_input_read(human, cfg.entry(), &request.id)?,
             fresh,
-        );
+        )?;
+        if context_omitted {
+            value["context_omitted"] = json!(true);
+        }
+        return Ok(value);
     }
     // Preserve capture/handoff order for this configured integrating entry. The
     // lock is released before native acknowledgments, so later steering proceeds.
@@ -1496,6 +1508,15 @@ async fn apply_route(
     if current.phase != "retained" {
         return Ok(());
     }
+    // A Claude-served general never hands an original the router could not
+    // place to the retained Codex thread: no cross-provider turn.
+    let profile = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(
+        !(current.portable.is_none()
+            && current.entry == profile.entry()
+            && profile.general_harness() == crate::execution::Harness::Claude),
+        "This selection no longer names a session; send the message again without it"
+    );
     app.shared
         .store
         .conversation_input_event(input.human, &input.id, E::Queue)?;

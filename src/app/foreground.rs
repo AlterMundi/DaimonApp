@@ -2421,23 +2421,20 @@ pub(super) async fn run_portable_turn(
         // client captured with this original, beside the text.
         let device = (!native_goal_command)
             .then(|| input.portable_context())
-            .flatten()
-            .and_then(|context| {
-                let body = format!("{context}\n\n[Current input]\n{current}");
-                let fits = body.len() <= 16 * 1024;
-                if !fits {
-                    tracing::warn!(input_id = %input.id, "Device-reported context left out of an oversized portable turn");
-                }
-                fits.then_some(body)
-            });
-        let current = device.as_deref().unwrap_or(current);
-        let prompt = runtime_context
-            .and_then(|context| {
-                let body = format!("{context}\n\n[Current input]\n{current}");
-                (body.len() <= 16 * 1024).then_some(body)
-            })
-            .or(device.clone())
-            .or(transcribed.clone());
+            .flatten();
+        let prompt = portable_prompt_with_context(
+            runtime_context.as_deref(),
+            device.as_deref(),
+            current,
+        )
+        .or(transcribed.clone());
+        if device.is_some()
+            && !prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("[Device-reported"))
+        {
+            tracing::warn!(input_id = %input.id, "Device-reported context left out of an oversized portable turn");
+        }
         // A Claude-served general names its topic and workspace, so a console
         // keeps one native session for it, shared with its deliveries.
         let general = match cfg.general_claude(request.session_key) {
@@ -2526,6 +2523,43 @@ pub(super) async fn run_portable_turn(
     super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
+}
+
+/// The worker text of a portable turn: optional runtime context, optional
+/// device-reported context, then one `[Current input]` section. Over the
+/// 16 KiB bound the device context is dropped first, then the runtime
+/// context; None means the bare current input.
+fn portable_prompt_with_context(
+    runtime: Option<&str>,
+    device: Option<&str>,
+    current: &str,
+) -> Option<String> {
+    const BOUND: usize = 16 * 1024;
+    let compose = |parts: &[Option<&str>]| {
+        let mut sections: Vec<&str> = parts.iter().flatten().copied().collect();
+        if sections.is_empty() {
+            return None;
+        }
+        let input = format!("[Current input]\n{current}");
+        sections.push(&input);
+        Some(sections.join("\n\n")).filter(|body| body.len() <= BOUND)
+    };
+    compose(&[runtime, device])
+        .or_else(|| device.and(compose(&[runtime])))
+        .or_else(|| runtime.and(compose(&[device])))
+}
+
+#[test]
+fn portable_prompt_has_one_current_input_and_drops_device_context_first() {
+    let both = portable_prompt_with_context(Some("R"), Some("D"), "hola").unwrap();
+    assert_eq!(both, "R\n\nD\n\n[Current input]\nhola");
+    assert_eq!(both.matches("[Current input]").count(), 1);
+    let big = "x".repeat(17 * 1024);
+    let kept = portable_prompt_with_context(Some("R"), Some(&big), "hola").unwrap();
+    assert_eq!(kept, "R\n\n[Current input]\nhola");
+    let device_only = portable_prompt_with_context(Some(&big), Some("D"), "hola").unwrap();
+    assert_eq!(device_only, "D\n\n[Current input]\nhola");
+    assert_eq!(portable_prompt_with_context(None, None, "hola"), None);
 }
 
 /// A committed voice transcript reaches Claude with the same machine

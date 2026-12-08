@@ -479,6 +479,7 @@ async fn app_original_with_reply_and_playback_reaches_the_claude_general_with_it
         "{text}"
     );
     assert!(text.ends_with("[Current input]\nSeguí con eso"), "{text}");
+    assert_eq!(text.matches("[Current input]").count(), 1, "{text}");
     let input = f
         .app
         .shared
@@ -564,6 +565,158 @@ async fn topic_view_original_routes_to_its_session_while_the_general_is_claude()
         Some(topic),
         "{:?}",
         input.phase
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(f.starts().is_empty());
+}
+
+fn fixture_voice() -> crate::store::ConversationVoice {
+    crate::store::ConversationVoice {
+        transcription_profile: None,
+        avatar_interrupt: None,
+        preserve_original: None,
+        audio_sha256: "b".repeat(64),
+        mime: "audio/webm".into(),
+        capture_stop: None,
+        transcription: None,
+    }
+}
+
+/// A voice clip on a Claude-served general keeps its context-only playback
+/// on the Claude route; a clip that selects a session is not taken there.
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_clip_with_context_takes_the_claude_route_and_a_selection_does_not() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let body = f
+        .app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .unwrap()
+        .general_claude(f.entry)
+        .unwrap()
+        .transport
+        .source
+        .clone();
+    let playback: crate::store::ConversationPlayback = serde_json::from_value(json!({
+        "source":"native:77","revision":"b".repeat(64),"segment_offset":240,
+        "position_millis":3700,"duration_millis":12000,"state":"interrupted"}))
+    .unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    let (captured, _) = f
+        .app
+        .shared
+        .store
+        .conversation_voice_capture_files(
+            100,
+            f.entry,
+            &f.binding(),
+            &id,
+            fixture_voice(),
+            true,
+            None,
+            None,
+            Some(playback),
+            None,
+            Vec::new(),
+            true,
+            Some(&body),
+        )
+        .unwrap();
+    assert!(captured.portable.is_some() && captured.playback.is_some());
+    let selection: crate::store::ConversationReply = serde_json::from_value(
+        json!({"source":format!("delivery:{}", uuid::Uuid::new_v4()),"revision":"c".repeat(64)}),
+    )
+    .unwrap();
+    assert!(
+        f.app
+            .shared
+            .store
+            .conversation_voice_capture_files(
+                100,
+                f.entry,
+                &f.binding(),
+                &uuid::Uuid::now_v7().to_string(),
+                fixture_voice(),
+                true,
+                Some(selection),
+                None,
+                None,
+                None,
+                Vec::new(),
+                true,
+                Some(&body),
+            )
+            .is_err()
+    );
+}
+
+/// A result card's "Reply to this session" (a delivery or native reply that is
+/// not context-only) is a selection Gateway routes: it never becomes a turn
+/// of the general's Claude model. A malformed context reply is refused, and an
+/// explicit Claude target cannot also select a session.
+#[cfg(unix)]
+#[tokio::test]
+async fn result_card_replies_and_explicit_claude_targets_never_reach_the_general_model_by_mistake()
+{
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    for source in [
+        format!("delivery:{}", uuid::Uuid::new_v4()),
+        "native:5".to_owned(),
+    ] {
+        let id = uuid::Uuid::now_v7().to_string();
+        let _ = stopping::command(
+            &f.app,
+            100,
+            &format!(
+                "input submit-human {}",
+                json!({"binding":f.binding(),"id":id,"text":"Seguí",
+                    "reply":{"source":source,"revision":"a".repeat(64)}})
+            ),
+            None,
+        )
+        .await;
+        if let Ok(input) = f
+            .app
+            .shared
+            .store
+            .conversation_input_read(100, f.entry, &id)
+        {
+            assert!(
+                input.portable.is_none() && !input.targets_claude(),
+                "{source}"
+            );
+        }
+    }
+    let malformed = stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":f.binding(),"id":uuid::Uuid::now_v7().to_string(),"text":"x",
+                "reply":{"source":"native:5","revision":"zz","context_only":true}})
+        ),
+        None,
+    )
+    .await;
+    assert!(malformed.is_err());
+    let both = stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":f.binding(),"id":uuid::Uuid::now_v7().to_string(),"text":"x",
+                "target":"claude","reply":{"source":"session:2","revision":"a".repeat(64)}})
+        ),
+        None,
+    )
+    .await;
+    assert!(
+        both.as_ref()
+            .is_err_and(|e| e.to_string().contains("explicit Claude target")),
+        "{both:?}"
     );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(f.starts().is_empty());
