@@ -94,6 +94,17 @@ telecodex --control RECEIVING_CONFIG stop resume OPERATION_ID
 telecodex --control RECEIVING_CONFIG stop restart OPERATION_ID
 ```
 
+`stop all` asks for `STOP ALL` at an interactive terminal and refuses without
+one, so a script, pipe or agent cannot send it. On the socket itself a global Stop
+(`all` or `stop all`) is accepted only with a client nonce,
+`"confirm":"stop-all-owned-sessions"` and an `origin` of `human-terminal` or
+`dashboard`; anything else is refused before any effect. A bare `all` is never
+a listing: on 2026-12-08 an agent probe sent `{"command":"all"}` expecting
+sessions and held every conversation for 51 minutes. Telegram `/stop all` is the
+human's own message and keeps its existing path. Each held message is answered
+with the holding operation's ID and the `/stop release ID` and `/stop resume ID`
+commands, so a hold is never silent.
+
 It starts no bot or model. Invoking it from an existing native conversation does
 not make an unregistered CLI/Hermes session an authorized target. Other bodies
 need their own explicit binding and grant; unsupported harnesses remain

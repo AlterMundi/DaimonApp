@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 from fastapi.testclient import TestClient
 from dashboard.app import create_app, validate_launch
-from dashboard.provider import Provider, control
+from dashboard.provider import GLOBAL_STOP_CONFIRMATION, Provider, control
 
 
 class Receiver:
@@ -734,13 +734,24 @@ class ProviderIO(unittest.TestCase):
                     data=stream.recv(4096);requests.append(json.loads(data))
                     stream.sendall(json.dumps({'ok':True,'result':{'state':state,'operation':'retained'}}).encode()+b'\n')
         worker=threading.Thread(target=receive);worker.start()
-        result=control(path,'stable-nonce-12345678')
+        result=control(path,'stable-nonce-12345678','all',extra={'confirm':GLOBAL_STOP_CONFIRMATION,'origin':'dashboard'})
         resumed=control(path,'resume-nonce-12345678','resume retained')
         worker.join(timeout=2);server.close()
-        self.assertEqual(requests,[{'command':'all','nonce':'stable-nonce-12345678'},
+        self.assertEqual(requests,[{'command':'all','nonce':'stable-nonce-12345678','confirm':GLOBAL_STOP_CONFIRMATION,'origin':'dashboard'},
                                    {'command':'resume retained','nonce':'resume-nonce-12345678'}])
         self.assertEqual(result['operation'],'retained')
         self.assertEqual(resumed['state'],'resuming')
+    def test_control_never_defaults_to_a_global_stop(self):
+        # 2026-12-08: a probe sent a bare 'all' believing it was a listing and
+        # stopped every owned conversation. No request leaves without an
+        # explicit command, and 'all' needs the dashboard confirmation.
+        path=self.root/'unused.sock'
+        with patch('socket.socket') as sock:
+            with self.assertRaises(ValueError):control(path)
+            with self.assertRaises(ValueError):control(path,'nonce-123456789012')
+            with self.assertRaises(ValueError):control(path,None,'all')
+            with self.assertRaises(ValueError):control(path,None,' stop all ')
+            sock.assert_not_called()
 
 
 

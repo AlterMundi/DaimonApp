@@ -635,6 +635,54 @@ pub(super) async fn command(
         "Usage: /stop all | /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop retains its single-turn behavior."
     )
 }
+/// The exact confirmation a socket client must carry for a global Stop.
+pub(crate) use crate::control_client::GLOBAL_STOP_CONFIRMATION;
+/// Socket origins that attest a fresh human action (a terminal prompt or the
+/// dashboard's confirmation dialog). Anything else is refused.
+const GLOBAL_STOP_ORIGINS: [&str; 2] = ["human-terminal", "dashboard"];
+
+/// A global Stop fences every owned conversation. On the owner socket, a bare
+/// `all` once meant Stop to the receiver while callers read it as a listing;
+/// on 2026-12-08 an agent probe sent it and held every conversation for 51
+/// minutes. The socket therefore accepts a global Stop only with an explicit
+/// confirmation, a client nonce and a human origin. Telegram `/stop all` is a
+/// human message and does not use this path.
+pub(crate) fn socket_global_stop_refusal(request: &Value) -> Option<String> {
+    let command = request["command"].as_str().unwrap_or("").trim();
+    if !matches!(command, "all" | "stop all") {
+        return None;
+    }
+    let confirmed = request["confirm"].as_str() == Some(GLOBAL_STOP_CONFIRMATION);
+    let origin = request["origin"]
+        .as_str()
+        .is_some_and(|origin| GLOBAL_STOP_ORIGINS.contains(&origin));
+    let nonce = request["nonce"]
+        .as_str()
+        .is_some_and(|n| !n.trim().is_empty());
+    (!(confirmed && origin && nonce)).then(|| {
+        format!(
+            "`{command}` is a coordinated global Stop of every owned conversation, not a listing. \
+             Nothing was stopped. A global Stop requires a fresh explicit human request: Telegram \
+             /stop all, the dashboard Stop dialog, or the terminal prompt of \
+             `daimon-gateway --control CONFIG stop all`. Use `stop status` or `topics list DAYS` to read."
+        )
+    })
+}
+
+/// What a held conversation tells the human: which Stop holds it and how to
+/// lift it. A hold is never silent.
+pub(crate) fn held_notice(operation: Option<&str>) -> String {
+    match operation {
+        Some(id) => format!(
+            "Coordinated Stop {id} holds this conversation. Your message is retained and was not sent to the model.\n\n\
+             /stop release {id} lifts the hold now (nothing is resent; send your message again).\n\
+             /stop resume {id} lifts it and continues the work that was active.\n\
+             /stop status {id} shows the operation."
+        ),
+        None => "Coordinated Stop holds this conversation. Your message is retained and was not sent to the model. /stop status shows the operation; /stop release ID lifts the hold.".into(),
+    }
+}
+
 fn public_status(app: &App, op: &StopOperation) -> Value {
     json!({"schema":"telecodex.session-control/v1","operation":op.id,"state":op.phase,"scope":"this receiving provider's owned conversations","external_processes":"not certified by native turn status","subagents":"native descendants are enumerated and observed; recovery is delegated to the resumed parent, not claimed from queue admission","targets":op.targets.iter().map(|t|json!({"topic":t.key.thread_id,"state":t.phase,"detail":t.reason,"restart_notice":app.shared.store.bot_state_value(&notice_key(op,t,"before")).ok().flatten(),"return_notice":app.shared.store.bot_state_value(&notice_key(op,t,"after")).ok().flatten()})).collect::<Vec<_>>()})
 }
@@ -1249,16 +1297,24 @@ pub(super) async fn start_control_socket(
                                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                                 }
                             }
-                            Ok(v) if n <= 262144 => match command(
-                                &app,
-                                human,
-                                v["command"].as_str().unwrap_or(""),
-                                v["nonce"].as_str().map(str::to_string),
-                            )
-                            .await
-                            {
-                                Ok(value) => json!({"ok":true,"result":value}),
-                                Err(error) => json!({"ok":false,"error":error.to_string()}),
+                            Ok(v) if n <= 262144 => match socket_global_stop_refusal(&v) {
+                                Some(refusal) => {
+                                    tracing::warn!(
+                                        "Refused an unconfirmed global Stop on the owner control socket"
+                                    );
+                                    json!({"ok":false,"error":refusal})
+                                }
+                                None => match command(
+                                    &app,
+                                    human,
+                                    v["command"].as_str().unwrap_or(""),
+                                    v["nonce"].as_str().map(str::to_string),
+                                )
+                                .await
+                                {
+                                    Ok(value) => json!({"ok":true,"result":value}),
+                                    Err(error) => json!({"ok":false,"error":error.to_string()}),
+                                },
                             },
                             _ => json!({"ok":false,"error":"Invalid control request"}),
                         }
@@ -1313,5 +1369,55 @@ mod rollout_args_tests {
         ] {
             assert!(rollout_args(&refused).is_err(), "{refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod global_stop_guard_tests {
+    use super::*;
+
+    #[test]
+    fn bare_all_on_the_socket_is_refused_not_a_listing() {
+        // The 2026-12-08 incident request, byte for byte.
+        let probe = json!({"command":"all","nonce":null});
+        let refusal = socket_global_stop_refusal(&probe).expect("must refuse");
+        assert!(refusal.contains("Nothing was stopped"));
+        assert!(refusal.contains("not a listing"));
+        for request in [
+            json!({"command":"stop all","nonce":"n-1"}),
+            json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION}),
+            json!({"command":"all","nonce":"n-1","origin":"dashboard"}),
+            json!({"command":"all","nonce":"","confirm":GLOBAL_STOP_CONFIRMATION,"origin":"dashboard"}),
+            json!({"command":"all","confirm":GLOBAL_STOP_CONFIRMATION,"origin":"dashboard"}),
+            json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":"agent"}),
+            json!({"command":"all","nonce":"n-1","confirm":"yes","origin":"dashboard"}),
+        ] {
+            assert!(socket_global_stop_refusal(&request).is_some(), "{request}");
+        }
+    }
+
+    #[test]
+    fn confirmed_human_origin_and_other_commands_pass() {
+        for origin in ["dashboard", "human-terminal"] {
+            let request = json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":origin});
+            assert!(socket_global_stop_refusal(&request).is_none());
+        }
+        for command in [
+            "status",
+            "release abc",
+            "resume abc",
+            "topics list 7",
+            "input list 1 after",
+        ] {
+            assert!(socket_global_stop_refusal(&json!({"command":command,"nonce":null})).is_none());
+        }
+    }
+
+    #[test]
+    fn held_notice_names_the_stop_and_how_to_lift_it() {
+        let text = held_notice(Some("01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
+        assert!(text.contains("/stop release 01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
+        assert!(text.contains("/stop resume 01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
+        assert!(held_notice(None).contains("/stop release"));
     }
 }
