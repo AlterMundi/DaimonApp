@@ -162,13 +162,14 @@ fn ensure_continuity(folder: &Path, title: &str, migration: &WorkspaceMigration)
         || "No native session yet.".to_owned(),
         |id| format!("Native session {id} continues unchanged."),
     );
-    let source = if migration.key.thread_id == 0 {
-        "the root chat".to_owned()
+    // The root chat is a conversation, not a forum topic.
+    let (source, noun) = if migration.key.thread_id == 0 {
+        ("the root chat".to_owned(), "conversation")
     } else {
-        format!("topic {}", migration.key.thread_id)
+        (format!("topic {}", migration.key.thread_id), "topic")
     };
     let body = format!(
-        "# {title}\n\n## Purpose\nRecord the purpose of this topic here.\n\n## Original request\nSource: {source}, Gateway session {session}. The retained conversation history holds the original request.\n\n## Current state\n- Workspace prepared by migration {id} on {date}.\n{repository}\n- {native}\n\n## Decisions\n- {date}: this topic moved into its own workspace (source: owner migration {id}).\n\n## Next steps\n- Review this file and record the current state and next steps.\n",
+        "# {title}\n\n## Purpose\nRecord the purpose of this {noun} here.\n\n## Original request\nSource: {source}, Gateway session {session}. The retained conversation history holds the original request.\n\n## Current state\n- Workspace prepared by migration {id} on {date}.\n{repository}\n- {native}\n\n## Decisions\n- {date}: this {noun} moved into its own workspace (source: owner migration {id}).\n\n## Next steps\n- Review this file and record the current state and next steps.\n",
         session = migration.session_id,
         id = migration.id,
     );
@@ -209,9 +210,11 @@ fn relocatable_harness(
             .as_i64()
             .context("Root chat session is unknown")?;
         let store = &app.shared.store;
+        // Fails closed if a future route ever reaches thread 0.
         anyhow::ensure!(
             projectless
                 && harness == "codex"
+                && cfg.portable_route(key).is_none()
                 && !topic_workspace_fixed_worker(&cfg, key)
                 && store.empty_topic_profile(key, human)?.is_none()
                 && store.topic_native_session(session, "claude")?.is_none(),

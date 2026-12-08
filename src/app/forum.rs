@@ -74,7 +74,8 @@ impl App {
             self.shared.config.codex.import_cli_history,
             &self.shared.config.codex.seed_workspaces,
         )?;
-        let Some(environment) = environments
+        let Some(environment) = self
+            .unclaimed_environments(environments)?
             .into_iter()
             .find(|entry| environment_selector_key(entry) == environment_selector)
         else {
@@ -266,6 +267,7 @@ impl App {
             self.shared.config.codex.import_cli_history,
             &self.shared.config.codex.seed_workspaces,
         )?;
+        let environments = self.unclaimed_environments(environments)?;
         if environments.is_empty() {
             return Ok(());
         }

@@ -1635,6 +1635,9 @@ async fn root_chat_codex_session_moves_into_its_own_folder_and_keeps_its_thread(
     let continuity = std::fs::read_to_string(folder.join("CONTINUITY.md")).unwrap();
     assert!(continuity.starts_with("# Root chat\n"));
     assert!(continuity.contains("Source: the root chat"));
+    assert!(continuity.contains("purpose of this conversation"));
+    assert!(continuity.contains("this conversation moved into its own workspace"));
+    assert!(!continuity.contains("this topic"));
     assert_eq!(
         store.get_session(key).unwrap().unwrap().cwd,
         previous.path()
@@ -1660,6 +1663,43 @@ async fn root_chat_codex_session_moves_into_its_own_folder_and_keeps_its_thread(
     assert_eq!(run(commit).unwrap(), committed);
     assert_eq!(run(prepare).unwrap(), committed);
     assert_eq!(run("status 0".into()).unwrap()["folder_ready"], true);
+
+    // A topic created outside a managed root from the root chat (here in
+    // another chat) never inherits the root chat's folder or a directory
+    // under it; it starts in the receiving defaults.
+    let nested = folder.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let unrelated = tempfile::tempdir().unwrap();
+    for (thread, cwd) in [(5, folder.clone()), (6, nested.clone())] {
+        let mut template = store.get_session(key).unwrap().unwrap();
+        template.cwd = cwd;
+        template.add_dirs = vec![nested.clone(), unrelated.path().to_path_buf()];
+        template.codex_thread_id = None;
+        template.force_fresh_thread = true;
+        let other = SessionKey::new(200, Some(thread));
+        app.initialize_topic_session(other, 100, &template).unwrap();
+        let created = store.get_session(other).unwrap().unwrap();
+        assert_eq!(created.cwd, app.shared.session_defaults.cwd);
+        assert_eq!(created.add_dirs, vec![unrelated.path().to_path_buf()]);
+    }
+    // The environments dashboard and import never offer the claimed folder.
+    let environment = |cwd: &std::path::Path| crate::codex_history::CodexEnvironmentSummary {
+        cwd: cwd.to_path_buf(),
+        name: "fixture".into(),
+        latest_thread_id: Some("root-native-thread".into()),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let offered = app
+        .unclaimed_environments(vec![
+            environment(&folder),
+            environment(&nested),
+            environment(unrelated.path()),
+        ])
+        .unwrap();
+    assert_eq!(
+        offered.iter().map(|e| e.cwd.clone()).collect::<Vec<_>>(),
+        vec![unrelated.path().to_path_buf()]
+    );
 
     // Before any input in the new folder the owner can restore the old cwd.
     let reverted = run(format!("abort 0 {} {id}", stored.id)).unwrap();
