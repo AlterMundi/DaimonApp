@@ -181,6 +181,29 @@ class BrokerTest(unittest.TestCase):
             self.assertNotIn("PRIVATE-TEXT", json.dumps(result))
             self.assertNotIn("@", json.dumps(result))
 
+    def test_refresh_idle_runs_claude_only_in_slots_about_to_expire(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = time.time()
+            def login(index, hours):
+                path = Path(slots.pool["accounts"][index]["configurationDirectory"]) / ".credentials.json"
+                private_write(path, json.dumps({"claudeAiOauth": {"accessToken": "never-read",
+                                                                  "expiresAt": int((now + hours * 3600) * 1000)}}).encode())
+            login(0, 8)
+            login(1, 1)
+            login(2, 1)
+            calls = []
+            def run(argv, env, **kwargs):
+                calls.append(env["CLAUDE_CONFIG_DIR"])
+                if env["CLAUDE_CONFIG_DIR"] == slots.pool["accounts"][1]["configurationDirectory"]:
+                    login(1, 8)  # Claude Code refreshed its own login.
+            result = pooler.refresh_idle(slots.pool, now=now, run=run, home=directory)
+            actions = {s["slot"]: s["action"] for s in result["slots"]}
+            names = [a["slot"] for a in slots.pool["accounts"]]
+            self.assertEqual(actions, {names[0]: "fresh", names[1]: "refreshed", names[2]: "still_expiring"})
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("never-read", json.dumps(result))
+
     def write_pool(self, slots):
         path = Path(slots.root) / "pool.json"
         private_write(path, json.dumps(slots.pool).encode())

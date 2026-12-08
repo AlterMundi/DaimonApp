@@ -988,6 +988,53 @@ def limit_waste(pool, day=None, *, roots=(), threshold=0.05):
             "overThreshold": share > threshold, "threshold": threshold, "moves": moves}
 
 
+REFRESH_MARGIN = 3 * 3600
+
+
+def token_expiry(directory):
+    """Only the expiry time of a slot's login, in seconds; None when unreadable. Never the token."""
+    try:
+        data = json.loads(private_file(Path(directory) / ".credentials.json", limit=65536))
+        expires = data["claudeAiOauth"]["expiresAt"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return expires / 1000 if type(expires) in (int, float) else None
+
+
+def refresh_idle(pool, *, margin=REFRESH_MARGIN, now=None, run=subprocess.run, home=None):
+    """Keep idle slots' logins fresh with Claude Code itself.
+
+    Bodies served by the seat proxy never run Claude Code in a slot, so a slot
+    they alone use would let its access token lapse. For each slot whose token
+    expires within `margin`, run one minimal Claude Code request in that slot's
+    configuration directory; Claude Code refreshes its own login first, under
+    its own lock. The proxy and this command never refresh a token themselves.
+    """
+    now = time.time() if now is None else now
+    home = home or str(Path.home())
+    results = []
+    for account in pool["accounts"]:
+        directory = account.get("configurationDirectory")
+        if not directory or not eligible(account, int(now), False):
+            continue
+        before = token_expiry(directory)
+        if before is not None and before - now > margin:
+            results.append({"slot": account["slot"], "action": "fresh"})
+            continue
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": directory,
+               "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        try:
+            run([pool["binary"], "-p", "Reply with the single word: ok", "--model", "haiku",
+                 "--max-turns", "1", "--no-session-persistence", "--tools", ""],
+                env=env, cwd=home, capture_output=True, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        after = token_expiry(directory)
+        results.append({"slot": account["slot"], "action": "refreshed" if after and after - now > margin
+                        else "still_expiring"})
+    return {"slots": results}
+
+
 def transcript_limit(row):
     """(window or None, resetsAt) of a typed provider refusal in a Claude transcript row, or None.
 
@@ -1454,8 +1501,13 @@ def session_plugins(pool_path, directory):
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste"}:
+    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
+                                       "refresh-idle"}:
         operation, path = argv[1], argv[2]
+        if operation == "refresh-idle":
+            result = refresh_idle(load_pool(path))
+            print(json.dumps(result, indent=1))
+            raise SystemExit(1 if any(s["action"] == "still_expiring" for s in result["slots"]) else 0)
         if operation == "limit-waste":
             options = argv[3:]
             day = options[options.index("--day") + 1] if "--day" in options else None
