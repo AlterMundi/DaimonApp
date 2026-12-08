@@ -30,6 +30,9 @@ def main():
           "inputAcceptance": True})
     decision = json.loads(sys.stdin.readline())
     if not decision.get("committed"):
+        # The protocol closes a declined submission with an outcome frame; an
+        # exit without one reads as an unconfirmed worker frame in the Gateway.
+        emit({"type": "outcome", "outcome": {"phase": "not_submitted", "reason": "canary_submission_declined"}})
         return 0
     if decision.get("observeAcceptance"):
         emit({"type": "input_accepted", "nativeSessionId": native})

@@ -146,6 +146,9 @@ the deploy canary behaved (verified on its zero-quota route, failed on a route
 that never echoes, `not_configured` without a target). Fault findings are
 reported under `faults` and `fault_invariants_held`; `--strict` turns them
 into exit 3. The CI smoke runs with `--strict`: every fault below must hold.
+CI also runs `--smoke --strict --faults= --canary-slot goose`, which runs the
+canary twice through a Goose slot without a topic store, as the deploy canary is
+configured on hosts that keep the Goose slot free.
 
 ## Fixed findings
 
